@@ -946,7 +946,14 @@ NTSTATUS MiAllocateVirtualEx(PEPROCESS process, PVOID *base_io, SIZE_T *size_io,
         if (!vad || end > vad->EndVa || (vad->Flags & MM_VAD_PLACEHOLDER) || vad->Type == MiVadShared ||
             vad->Type == MiVadImage)
             status = STATUS_CONFLICTING_ADDRESSES;
-        else if ((type & (MEM_RESET | MEM_RESET_UNDO)) && vad->Type != MiVadPrivate)
+        else if (reset && vad->Type == MiVadMapped && vad->Section && !vad->Section->File &&
+                 !(vad->Section->Flags & (SEC_IMAGE | MI_SECTION_PHYSICAL))) {
+            /*
+             * MEM_RESET also accepts pagefile-backed views. It is a paging hint, not a decommit or a promise of
+             * zeroes. Shared prototype pages have other views and cannot be freed by reset_range. There is no
+             * pageout here, so retain them (and their protections); RESET_UNDO consequently finds them intact.
+             */
+        } else if (reset && vad->Type != MiVadPrivate)
             status = STATUS_SECTION_PROTECTION;
         else if (type & MEM_RESET)
             reset_range(as, start, end);

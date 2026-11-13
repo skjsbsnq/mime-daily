@@ -159,6 +159,10 @@ static UINT load_properties(MIME_MSI_PACKAGE *package)
     MimeMsiFree(directory);
     if (!error)
         error = load_source_type(package);
+    /* Publish the public source property even when the sequence omits ResolveSource.
+     * Keep an authored/admin-image override; property names remain case-sensitive. */
+    if (!error && !*MimeMsiGetProperty(package, L"SOURCEDIR"))
+        error = MimeMsiSetProperty(package, L"SOURCEDIR", MimeMsiGetProperty(package, L"SourceDir"));
     if (!error && !(package->Options & MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE)) {
         /* what the machine has of the product, which launch conditions of the packages that need Setup test. */
         INSTALLSTATE state = MsiQueryProductStateW(MimeMsiGetProperty(package, L"ProductCode"));
@@ -204,6 +208,9 @@ UINT WINAPI MsiOpenPackageExW(LPCWSTR path, DWORD options, MSIHANDLE *out)
         package->Object.Kind = MIME_MSI_KIND_PACKAGE;
         package->Object.Destroy = MimeMsiDestroyPackage;
         package->Database = database;
+        /* Custom actions may change the session's tables, never its source MSI. */
+        if (!borrowed)
+            database->ReadOnly = FALSE;
         package->Options = options;
         database->Object.References++;
         error = load_properties(package);

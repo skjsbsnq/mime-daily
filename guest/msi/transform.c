@@ -440,9 +440,10 @@ static UINT apply_opened(MSIHANDLE handle, MIME_MSI_DATABASE *transform, int fla
     }
     AcquireSRWLockExclusive(&MimeMsiLock);
     MIME_MSI_DATABASE *database = (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_DATABASE);
-    UINT error = !database ? ERROR_INVALID_HANDLE : database->Revision >= 256 ? ERROR_CALL_NOT_IMPLEMENTED :
+    UINT error = !database ? ERROR_INVALID_HANDLE : database->TransformCount >= 256 ? ERROR_CALL_NOT_IMPLEMENTED :
                  MimeMsiApplyTransformStorage(database, transform, (UINT)flags);
     if (!error) {
+        database->TransformCount++;
         applied->Database = transform;
         applied->Flags = (UINT)flags;
         transform->Object.References++;

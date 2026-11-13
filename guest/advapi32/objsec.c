@@ -167,10 +167,16 @@ static DWORD open_file_name(PCWSTR name, DWORD access, OBJ **out)
     NTSTATUS status = NtOpenFile(&handle, access, &oa, &io, 7, FILE_OPEN_FOR_BACKUP_INTENT_ | FILE_OPEN_REPARSE_POINT_);
     if (status == STATUS_INVALID_PARAMETER_)
         status = NtOpenFile(&handle, access, &oa, &io, 7, FILE_OPEN_FOR_BACKUP_INTENT_);
-    RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, buffer);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, buffer);
         return RtlNtStatusToDosError(status);
-    OBJ *o = obj_new(SE_FILE_OBJECT, handle, TRUE, name);
+    }
+    /* Keep the same absolute, normalized name that was opened. Parent lookup must not use an unresolved relative
+     * path or forward slashes: missing the parent would strip inherited ACEs when the caller updates a DACL.
+     * RtlDosPathNameToNtPathName_U returns a \\??\\ name; turn its prefix into the equivalent DOS \\\\?\\ form. */
+    buffer[1] = '\\';
+    OBJ *o = obj_new(SE_FILE_OBJECT, handle, TRUE, buffer);
+    RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, buffer);
     if (!o) {
         CloseHandle(handle);
         return ERROR_NOT_ENOUGH_MEMORY;
