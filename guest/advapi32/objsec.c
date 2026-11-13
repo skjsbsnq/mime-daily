@@ -171,11 +171,18 @@ static DWORD open_file_name(PCWSTR name, DWORD access, OBJ **out)
         RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, buffer);
         return RtlNtStatusToDosError(status);
     }
-    /* Keep the same absolute, normalized name that was opened. Parent lookup must not use an unresolved relative
-     * path or forward slashes: missing the parent would strip inherited ACEs when the caller updates a DACL.
-     * RtlDosPathNameToNtPathName_U returns a \\??\\ name; turn its prefix into the equivalent DOS \\\\?\\ form. */
-    buffer[1] = '\\';
-    OBJ *o = obj_new(SE_FILE_OBJECT, handle, TRUE, buffer);
+    /* the parent is found by name, so keep the full name that was opened and not a relative or slashed one. */
+    PWSTR full = buffer;
+    SIZE_T length = nt.Length / sizeof(WCHAR);
+    if (length >= 6 && buffer[5] == ':') {
+        full = buffer + 4;
+    } else if (length >= 8 && !_wcsnicmp(buffer + 4, L"UNC\\", 4)) {
+        full = buffer + 6;
+        full[0] = '\\';
+    } else {
+        buffer[1] = '\\';
+    }
+    OBJ *o = obj_new(SE_FILE_OBJECT, handle, TRUE, full);
     RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, buffer);
     if (!o) {
         CloseHandle(handle);

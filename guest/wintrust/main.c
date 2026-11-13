@@ -119,7 +119,7 @@ static HRESULT signer_signature_result(const CRYPT_PROVIDER_SGNR *signer, ULONG 
     for (DWORD i = 0; i < signer->csCounterSigners; i++) {
         HRESULT result = signer_signature_result(&signer->pasCounterSigners[i], depth + 1);
         if (result != S_OK)
-            return result;
+            return result > 0 ? (HRESULT)((WORD)result | 0x80070000) : result;
     }
     return S_OK;
 }
@@ -131,15 +131,20 @@ WINTRUSTAPI HRESULT WINAPI WTHelperCertCheckValidSignature(CRYPT_PROVIDER_DATA *
     if (!data || data->cbStruct < sizeof(*data))
         return E_INVALIDARG;
     if (data->dwError)
-        return (HRESULT)data->dwError;
+        return (LONG)data->dwError > 0 ? (HRESULT)((WORD)data->dwError | 0x80070000) : (HRESULT)data->dwError;
     if (data->dwFinalError)
-        return (HRESULT)data->dwFinalError;
+        return (LONG)data->dwFinalError > 0 ? (HRESULT)((WORD)data->dwFinalError | 0x80070000) : (HRESULT)data->dwFinalError;
+    for (DWORD i = 0; i < data->cdwTrustStepErrors && data->padwTrustStepErrors; i++) {
+        LONG error = (LONG)data->padwTrustStepErrors[i];
+        if (error)
+            return error > 0 ? (HRESULT)((WORD)error | 0x80070000) : error;
+    }
     if (!data->csSigners || !data->pasSigners)
         return TRUST_E_NOSIGNATURE;
     for (DWORD i = 0; i < data->csSigners; i++) {
         HRESULT result = signer_signature_result(&data->pasSigners[i], 0);
         if (result != S_OK)
-            return result;
+            return result > 0 ? (HRESULT)((WORD)result | 0x80070000) : result;
     }
     return S_OK;
 }

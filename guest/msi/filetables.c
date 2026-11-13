@@ -46,6 +46,13 @@ static UINT wanted(MIME_MSI_PACKAGE *package, PCWSTR component, BOOL remove, BOO
     return error;
 }
 
+/* a DestName is a short name, or a short and a long one around a bar. */
+static PCWSTR long_name_of(PCWSTR name)
+{
+    PCWSTR bar = name ? wcsrchr(name, L'|') : nullptr;
+    return bar ? bar + 1 : name;
+}
+
 static PCWSTR file_name_of(PCWSTR path)
 {
     PCWSTR separator = wcsrchr(path, L'\\');
@@ -58,15 +65,12 @@ static UINT duplicate_target(MIME_MSI_PACKAGE *package, MIME_MSI_TABLE *table, U
     PCWSTR folder = cell_text(package, table, row, L"DestFolder");
     if (!folder)
         return ERROR_INSTALL_PACKAGE_INVALID;
-    PCWSTR name = cell_text(package, table, row, L"DestName");
+    /* a DestName is a Filename and not Formatted, so brackets stay as they are. */
+    PCWSTR name = long_name_of(cell_text(package, table, row, L"DestName"));
     if (!name)
         name = file_name_of(source);
-    /* DestName is a Filename, not Formatted: short|long selects the long name, and brackets are literal. */
-    PCWSTR long_name = wcsrchr(name, L'|');
-    if (long_name)
-        name = long_name + 1;
-    if (!*name || !wcscmp(name, L".") || !wcscmp(name, L"..") ||
-        wcschr(name, L'\\') || wcschr(name, L'/') || wcschr(name, L':'))
+    if (!*name || !wcscmp(name, L".") || !wcscmp(name, L"..") || wcschr(name, L'\\') ||
+        wcschr(name, L'/') || wcschr(name, L':'))
         return ERROR_INSTALL_PACKAGE_INVALID;
     PWSTR directory = nullptr;
     UINT error = folder_path(package, folder, &directory);
@@ -169,7 +173,7 @@ static UINT move_row(MIME_MSI_PACKAGE *package, MIME_MSI_TABLE *table, ULONG row
                     continue;
                 PWSTR from_path = MimeMsiJoinPath(source_folder, found.cFileName);
                 PWSTR to_path = MimeMsiJoinPath(target_folder, target_name && *target_name && !has_wildcard(what) ?
-                                                target_name : found.cFileName);
+                                                long_name_of(target_name) : found.cFileName);
                 error = from_path && to_path ? move_one(package, from_path, to_path, options != MSI_NULL_INTEGER && (options & 1)) :
                         ERROR_NOT_ENOUGH_MEMORY;
                 MimeMsiFree(from_path);

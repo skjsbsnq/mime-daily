@@ -1166,6 +1166,8 @@ static BOOL create_process(HANDLE token, LPCWSTR application, LPWSTR command_lin
         }
     }
     if (token && !add_ps(&attributes, PS_ATTRIBUTE_TOKEN, sizeof(HANDLE), (ULONG_PTR)token)) {
+        if (container)
+            NtClose(container);
         KbFree(converted);
         KbSetError(ERROR_INVALID_PARAMETER);
         return FALSE;

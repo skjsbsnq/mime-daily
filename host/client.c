@@ -894,23 +894,85 @@ static bool is_program(const char *path)
     return n > 4 && (strcasecmp(path + n - 4, ".exe") == 0 || strcasecmp(path + n - 4, ".com") == 0);
 }
 
+/* an address with a scheme, "name://". */
+static bool is_address(const char *target)
+{
+    const char *p = target;
+    while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+           (p > target && *p && ((*p >= '0' && *p <= '9') || strchr("+-.", *p))))
+        p++;
+    return p - target >= 2 && !strncmp(p, "://", 3);
+}
+
+/* the opener of plasma hands an address over with its %20 turned to spaces, which no address holds. */
+static char *escape_spaces(const char *address)
+{
+    char *out = mime_xmalloc(strlen(address) * 3 + 1), *d = out;
+    for (const char *p = address; *p; p++) {
+        if (*p == ' ') {
+            memcpy(d, "%20", 3);
+            d += 3;
+        } else {
+            *d++ = *p;
+        }
+    }
+    *d = 0;
+    return out;
+}
+
 /*
  * programs start directly. anything else goes to openwith: an app by its id or name, or what the run box opens, a
  * program found on the path or under App Paths, a document with its program, a shortcut, a url.
  */
+/* whether the address is of one of the schemes of a list with commas. */
+static bool scheme_listed(const char *address, const char *schemes)
+{
+    size_t length = (size_t)(strstr(address, "://") - address);
+    for (const char *p = schemes; *p;) {
+        const char *end = strchrnul(p, ',');
+        if ((size_t)(end - p) == length && !strncasecmp(p, address, length))
+            return true;
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+
 int mime_cmd_run(const MimePaths *paths, int argc, char **argv)
 {
     bool admin = false;
-    if (argc > 0 && strcmp(argv[0], "--admin") == 0) {
-        admin = true;
-        argc--;
-        argv++;
+    const char *schemes = nullptr;
+    for (;;) {
+        if (argc > 0 && strcmp(argv[0], "--admin") == 0) {
+            admin = true;
+            argc--;
+            argv++;
+        } else if (argc > 1 && strcmp(argv[0], "--protocols") == 0) {
+            schemes = argv[1];
+            argc -= 2;
+            argv += 2;
+        } else {
+            break;
+        }
     }
     if (argc < 1 || !strncmp(argv[0], "--", 2)) {
-        fprintf(stderr, "usage: mime run [--admin] <target> [args]\n");
+        fprintf(stderr, "usage: mime run [--admin] [--protocols <schemes>] <target> [args]\n");
         return 2;
     }
+    /*
+     * the entry of a program is also what the desktop opens the addresses of its protocols with, and it has one
+     * command line for both. the address comes last, and is run for itself: the machine knows what answers it.
+     */
+    if (schemes && argc > 1 && is_address(argv[argc - 1]) && scheme_listed(argv[argc - 1], schemes)) {
+        argv += argc - 1;
+        argc = 1;
+    }
     const char *target = argv[0];
+    if (is_address(target) && strchr(target, ' ')) {
+        char *address = escape_spaces(target);
+        int r = run_openwith(paths, "open", admin, address, argc - 1, argv + 1);
+        free(address);
+        return r;
+    }
     char guest[MIME_PATH_MAX];
     bool windows = ((target[0] | 0x20) >= 'a' && (target[0] | 0x20) <= 'z') && target[1] == ':';
     /* elevation goes through the shell's runas verb, so programs go to openwith too. */
@@ -946,7 +1008,9 @@ int mime_cmd_apps(const MimePaths *paths, int argc, char **argv)
         return run_openwith(paths, "apps", false, nullptr, 0, nullptr);
     if (argc == 1 && strcmp(argv[0], "--installed") == 0)
         return run_openwith(paths, "installed", false, nullptr, 0, nullptr);
-    fprintf(stderr, "usage: mime apps [--installed]\n");
+    if (argc == 1 && strcmp(argv[0], "--scheme") == 0)
+        return run_openwith(paths, "schemes", false, nullptr, 0, nullptr);
+    fprintf(stderr, "usage: mime apps [--installed | --scheme]\n");
     return 2;
 }
 

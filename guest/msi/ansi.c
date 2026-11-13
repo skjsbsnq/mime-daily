@@ -796,6 +796,14 @@ UINT WINAPI MsiDatabaseCommit(MSIHANDLE handle)
     return error;
 }
 
+UINT WINAPI MsiDatabaseApplyTransformA(MSIHANDLE database, LPCSTR file, int flags)
+{
+    PWSTR wide = to_wide(file);
+    UINT error = file && !wide ? ERROR_NOT_ENOUGH_MEMORY : MsiDatabaseApplyTransformW(database, wide, flags);
+    MimeMsiFree(wide);
+    return error;
+}
+
 static BOOL databases_valid(MSIHANDLE database, MSIHANDLE reference)
 {
     AcquireSRWLockShared(&MimeMsiLock);
