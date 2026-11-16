@@ -2541,14 +2541,13 @@ static LONG_PTR set_long(WND *w, int index, LONG_PTR value, BOOL ansi, SIZE_T si
         if (!alive(w))
             return old;
         if (is_style) {
-            DWORD visible = w->Style & WS_VISIBLE;
-            w->Style = (ss.styleNew & ~WS_VISIBLE) | visible;
+            /* Setting WS_VISIBLE is a style update, not ShowWindow. Frame procedures temporarily clear it to
+             * suppress nonclient redraw; synthesizing show/position/activation messages here reenters them. */
+            w->Style = ss.styleNew;
             /* restoring the application frame ends its fullscreen host space. */
             if ((w->Flags & WNDF_APP_FULLSCREEN) &&
                 ((w->Style & WS_CAPTION) == WS_CAPTION || (w->Style & WS_THICKFRAME)))
                 w->Flags &= ~(WNDF_FULLSCREEN | WNDF_APP_FULLSCREEN);
-            if ((ss.styleNew & WS_VISIBLE) != visible)
-                WndShow(w, (ss.styleNew & WS_VISIBLE) ? SW_SHOWNA : SW_HIDE);
         } else {
             w->ExStyle = (ss.styleNew & 0x7FFFFFFFu) | (w->ExStyle & 0x80000000u);
             LayerStyleChanged(w);
