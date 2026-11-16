@@ -317,9 +317,13 @@ static IClassFactory g_gfac = {&g_gfac_vtbl};
 BOOL CatMgrClassObject(REFCLSID clsid, REFIID riid, void **object, HRESULT *hr);
 BOOL OleGitClassObject(REFCLSID clsid, REFIID iid, void **object, HRESULT *hr);
 
+BOOL OleNetworkListClassObject(REFCLSID clsid, REFIID iid, void **object, HRESULT *hr);
+BOOL OleMonikerClassObject(REFCLSID clsid, REFIID iid, void **object, HRESULT *hr);
+
 BOOL OrpcBuiltinClassObject(REFCLSID clsid, REFIID iid, void **object, HRESULT *hr)
 {
-    if (CatMgrClassObject(clsid, iid, object, hr) || OleGitClassObject(clsid, iid, object, hr))
+    if (CatMgrClassObject(clsid, iid, object, hr) || OleGitClassObject(clsid, iid, object, hr) ||
+        OleNetworkListClassObject(clsid, iid, object, hr) || OleMonikerClassObject(clsid, iid, object, hr))
         return TRUE;
     if (IsEqualGUID(clsid, &g_clsid_global_options)) {
         *hr = gfac_query(&g_gfac, iid, object);

@@ -39,6 +39,7 @@ WINOLEAPI HRESULT WINAPI OleCreateFromFile(REFCLSID clsid, LPCOLESTR path, REFII
 WINOLEAPI HRESULT WINAPI OleLoad(IStorage *storage, REFIID riid, IOleClientSite *site, void **object);
 WINOLEAPI HRESULT WINAPI OleSave(IPersistStorage *object, IStorage *storage, BOOL same_as_load);
 WINOLEAPI HRESULT WINAPI OleSaveToStream(IPersistStream *object, IStream *stream);
+WINOLEAPI HRESULT WINAPI OleLoadFromStream(IStream *stream, REFIID riid, void **object);
 WINOLEAPI HRESULT WINAPI OleQueryLinkFromData(IDataObject *data);
 WINOLEAPI HRESULT WINAPI OleQueryCreateFromData(IDataObject *data);
 WINOLEAPI HGLOBAL WINAPI OleGetIconOfClass(REFCLSID clsid, LPOLESTR label, BOOL use_type_as_label);

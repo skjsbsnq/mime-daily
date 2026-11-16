@@ -207,6 +207,8 @@ WINOLEAPI HRESULT WINAPI CreatePointerMoniker(LPUNKNOWN unknown, LPMONIKER *moni
 /* flattens composites into their components in order, taking references. */
 static HRESULT flatten(IMoniker *moniker, IMoniker **list, ULONG *count, ULONG capacity)
 {
+    if (!moniker)
+        return S_OK;
     MK *mk = mk_of(moniker);
     if (mk && mk->Kind == KIND_COMPOSITE) {
         HRESULT hr = flatten(mk->Left, list, count, capacity);
@@ -314,6 +316,50 @@ static HRESULT STDMETHODCALLTYPE mk_load(IMoniker *self, IStream *stream)
         mk->Name = path;
         return S_OK;
     }
+    if (mk->Kind == KIND_COMPOSITE) {
+        ULONG count = 0, read = 0;
+        HRESULT hr = stream->lpVtbl->Read(stream, &count, sizeof(count), &read);
+        if (FAILED(hr) || read != sizeof(count))
+            return FAILED(hr) ? hr : STG_E_READFAULT;
+        /* Bound the component list reconstructed from an untrusted stream. */
+        if (count < 2 || count > 256)
+            return STG_E_INVALIDPARAMETER;
+        IMoniker *left = nullptr, *right = nullptr;
+        for (ULONG i = 0; i < count && SUCCEEDED(hr); i++) {
+            IMoniker *part = nullptr;
+            hr = OleLoadFromStream(stream, &IID_IMoniker, (void **)&part);
+            if (hr != S_OK) {
+                if (SUCCEEDED(hr))
+                    hr = STG_E_READFAULT;
+                break;
+            }
+            if (i == 0) {
+                left = part;
+            } else if (i == count - 1) {
+                right = part;
+            } else {
+                IMoniker *joined = nullptr;
+                hr = CreateGenericComposite(left, part, &joined);
+                left->lpVtbl->Release(left);
+                part->lpVtbl->Release(part);
+                left = joined;
+            }
+        }
+        if (FAILED(hr)) {
+            if (left)
+                left->lpVtbl->Release(left);
+            if (right)
+                right->lpVtbl->Release(right);
+            return hr;
+        }
+        if (mk->Left)
+            mk->Left->lpVtbl->Release(mk->Left);
+        if (mk->Right)
+            mk->Right->lpVtbl->Release(mk->Right);
+        mk->Left = left;
+        mk->Right = right;
+        return S_OK;
+    }
     return E_NOTIMPL;
 }
 
@@ -328,6 +374,24 @@ static HRESULT STDMETHODCALLTYPE mk_save(IMoniker *self, IStream *stream, BOOL c
     }
     if (mk->Kind == KIND_FILE)
         return write_text(stream, mk->Name);
+    if (mk->Kind == KIND_COMPOSITE) {
+        IMoniker *parts[256];
+        ULONG count = 0, written = 0;
+        HRESULT hr = flatten(self, parts, &count, RTL_NUMBER_OF(parts));
+        if (SUCCEEDED(hr) && count < 2)
+            hr = E_UNEXPECTED;
+        if (SUCCEEDED(hr)) {
+            hr = stream->lpVtbl->Write(stream, &count, sizeof(count), &written);
+            if (SUCCEEDED(hr) && written != sizeof(count))
+                hr = STG_E_WRITEFAULT;
+        }
+        for (ULONG i = 0; i < count; i++) {
+            if (SUCCEEDED(hr))
+                hr = OleSaveToStream((IPersistStream *)parts[i], stream);
+            parts[i]->lpVtbl->Release(parts[i]);
+        }
+        return hr;
+    }
     return E_NOTIMPL;
 }
 
@@ -336,6 +400,29 @@ static HRESULT STDMETHODCALLTYPE mk_get_size_max(IMoniker *self, ULARGE_INTEGER 
     MK *mk = (MK *)self;
     if (!size)
         return E_POINTER;
+    if (mk->Kind == KIND_COMPOSITE) {
+        IMoniker *parts[256];
+        ULONG count = 0;
+        HRESULT hr = flatten(self, parts, &count, RTL_NUMBER_OF(parts));
+        ULONGLONG total = sizeof(ULONG);
+        for (ULONG i = 0; i < count; i++) {
+            ULARGE_INTEGER child;
+            if (SUCCEEDED(hr)) {
+                hr = parts[i]->lpVtbl->GetSizeMax(parts[i], &child);
+                if (SUCCEEDED(hr)) {
+                    if (total > ~(ULONGLONG)0 - sizeof(CLSID) ||
+                        child.QuadPart > ~(ULONGLONG)0 - sizeof(CLSID) - total)
+                        hr = STG_E_INVALIDPARAMETER;
+                    else
+                        total += sizeof(CLSID) + child.QuadPart;
+                }
+            }
+            parts[i]->lpVtbl->Release(parts[i]);
+        }
+        if (SUCCEEDED(hr))
+            size->QuadPart = total;
+        return hr;
+    }
     size->QuadPart = 8 + (mk->Delimiter ? wcslen(mk->Delimiter) * 2 : 0) + (mk->Name ? wcslen(mk->Name) * 2 : 0) + 8;
     return S_OK;
 }
@@ -352,6 +439,8 @@ static HRESULT STDMETHODCALLTYPE mk_get_display_name(IMoniker *self, IBindCtx *c
     if (mk->Kind == KIND_POINTER)
         return E_NOTIMPL;
     if (mk->Kind == KIND_COMPOSITE) {
+        if (!mk->Left || !mk->Right)
+            return MK_E_SYNTAX_;
         WCHAR *a = nullptr, *b = nullptr;
         HRESULT hr = mk->Left->lpVtbl->GetDisplayName(mk->Left, context, nullptr, &a);
         if (SUCCEEDED(hr))
@@ -478,6 +567,10 @@ static HRESULT STDMETHODCALLTYPE mk_hash(IMoniker *self, DWORD *hash)
     if (mk->Kind == KIND_POINTER) {
         value = (DWORD)(ULONG_PTR)mk->Unknown;
     } else if (mk->Kind == KIND_COMPOSITE) {
+        if (!mk->Left || !mk->Right) {
+            *hash = value;
+            return S_OK;
+        }
         DWORD a, b;
         mk->Left->lpVtbl->Hash(mk->Left, &a);
         mk->Right->lpVtbl->Hash(mk->Right, &b);
@@ -505,6 +598,8 @@ static HRESULT STDMETHODCALLTYPE mk_bind_to_object(IMoniker *self, IBindCtx *con
     if (!context)
         return E_INVALIDARG;
     if (mk->Kind == KIND_COMPOSITE) {
+        if (!mk->Left || !mk->Right)
+            return MK_E_SYNTAX_;
         /* the last component binds with the rest to its left. */
         IMoniker *whole = left ? nullptr : mk->Left;
         if (left)
@@ -643,6 +738,76 @@ static const IMonikerVtbl mk_vtable = {
     mk_enum,         mk_is_equal,      mk_hash,           mk_is_running,        mk_get_time,      mk_inverse,
     mk_common_prefix, mk_relative_path, mk_get_display_name, mk_parse_display_name, mk_is_system,
 };
+
+/* OleLoadFromStream activates each persisted component by its system class. */
+typedef struct {
+    IClassFactory Interface;
+    MK_KIND Kind;
+} MK_FACTORY;
+
+static HRESULT STDMETHODCALLTYPE mk_factory_query(IClassFactory *self, REFIID iid, void **out)
+{
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IClassFactory))
+        return E_NOINTERFACE;
+    *out = self;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE mk_factory_ref(IClassFactory *self)
+{
+    return 2;
+}
+
+static HRESULT STDMETHODCALLTYPE mk_factory_create(IClassFactory *self, IUnknown *outer, REFIID iid, void **out)
+{
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    if (outer)
+        return CLASS_E_NOAGGREGATION;
+    IMoniker *moniker = nullptr;
+    MK_KIND kind = ((MK_FACTORY *)self)->Kind;
+    HRESULT hr;
+    if (kind == KIND_FILE)
+        hr = CreateFileMoniker(L"", &moniker);
+    else if (kind == KIND_ITEM)
+        hr = CreateItemMoniker(L"", L"", &moniker);
+    else {
+        MK *mk = mk_new(KIND_COMPOSITE);
+        moniker = mk ? &mk->Interface : nullptr;
+        hr = mk ? S_OK : E_OUTOFMEMORY;
+    }
+    if (SUCCEEDED(hr)) {
+        hr = moniker->lpVtbl->QueryInterface(moniker, iid, out);
+        moniker->lpVtbl->Release(moniker);
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE mk_factory_lock(IClassFactory *self, BOOL lock)
+{
+    return S_OK;
+}
+
+BOOL OleMonikerClassObject(REFCLSID clsid, REFIID iid, void **out, HRESULT *hr)
+{
+    static const IClassFactoryVtbl vtable = {
+        mk_factory_query, mk_factory_ref, mk_factory_ref, mk_factory_create, mk_factory_lock,
+    };
+    static MK_FACTORY factories[] = {
+        {{&vtable}, KIND_FILE}, {{&vtable}, KIND_ITEM}, {{&vtable}, KIND_COMPOSITE},
+    };
+    const GUID *classes[] = {&CLSID_FileMoniker_, &CLSID_ItemMoniker_, &CLSID_CompositeMoniker_};
+    for (ULONG i = 0; i < RTL_NUMBER_OF(classes); i++)
+        if (IsEqualCLSID(clsid, classes[i])) {
+            *hr = mk_factory_query(&factories[i].Interface, iid, out);
+            return TRUE;
+        }
+    return FALSE;
+}
 
 /* the key in the machine wide table: the moniker's class and its lower case display name. */
 BOOL MonikerRotKey(IMoniker *moniker, WCHAR *out, ULONG chars)
