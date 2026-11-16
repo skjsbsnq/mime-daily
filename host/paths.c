@@ -121,14 +121,29 @@ bool mime_paths_ensure(const MimePaths *paths)
     return true;
 }
 
+/* Only whole directory prefixes match; a sibling named drive_c-other is not on C:. */
+static const char *relative_to_root(const char *path, const char *root)
+{
+    size_t length = strlen(root);
+    return length && strncmp(path, root, length) == 0 && (path[length] == '/' || path[length] == 0)
+               ? path + length
+               : nullptr;
+}
+
 void mime_paths_to_guest(const MimePaths *paths, const char *host, char *out, size_t size)
 {
-    size_t c_len = strlen(paths->drive_c);
-    const char *rest;
+    const char *rest = relative_to_root(host, paths->drive_c);
+    if (!rest) {
+        /* Launchers resolve host paths before mapping them. A relocated/symlinked C: must keep its drive identity. */
+        char *resolved = realpath(paths->drive_c, nullptr);
+        if (resolved) {
+            rest = relative_to_root(host, resolved);
+            free(resolved);
+        }
+    }
     char drive;
-    if (strncmp(host, paths->drive_c, c_len) == 0 && (host[c_len] == '/' || host[c_len] == 0)) {
+    if (rest) {
         drive = 'C';
-        rest = host + c_len;
     } else {
         drive = 'Z';
         rest = host;
