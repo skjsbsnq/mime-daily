@@ -350,54 +350,6 @@ RECT DpiWorkArea(ULONG awareness)
     return work;
 }
 
-/* the awareness changes for every window of the process and its coordinates follow. */
-static void convert_tree(WND *w, ULONG from, ULONG to, UINT dpi)
-{
-    DpiRectConvert(&w->WindowRect, from, to);
-    DpiRectConvert(&w->ClientRect, from, to);
-    DpiRectConvert(&w->NormalRect, from, to);
-    DpiRectConvert(&w->FullscreenRect, from, to);
-    DpiRectConvert(&w->FullscreenNormalRect, from, to);
-    w->MinTrack = (POINT){DpiScale(w->MinTrack.x, DpiScaleOf(from), DpiScaleOf(to)),
-                          DpiScale(w->MinTrack.y, DpiScaleOf(from), DpiScaleOf(to))};
-    w->MaxTrack = (POINT){DpiScale(w->MaxTrack.x, DpiScaleOf(from), DpiScaleOf(to)),
-                          DpiScale(w->MaxTrack.y, DpiScaleOf(from), DpiScaleOf(to))};
-    RgnClear(&w->Update);
-    w->Awareness = (UCHAR)to;
-    w->Dpi = w->MonitorDpi = dpi;
-    for (WND *c = w->FirstChild; c; c = c->Next)
-        convert_tree(c, from, to, dpi);
-}
-
-void DpiProcessAwarenessChanged(W32PROCESS *p, ULONG old)
-{
-    ULONG now = p->DpiAwareness;
-    if (old == now)
-        return;
-    WND *desktop = WndDesktop();
-    for (WND *c = desktop ? desktop->FirstChild : nullptr; c; c = c->Next) {
-        if (!c->Thread || c->Thread->Process != p || (c->Flags & WNDF_DESTROYING) || c->Awareness != old)
-            continue;
-        convert_tree(c, old, now, now >= DPI_AWARE_PER_MONITOR ? MonitorDpiOfRect(&c->WindowRect) : DpiScaleOf(now));
-    }
-    /* the windows redraw at the new size, as a frame change does. */
-    HWND tops[64];
-    ULONG count = 0;
-    for (WND *c = desktop ? desktop->FirstChild : nullptr; c && count < RTL_NUMBER_OF(tops); c = c->Next)
-        if (c->Thread && c->Thread->Process == p && !(c->Flags & WNDF_DESTROYING))
-            tops[count++] = WndHandle(c);
-    for (ULONG i = 0; i < count; i++) {
-        WND *w = WndLookup(tops[i]);
-        if (!w)
-            continue;
-        if (w->Thread)
-            QueuePost(w->Thread, WndHandle(w), WM_DISPLAYCHANGE, W32Display.Bits,
-                      MAKELPARAM((WORD)DpiScale(W32Display.Width, W32SystemDpi(), DpiScaleOf(now)),
-                                 (WORD)DpiScale(W32Display.Height, W32SystemDpi(), DpiScaleOf(now))));
-        WndSetPos(w, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    }
-}
-
 /* an awareness can be chosen once; the manifest forces it before anything else could. */
 UINT DpiProcessSetAwareness(W32PROCESS *p, ULONG awareness, BOOLEAN force)
 {
@@ -405,10 +357,10 @@ UINT DpiProcessSetAwareness(W32PROCESS *p, ULONG awareness, BOOLEAN force)
         return 0;
     if (p->DpiSet && !force)
         return 0;
-    ULONG old = p->DpiAwareness;
+    /* A window keeps the context captured at creation. This is only the process default for new windows.
+     * Reframing existing windows here can wait on another thread that is not pumping messages. */
     p->DpiAwareness = awareness;
     p->DpiSet = TRUE;
-    DpiProcessAwarenessChanged(p, old);
     return 1;
 }
 

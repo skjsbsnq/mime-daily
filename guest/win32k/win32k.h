@@ -880,7 +880,6 @@ RECT DpiVirtualScreen(ULONG awareness);
 ULONG DpiVirtualMonitors(ULONG awareness, RECT *out);
 void DpiConvertRow(ULONG from, ULONG to, LONG y, LONG x, ULONG count, POINT *out);
 RECT DpiWorkArea(ULONG awareness);
-void DpiProcessAwarenessChanged(W32PROCESS *p, ULONG old);
 UINT DpiProcessSetAwareness(W32PROCESS *p, ULONG awareness, BOOLEAN force);
 ULONG DpiThreadSetContext(W32THREAD *t, ULONG context);
 BOOLEAN DpiChildIsolated(const WND *parent, ULONG awareness);
