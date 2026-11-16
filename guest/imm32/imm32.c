@@ -481,6 +481,17 @@ IMMAPI BOOL WINAPI ImmIsUIMessageA(HWND ime, UINT msg, WPARAM wparam, LPARAM lpa
     return ImmIsUIMessageW(ime, msg, wparam, lparam);
 }
 
+/* The host input-method bridge does not load a Windows IME DLL or publish
+ * IMEINFO descriptions for any HKL. Report no description in both encodings;
+ * a keyboard layout's display name is not an IME description. Return zero,
+ * not a fabricated successful name. Native IME description support is absent. */
+IMMAPI UINT WINAPI ImmGetDescriptionA(HKL hkl, LPSTR buffer, UINT size)
+{
+    if (buffer && size)
+        buffer[0] = 0;
+    return 0;
+}
+
 IMMAPI UINT WINAPI ImmGetDescriptionW(HKL hkl, LPWSTR buffer, UINT size)
 {
     if (buffer && size)
