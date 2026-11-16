@@ -232,6 +232,17 @@ DWMAPI DwmEnableBlurBehindWindow(HWND hwnd, const DWM_BLURBEHIND *blur)
 {
     if (!is_top_level(hwnd) || !blur || !blur->dwFlags || (blur->dwFlags & ~7u))
         return E_INVALIDARG;
+    if ((blur->dwFlags & DWM_BB_BLURREGION) && blur->hRgnBlur) {
+        RECT bounds;
+        if (!GetRgnBox(blur->hRgnBlur, &bounds))
+            return E_INVALIDARG;
+    }
+    /* Windows 8 and later no longer blur the background, but still honor the
+       redirected window's alpha. Keep this state for both GDI and legacy DXGI
+       presentation. The caller may delete its region as soon as we return. */
+    if (blur->dwFlags & DWM_BB_ENABLE)
+        if (!SetPropW(hwnd, L"MimeDwmBlurBehind", (HANDLE)(ULONG_PTR)(blur->fEnable ? 2 : 1)))
+            return HRESULT_FROM_WIN32(GetLastError());
     return S_OK;
 }
 

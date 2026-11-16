@@ -44,7 +44,8 @@ static void prop_changed(WND *w, ATOM atom)
             QueueWake(w->Thread, QS_PAINT);
     }
     /* the frame under the client area changed: the whole window is composed again. */
-    if ((atom == PropAtom(L"DwmMarginsLR") || atom == PropAtom(L"DwmMarginsTB")) && w->Surface) {
+    if ((atom == PropAtom(L"DwmMarginsLR") || atom == PropAtom(L"DwmMarginsTB") ||
+         atom == PropAtom(L"MimeDwmBlurBehind")) && w->Surface) {
         FrameSurfaceAlpha(w);
         RECT all = {0, 0, w->Surface->Width, w->Surface->Height};
         SurfaceMarkDirty(w->Surface, &all);

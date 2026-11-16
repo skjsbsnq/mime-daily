@@ -1014,7 +1014,9 @@ void FrameSurfaceAlpha(WND *w)
     if (!w->Surface)
         return;
     REGION ext;
-    if (FrameExtension(w, &ext)) {
+    if ((ULONG_PTR)PropGetData(w, PropAtom(L"MimeDwmBlurBehind")) == 2) {
+        w->Surface->Flags &= ~SURF_DEVICE;
+    } else if (FrameExtension(w, &ext)) {
         RgnFree(&ext);
         w->Surface->Flags &= ~SURF_DEVICE;
     } else {

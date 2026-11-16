@@ -42,6 +42,7 @@ typedef struct D3dSwapChain {
 
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
+    BOOL premultiplied;
     VkFormat format;
     VkExtent2D extent;
     VkPresentModeKHR mode;
@@ -194,6 +195,15 @@ static void send_metadata(D3dSwapChain *sc)
 }
 
 /* VK_NOT_READY when the window has no area to show anything in. */
+/* A legacy discard swapchain gets its per-pixel alpha from DWM's window
+   redirection state, rather than DXGI_ALPHA_MODE (the old descriptor has none). */
+static BOOL swapchain_alpha(const D3dSwapChain *sc)
+{
+    return sc->desc.AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED ||
+           ((sc->desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD || sc->desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL) &&
+            (ULONG_PTR)GetPropW(sc->window, L"MimeDwmBlurBehind") == 2);
+}
+
 static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode)
 {
     D3dDevice *device = sc->device;
@@ -229,8 +239,9 @@ static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode)
     info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    info.compositeAlpha = sc->desc.AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
-                                                                               : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    BOOL premultiplied = swapchain_alpha(sc);
+    info.compositeAlpha = premultiplied ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+                                       : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     info.presentMode = chosen;
     info.clipped = TRUE;
     info.oldSwapchain = sc->swapchain;
@@ -246,6 +257,7 @@ static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode)
         return r;
     destroy_swapchain(sc);
     sc->swapchain = swapchain;
+    sc->premultiplied = premultiplied;
     sc->extent = caps.currentExtent;
     sc->mode = mode;
     UINT images = MAX_IMAGES;
@@ -312,7 +324,8 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
         return S_OK;
     VkPresentModeKHR mode = interval ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     VkResult made = VK_SUCCESS;
-    if ((!sc->swapchain || sc->mode != mode) && (made = create_swapchain(sc, mode)) != VK_SUCCESS)
+    if ((!sc->swapchain || sc->mode != mode || sc->premultiplied != swapchain_alpha(sc)) &&
+        (made = create_swapchain(sc, mode)) != VK_SUCCESS)
         return present_failed(sc, made);
 
     UINT slot = sc->present_count % SEMAPHORES;
