@@ -636,8 +636,9 @@ static int text_width(HDC dc, LPCWSTR text, int count, UINT format, int tab_widt
     if (count <= 0)
         return 0;
     if (!(format & DT_EXPANDTABS)) {
-        SIZE size;
-        GetTextExtentPoint32W(dc, text, count, &size);
+        SIZE size = {0, 0};
+        if (!GetTextExtentPoint32W(dc, text, count, &size))
+            return 0;
         return size.cx;
     }
     int x = 0, start = 0;
@@ -827,7 +828,9 @@ WINUSERAPI int WINAPI DrawTextExW(HDC dc, LPWSTR text, int count, LPRECT rect, U
         for (int i = 0; i < length; i++)
             if (buf[i] == L'\r' || buf[i] == L'\n')
                 buf[i] = L' ';
-        if (format & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS | DT_WORD_ELLIPSIS)) {
+        /* DT_CALCRECT measures the full text; an ellipsis only shortens what is drawn. Windows computes the
+           extent first, so callers can size a control to its complete text before the draw truncates it. */
+        if (!(format & DT_CALCRECT) && (format & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS | DT_WORD_ELLIPSIS))) {
             apply_end_ellipsis(dc, buf, &length, width, format, tab_width);
             if (underline >= length - 3)
                 underline = -1;
