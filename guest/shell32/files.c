@@ -378,3 +378,14 @@ SHSTDAPI DWORD_PTR WINAPI SHGetFileInfoA(LPCSTR path, DWORD attributes, SHFILEIN
     }
     return result;
 }
+
+/* No Windows recycle-bin provider exists. In particular, do not empty any
+ * host trash or report that discarded user files were deleted. */
+DECLSPEC_EXPORT HRESULT WINAPI SHEmptyRecycleBinW(HWND owner, LPCWSTR root, DWORD flags)
+{
+    return flags & ~7u ? E_INVALIDARG : E_NOTIMPL;
+}
+DECLSPEC_EXPORT HRESULT WINAPI SHEmptyRecycleBinA(HWND owner, LPCSTR root, DWORD flags)
+{
+    return flags & ~7u ? E_INVALIDARG : E_NOTIMPL;
+}

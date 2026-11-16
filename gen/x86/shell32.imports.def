@@ -112,3 +112,5 @@ EXPORTS
     SHBindToParent@16
     SHFreeNameMappings@4
     SHInvokePrinterCommandW@20
+    SHEmptyRecycleBinW@12
+    SHEmptyRecycleBinA@12

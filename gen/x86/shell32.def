@@ -116,3 +116,5 @@ EXPORTS
     SHBindToParent=_SHBindToParent@16
     SHFreeNameMappings=_SHFreeNameMappings@4
     SHInvokePrinterCommandW=_SHInvokePrinterCommandW@20
+    SHEmptyRecycleBinW=_SHEmptyRecycleBinW@12
+    SHEmptyRecycleBinA=_SHEmptyRecycleBinA@12
