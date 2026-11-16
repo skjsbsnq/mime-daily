@@ -1684,3 +1684,17 @@ EXPORTS
     DebugSetProcessKillOnExit=Kernel32Thunk_DebugSetProcessKillOnExit
     WaitForDebugEvent=Kernel32Thunk_WaitForDebugEvent
     WaitForDebugEventEx=kernelbase.WaitForDebugEventEx
+    CreateUmsCompletionList=kernelbase.CreateUmsCompletionList
+    CreateUmsThreadContext=kernelbase.CreateUmsThreadContext
+    DeleteUmsCompletionList=kernelbase.DeleteUmsCompletionList
+    DeleteUmsThreadContext=kernelbase.DeleteUmsThreadContext
+    DequeueUmsCompletionListItems=kernelbase.DequeueUmsCompletionListItems
+    EnterUmsSchedulingMode=kernelbase.EnterUmsSchedulingMode
+    ExecuteUmsThread=kernelbase.ExecuteUmsThread
+    GetCurrentUmsThread=kernelbase.GetCurrentUmsThread
+    GetNextUmsListItem=kernelbase.GetNextUmsListItem
+    GetUmsCompletionListEvent=kernelbase.GetUmsCompletionListEvent
+    GetUmsSystemThreadInformation=kernelbase.GetUmsSystemThreadInformation
+    QueryUmsThreadInformation=kernelbase.QueryUmsThreadInformation
+    SetUmsThreadInformation=kernelbase.SetUmsThreadInformation
+    UmsThreadYield=kernelbase.UmsThreadYield
