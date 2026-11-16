@@ -1242,6 +1242,124 @@ DBGHELP BOOL WINAPI SymUnDName64(PIMAGEHLP_SYMBOL64 symbol, PSTR out, DWORD size
     return UnDecorateSymbolName(symbol->Name, out, size, 0) != 0;
 }
 
+typedef BOOL(WINAPI *PENUMLOADED_MODULES_CALLBACK64)(PCSTR, DWORD64, ULONG, PVOID);
+typedef BOOL(WINAPI *PENUMLOADED_MODULES_CALLBACKW64)(PCWSTR, DWORD64, ULONG, PVOID);
+
+typedef struct LOADED_MODULE {
+    DWORD64 Base;
+    ULONG Size;
+    WCHAR Name[MAX_PATH];
+} LOADED_MODULE;
+
+/* Copy names and extents before invoking arbitrary caller code. Callbacks can
+ * load/unload DLLs or recursively enumerate, and must not hold the loader lock.
+ * K32 supplies both local and remote module information with normal access checks. */
+static BOOL enumerate_loaded_modules(HANDLE process, PENUMLOADED_MODULES_CALLBACK64 narrow,
+                                     PENUMLOADED_MODULES_CALLBACKW64 wide, PVOID context)
+{
+    if (!narrow && !wide) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!GetProcessId(process))
+        return FALSE;
+    HMODULE *handles = nullptr;
+    LOADED_MODULE *list = nullptr;
+    DWORD bytes = 0, capacity = 0, count = 0;
+    BOOL ok = FALSE, complete = FALSE;
+    for (unsigned attempt = 0; attempt < 8; attempt++) {
+        if (!K32EnumProcessModules(process, handles, capacity, &bytes))
+            goto done;
+        if (bytes <= capacity) {
+            complete = TRUE;
+            break;
+        }
+        HeapFree(GetProcessHeap(), 0, handles);
+        handles = HeapAlloc(GetProcessHeap(), 0, bytes);
+        if (!handles) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            goto done;
+        }
+        capacity = bytes;
+    }
+    if (!complete || bytes > capacity || bytes % sizeof(HMODULE)) {
+        SetLastError(ERROR_BAD_LENGTH);
+        goto done;
+    }
+    count = bytes / sizeof(HMODULE);
+    if (!count) {
+        /* A live loaded process has at least its main image. */
+        SetLastError(ERROR_PARTIAL_COPY);
+        goto done;
+    }
+    if ((SIZE_T)count && sizeof(*list) > (SIZE_T)-1 / (SIZE_T)count) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        goto done;
+    }
+    list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * sizeof(*list));
+    if (!list) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        goto done;
+    }
+    for (DWORD i = 0; i < count; i++) {
+        MODULEINFO info;
+        if (!K32GetModuleInformation(process, handles[i], &info, sizeof(info)))
+            goto done;
+        DWORD length = K32GetModuleBaseNameW(process, handles[i], list[i].Name, RTL_NUMBER_OF(list[i].Name));
+        if (!length)
+            goto done;
+        if (length >= RTL_NUMBER_OF(list[i].Name) - 1) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            goto done;
+        }
+        list[i].Base = (DWORD64)(ULONG_PTR)info.lpBaseOfDll;
+        list[i].Size = info.SizeOfImage;
+    }
+    for (DWORD i = 0; i < count; i++) {
+        BOOL next;
+        if (wide) {
+            next = wide(list[i].Name, list[i].Base, list[i].Size, context);
+        } else {
+            /* CP_ACP can be DBCS; one UTF-16 character is not one byte. */
+            char name[MAX_PATH * 4];
+            if (!WideCharToMultiByte(CP_ACP, 0, list[i].Name, -1, name, sizeof(name), nullptr, nullptr))
+                goto done;
+            next = narrow(name, list[i].Base, list[i].Size, context);
+        }
+        if (!next)
+            break;
+    }
+    ok = TRUE; /* Callback FALSE is a requested early stop, not a query failure. */
+done: {
+    DWORD error = GetLastError();
+    HeapFree(GetProcessHeap(), 0, list);
+    HeapFree(GetProcessHeap(), 0, handles);
+    if (!ok)
+        SetLastError(error);
+    return ok;
+}
+}
+
+DBGHELP BOOL WINAPI EnumerateLoadedModulesEx(HANDLE process, PENUMLOADED_MODULES_CALLBACK64 callback, PVOID context)
+{
+    return enumerate_loaded_modules(process, callback, nullptr, context);
+}
+
+DBGHELP BOOL WINAPI EnumerateLoadedModules64(HANDLE process, PENUMLOADED_MODULES_CALLBACK64 callback, PVOID context)
+{
+    return EnumerateLoadedModulesEx(process, callback, context);
+}
+
+DBGHELP BOOL WINAPI EnumerateLoadedModulesExW(HANDLE process, PENUMLOADED_MODULES_CALLBACKW64 callback, PVOID context)
+{
+    return enumerate_loaded_modules(process, nullptr, callback, context);
+}
+
+DBGHELP BOOL WINAPI EnumerateLoadedModulesW64(HANDLE process, PENUMLOADED_MODULES_CALLBACKW64 callback, PVOID context)
+{
+    return EnumerateLoadedModulesExW(process, callback, context);
+}
+
 /* the modules are the loaded ones of this process, named without the extension. */
 DBGHELP BOOL WINAPI SymEnumerateModules64(HANDLE process, PSYM_ENUMMODULES_CALLBACK64 callback, PVOID context)
 {

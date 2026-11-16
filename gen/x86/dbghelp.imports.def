@@ -1,5 +1,9 @@
 LIBRARY dbghelp.dll
 EXPORTS
+    EnumerateLoadedModulesEx@12
+    EnumerateLoadedModules64@12
+    EnumerateLoadedModulesExW@12
+    EnumerateLoadedModulesW64@12
     MiniDumpWriteDump@28
     StackWalk64@36
     SymCleanup@4
