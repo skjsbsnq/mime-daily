@@ -157,6 +157,7 @@ void NtQueryWnfStateData(void);
 void NtQueryWnfStateNameInformation(void);
 void NtQueueApcThread(void);
 void NtRaiseException(void);
+void NtRaiseHardError(void);
 void NtReadFile(void);
 void NtReadFileScatter(void);
 void NtWriteFileGather(void);
@@ -664,6 +665,9 @@ void KiInitializeSystemServices(void)
 #endif
 #ifdef MIME_SVC_NtRaiseException
     KiRegisterService(MIME_SVC_NtRaiseException, (void *)NtRaiseException, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtRaiseHardError
+    KiRegisterService(MIME_SVC_NtRaiseHardError, (void *)NtRaiseHardError, STACK_ARGS(6));
 #endif
 #ifdef MIME_SVC_NtLockFile
     KiRegisterService(MIME_SVC_NtLockFile, (void *)NtLockFile, STACK_ARGS(10));

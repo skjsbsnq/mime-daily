@@ -18,6 +18,9 @@ NTSYSCALLAPI NTSTATUS NTAPI NtAdjustPrivilegesToken(HANDLE handle, BOOLEAN disab
 NTSYSCALLAPI NTSTATUS NTAPI NtDuplicateToken(HANDLE token, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes,
                                              BOOLEAN effective_only, ULONG type, PHANDLE result);
 
+NTSYSCALLAPI NTSTATUS NTAPI NtRaiseHardError(NTSTATUS status, ULONG count, ULONG mask, PULONG_PTR parameters,
+                                            ULONG option, PULONG response);
+
 ULONG64 Mx32AddressLimit(void)
 {
     static ULONG64 limit;
@@ -819,6 +822,36 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
     case MIME_SVC_NtDisplayString:
         name = string32(a[0]);
         return NtDisplayString(&name);
+
+    case MIME_SVC_NtRaiseHardError: {
+        /* The array elements and each UNICODE_STRING contain 32-bit pointers.
+         * Read via the kernel so invalid descriptors return a status, not a
+         * translator exception. String contents are captured by the service. */
+        if (a[1] > 4)
+            return STATUS_INVALID_PARAMETER_2;
+        if (a[4] > 8)
+            return STATUS_INVALID_PARAMETER_4;
+        ULONG narrow[4] = {0};
+        ULONG_PTR values[4] = {0};
+        UNICODE_STRING strings[4] = {0};
+        if (a[1]) {
+            status = NtReadVirtualMemory(NtCurrentProcess(), pointer32(a[3]), narrow, a[1] * sizeof(ULONG), nullptr);
+            if (!NT_SUCCESS(status))
+                return STATUS_ACCESS_VIOLATION;
+        }
+        for (ULONG i = 0; i < a[1]; i++) {
+            values[i] = narrow[i];
+            if ((a[2] >> i & 1) && narrow[i]) {
+                MIME_STRING32 s;
+                status = NtReadVirtualMemory(NtCurrentProcess(), pointer32(narrow[i]), &s, sizeof(s), nullptr);
+                if (!NT_SUCCESS(status))
+                    return STATUS_ACCESS_VIOLATION;
+                strings[i] = (UNICODE_STRING){s.Length, s.MaximumLength, pointer32(s.Buffer)};
+                values[i] = (ULONG_PTR)&strings[i];
+            }
+        }
+        return NtRaiseHardError(a[0], a[1], a[2], values, a[4], pointer32(a[5]));
+    }
 
     /* virtual memory: addresses and sizes are zero extended in, narrowed out, and stay in the 32-bit space. */
     case MIME_SVC_NtAllocateVirtualMemory: {
