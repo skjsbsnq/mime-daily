@@ -672,3 +672,7 @@ EXPORTS
     RegRenameKey@12
     CryptDuplicateHash@16
     GetEventLogInformation@20
+    OpenThreadWaitChainSession@8
+    CloseThreadWaitChainSession@4
+    GetThreadWaitChain@28
+    RegisterWaitChainCOMCallback@8

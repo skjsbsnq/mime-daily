@@ -869,3 +869,31 @@ ADVAPI LSTATUS WINAPI RegCreateKeyTransactedA(HKEY key, LPCSTR subkey, DWORD res
         return ERROR_INVALID_PARAMETER;
     return transacted(transaction);
 }
+
+/* WCT needs a kernel wait-owner graph, not just a thread snapshot. Until
+ * that provider exists, report unavailable rather than invent a clear chain.
+ * No session is issued and no asynchronous callback can be pending. */
+ADVAPI HANDLE WINAPI OpenThreadWaitChainSession(DWORD flags, PVOID callback)
+{
+    if ((flags & ~1u) || ((flags & 1u) && !callback)) {
+        AdvSetError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    AdvSetError(ERROR_NOT_SUPPORTED);
+    return nullptr;
+}
+ADVAPI void WINAPI CloseThreadWaitChainSession(HANDLE session)
+{
+    /* No handles can have been issued by the unavailable provider. */
+    AdvSetError(ERROR_INVALID_HANDLE);
+}
+ADVAPI BOOL WINAPI GetThreadWaitChain(HANDLE session, ULONG_PTR context, DWORD flags, DWORD tid,
+                                     PDWORD count, PVOID nodes, PBOOL cycle)
+{
+    AdvSetError(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+ADVAPI void WINAPI RegisterWaitChainCOMCallback(PVOID call_state, PVOID activation_state)
+{
+    /* No WCT queries can run; do not call or retain these client pointers. */
+}
