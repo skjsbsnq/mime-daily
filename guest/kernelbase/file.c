@@ -142,9 +142,13 @@ HANDLE WINAPI CreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_AT
         options |= FILE_DELETE_ON_CLOSE;
         access |= DELETE;
     }
-    if (flags & FILE_FLAG_BACKUP_SEMANTICS)
+    if (flags & FILE_FLAG_BACKUP_SEMANTICS) {
         options |= FILE_OPEN_FOR_BACKUP_INTENT;
-    else
+        /* The POSIX CREATE_NEW directory convention used by ATL clients.
+           Other dispositions and incomplete flag sets still create/open files. */
+        if ((flags & FILE_FLAG_POSIX_SEMANTICS) && (flags & FILE_ATTRIBUTE_DIRECTORY) && disposition == CREATE_NEW)
+            options |= FILE_DIRECTORY_FILE;
+    } else
         options |= FILE_NON_DIRECTORY_FILE;
     if (flags & FILE_FLAG_OPEN_REPARSE_POINT)
         options |= FILE_OPEN_REPARSE_POINT;
@@ -219,7 +223,9 @@ HANDLE WINAPI CreateFile2(LPCWSTR name, DWORD access, DWORD share, DWORD disposi
             KbSetError(ERROR_INVALID_PARAMETER);
             return INVALID_HANDLE_VALUE;
         }
-        flags = params->dwFileAttributes | params->dwFileFlags | params->dwSecurityQosFlags;
+        /* CreateFile2's attribute set does not carry the directory convention. */
+        flags = (params->dwFileAttributes & ~(DWORD)FILE_ATTRIBUTE_DIRECTORY) | params->dwFileFlags |
+                params->dwSecurityQosFlags;
         sa = params->lpSecurityAttributes;
         template_file = params->hTemplateFile;
     }

@@ -156,6 +156,10 @@ static void drop_watch(LONG slot);
  */
 static void changed_locked(ULONG volume, const WCHAR *name, ULONG chars, BOOLEAN tree)
 {
+    /* Creates may retain a directory's trailing separator while probes omit it.
+       Invalidate the cached leaf name too; trailing-separator probes are not cached. */
+    while (chars > 1 && name[chars - 1] == '\\')
+        chars--;
     ULONG parent = parent_chars(name, chars);
     ATTR_CHANGE *c = &g_ring[(ULONG)g_seq % ATTR_RING];
     c->Volume = volume;
@@ -325,6 +329,10 @@ BOOLEAN FsAttrBegin(ULONG volume, PCUNICODE_STRING name, PLONG token)
     *token = 0;
     if (g_disabled || (KiOptions & KI_OPT_NO_ATTR_CACHE) || !chars || chars > 400)
         return FALSE;
+    /* A separator can require a directory: keep this query distinct from a
+       regular-file leaf probe, without storing separator aliases in the cache. */
+    if (chars > 1 && name->Buffer[chars - 1] == '\\')
+        return FALSE;
     ULONG dir = parent_chars(name->Buffer, chars);
     ULONG hash = hash_of(name->Buffer, dir);
     ExAcquireFastMutex(&g_lock);
@@ -347,7 +355,7 @@ BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, Mime
     if (!__atomic_load_n(&g_entries, __ATOMIC_ACQUIRE))
         return FALSE;
     ULONG chars = name->Length / sizeof(WCHAR);
-    if (!chars)
+    if (!chars || (chars > 1 && name->Buffer[chars - 1] == '\\'))
         return FALSE;
     ULONG hash = hash_of(name->Buffer, chars);
     BOOLEAN found = FALSE;
