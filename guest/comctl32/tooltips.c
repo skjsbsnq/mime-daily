@@ -479,7 +479,8 @@ LRESULT CALLBACK TooltipsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         t->Font = (HFONT)wparam;
         return 0;
     case WM_GETFONT:
-        return (LRESULT)t->Font;
+        /* Callers also borrow the default drawing font to measure and initialize other controls. */
+        return (LRESULT)tip_font(t);
     case WM_GETTEXT:
         return t->Current >= 0 ? CcCopyText((LPWSTR)lparam, (int)wparam, t->Shown) : 0;
     case WM_GETTEXTLENGTH:
