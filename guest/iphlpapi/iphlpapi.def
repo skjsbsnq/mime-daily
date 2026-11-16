@@ -69,3 +69,11 @@ EXPORTS
     if_indextoname @311
     if_nametoindex @312
     SetTcpEntry @305
+    GetPerTcp6ConnectionEStats
+    GetPerTcpConnectionEStats
+    GetTcp6Table
+    IcmpCloseHandle
+    IcmpCreateFile
+    IcmpSendEcho
+    SetPerTcp6ConnectionEStats
+    SetPerTcpConnectionEStats

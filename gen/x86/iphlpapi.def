@@ -69,3 +69,11 @@ EXPORTS
     if_nametoindex=_if_nametoindex@4 @312
     FlushIpNetTable=_FlushIpNetTable@4 @62
     SetTcpEntry=_SetTcpEntry@4 @305
+    GetPerTcp6ConnectionEStats=_GetPerTcp6ConnectionEStats@44
+    GetPerTcpConnectionEStats=_GetPerTcpConnectionEStats@44
+    GetTcp6Table=_GetTcp6Table@12
+    IcmpCloseHandle=_IcmpCloseHandle@4
+    IcmpCreateFile=_IcmpCreateFile@0
+    IcmpSendEcho=_IcmpSendEcho@32
+    SetPerTcp6ConnectionEStats=_SetPerTcp6ConnectionEStats@24
+    SetPerTcpConnectionEStats=_SetPerTcpConnectionEStats@24

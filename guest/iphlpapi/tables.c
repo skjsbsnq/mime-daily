@@ -595,25 +595,31 @@ typedef struct {
     ULONG count;
 } SOCKETS;
 
-static void read_sockets(SOCKETS *out)
+static DWORD read_sockets(SOCKETS *out)
 {
     out->list = nullptr;
     out->count = 0;
     for (ULONG max = 256; max <= 65536; max *= 4) {
         MIME_AFD_SOCKET_INFO *list = IphAlloc(max * sizeof(*list));
         if (!list)
-            return;
+            return ERROR_NOT_ENOUGH_MEMORY;
         ULONG_PTR bytes = 0;
         NTSTATUS status = IphDeviceControl(IOCTL_AFD_SOCKETS, list, max * sizeof(*list), &bytes);
-        if (NT_SUCCESS(status)) {
+        if (status == STATUS_SUCCESS) {
+            if (bytes > max * sizeof(*list) || bytes % sizeof(*list)) {
+                IphFree(list);
+                return ERROR_INVALID_DATA;
+            }
             out->list = list;
             out->count = (ULONG)(bytes / sizeof(*list));
-            return;
+            return NO_ERROR;
         }
         IphFree(list);
-        if (status != (NTSTATUS)0x80000005L)
-            return;
+        if (status != STATUS_BUFFER_OVERFLOW)
+            return RtlNtStatusToDosError(status);
     }
+    /* A failed/truncated enumeration is not an empty successful table. */
+    return ERROR_INSUFFICIENT_BUFFER;
 }
 
 static DWORD tcp_state(const MIME_AFD_SOCKET_INFO *k)
@@ -642,7 +648,8 @@ static ROW_SHAPE tcp_shape(ADDRESS_FAMILY family, int kind)
 {
     if (family == AF_INET6)
         return kind == ROW_MODULE ? (ROW_SHAPE){sizeof(MIB_TCP6ROW_OWNER_MODULE), 8}
-                                  : (ROW_SHAPE){sizeof(MIB_TCP6ROW_OWNER_PID), 4};
+               : kind == ROW_BASIC ? (ROW_SHAPE){sizeof(MIB_TCP6ROW), 4}
+                                   : (ROW_SHAPE){sizeof(MIB_TCP6ROW_OWNER_PID), 4};
     switch (kind) {
     case ROW_TCP2:
         return (ROW_SHAPE){sizeof(MIB_TCPROW2), 4};
@@ -683,6 +690,14 @@ static void endpoint(const MIME_AFD_ADDRESS *a, BYTE *bytes, DWORD *port, DWORD 
 static void tcp_row(BYTE *row, ADDRESS_FAMILY family, int kind, const MIME_AFD_SOCKET_INFO *k)
 {
     DWORD state = tcp_state(k);
+    if (family == AF_INET6 && kind == ROW_BASIC) {
+        MIB_TCP6ROW *r = (MIB_TCP6ROW *)row;
+        r->dwState = state;
+        endpoint(&k->Local, (BYTE *)&r->LocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
+        if (k->Remote.Family)
+            endpoint(&k->Remote, (BYTE *)&r->RemoteAddr, &r->dwRemotePort, &r->dwRemoteScopeId);
+        return;
+    }
     if (family == AF_INET6) {
         MIB_TCP6ROW_OWNER_PID *r = (MIB_TCP6ROW_OWNER_PID *)row;
         endpoint(&k->Local, r->ucLocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
@@ -732,9 +747,38 @@ static BOOL udp_wanted(const MIME_AFD_SOCKET_INFO *k, ADDRESS_FAMILY family)
     return k->Type == 2 && k->Family == family && (k->Bound || k->State == MIME_AFD_STATE_CONNECTED);
 }
 
-static int compare_rows(const BYTE *a, const BYTE *b, SIZE_T key)
+static DWORD row_number(const BYTE *p)
 {
-    return memcmp(a, b, key);
+    DWORD value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static int compare_rows(const BYTE *a, const BYTE *b, ADDRESS_FAMILY family, int kind, int which)
+{
+    if (family == AF_INET6 && which) {
+        /* IPv6 addresses compare as network bytes, scopes as host DWORDs, ports as network USHORTs. */
+        if (kind == ROW_BASIC) {
+            a += sizeof(DWORD);
+            b += sizeof(DWORD);
+        }
+        for (int remote = 0; remote < 2; remote++, a += 24, b += 24) {
+            int cmp = memcmp(a, b, 16);
+            if (cmp)
+                return cmp;
+            DWORD av = row_number(a + 16), bv = row_number(b + 16);
+            if (av != bv)
+                return av < bv ? -1 : 1;
+            av = (DWORD)a[20] << 8 | a[21];
+            bv = (DWORD)b[20] << 8 | b[21];
+            if (av != bv)
+                return av < bv ? -1 : 1;
+        }
+        return 0;
+    }
+    SIZE_T skip = which && family == AF_INET ? 4 : 0;
+    SIZE_T key = family == AF_INET6 ? 24 : (which ? 16 : 8);
+    return memcmp(a + skip, b + skip, key);
 }
 
 /* fills a connection table sized as windows does, tcp when which is nonzero. */
@@ -744,13 +788,17 @@ static DWORD socket_table(void *table, PULONG size, BOOL order, ADDRESS_FAMILY f
         return ERROR_INVALID_PARAMETER;
     ROW_SHAPE shape = which ? tcp_shape(family, kind) : udp_shape(family, kind);
     SOCKETS sockets;
-    read_sockets(&sockets);
+    DWORD error = read_sockets(&sockets);
+    if (error)
+        return error;
     ULONG n = 0;
     for (ULONG i = 0; i < sockets.count; i++)
         n += which ? tcp_wanted(&sockets.list[i], family, which) : udp_wanted(&sockets.list[i], family);
-    DWORD error;
-    if (!table || *size < IphTableSize(n, shape.size, FALSE)) {
-        *size = IphTableSize(n, shape.size, TRUE);
+    /* GetTcp6Table accepts exactly the header plus n basic rows; no OWNER_PID stride or growth padding. */
+    BOOL basic6 = which && family == AF_INET6 && kind == ROW_BASIC;
+    ULONG needed = basic6 ? shape.offset + n * shape.size : IphTableSize(n, shape.size, FALSE);
+    if (!table || *size < needed) {
+        *size = basic6 ? needed : IphTableSize(n, shape.size, TRUE);
         error = ERROR_INSUFFICIENT_BUFFER;
     } else {
         BYTE *rows = (BYTE *)table + shape.offset;
@@ -767,20 +815,17 @@ static DWORD socket_table(void *table, PULONG size, BOOL order, ADDRESS_FAMILY f
             count++;
         }
         *(DWORD *)table = count;
-        *size = IphTableSize(count, shape.size, FALSE);
+        *size = needed;
         if (order) {
-            /* sort by local then remote endpoint, skipping the state that leads a v4 tcp row. */
-            SIZE_T skip = which && family == AF_INET ? 4 : 0;
-            SIZE_T key = family == AF_INET6 ? (which ? 48 : 24) : (which ? 16 : 8);
-            BYTE *tmp = IphAlloc(shape.size);
-            for (ULONG i = 1; tmp && i < count; i++) {
+            /* Largest socket row is 192 bytes: sorting must not silently stop on an allocation failure. */
+            BYTE tmp[sizeof(MIB_TCP6ROW_OWNER_MODULE)];
+            for (ULONG i = 1; i < count; i++) {
                 memcpy(tmp, rows + i * shape.size, shape.size);
                 ULONG j = i;
-                for (; j && compare_rows(rows + (j - 1) * shape.size + skip, tmp + skip, key) > 0; j--)
+                for (; j && compare_rows(rows + (j - 1) * shape.size, tmp, family, kind, which) > 0; j--)
                     memcpy(rows + j * shape.size, rows + (j - 1) * shape.size, shape.size);
                 memcpy(rows + j * shape.size, tmp, shape.size);
             }
-            IphFree(tmp);
         }
         error = NO_ERROR;
     }
@@ -809,6 +854,11 @@ ULONG WINAPI GetTcpTable2(PMIB_TCPTABLE2 table, PULONG size, BOOL order)
     return socket_table(table, size, order, AF_INET, ROW_TCP2, 3);
 }
 
+ULONG WINAPI GetTcp6Table(PMIB_TCP6TABLE table, PULONG size, BOOL order)
+{
+    return socket_table(table, size, order, AF_INET6, ROW_BASIC, 3);
+}
+
 DWORD WINAPI GetExtendedTcpTable(PVOID table, PDWORD size, BOOL order, ULONG family, TCP_TABLE_CLASS table_class,
                                  ULONG reserved)
 {
@@ -820,6 +870,62 @@ DWORD WINAPI GetExtendedTcpTable(PVOID table, PDWORD size, BOOL order, ULONG fam
     if (family == AF_INET6 && kinds[table_class] == ROW_BASIC)
         return ERROR_INVALID_PARAMETER;
     return socket_table(table, size, order, (ADDRESS_FAMILY)family, kinds[table_class], which[table_class]);
+}
+
+/*
+ * MIME_AFD_SOCKET_INFO contains endpoints/state, not extended TCP counters or collection controls. Returning
+ * successful zero statistics (or recording EnableCollection without collecting anything) would be false.
+ * Validate the common v0 ABI, then explicitly report unsupported for every statistics category. Type-specific
+ * buffer layouts and connection lookup are deliberately not claimed until a real backend exists.
+ */
+static ULONG get_estats(const void *row, TCP_ESTATS_TYPE type,
+                        PUCHAR rw, ULONG rw_version, ULONG rw_size,
+                        PUCHAR ros, ULONG ros_version, ULONG ros_size,
+                        PUCHAR rod, ULONG rod_version, ULONG rod_size)
+{
+    if (!row || (ULONG)type >= TcpConnectionEstatsMaximum || rw_version || ros_version || rod_version ||
+        ((rw == nullptr) != (rw_size == 0)) || ((ros == nullptr) != (ros_size == 0)) ||
+        ((rod == nullptr) != (rod_size == 0)))
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+ULONG WINAPI GetPerTcpConnectionEStats(PMIB_TCPROW row, TCP_ESTATS_TYPE type,
+                                       PUCHAR rw, ULONG rw_version, ULONG rw_size,
+                                       PUCHAR ros, ULONG ros_version, ULONG ros_size,
+                                       PUCHAR rod, ULONG rod_version, ULONG rod_size)
+{
+    return get_estats(row, type, rw, rw_version, rw_size, ros, ros_version, ros_size,
+                      rod, rod_version, rod_size);
+}
+
+ULONG WINAPI GetPerTcp6ConnectionEStats(PMIB_TCP6ROW row, TCP_ESTATS_TYPE type,
+                                        PUCHAR rw, ULONG rw_version, ULONG rw_size,
+                                        PUCHAR ros, ULONG ros_version, ULONG ros_size,
+                                        PUCHAR rod, ULONG rod_version, ULONG rod_size)
+{
+    return get_estats(row, type, rw, rw_version, rw_size, ros, ros_version, ros_size,
+                      rod, rod_version, rod_size);
+}
+
+static ULONG set_estats(const void *row, TCP_ESTATS_TYPE type, PUCHAR rw,
+                        ULONG rw_version, ULONG rw_size, ULONG offset)
+{
+    if (!row || (ULONG)type >= TcpConnectionEstatsMaximum || !rw || !rw_size || rw_version || offset)
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+ULONG WINAPI SetPerTcpConnectionEStats(PMIB_TCPROW row, TCP_ESTATS_TYPE type, PUCHAR rw,
+                                       ULONG rw_version, ULONG rw_size, ULONG offset)
+{
+    return set_estats(row, type, rw, rw_version, rw_size, offset);
+}
+
+ULONG WINAPI SetPerTcp6ConnectionEStats(PMIB_TCP6ROW row, TCP_ESTATS_TYPE type, PUCHAR rw,
+                                        ULONG rw_version, ULONG rw_size, ULONG offset)
+{
+    return set_estats(row, type, rw, rw_version, rw_size, offset);
 }
 
 ULONG WINAPI GetUdpTable(PMIB_UDPTABLE table, PULONG size, BOOL order)

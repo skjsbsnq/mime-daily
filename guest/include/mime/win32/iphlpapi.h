@@ -939,6 +939,31 @@ typedef struct _MIB_TCPTABLE_OWNER_MODULE {
     MIB_TCPROW_OWNER_MODULE table[1];
 } MIB_TCPTABLE_OWNER_MODULE, *PMIB_TCPTABLE_OWNER_MODULE;
 
+/* The basic IPv6 row starts with State; OWNER_PID instead ends with State/Pid. */
+typedef struct _MIB_TCP6ROW {
+    union {
+        DWORD dwState;
+        MIB_TCP_STATE State;
+    };
+    IN6_ADDR LocalAddr;
+    DWORD dwLocalScopeId;
+    DWORD dwLocalPort;
+    IN6_ADDR RemoteAddr;
+    DWORD dwRemoteScopeId;
+    DWORD dwRemotePort;
+} MIB_TCP6ROW, *PMIB_TCP6ROW;
+MIME_FIELD_AT(MIB_TCP6ROW, LocalAddr, 4);
+MIME_FIELD_AT(MIB_TCP6ROW, dwLocalPort, 24);
+MIME_FIELD_AT(MIB_TCP6ROW, RemoteAddr, 28);
+MIME_FIELD_AT(MIB_TCP6ROW, dwRemotePort, 48);
+MIME_STATIC_ASSERT(sizeof(MIB_TCP6ROW) == 52, "MIB_TCP6ROW");
+
+typedef struct _MIB_TCP6TABLE {
+    DWORD dwNumEntries;
+    MIB_TCP6ROW table[1];
+} MIB_TCP6TABLE, *PMIB_TCP6TABLE;
+MIME_FIELD_AT(MIB_TCP6TABLE, table, 4);
+
 typedef struct _MIB_TCP6ROW_OWNER_PID {
     UCHAR ucLocalAddr[16];
     DWORD dwLocalScopeId;
@@ -1060,6 +1085,77 @@ typedef struct _MIB_UDP6TABLE_OWNER_MODULE {
     MIB_UDP6ROW_OWNER_MODULE table[1];
 } MIB_UDP6TABLE_OWNER_MODULE, *PMIB_UDP6TABLE_OWNER_MODULE;
 
+/* ------------------------------------------------------------------ TCP extended statistics (tcpestats.h) */
+
+typedef enum _TCP_ESTATS_TYPE {
+    TcpConnectionEstatsSynOpts,
+    TcpConnectionEstatsData,
+    TcpConnectionEstatsSndCong,
+    TcpConnectionEstatsPath,
+    TcpConnectionEstatsSendBuff,
+    TcpConnectionEstatsRec,
+    TcpConnectionEstatsObsRec,
+    TcpConnectionEstatsBandwidth,
+    TcpConnectionEstatsFineRtt,
+    TcpConnectionEstatsMaximum
+} TCP_ESTATS_TYPE;
+
+typedef struct _TCP_ESTATS_DATA_RW_v0 {
+    BOOLEAN EnableCollection;
+} TCP_ESTATS_DATA_RW_v0, *PTCP_ESTATS_DATA_RW_v0;
+
+/* ------------------------------------------------------------------ IPv4 ICMP (ipexport.h / icmpapi.h) */
+
+typedef ULONG IPAddr;
+#define IP_BUF_TOO_SMALL 11001L
+
+typedef struct ip_option_information {
+    UCHAR Ttl;
+    UCHAR Tos;
+    UCHAR Flags;
+    UCHAR OptionsSize;
+    PUCHAR OptionsData;
+} IP_OPTION_INFORMATION, *PIP_OPTION_INFORMATION;
+
+typedef struct icmp_echo_reply {
+    IPAddr Address;
+    ULONG Status;
+    ULONG RoundTripTime;
+    USHORT DataSize;
+    USHORT Reserved;
+    PVOID Data;
+    IP_OPTION_INFORMATION Options;
+} ICMP_ECHO_REPLY, *PICMP_ECHO_REPLY;
+MIME_FIELD_AT(ICMP_ECHO_REPLY, Data, 16);
+
+/* IcmpSendEcho's reply buffer uses the 32-bit pointer representation even in a 64-bit caller. */
+typedef struct ip_option_information32 {
+    UCHAR Ttl;
+    UCHAR Tos;
+    UCHAR Flags;
+    UCHAR OptionsSize;
+    ULONG OptionsData; /* 32-bit pointer bits */
+} IP_OPTION_INFORMATION32, *PIP_OPTION_INFORMATION32;
+
+typedef struct icmp_echo_reply32 {
+    IPAddr Address;
+    ULONG Status;
+    ULONG RoundTripTime;
+    USHORT DataSize;
+    USHORT Reserved;
+    ULONG Data; /* 32-bit pointer bits */
+    IP_OPTION_INFORMATION32 Options;
+} ICMP_ECHO_REPLY32, *PICMP_ECHO_REPLY32;
+MIME_STATIC_ASSERT(sizeof(IP_OPTION_INFORMATION32) == 8, "IP_OPTION_INFORMATION32");
+MIME_STATIC_ASSERT(sizeof(ICMP_ECHO_REPLY32) == 28, "ICMP_ECHO_REPLY32");
+#ifdef _WIN64
+MIME_STATIC_ASSERT(sizeof(IP_OPTION_INFORMATION) == 16, "IP_OPTION_INFORMATION");
+MIME_STATIC_ASSERT(sizeof(ICMP_ECHO_REPLY) == 40, "ICMP_ECHO_REPLY");
+#else
+MIME_STATIC_ASSERT(sizeof(IP_OPTION_INFORMATION) == 8, "IP_OPTION_INFORMATION");
+MIME_STATIC_ASSERT(sizeof(ICMP_ECHO_REPLY) == 28, "ICMP_ECHO_REPLY");
+#endif
+
 /* ------------------------------------------------------------------ change notifications */
 
 typedef void(NETIOAPI_API_ *PIPFORWARD_CHANGE_CALLBACK)(PVOID context, PMIB_IPFORWARD_ROW2 row,
@@ -1148,6 +1244,22 @@ IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetBestInterfaceEx(struct sockaddr *destinatio
 
 IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetTcpTable(PMIB_TCPTABLE table, PULONG size, BOOL order);
 IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetTcpTable2(PMIB_TCPTABLE2 table, PULONG size, BOOL order);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetTcp6Table(PMIB_TCP6TABLE table, PULONG size, BOOL order);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetPerTcpConnectionEStats(PMIB_TCPROW row, TCP_ESTATS_TYPE type,
+    PUCHAR rw, ULONG rw_version, ULONG rw_size, PUCHAR ros, ULONG ros_version, ULONG ros_size,
+    PUCHAR rod, ULONG rod_version, ULONG rod_size);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetPerTcp6ConnectionEStats(PMIB_TCP6ROW row, TCP_ESTATS_TYPE type,
+    PUCHAR rw, ULONG rw_version, ULONG rw_size, PUCHAR ros, ULONG ros_version, ULONG ros_size,
+    PUCHAR rod, ULONG rod_version, ULONG rod_size);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI SetPerTcpConnectionEStats(PMIB_TCPROW row, TCP_ESTATS_TYPE type,
+    PUCHAR rw, ULONG rw_version, ULONG rw_size, ULONG offset);
+IPHLPAPI_DLL_LINKAGE ULONG WINAPI SetPerTcp6ConnectionEStats(PMIB_TCP6ROW row, TCP_ESTATS_TYPE type,
+    PUCHAR rw, ULONG rw_version, ULONG rw_size, ULONG offset);
+
+IPHLPAPI_DLL_LINKAGE HANDLE WINAPI IcmpCreateFile(void);
+IPHLPAPI_DLL_LINKAGE BOOL WINAPI IcmpCloseHandle(HANDLE handle);
+IPHLPAPI_DLL_LINKAGE DWORD WINAPI IcmpSendEcho(HANDLE handle, IPAddr destination, LPVOID request,
+    WORD request_size, PIP_OPTION_INFORMATION options, LPVOID reply, DWORD reply_size, DWORD timeout);
 IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetExtendedTcpTable(PVOID table, PDWORD size, BOOL order, ULONG family,
                                                       TCP_TABLE_CLASS table_class, ULONG reserved);
 IPHLPAPI_DLL_LINKAGE ULONG WINAPI GetUdpTable(PMIB_UDPTABLE table, PULONG size, BOOL order);
