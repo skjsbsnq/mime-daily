@@ -733,13 +733,10 @@ static UINT firmware_tables(ULONG action, DWORD provider, DWORD id, PVOID buffer
             memcpy(out, request->TableBuffer, request->TableBufferLength);
         result = request->TableBufferLength;
     } else if (status == STATUS_BUFFER_TOO_SMALL) {
-        /* a NULL buffer asks for the size, a small one is an error. */
-        if (size) {
-            result = 0;
+        /* Both a size query and an undersized buffer return the required size. */
+        result = request->TableBufferLength;
+        if (size)
             KbSetError(ERROR_INSUFFICIENT_BUFFER);
-        } else {
-            result = request->TableBufferLength;
-        }
     } else {
         KbSetStatus(status);
     }

@@ -105,12 +105,18 @@ typedef struct SMB_BUILDER {
     ULONG Capacity;
     ULONG Header; /* offset of the structure being built */
     UCHAR NextString;
+    BOOLEAN Failed;
+    const char *Strings[16]; /* emitted after the formatted fields, not inline */
 } SMB_BUILDER;
 
 static void smb_put(SMB_BUILDER *b, const void *data, ULONG len)
 {
-    if (b->Size + len > b->Capacity)
+    if (b->Failed)
         return;
+    if (len > b->Capacity - b->Size) {
+        b->Failed = 1;
+        return;
+    }
     memcpy(b->Buffer + b->Size, data, len);
     b->Size += len;
 }
@@ -143,25 +149,37 @@ static void smb_begin(SMB_BUILDER *b, UCHAR type, USHORT handle)
     smb_put(b, header, sizeof(header));
 }
 
-/* the string index for a structure field, 0 for none. */
+/* Queue a field's string; index 0 denotes no string. */
 static UCHAR smb_string(SMB_BUILDER *b, const char *text)
 {
-    if (!text || !text[0])
+    if (b->Failed || !text || !text[0])
         return 0;
-    ULONG len = (ULONG)strlen(text);
-    smb_put(b, text, len);
-    smb_byte(b, 0);
-    return ++b->NextString;
+    if (b->NextString == sizeof(b->Strings) / sizeof(b->Strings[0])) {
+        b->Failed = 1;
+        return 0;
+    }
+    b->Strings[b->NextString++] = text;
+    return b->NextString;
 }
 
 static void smb_end(SMB_BUILDER *b)
 {
-    /* the string set ends with an empty string. */
+    if (b->Failed)
+        return;
+    ULONG formatted = b->Size - b->Header;
+    if (formatted < 4 || formatted > 255) {
+        b->Failed = 1;
+        return;
+    }
+    b->Buffer[b->Header + 1] = (UCHAR)formatted;
+    for (UCHAR i = 0; i < b->NextString; i++) {
+        smb_put(b, b->Strings[i], (ULONG)strlen(b->Strings[i]));
+        smb_byte(b, 0);
+    }
+    /* A string set always ends with two zero bytes, even when empty. */
     smb_byte(b, 0);
     if (b->NextString == 0)
         smb_byte(b, 0);
-    if (b->Header + 4 <= b->Size)
-        b->Buffer[b->Header + 1] = (UCHAR)(b->Size - b->Header);
 }
 
 /*
@@ -181,7 +199,7 @@ static void smb_uuid(SMB_BUILDER *b, const UCHAR uuid[16])
     smb_put(b, wire, sizeof(wire));
 }
 
-/* includes the RawSmbiosData header, returns the size. */
+/* Build the table without the RawSmbiosData header; 0 means overflow. */
 static ULONG smb_build(PUCHAR buffer, ULONG capacity)
 {
     SMB_BUILDER b = {buffer, 0, capacity};
@@ -238,6 +256,8 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
     smb_dword(&b, 0);
     smb_byte(&b, 0); /* no height in units */
     smb_byte(&b, 0); /* power cords not reported */
+    smb_byte(&b, 0); /* no contained element records */
+    smb_byte(&b, 0); /* contained element record length */
     smb_end(&b);
 
     /* type 4, the processor. */
@@ -274,10 +294,11 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
     smb_byte(&b, 0x03); /* system board */
     smb_byte(&b, 0x03); /* system memory */
     smb_byte(&b, 0x03); /* no error correction */
-    smb_dword(&b, ram_mb > 0xFFFFFFFFu ? 0xFFFFFFFFu : (ULONG)ram_mb); /* maximum capacity, keeper bytes */
+    ULONG64 ram_kb = HalBootInfo->ram_size >> 10;
+    smb_dword(&b, ram_kb >= 0x80000000ull ? 0x80000000u : (ULONG)ram_kb); /* KiB, or extended capacity */
     smb_word(&b, 0xFFFE); /* no error information handle */
     smb_word(&b, 1);      /* one device for the installed memory */
-    smb_qword(&b, 0);     /* no extended maximum capacity */
+    smb_qword(&b, ram_kb >= 0x80000000ull ? HalBootInfo->ram_size : 0); /* extended capacity in bytes */
     smb_end(&b);
 
     for (ULONG slot = 0; slot < 1; slot++) {
@@ -287,13 +308,12 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
         smb_word(&b, 0xFFFE); /* no error information handle */
         smb_word(&b, 64);     /* total width */
         smb_word(&b, 64);     /* data width */
-        USHORT encoded = device_mb > 0x7FFF ? 0x7FFF : (USHORT)device_mb;
+        USHORT encoded = device_mb >= 0x7FFF ? 0x7FFF : (USHORT)device_mb;
         smb_word(&b, encoded);
-        smb_dword(&b, device_mb > 0x7FFF ? (ULONG)device_mb : 0);
         smb_byte(&b, 0x0E); /* row of chips, the memory is soldered */
         smb_byte(&b, 0);    /* no device set */
         smb_byte(&b, smb_string(&b, slot ? "Row 2" : "Row 1"));
-        smb_byte(&b, 0x9A); /* manufactured and populated */
+        smb_byte(&b, 0); /* bank locator not reported */
         smb_byte(&b, 0x23); /* LPDDR5 */
         smb_word(&b, 0x2002); /* double data rate */
         smb_word(&b, 6400);   /* MT/s */
@@ -302,12 +322,11 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
         smb_byte(&b, 0); /* no asset tag */
         smb_byte(&b, 0); /* no part number */
         smb_byte(&b, 0); /* unknown rank */
-        smb_qword(&b, 0);
-        smb_word(&b, 0);
-        smb_word(&b, 0);
-        smb_word(&b, 0);
-        smb_word(&b, 6400);
-        smb_word(&b, 6400);
+        smb_dword(&b, device_mb >= 0x7FFF ? (ULONG)device_mb : 0); /* extended size, MiB */
+        smb_word(&b, 6400); /* configured memory speed, MT/s */
+        smb_word(&b, 0); /* minimum voltage unknown */
+        smb_word(&b, 0); /* maximum voltage unknown */
+        smb_word(&b, 0); /* configured voltage unknown */
         smb_end(&b);
     }
 
@@ -324,6 +343,7 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
     smb_byte(&b, 2);        /* major spec version */
     smb_byte(&b, 0);        /* minor */
     smb_dword(&b, 1);       /* firmware version 1.0 */
+    smb_dword(&b, 0);       /* second firmware version field */
     smb_byte(&b, smb_string(&b, "Firmware TPM"));
     smb_qword(&b, 0x06); /* enabled and active */
     smb_dword(&b, 0);    /* no oem data */
@@ -332,7 +352,7 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
     /* the end of the table. */
     smb_begin(&b, 127, 0x0005);
     smb_end(&b);
-    return b.Size;
+    return b.Failed ? 0 : b.Size;
 }
 
 /*
@@ -490,7 +510,9 @@ static NTSTATUS query_firmware_tables(PVOID info, ULONG length, PULONG returned)
     UCHAR stack_table[2048];
     PUCHAR table = stack_table;
     ULONG table_size = smb_build(table, sizeof(stack_table));
-    ULONG data_size = sizeof(RAW_SMBIOS_DATA) - 1 + table_size;
+    if (!table_size)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG data_size = offsetof(RAW_SMBIOS_DATA, SMBIOSTableData) + table_size;
     ULONG need = header_size + data_size;
     if (header.TableBufferLength < data_size || length < need) {
         header.TableBufferLength = data_size;
