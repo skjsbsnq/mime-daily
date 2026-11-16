@@ -984,7 +984,11 @@ EXPORTS
     DbgBreakPoint
     DbgPrint
     DbgPrintEx
+    DbgUiRemoteBreakin
     DbgUserBreakPoint
+    RtlCreateQueryDebugBuffer
+    RtlDestroyQueryDebugBuffer
+    RtlQueryProcessDebugInformation
     EtwCreateTraceInstanceId
     EtwEventActivityIdControl
     EtwEventEnabled

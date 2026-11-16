@@ -156,6 +156,17 @@ NTDLL_EXPORT void NTAPI DbgUserBreakPoint(void)
     BREAKPOINT();
 }
 
+/* Native remote-debugging thread entry. The context is reserved/unused; this
+ * routine does not attach a debugger or make an unsupported debug API succeed.
+ * An attached debugger gets an actual breakpoint, then only this thread exits. */
+NTDLL_EXPORT DECLSPEC_NORETURN void NTAPI DbgUiRemoteBreakin(PVOID context)
+{
+    (void)context;
+    if (NtCurrentPeb()->BeingDebugged)
+        DbgBreakPoint();
+    RtlExitUserThread(STATUS_SUCCESS);
+}
+
 /* ------------------------------------------------------------------ versions */
 
 /*

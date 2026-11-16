@@ -235,6 +235,11 @@ NTSYSAPI ULONG DbgPrintEx(ULONG component, ULONG level, PCSTR format, ...);
 NTSYSAPI ULONG DbgPrint(PCSTR format, ...);
 NTSYSAPI void NTAPI DbgBreakPoint(void);
 NTSYSAPI void NTAPI DbgUserBreakPoint(void);
+NTSYSAPI DECLSPEC_NORETURN void NTAPI DbgUiRemoteBreakin(PVOID context);
+typedef struct _RTL_DEBUG_INFORMATION RTL_DEBUG_INFORMATION, *PRTL_DEBUG_INFORMATION;
+NTSYSAPI PRTL_DEBUG_INFORMATION NTAPI RtlCreateQueryDebugBuffer(ULONG maximum_size, BOOLEAN use_event_pair);
+NTSYSAPI NTSTATUS NTAPI RtlDestroyQueryDebugBuffer(PRTL_DEBUG_INFORMATION buffer);
+NTSYSAPI NTSTATUS NTAPI RtlQueryProcessDebugInformation(ULONG_PTR process_id, ULONG flags, PRTL_DEBUG_INFORMATION buffer);
 NTSYSAPI NTSTATUS NTAPI RtlGetVersion(RTL_OSVERSIONINFOEXW *info);
 NTSYSAPI NTSTATUS NTAPI RtlVerifyVersionInfo(RTL_OSVERSIONINFOEXW *info, ULONG type, ULONGLONG condition);
 #ifdef _WIN64

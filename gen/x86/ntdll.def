@@ -4,7 +4,11 @@ EXPORTS
     DbgBreakPoint=_DbgBreakPoint@0
     DbgPrint=DbgPrint
     DbgPrintEx=DbgPrintEx
+    DbgUiRemoteBreakin=_DbgUiRemoteBreakin@4
     DbgUserBreakPoint=_DbgUserBreakPoint@0
+    RtlCreateQueryDebugBuffer=_RtlCreateQueryDebugBuffer@8
+    RtlDestroyQueryDebugBuffer=_RtlDestroyQueryDebugBuffer@4
+    RtlQueryProcessDebugInformation=_RtlQueryProcessDebugInformation@12
     EtwCreateTraceInstanceId=_EtwCreateTraceInstanceId@8
     EtwEventActivityIdControl=_EtwEventActivityIdControl@8
     EtwEventEnabled=_EtwEventEnabled@12
