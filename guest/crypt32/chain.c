@@ -10,6 +10,7 @@
 #define ENGINE_MAGIC 0x454E4743
 #define MAX_CHAIN 20
 
+
 typedef struct {
     DWORD magic;
     LONG refs;
@@ -18,6 +19,7 @@ typedef struct {
     HCERTSTORE system_roots;
     HCERTSTORE disallowed;
     DWORD flags;
+    DWORD url_timeout;
     LONG generation;
     ULONGLONG checked;
 } cr_engine;
@@ -128,6 +130,7 @@ static cr_engine *new_engine(DWORD flags)
     engine->magic = ENGINE_MAGIC;
     engine->refs = 1;
     engine->flags = flags;
+    engine->url_timeout = 15000;
     engine->world = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, 0, nullptr);
     if (!engine->world) {
         CrFree(engine);
@@ -215,6 +218,8 @@ BOOL WINAPI CertCreateCertificateChainEngine(PCERT_CHAIN_ENGINE_CONFIG pConfig, 
     cr_engine *engine = new_engine(pConfig->dwFlags);
     if (!engine)
         return FALSE;
+    if (pConfig->dwUrlRetrievalTimeout)
+        engine->url_timeout = pConfig->dwUrlRetrievalTimeout;
     add_to_world(engine, pConfig->hRestrictedOther);
     add_to_world(engine, pConfig->hRestrictedTrust);
     for (DWORD i = 0; i < pConfig->cAdditionalStore; i++)
@@ -411,9 +416,89 @@ static DWORD constraint_errors(PCCERT_CONTEXT cert, DWORD position, DWORD ca_bel
     return error;
 }
 
+typedef struct {
+    typeof(&CryptGetObjectUrl) get_urls;
+    typeof(&CryptRetrieveObjectByUrlW) retrieve;
+} issuer_url_api;
+
+static issuer_url_api issuer_urls;
+static INIT_ONCE issuer_urls_once = INIT_ONCE_STATIC_INIT;
+
+/* cryptnet depends on crypt32; resolve it only when a chain needs a missing issuer. */
+static BOOL WINAPI load_issuer_urls(INIT_ONCE *once, void *param, void **context)
+{
+    HMODULE module = LoadLibraryExW(L"cryptnet.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module)
+        return FALSE;
+    issuer_urls.get_urls = (typeof(issuer_urls.get_urls))GetProcAddress(module, "CryptGetObjectUrl");
+    issuer_urls.retrieve = (typeof(issuer_urls.retrieve))GetProcAddress(module, "CryptRetrieveObjectByUrlW");
+    if (!issuer_urls.get_urls || !issuer_urls.retrieve) {
+        FreeLibrary(module);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* AIA supplies candidates, never trust anchors: the ordinary name/signature/path checks still apply.
+   The URL cache is usable offline. File retrieval remains subject to cryptnet's existing policy. */
+static PCCERT_CONTEXT find_url_issuer(cr_engine *engine, PCCERT_CONTEXT subject, PCCERT_CONTEXT *certs,
+                                     DWORD count, const FILETIME *time, const CERT_CHAIN_PARA *para,
+                                     DWORD flags, DWORD *info_status)
+{
+    DWORD effective = flags | (engine ? engine->flags : 0);
+    if (effective & CERT_CHAIN_DISABLE_AIA)
+        return nullptr;
+    if (!InitOnceExecuteOnce(&issuer_urls_once, load_issuer_urls, nullptr, nullptr))
+        return nullptr;
+    DWORD size = 0;
+    if (!issuer_urls.get_urls(URL_OID_CERTIFICATE_ISSUER, (void *)subject, 0, nullptr, &size,
+                             nullptr, nullptr, nullptr) || !size || size > (1u << 20))
+        return nullptr;
+    PCRYPT_URL_ARRAY urls = CrAlloc(size);
+    if (!urls)
+        return nullptr;
+    if (!issuer_urls.get_urls(URL_OID_CERTIFICATE_ISSUER, (void *)subject, 0, urls, &size,
+                             nullptr, nullptr, nullptr)) {
+        CrFree(urls);
+        return nullptr;
+    }
+    DWORD retrieval = CRYPT_RETRIEVE_MULTIPLE_OBJECTS | CRYPT_AIA_RETRIEVAL;
+    if (effective & CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL)
+        retrieval |= CRYPT_CACHE_ONLY_RETRIEVAL;
+    DWORD timeout = para->dwUrlRetrievalTimeout ? para->dwUrlRetrievalTimeout
+                                               : engine ? engine->url_timeout : 15000;
+    ULONGLONG start = GetTickCount64();
+    PCCERT_CONTEXT issuer = nullptr;
+    for (DWORD i = 0; i < urls->cUrl && !issuer; i++) {
+        ULONGLONG elapsed = GetTickCount64() - start;
+        if (elapsed >= timeout)
+            break;
+        CRYPT_RETRIEVE_AUX_INFO aux = {sizeof(aux)};
+        aux.dwMaxUrlRetrievalByteCount = 1u << 20;
+        aux.pftCacheResync = para->pftCacheResync;
+        HCERTSTORE downloaded = nullptr;
+        if (issuer_urls.retrieve(urls->rgwszUrl[i], CONTEXT_OID_CERTIFICATE, retrieval,
+                                 timeout - (DWORD)elapsed, (void **)&downloaded, nullptr,
+                                 nullptr, nullptr, &aux) && downloaded) {
+            int score = 0;
+            issuer = find_issuer(downloaded, engine, subject, certs, count, time, &score, nullptr, info_status);
+            /* A failed signature must not make an unrelated downloaded object an issuer. */
+            if (issuer && check_signature(subject, issuer)) {
+                CertFreeCertificateContext(issuer);
+                issuer = nullptr;
+            }
+        }
+        if (downloaded)
+            CertCloseStore(downloaded, 0);
+    }
+    CrFree(urls);
+    return issuer;
+}
+
 /* builds the path from the certificate up; returns the number of certificates, each a reference. */
 static DWORD build(cr_engine *engine, PCCERT_CONTEXT cert, const FILETIME *time, HCERTSTORE additional,
-                   PCCERT_CONTEXT *certs, DWORD *errors, DWORD *infos, DWORD *chain_error)
+                   const CERT_CHAIN_PARA *para, DWORD flags, PCCERT_CONTEXT *certs, DWORD *errors,
+                   DWORD *infos, DWORD *chain_error)
 {
     memset(errors, 0, MAX_CHAIN * sizeof(DWORD));
     memset(infos, 0, MAX_CHAIN * sizeof(DWORD));
@@ -446,6 +531,8 @@ static DWORD build(cr_engine *engine, PCCERT_CONTEXT cert, const FILETIME *time,
             issuer = find_issuer(engine->world, engine, cur, certs, count, time, &score, issuer, &status);
         if (score < 31 && engine && !engine->roots)
             issuer = find_issuer(CrAutoRoots(), engine, cur, certs, count, time, &score, issuer, &status);
+        if (!issuer)
+            issuer = find_url_issuer(engine, cur, certs, count, time, para, flags, &status);
         if (!issuer) {
             *chain_error |= CERT_TRUST_IS_PARTIAL_CHAIN;
             break;
@@ -596,9 +683,10 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine, PCCERT_CONTEX
     }
     PCCERT_CONTEXT certs[MAX_CHAIN];
     DWORD errors[MAX_CHAIN], infos[MAX_CHAIN], chain_error;
-    DWORD count = build(engine, pCertContext, pTime, hAdditionalStore, certs, errors, infos, &chain_error);
+    DWORD count = build(engine, pCertContext, pTime, hAdditionalStore, pChainPara, dwFlags, certs, errors, infos, &chain_error);
     /* a chain the system roots do not end may end in a root the program trusts. */
-    if (engine && !engine->roots && !(dwFlags & CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE) &&
+    if (engine && !engine->roots &&
+        !(dwFlags & (CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL)) &&
         ((chain_error & CERT_TRUST_IS_PARTIAL_CHAIN) || (errors[count - 1] & CERT_TRUST_IS_UNTRUSTED_ROOT))) {
         PCCERT_CONTEXT top = certs[count - 1];
         BYTE aki[CR_MAX_HASH];
@@ -609,7 +697,7 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine, PCCERT_CONTEX
         if (CrAutoRootUpdate(top, self, aki, aki_size)) {
             for (DWORD i = 0; i < count; i++)
                 CertFreeCertificateContext(certs[i]);
-            count = build(engine, pCertContext, pTime, hAdditionalStore, certs, errors, infos, &chain_error);
+            count = build(engine, pCertContext, pTime, hAdditionalStore, pChainPara, dwFlags, certs, errors, infos, &chain_error);
         }
     }
     DWORD ca_below = 0;
