@@ -2105,9 +2105,13 @@ static void send_key_update(TLS *t)
 SECURITY_STATUS TlsPostHandshake(TLS *t, SIZE_T size, SIZE_T *consumed)
 {
     *consumed = 0;
-    if (t->PendingSkip && size >= t->PendingSkip)
+    /* An SSPI caller may first resume with no input (Qt does this after
+       SEC_I_RENEGOTIATE). Keep the decrypted record until it is actually passed
+       back, otherwise the later call reports the whole record as EXTRA forever. */
+    if (t->PendingSkip && size >= t->PendingSkip) {
         *consumed = t->PendingSkip;
-    t->PendingSkip = 0;
+        t->PendingSkip = 0;
+    }
     if (t->KeyUpdatePending && !t->SentClose)
         send_key_update(t);
     if (t->AlertPending && !t->SentClose) {
