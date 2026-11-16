@@ -1,0 +1,27 @@
+1 VERSIONINFO
+FILEVERSION 0,0,2,0
+PRODUCTVERSION 0,0,2,0
+FILEFLAGSMASK 0x3
+FILEFLAGS 0
+FILEOS 0x4
+FILETYPE 2
+FILESUBTYPE 0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", "Mime"
+   VALUE "FileDescription", "Mime device update compatibility library"
+   VALUE "FileVersion", "0.0.2.0"
+   VALUE "InternalName", "newdev.dll"
+   VALUE "OriginalFilename", "newdev.dll"
+   VALUE "ProductName", "Mime"
+   VALUE "ProductVersion", "0.0.2.0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END

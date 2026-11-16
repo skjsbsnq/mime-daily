@@ -811,6 +811,19 @@ WINSETUPAPI BOOL WINAPI SetupDiGetDriverInstallParamsW(HDEVINFO set, PSP_DEVINFO
     return FALSE;
 }
 
+/* The lists above contain no records, so these failure paths never read or write encoded driver strings.
+ * If driver-package enumeration is added, the ANSI entry points will need their own record conversion. */
+WINSETUPAPI BOOL WINAPI SetupDiEnumDriverInfoA(HDEVINFO set, PSP_DEVINFO_DATA device, DWORD type, DWORD index,
+                                               PVOID driver)
+{
+    return SetupDiEnumDriverInfoW(set, device, type, index, driver);
+}
+
+WINSETUPAPI BOOL WINAPI SetupDiGetDriverInstallParamsA(HDEVINFO set, PSP_DEVINFO_DATA device, PVOID driver, PVOID params)
+{
+    return SetupDiGetDriverInstallParamsW(set, device, driver, params);
+}
+
 /* no class installers run: succeed as for a device already set up. */
 WINSETUPAPI BOOL WINAPI SetupDiCallClassInstaller(DI_FUNCTION function, HDEVINFO set, PSP_DEVINFO_DATA device)
 {
@@ -1117,4 +1130,23 @@ WINSETUPAPI BOOL WINAPI SetupDiClassGuidsFromNameExA(PCSTR name, GUID *list, DWO
 WINSETUPAPI BOOL WINAPI SetupDiClassGuidsFromNameA(PCSTR name, GUID *list, DWORD size, PDWORD required)
 {
     return SetupDiClassGuidsFromNameExA(name, list, size, required, nullptr, nullptr);
+}
+
+/* No class-install provider is available. Do not accept parameters that a
+ * later class-installer call could mistake for an applied state change. */
+WINSETUPAPI BOOL WINAPI SetupDiSetClassInstallParamsW(HDEVINFO set, PSP_DEVINFO_DATA device, PVOID params, DWORD size)
+{
+    DEVICE_SET *s = set_of(set);
+    if (!s || (device && !device_of(s, device)))
+        return FALSE;
+    if ((!params && size) || (params && (size < 8 || *(DWORD *)params != 8))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+WINSETUPAPI BOOL WINAPI SetupDiSetClassInstallParamsA(HDEVINFO set, PSP_DEVINFO_DATA device, PVOID params, DWORD size)
+{
+    return SetupDiSetClassInstallParamsW(set, device, params, size);
 }

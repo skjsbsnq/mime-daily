@@ -11,6 +11,8 @@
 #endif
 
 typedef DWORD CONFIGRET;
+typedef HANDLE HMACHINE;
+#define CR_CALL_NOT_IMPLEMENTED 0x00000034
 typedef DWORD DEVINST, DEVNODE, *PDEVINST, *PDEVNODE;
 typedef ULONG DEVPROPTYPE, *PDEVPROPTYPE;
 typedef ULONG DEVPROPID;
@@ -155,6 +157,8 @@ CMAPI CONFIGRET WINAPI CM_Get_Sibling(PDEVINST out, DEVINST devinst, ULONG flags
 CMAPI CONFIGRET WINAPI CM_Get_Device_IDW(DEVINST devinst, PWSTR buffer, ULONG length, ULONG flags);
 CMAPI CONFIGRET WINAPI CM_Get_Device_IDA(DEVINST devinst, PSTR buffer, ULONG length, ULONG flags);
 CMAPI CONFIGRET WINAPI CM_Get_Device_ID_Size(PULONG length, DEVINST devinst, ULONG flags);
+CMAPI CONFIGRET WINAPI CM_Get_Device_ID_ExW(DEVINST devinst, PWSTR buffer, ULONG length, ULONG flags, HMACHINE machine);
+CMAPI CONFIGRET WINAPI CM_Get_Device_ID_ExA(DEVINST devinst, PSTR buffer, ULONG length, ULONG flags, HMACHINE machine);
 CMAPI CONFIGRET WINAPI CM_Get_DevNode_Status(PULONG status, PULONG problem, DEVINST devinst, ULONG flags);
 CMAPI CONFIGRET WINAPI CM_Get_DevNode_Registry_PropertyW(DEVINST devinst, ULONG property, PULONG type, PVOID buffer,
                                                          PULONG length, ULONG flags);

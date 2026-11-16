@@ -22,6 +22,7 @@ EXPORTS
     SetupDiDestroyDeviceInfoList=_SetupDiDestroyDeviceInfoList@4
     SetupDiEnumDeviceInfo=_SetupDiEnumDeviceInfo@12
     SetupDiEnumDeviceInterfaces=_SetupDiEnumDeviceInterfaces@20
+    SetupDiEnumDriverInfoA=_SetupDiEnumDriverInfoA@20
     SetupDiEnumDriverInfoW=_SetupDiEnumDriverInfoW@20
     SetupDiGetClassDevsA=_SetupDiGetClassDevsA@16
     SetupDiGetClassDevsExA=_SetupDiGetClassDevsExA@28
@@ -35,6 +36,7 @@ EXPORTS
     SetupDiGetDevicePropertyW=_SetupDiGetDevicePropertyW@32
     SetupDiGetDeviceRegistryPropertyA=_SetupDiGetDeviceRegistryPropertyA@28
     SetupDiGetDeviceRegistryPropertyW=_SetupDiGetDeviceRegistryPropertyW@28
+    SetupDiGetDriverInstallParamsA=_SetupDiGetDriverInstallParamsA@16
     SetupDiGetDriverInstallParamsW=_SetupDiGetDriverInstallParamsW@16
     SetupDiOpenClassRegKey=_SetupDiOpenClassRegKey@8
     SetupDiOpenClassRegKeyExW=_SetupDiOpenClassRegKeyExW@20
@@ -118,6 +120,8 @@ EXPORTS
     CM_Get_DevNode_Registry_PropertyA=cfgmgr32.CM_Get_DevNode_Registry_PropertyA
     CM_Get_DevNode_Registry_PropertyW=cfgmgr32.CM_Get_DevNode_Registry_PropertyW
     CM_Get_DevNode_Status=cfgmgr32.CM_Get_DevNode_Status
+    CM_Get_Device_ID_ExW=cfgmgr32.CM_Get_Device_ID_ExW
+    CM_Get_Device_ID_ExA=cfgmgr32.CM_Get_Device_ID_ExA
     CM_Get_Device_IDA=cfgmgr32.CM_Get_Device_IDA
     CM_Get_Device_IDW=cfgmgr32.CM_Get_Device_IDW
     CM_Get_Device_ID_Size=cfgmgr32.CM_Get_Device_ID_Size
@@ -148,3 +152,5 @@ EXPORTS
     SetupDiClassNameFromGuidExW=_SetupDiClassNameFromGuidExW@24
     SetupDiCreateDeviceInfoListExA=_SetupDiCreateDeviceInfoListExA@16
     SetupDiCreateDeviceInfoListExW=_SetupDiCreateDeviceInfoListExW@16
+    SetupDiSetClassInstallParamsW=_SetupDiSetClassInstallParamsW@16
+    SetupDiSetClassInstallParamsA=_SetupDiSetClassInstallParamsA@16

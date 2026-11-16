@@ -18,6 +18,8 @@ EXPORTS
     CM_Get_DevNode_Registry_PropertyW=_CM_Get_DevNode_Registry_PropertyW@24
     CM_Get_DevNode_Registry_Property_ExW=_CM_Get_DevNode_Registry_Property_ExW@28
     CM_Get_DevNode_Status=_CM_Get_DevNode_Status@16
+    CM_Get_Device_ID_ExW=_CM_Get_Device_ID_ExW@20
+    CM_Get_Device_ID_ExA=_CM_Get_Device_ID_ExA@20
     CM_Get_Device_IDA=_CM_Get_Device_IDA@16
     CM_Get_Device_IDW=_CM_Get_Device_IDW@16
     CM_Get_Device_ID_ListA=_CM_Get_Device_ID_ListA@16

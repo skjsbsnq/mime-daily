@@ -1,0 +1,4 @@
+LIBRARY newdev.dll
+EXPORTS
+    UpdateDriverForPlugAndPlayDevicesA=_UpdateDriverForPlugAndPlayDevicesA@20
+    UpdateDriverForPlugAndPlayDevicesW=_UpdateDriverForPlugAndPlayDevicesW@20

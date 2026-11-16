@@ -19,6 +19,7 @@ EXPORTS
     SetupDiDestroyDeviceInfoList
     SetupDiEnumDeviceInfo
     SetupDiEnumDeviceInterfaces
+    SetupDiEnumDriverInfoA
     SetupDiEnumDriverInfoW
     SetupDiGetClassDevsA
     SetupDiGetClassDevsExW
@@ -32,6 +33,7 @@ EXPORTS
     SetupDiGetDevicePropertyW
     SetupDiGetDeviceRegistryPropertyA
     SetupDiGetDeviceRegistryPropertyW
+    SetupDiGetDriverInstallParamsA
     SetupDiGetDriverInstallParamsW
     SetupDiOpenClassRegKey
     SetupDiOpenClassRegKeyExW
@@ -48,6 +50,8 @@ EXPORTS
     CM_Get_Parent=cfgmgr32.CM_Get_Parent
     CM_Get_Child=cfgmgr32.CM_Get_Child
     CM_Get_Sibling=cfgmgr32.CM_Get_Sibling
+    CM_Get_Device_ID_ExW=cfgmgr32.CM_Get_Device_ID_ExW
+    CM_Get_Device_ID_ExA=cfgmgr32.CM_Get_Device_ID_ExA
     CM_Get_Device_IDW=cfgmgr32.CM_Get_Device_IDW
     CM_Get_Device_IDA=cfgmgr32.CM_Get_Device_IDA
     CM_Get_Device_ID_Size=cfgmgr32.CM_Get_Device_ID_Size

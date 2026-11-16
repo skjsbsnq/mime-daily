@@ -200,6 +200,8 @@ CMAPI CONFIGRET WINAPI CM_Get_Device_ID_Size(PULONG length, DEVINST devinst, ULO
 {
     if (!length)
         return CR_INVALID_POINTER;
+    if (flags)
+        return CR_INVALID_FLAG;
     PCWSTR id = id_of(devinst);
     if (!id)
         return CR_INVALID_DEVNODE;
@@ -207,11 +209,13 @@ CMAPI CONFIGRET WINAPI CM_Get_Device_ID_Size(PULONG length, DEVINST devinst, ULO
     return CR_SUCCESS;
 }
 
-/* truncates with CR_BUFFER_SMALL, and terminates only when there is room. */
+/* length includes the terminator; never claim success with an unterminated id. */
 CMAPI CONFIGRET WINAPI CM_Get_Device_IDW(DEVINST devinst, PWSTR buffer, ULONG length, ULONG flags)
 {
     if (!buffer)
         return CR_INVALID_POINTER;
+    if (flags)
+        return CR_INVALID_FLAG;
     PCWSTR id = id_of(devinst);
     if (!id)
         return CR_INVALID_DEVNODE;
@@ -219,20 +223,41 @@ CMAPI CONFIGRET WINAPI CM_Get_Device_IDW(DEVINST devinst, PWSTR buffer, ULONG le
     memcpy(buffer, id, (n < length ? n : length) * sizeof(WCHAR));
     if (n < length)
         buffer[n] = 0;
-    return n <= length ? CR_SUCCESS : CR_BUFFER_SMALL;
+    return n < length ? CR_SUCCESS : CR_BUFFER_SMALL;
 }
 
 CMAPI CONFIGRET WINAPI CM_Get_Device_IDA(DEVINST devinst, PSTR buffer, ULONG length, ULONG flags)
 {
+    if (!buffer)
+        return CR_INVALID_POINTER;
     WCHAR w[MAX_DEVICE_ID_LEN + 1];
     CONFIGRET cr = CM_Get_Device_IDW(devinst, w, RTL_NUMBER_OF(w), flags);
     if (cr)
         return cr;
     int need = WideCharToMultiByte(CP_ACP, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if ((ULONG)need - 1 > length)
+    if (!need)
+        return CR_FAILURE;
+    if ((ULONG)need > length)
         return CR_BUFFER_SMALL;
-    WideCharToMultiByte(CP_ACP, 0, w, -1, buffer, (int)length, nullptr, nullptr);
+    if (!WideCharToMultiByte(CP_ACP, 0, w, -1, buffer, need, nullptr, nullptr))
+        return CR_FAILURE;
     return CR_SUCCESS;
+}
+
+/* A NULL HMACHINE selects the local tree. Remote configuration-manager
+ * sessions are unsupported, and must not reinterpret remote DEVINSTs as local. */
+CMAPI CONFIGRET WINAPI CM_Get_Device_ID_ExW(DEVINST devinst, PWSTR buffer, ULONG length, ULONG flags, HMACHINE machine)
+{
+    if (machine)
+        return CR_CALL_NOT_IMPLEMENTED;
+    return CM_Get_Device_IDW(devinst, buffer, length, flags);
+}
+
+CMAPI CONFIGRET WINAPI CM_Get_Device_ID_ExA(DEVINST devinst, PSTR buffer, ULONG length, ULONG flags, HMACHINE machine)
+{
+    if (machine)
+        return CR_CALL_NOT_IMPLEMENTED;
+    return CM_Get_Device_IDA(devinst, buffer, length, flags);
 }
 
 CMAPI CONFIGRET WINAPI CM_Get_DevNode_Status(PULONG status, PULONG problem, DEVINST devinst, ULONG flags)
