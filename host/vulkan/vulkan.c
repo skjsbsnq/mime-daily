@@ -6,6 +6,7 @@
 #include "display.h"
 #include "mvk_host.h"
 #include "video.h"
+#include "import-buffer.h"
 
 #ifdef __APPLE__
 #include "../vkmetal/vkmetal.h"
@@ -967,26 +968,8 @@ static void device_extensions(MvkCall *call)
     mvk_reply_end(call);
 }
 
-/* imports guest RAM into the device, then binds requested queues from family, index and id triples. */
-/*
- * all buffers allow imported host memory handles so they can bind guest RAM. the driver function is shared by
- * connections.
- */
-static PFN_vkCreateBuffer g_create_buffer;
-
-static VKAPI_ATTR VkResult VKAPI_CALL create_importable_buffer(VkDevice device, const VkBufferCreateInfo *info,
-                                                               const VkAllocationCallbacks *allocator,
-                                                               VkBuffer *buffer)
-{
-    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
-        if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
-            return g_create_buffer(device, info, allocator, buffer);
-    VkExternalMemoryBufferCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, info->pNext,
-                                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
-    VkBufferCreateInfo copy = *info;
-    copy.pNext = &external;
-    return g_create_buffer(device, &copy, allocator, buffer);
-}
+/* Imported-buffer driver dispatch is keyed by VkDevice, including prepared
+   devices adopted by another connection. See import-buffer.h. */
 
 /*
  * creates the requested device and binds queue ids from d. spare device requests have zero ids, so they bind
@@ -1142,8 +1125,14 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             mvk_budget_hook(c);
             dump_hook(c);
             if (c->host_import && c->fn.vkCreateBuffer) {
-                g_create_buffer = c->fn.vkCreateBuffer;
-                c->fn.vkCreateBuffer = create_importable_buffer;
+                if (!mime_import_buffer_register(c->device, c->fn.vkCreateBuffer)) {
+                    mvk_budget_forget(c->device);
+                    c->fn.vkDestroyDevice(c->device, nullptr);
+                    c->device = VK_NULL_HANDLE;
+                    c->physical_device = VK_NULL_HANDLE;
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                c->fn.vkCreateBuffer = mime_import_buffer_create;
             }
             mvk_share_device_created(c);
             if (video)
@@ -1336,6 +1325,7 @@ static void shell_destroy(MvkConnection *s)
     mvk_video_close(s);
     mime_gpu_teardown_enter();
     mvk_budget_forget(s->device);
+    mime_import_buffer_forget(s->device);
     s->fn.vkDestroyDevice(s->device, nullptr);
     mime_gpu_teardown_leave();
     free(s);
@@ -1725,6 +1715,7 @@ static void destroy_device(MvkCall *call)
     mvk_video_close(c);
     destroy_leftovers(c);
     mvk_budget_forget(c->device);
+    mime_import_buffer_forget(c->device);
     c->fn.vkDestroyDevice(c->device, nullptr);
     bind(c, id, 0);
     c->device = VK_NULL_HANDLE;
@@ -3556,6 +3547,7 @@ void mime_vk_close(uint64_t index)
         destroy_leftovers(c);
         mime_gpu_teardown_enter();
         mvk_budget_forget(c->device);
+        mime_import_buffer_forget(c->device);
         c->fn.vkDestroyDevice(c->device, nullptr);
         mime_gpu_teardown_leave();
     }
