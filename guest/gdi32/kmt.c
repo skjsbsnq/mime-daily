@@ -35,6 +35,14 @@ typedef struct _D3DKMT_OPENADAPTERFROMLUID {
     D3DKMT_HANDLE hAdapter;
 } D3DKMT_OPENADAPTERFROMLUID;
 
+typedef struct _D3DKMT_OPENADAPTERFROMDEVICENAME {
+    PCWSTR pDeviceName;
+    D3DKMT_HANDLE hAdapter;
+    LUID AdapterLuid;
+} D3DKMT_OPENADAPTERFROMDEVICENAME;
+
+static_assert(sizeof(D3DKMT_OPENADAPTERFROMDEVICENAME) == (sizeof(void *) == 8 ? 24 : 16));
+
 typedef struct _D3DKMT_CLOSEADAPTER {
     D3DKMT_HANDLE hAdapter;
 } D3DKMT_CLOSEADAPTER;
@@ -252,6 +260,32 @@ WINGDIAPI NTSTATUS APIENTRY D3DKMTOpenAdapterFromLuid(D3DKMT_OPENADAPTERFROMLUID
             return KMT_SUCCESS;
         }
     return KMT_INVALID_PARAMETER;
+}
+
+/* These are actual win32k display names, not arbitrary strings accepted as an
+ * adapter. DXGI attaches every host monitor to its first physical GPU (see
+ * dxgi/adapter.c); preserve that same LUID/handle relationship here. Unknown
+ * PnP interface names stay unsupported rather than selecting a random GPU. */
+WINGDIAPI NTSTATUS APIENTRY D3DKMTOpenAdapterFromDeviceName(D3DKMT_OPENADAPTERFROMDEVICENAME *open)
+{
+    if (!open || !open->pDeviceName || !open->pDeviceName[0])
+        return KMT_INVALID_PARAMETER;
+    MIME_MONITOR_INFO monitors[MIME_USER_MAX_MONITORS];
+    ULONG count = (ULONG)NtUserCallTwoParam((ULONG_PTR)monitors, MIME_USER_MAX_MONITORS,
+                                          MIME_TWOPARAM_GETMONITORS);
+    if (count > MIME_USER_MAX_MONITORS)
+        return KMT_NO_SUCH_DEVICE;
+    BOOL found = FALSE;
+    for (ULONG i = 0; i < count; i++)
+        if (!_wcsicmp(open->pDeviceName, monitors[i].Device)) {
+            found = TRUE;
+            break;
+        }
+    if (!found || !adapters() || (g_adapters[0].Desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+        return KMT_NO_SUCH_DEVICE;
+    open->hAdapter = open_index(0);
+    open->AdapterLuid = g_adapters[0].Desc.AdapterLuid;
+    return KMT_SUCCESS;
 }
 
 WINGDIAPI NTSTATUS APIENTRY D3DKMTCloseAdapter(const D3DKMT_CLOSEADAPTER *close)

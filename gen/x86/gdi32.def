@@ -71,6 +71,7 @@ EXPORTS
     D3DKMTEnumAdapters=_D3DKMTEnumAdapters@4
     D3DKMTEnumAdapters2=_D3DKMTEnumAdapters2@4
     D3DKMTOpenAdapterFromLuid=_D3DKMTOpenAdapterFromLuid@4
+    D3DKMTOpenAdapterFromDeviceName=_D3DKMTOpenAdapterFromDeviceName@4
     D3DKMTQueryAdapterInfo=_D3DKMTQueryAdapterInfo@4
     D3DKMTCreateDCFromMemory=_D3DKMTCreateDCFromMemory@4
     D3DKMTDestroyDCFromMemory=_D3DKMTDestroyDCFromMemory@4
