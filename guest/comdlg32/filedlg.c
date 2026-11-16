@@ -128,6 +128,8 @@ struct _FILEDLG {
     /* a typed wildcard replaces the file type's filter until the folder changes. */
     WCHAR Wildcard[MAX_PATH];
     BOOL Syncing, SyncingName, Navigating;
+    /* a folder name copied from the list is relative to that list's directory, not the next one. */
+    BOOL FolderSelectionName;
     int Busy;
 
     LPWSTR *Results;
@@ -386,6 +388,8 @@ HWND FdWindow(const FILEDLG *dialog)
 HRESULT FdSetFileName(FILEDLG *dialog, LPCWSTR text)
 {
     HRESULT hr = set_text(&dialog->InitialName, text);
+    if (SUCCEEDED(hr))
+        dialog->FolderSelectionName = FALSE;
     if (SUCCEEDED(hr) && dialog->NameEdit) {
         dialog->SyncingName = TRUE;
         SetWindowTextW(dialog->NameEdit, text ? text : L"");
@@ -1631,6 +1635,18 @@ static void history_push(FILEDLG *dialog, LPCWSTR where)
     }
 }
 
+/* Do not carry a list-derived folder name into a new directory, or keep it after deselection.
+ * Typed names and the names in ordinary open/save dialogs must survive navigation. */
+static void clear_folder_selection_name(FILEDLG *dialog)
+{
+    if (!dialog->FolderSelectionName)
+        return;
+    dialog->FolderSelectionName = FALSE;
+    dialog->SyncingName = TRUE;
+    SetWindowTextW(dialog->NameEdit, L"");
+    dialog->SyncingName = FALSE;
+}
+
 /* shows a folder, "" for the drives. FALSE when it cannot be shown. */
 static BOOL navigate(FILEDLG *dialog, LPCWSTR where, BOOL record, BOOL sync_tree)
 {
@@ -1647,6 +1663,7 @@ static BOOL navigate(FILEDLG *dialog, LPCWSTR where, BOOL record, BOOL sync_tree
             return FALSE;
     }
     dialog->Navigating = TRUE;
+    clear_folder_selection_name(dialog);
     dialog->AtComputer = computer;
     if (computer)
         dialog->Folder[0] = 0;
@@ -1733,8 +1750,10 @@ static void name_from_selection(FILEDLG *dialog)
     if (dialog->Navigating || dialog->SyncingName)
         return;
     int count = selected_count(dialog);
-    if (!count)
+    if (!count) {
+        clear_folder_selection_name(dialog);
         return;
+    }
     const FD_ENTRY *entries[64];
     UINT n = selected_entries(dialog, entries, 64);
     WCHAR text[MAX_PATH * 2];
@@ -1746,8 +1765,10 @@ static void name_from_selection(FILEDLG *dialog)
             continue;
         used++;
     }
-    if (!used)
+    if (!used) {
+        clear_folder_selection_name(dialog);
         return;
+    }
     for (UINT i = 0; i < n; i++) {
         if (entries[i]->Folder != folders || entries[i]->Drive)
             continue;
@@ -1764,6 +1785,7 @@ static void name_from_selection(FILEDLG *dialog)
     dialog->SyncingName = TRUE;
     SetWindowTextW(dialog->NameEdit, text);
     dialog->SyncingName = FALSE;
+    dialog->FolderSelectionName = folders;
 }
 
 /* absolute as typed, otherwise relative to the folder shown. */
@@ -3134,6 +3156,10 @@ static INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             return TRUE;
         case IDC_NEWFOLDER:
             new_folder(dialog);
+            return TRUE;
+        case IDC_NAME:
+            if (code == EN_CHANGE && !dialog->SyncingName)
+                dialog->FolderSelectionName = FALSE;
             return TRUE;
         case IDC_TYPE:
             if (code == CBN_SELCHANGE)
