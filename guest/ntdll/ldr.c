@@ -1668,6 +1668,25 @@ static void load_wow64(LOAD_CONTEXT *ctx)
 }
 #endif
 
+static void configure_heap_arenas(PRTL_USER_PROCESS_PARAMETERS params)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"MIME_HEAP_ARENA_IMAGE");
+    WCHAR buffer[MAX_PATH];
+    UNICODE_STRING configured = {0, sizeof(buffer), buffer};
+    if (!NT_SUCCESS(RtlQueryEnvironmentVariable_U(params->Environment, &name, &configured)) || !configured.Length)
+        return;
+    UNICODE_STRING image = params->ImagePathName;
+    for (USHORT i = image.Length / sizeof(WCHAR); i; --i) {
+        if (image.Buffer[i - 1] == L'\\' || image.Buffer[i - 1] == L'/') {
+            image.Buffer += i;
+            image.Length -= i * sizeof(WCHAR);
+            break;
+        }
+    }
+    if (RtlEqualUnicodeString(&image, &configured, TRUE))
+        LdrpEnableHeapArenas();
+}
+
 static void initialize_process(PCONTEXT context)
 {
     PPEB peb = NtCurrentPeb();
@@ -1687,6 +1706,7 @@ static void initialize_process(PCONTEXT context)
     peb->TlsBitmap = peb->TlsBitmapBits;
     peb->TlsExpansionBitmap = peb->TlsExpansionBitmapBits;
     RtlNormalizeProcessParams(peb->ProcessParameters);
+    configure_heap_arenas(peb->ProcessParameters);
 
     RtlEnterCriticalSection(&LdrpLoaderLock);
     PLDR_DATA_TABLE_ENTRY exe = create_entry(peb->ImageBaseAddress, peb->ProcessParameters->ImagePathName.Buffer);

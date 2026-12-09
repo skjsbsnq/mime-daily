@@ -1,0 +1,25 @@
+1 VERSIONINFO
+FILEVERSION 0, 0, 2, 0
+PRODUCTVERSION 0, 0, 2, 0
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 2
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Mime"
+            VALUE "FileDescription", "Mime BITS Public COM Proxy"
+            VALUE "InternalName", "mimebitsps.dll"
+            VALUE "OriginalFilename", "mimebitsps.dll"
+            VALUE "ProductName", "Mime"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

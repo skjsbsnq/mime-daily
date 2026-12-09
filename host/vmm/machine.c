@@ -7,7 +7,9 @@
 #include "../identity.h"
 #include "../locale.h"
 #include "../microcode.h"
+#include "../presenter_policy.h"
 #include "../rom.h"
+#include "../timer_policy.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,8 +152,15 @@ bool mime_vm_init_boot(MimeVm *vm)
         mime_paths_to_guest(vm->paths, roots, boot->auth_roots, sizeof(boot->auth_roots));
     /* kernel options such as "trace-exceptions", for debugging the guest. */
     const char *kargs = getenv("MIME_KERNEL_ARGS");
-    if (kargs)
-        mime_strlcpy(boot->cmdline, kargs, sizeof(boot->cmdline));
+    bool precise_timers = mime_timer_precise(vm->paths);
+    if (!mime_timer_boot_args(boot->cmdline, sizeof(boot->cmdline), kargs, precise_timers)) {
+        mime_error("kernel arguments are too long");
+        return false;
+    }
+    mime_info("timer precision: %s", precise_timers || (kargs && strstr(kargs, "precisetimers"))
+                                       ? "precise" : "compatible");
+    vm->presenter_buffered = mime_presenter_buffered(vm->paths);
+    mime_info("presenter buffering: %s", vm->presenter_buffered ? "expanded" : "standard");
 
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);

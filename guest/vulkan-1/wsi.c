@@ -10,6 +10,8 @@
  */
 #include "mvk_guest.h"
 
+#include <mime/mvk_wsi_fifo.h>
+#include <mime/mvk_wsi_trace.h>
 #include <mime/ntuser.h>
 #include <mime/win32/winuser.h>
 
@@ -225,8 +227,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetDeviceGroupSurfacePresentModesKHR(VkDevice d
 
 /* ------------------------------------------------------------------ swapchains */
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
-                                                    const VkAllocationCallbacks *allocator, VkSwapchainKHR *out)
+static VkResult create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info, VkSwapchainKHR *out,
+                                 bool d3d11_fifo)
 {
     MvkSwapchain *s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
     if (!s)
@@ -267,6 +269,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
     for (uint32_t i = 0; i < s->count; i++)
         mvk_put_u64(e, s->images[i]);
     mvk_put_u32(e, info->compositeAlpha);
+    if (d3d11_fifo)
+        mvk_put_d3d11_fifo_hint(e);
     MvkDecoder *d = mvk_call_wait(e);
     VkResult r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
     mvk_call_done(d);
@@ -279,6 +283,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
     }
     *out = (VkSwapchainKHR)(uintptr_t)s;
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                                                    const VkAllocationCallbacks *allocator, VkSwapchainKHR *out)
+{
+    return create_swapchain(device, info, out, false);
+}
+
+static VkResult VKAPI_CALL create_d3d11_window_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                                                        const VkAllocationCallbacks *allocator, VkSwapchainKHR *out)
+{
+    return create_swapchain(device, info, out, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
@@ -317,8 +333,8 @@ static BOOL out_of_date(MvkSwapchain *s)
     return now.width && (now.width != s->extent.width || now.height != s->extent.height);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
-                                                     VkSemaphore semaphore, VkFence fence, uint32_t *index)
+static VkResult acquire_next_image(VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence,
+                                   uint32_t *index, uint64_t frame)
 {
     MvkSwapchain *s = swapchain_of(swapchain);
     if (out_of_date(s))
@@ -340,12 +356,25 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchai
     mvk_put_u32(e, i);
     mvk_put_u64(e, (uint64_t)semaphore);
     mvk_put_u64(e, (uint64_t)fence);
+    mvk_wsi_put_trace(e, frame);
     mvk_call_end(e);
     if (fence)
         mvk_fence_host(fence);
     ReleaseSRWLockExclusive(&s->lock);
     *index = i;
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                                                     VkSemaphore semaphore, VkFence fence, uint32_t *index)
+{
+    return acquire_next_image(swapchain, timeout, semaphore, fence, index, 0);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL traced_acquire(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                                                     VkSemaphore semaphore, VkFence fence, uint32_t *index, uint64_t frame)
+{
+    return acquire_next_image(swapchain, timeout, semaphore, fence, index, frame);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *info,
@@ -361,7 +390,7 @@ static void target(HWND hwnd, MIME_PRESENT_LAYER *layer)
     NtUserCallHwndParam(hwnd, (ULONG_PTR)layer, MIME_HWNDPARAM_PRESENTLAYER);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info)
+static VkResult queue_present(VkQueue queue, const VkPresentInfoKHR *info, uint64_t frame)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_PRESENT);
     mvk_put_u64(e, queue->obj.id);
@@ -399,8 +428,20 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
         if (r != VK_SUCCESS && result == VK_SUCCESS)
             result = r;
     }
+    if (info->swapchainCount == 1)
+        mvk_wsi_put_trace(e, frame);
     mvk_call_end(e);
     return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info)
+{
+    return queue_present(queue, info, 0);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL traced_present(VkQueue queue, const VkPresentInfoKHR *info, uint64_t frame)
+{
+    return queue_present(queue, info, frame);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkSetHdrMetadataEXT(VkDevice device, uint32_t count, const VkSwapchainKHR *swapchains,
@@ -421,5 +462,9 @@ VKAPI_ATTR void VKAPI_CALL vkSetHdrMetadataEXT(VkDevice device, uint32_t count, 
 
 const MvkProc mvk_wsi_procs[] = {
     {"vkSetHdrMetadataEXT", (PFN_vkVoidFunction)vkSetHdrMetadataEXT},
+    {MVK_D3D11_FIFO_DEVICE, (PFN_vkVoidFunction)mvk_create_d3d11_device},
+    {MVK_D3D11_FIFO_SWAPCHAIN, (PFN_vkVoidFunction)create_d3d11_window_swapchain},
+    {MVK_WSI_TRACED_ACQUIRE, (PFN_vkVoidFunction)traced_acquire},
+    {MVK_WSI_TRACED_PRESENT, (PFN_vkVoidFunction)traced_present},
     {nullptr, nullptr},
 };

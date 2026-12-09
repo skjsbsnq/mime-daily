@@ -1,0 +1,4 @@
+LIBRARY mimebitsps.dll
+EXPORTS
+    DllGetClassObject@12
+    DllCanUnloadNow@0

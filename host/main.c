@@ -37,6 +37,9 @@ static void usage(void)
     printf("  locale                       the user's locale, such as fr-FR, taken when the machine starts;\n");
     printf("                               it follows the host's until set\n");
     printf("  internet                     on or off, until the machine goes down\n");
+    printf("  timer-precision              compatible (default) or precise, taken at the next start;\n");
+    printf("                               precise improves short waits and may use more CPU\n");
+    printf("  presenter-buffering          standard (default) or expanded for native MAILBOX, taken at the next start\n");
 }
 
 int main(int argc, char **argv)

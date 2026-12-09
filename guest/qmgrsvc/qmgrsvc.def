@@ -1,0 +1,4 @@
+LIBRARY qmgrsvc.dll
+EXPORTS
+    ServiceMain @1
+    BITSServiceMain @2

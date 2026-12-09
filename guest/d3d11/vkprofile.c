@@ -305,6 +305,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     /* the minimum each api needs. */
     BOOL core = f13->dynamicRendering && f13->synchronization2 && f12->timelineSemaphore && f12->hostQueryReset &&
                 f12->runtimeDescriptorArray && f12->descriptorBindingPartiallyBound;
+    p->has_maintenance4 = f13->maintenance4;
     p->has_null_descriptor = r->robust.nullDescriptor;
     p->d3d11 = ok11 && core && r->object.shaderObject && f12->descriptorBindingSampledImageUpdateAfterBind &&
                f12->descriptorBindingUniformBufferUpdateAfterBind;

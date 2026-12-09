@@ -3,6 +3,7 @@
  * and timeline, and ID3D11Device5 with its dxgi device and multithread interfaces.
  */
 #include "d3d11_private.h"
+#include "present_latency.h"
 
 HRESULT D3dHeapInit(D3dDevice *device);
 void D3dHeapDestroy(D3dDevice *device);
@@ -1493,7 +1494,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_set_maximum_frame_latency(IDXGIDevice4 *if
 {
     if (latency > 16)
         return DXGI_ERROR_INVALID_CALL;
-    dxgi_impl(iface)->max_frame_latency = latency ? latency : 3;
+    D3dDevice *device = dxgi_impl(iface);
+    __atomic_store_n(&device->requested_frame_latency, D11DeviceFrameLatency(latency), __ATOMIC_RELAXED);
     return S_OK;
 }
 
@@ -1501,7 +1503,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_get_maximum_frame_latency(IDXGIDevice4 *if
 {
     if (!latency)
         return DXGI_ERROR_INVALID_CALL;
-    *latency = dxgi_impl(iface)->max_frame_latency;
+    D3dDevice *device = dxgi_impl(iface);
+    *latency = D11DeviceFrameLatency(__atomic_load_n(&device->requested_frame_latency, __ATOMIC_RELAXED));
     return S_OK;
 }
 
@@ -1749,7 +1752,18 @@ HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEV
     device->refs = 1;
     device->feature_level = level;
     device->flags = flags;
-    device->max_frame_latency = 3;
+    /* FL 11 and above only; the same runtime also backs older D3D devices. */
+    if (level >= D3D_FEATURE_LEVEL_11_0) {
+        char value[2];
+        DWORD error = GetLastError();
+        DWORD length = GetEnvironmentVariableA(D11_VSYNC_LOW_LATENCY_ENV, value, sizeof(value));
+        device->vsync_low_latency = D11VsyncLowLatencyEnabled(value, length);
+        length = GetEnvironmentVariableA("MIME_D3D11_RECHECK_PRESENT_SERIAL", value, sizeof(value));
+        /* The ordinary FIFO Present path rechecks completed work by default.
+         * A process can restore the event-only wait for comparison or rollback. */
+        device->recheck_present_serial = !(length == 1 && value[0] == '0');
+        SetLastError(error);
+    }
     device->adapter = adapter;
     adapter->lpVtbl->AddRef(adapter);
     InitializeCriticalSection(&device->init_lock);

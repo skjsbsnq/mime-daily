@@ -12,8 +12,14 @@
  * blit, then queues the present. acquiring an image waits for its pending present to be submitted.
  */
 #include "mvk_host.h"
+#include "queue_sync.h"
 #include "display.h"
 #include "gamma.h"
+#include "host_profile.h"
+#include "wsi_release.h"
+#include <mime/mvk_wsi_fifo.h>
+#include <mime/mvk_wsi_trace.h>
+#include <mime/vk_gpu_clock.h>
 
 struct wl_display;
 struct wl_surface;
@@ -35,6 +41,9 @@ typedef unsigned long VisualID;
 #define MAX_IMAGES 8
 #define MAX_HOST_IMAGES 16
 #define FRAMES 3
+#define EXPERIMENT_FRAMES 5
+#define GPU_PROFILE_PERIOD 61
+#define GPU_PROFILE_QUERIES 4
 #define MAX_PRESENTERS 128
 #define ACQUIRE_TIMEOUT_NS 100000000ull
 /* a swapchain that stopped presenting this long gives the host swapchain's settings to another one. */
@@ -83,9 +92,12 @@ typedef struct Swapchain {
     VkDeviceMemory memory[MAX_IMAGES];
     VkSemaphore released[MAX_IMAGES]; /* signaled by the last present of the image. */
     bool pending[MAX_IMAGES];
-    uint32_t queued[MAX_IMAGES]; /* presents of the image the presenting thread did not submit yet. */
+    uint32_t queued[MAX_IMAGES]; /* live jobs, through the return from native Present */
+    MvkReleaseSlot release[MAX_IMAGES];
+    uint64_t profile_job_id[MAX_IMAGES]; /* diagnostic correlation, under the WSI queue lock. */
     bool flip; /* bottom-first rows, as OpenGL stores them. */
     bool premultiplied; /* the alpha of the images shows what is behind the window. */
+    bool d3d11_fifo; /* marked by the windowed DX11 swapchain path, not inferred from FIFO alone. */
     uint32_t space;
     /* what draws the images of one of high dynamic range as another space. */
     VkImageView views[MAX_IMAGES];
@@ -100,6 +112,9 @@ typedef struct Frame {
     VkCommandBuffer cmd;
     VkFence fence;
     VkSemaphore acquired;
+    bool abandoned_fence; /* reset but neither the copy nor repair submit was accepted */
+    uint64_t gpu_submit_ns;
+    uint32_t gpu_queries;
 } Frame;
 
 /* display gamma: compose the frame into an image, then draw it through the ramp. */
@@ -161,7 +176,27 @@ typedef struct Tone {
     bool roll;
 } Tone;
 
+typedef struct FifoPresent {
+    MvkConnection *conn;
+    VkQueue queue;
+    VkSwapchainKHR chain;
+    VkSemaphore done;
+    uint32_t target, window, source, serial;
+    VkResult result;
+    uint64_t key;
+} FifoPresent;
+
 struct Presenter {
+    pthread_t worker;
+    pthread_mutex_t worker_lock;
+    pthread_cond_t worker_cond;
+    bool worker_started, worker_stop;
+    FifoPresent *worker_task;
+    FifoPresent *active_present; /* joined under lock, never takes a UI or presenter lock */
+    VkQueue retirement_present_queue;
+    uint32_t min_images, prefetched_target;
+    VkSemaphore prefetched;
+    VkFence prefetch_fence;
     uint32_t window;
     uint32_t source; /* the window of the guest it presents for, 0 when a window has one presenter. */
     uint32_t last_source; /* the window the last image was made for. */
@@ -180,6 +215,7 @@ struct Presenter {
     uint64_t hide_until;
 
     VkSurfaceKHR surface;
+    bool wayland_surface;
     uint32_t checked_family;
     bool supported;
     VkSwapchainKHR swapchain;
@@ -188,6 +224,7 @@ struct Presenter {
     bool premultiplied; /* the swapchain composes with alpha. */
     /* it composes with alpha for a layer whose guest does not: clear past what its window shows of it, opaque there. */
     bool masked;
+    bool opaque_wanted, opaque_fast, opaque_shared;
     bool premultiplied_wanted; /* what the last swapchain asked for, which the surface may not offer. */
     uint32_t space; /* of the swapchain. */
     bool deep_wanted; /* high dynamic range was asked for, which the surface may not offer. */
@@ -198,6 +235,8 @@ struct Presenter {
     Tone tone;
     VkExtent2D extent;
     VkPresentModeKHR wanted_mode;
+    VkPresentModeKHR actual_mode; /* diagnostic: the mode selected after fallback. */
+    uint64_t mailbox_ready_floor; /* jobs preceding this native generation cannot be coalesced. */
     bool stale;
     /* the swapchain whose settings the host swapchain follows, and when it last presented. */
     uint64_t owner;
@@ -208,8 +247,13 @@ struct Presenter {
 
     VkCommandPool pool;
     uint32_t pool_family;
-    Frame frames[FRAMES];
+    Frame frames[EXPERIMENT_FRAMES];
     uint32_t frame;
+    uint32_t frame_capacity;
+    bool extra_frames_failed;
+    VkQueryPool gpu_pool;
+    uint32_t gpu_bits, gpu_frames;
+    double gpu_period;
 
     /* the guest surface: a copy the presenting thread keeps, and its image. */
     uint8_t *shadow;
@@ -246,7 +290,8 @@ struct Presenter {
     uint32_t info_width, info_height;
     MimeRect info_client;
     uint64_t info_serial;
-    VkQueue last_queue;
+    VkQueue last_queue; /* actual native queue, including for swapchain retirement */
+    VkQueue last_copy_queue; /* the queue that wrote the presenter-owned snapshot */
     uint32_t last_family;
     VkBuffer readback;
     VkDeviceMemory readback_memory;
@@ -268,8 +313,16 @@ typedef struct PresentJob {
     VkQueue queue;
     uint32_t family;
     uint64_t ready; /* the value of the ready timeline the guest's semaphores signal, 0 for none. */
+    bool fifo_handoff; /* single marked swapchain, ready signal successfully submitted on Q0 */
+    uint64_t release_ticket; /* nonzero only for early Acquire; independent of queued[] lifetime */
     Presenter *reshow_presenter;
     uint64_t reshow_serial;
+    uint64_t profile_id, enqueued_ns, profile_swapchain_serial, profile_extra;
+    uint32_t profile_depth;
+    uint64_t d11_key;
+    bool display_failed; /* the copy released its source, but the display rejected it */
+    FifoPresent native;
+    Presenter *deferred;
 } PresentJob;
 
 typedef struct MvkWsi {
@@ -281,8 +334,19 @@ typedef struct MvkWsi {
     pthread_mutex_t lock;
     pthread_cond_t cond;
     PresentJob *first, *last;
+    uint32_t profile_depth, profile_peak_depth;
     VkSemaphore ready;
     uint64_t ready_value;
+    MvkReleaseSync *early_acquire;
+    bool early_audited;
+    bool mailbox_coalesce; /* experimental, default off; fixed for the connection. */
+    bool mailbox_extra_images; /* independent Acquire experiment; never coalesces jobs. */
+    bool mailbox_extra_frames; /* optional presenter resources for the extra images experiment. */
+    bool opaque_fastpath; /* full opaque layers do not need an alpha-only draw. */
+    bool gpu_profile;
+    bool mailbox_blocked; /* sticky after multiple swapchains/queues or a failed ready submission. */
+    bool mailbox_created;
+    VkQueue mailbox_queue; /* every signal of ready must have come from this actual queue. */
     /* presenters whose swapchain went, each with a reference until its time, and the thread that lets them go. */
     pthread_t park_thread;
     bool park_running, park_stop;
@@ -349,6 +413,24 @@ static MvkWsi *wsi_of(MvkConnection *c)
     pthread_mutex_init(&w->convert_lock, nullptr);
     pthread_mutex_init(&w->park_lock, nullptr);
     pthread_cond_init(&w->park_cond, nullptr);
+    const char *coalesce = getenv("MIME_VK_MAILBOX_COALESCE");
+    w->mailbox_coalesce = coalesce && !strcmp(coalesce, "1");
+    bool buffered = c->vm && c->vm->presenter_buffered;
+    const char *extra_images = getenv("MIME_VK_MAILBOX_EXTRA_IMAGES");
+    w->mailbox_extra_images = extra_images ? !strcmp(extra_images, "1") : buffered;
+    const char *extra_frames = getenv("MIME_VK_MAILBOX_PRESENTER_SLOTS");
+    w->mailbox_extra_frames = w->mailbox_extra_images && (extra_frames ? !strcmp(extra_frames, "1") : buffered);
+    const char *opaque = getenv("MIME_VK_OPAQUE_FASTPATH");
+    /* Throughput improves, but DX12 unlimited-frame P99 regressed in ABBA.
+     * Keep this independent experiment off until that trade-off is resolved. */
+    w->opaque_fastpath = opaque && !strcmp(opaque, "1");
+    const char *gpu = getenv("MIME_VK_GPU_PROFILE");
+    w->gpu_profile = c->profile && gpu && !strcmp(gpu, "1");
+#ifdef __linux__
+    const char *early = getenv("MIME_VK_D3D11_EARLY_ACQUIRE");
+    if (c->header && c->timelines && (!early || !strcmp(early, "1")))
+        w->early_acquire = MvkReleaseCreate();
+#endif
     PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)c->gipa(c->instance, "vkGetDeviceProcAddr");
 #define INSTANCE(field, name) w->field = (typeof(w->field))c->gipa(c->instance, name)
 #define DEVICE(field, name) w->field = (typeof(w->field))(c->device ? gdpa(c->device, name) : NULL)
@@ -524,6 +606,8 @@ void mvk_wsi_create_swapchain(MvkCall *call)
     if (!d->error && c->device && s && count && count <= MAX_IMAGES && family_count <= 16 && view_count <= 16) {
         *s = (Swapchain){.id = id, .serial = __atomic_add_fetch(&g_swapchain_serial, 1, __ATOMIC_RELAXED),
                          .format = format, .extent = extent, .mode = mode, .count = count,
+                         .d3d11_fifo = mode == VK_PRESENT_MODE_FIFO_KHR && !flags && layers == 1 &&
+                                       sharing == VK_SHARING_MODE_EXCLUSIVE && !space && mvk_has_d3d11_fifo_hint(d),
                          .premultiplied = composite == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR};
         /* a mutable swapchain's views may differ in format; otherwise only usage the format allows. */
         bool mutable = (flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) != 0;
@@ -583,8 +667,13 @@ void mvk_wsi_create_swapchain(MvkCall *call)
             mvk_bind(c, id, (uint64_t)(uintptr_t)s);
             MvkWsi *w = wsi_of(c);
             if (w) {
+                pthread_mutex_lock(&w->lock);
+                if (w->mailbox_created)
+                    w->mailbox_blocked = true;
+                w->mailbox_created = true;
                 s->next = w->swapchains;
                 w->swapchains = s;
+                pthread_mutex_unlock(&w->lock);
             }
         } else {
             destroy_swapchain_images(c, s);
@@ -631,12 +720,47 @@ static bool finish_copy(MvkConnection *c, Presenter *p, uint64_t timeout)
     return result == VK_SUCCESS;
 }
 
+static void finish_frame_gpu(MvkConnection *c, Presenter *p, Frame *f, VkResult completed)
+{
+    uint32_t count = f->gpu_queries;
+    if (!count)
+        return;
+    f->gpu_queries = 0;
+    if (completed != VK_SUCCESS) {
+        MhpCount(c->profile, "wsi_gpu_fence_error", 1);
+        return;
+    }
+    double age = (double)(mime_now_ns() - f->gpu_submit_ns);
+    uint32_t first = (uint32_t)(f - p->frames) * GPU_PROFILE_QUERIES;
+    MimeVkTimestamp rows[GPU_PROFILE_QUERIES] = {};
+    VkResult r = c->fn.vkGetQueryPoolResults(c->device, p->gpu_pool, first, count,
+                    count * sizeof(rows[0]), rows, sizeof(rows[0]),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (r != VK_SUCCESS && r != VK_NOT_READY) {
+        MhpCount(c->profile, "wsi_gpu_read_error", 1);
+        return;
+    }
+    const char *names[] = {"wsi_gpu_client_blit", "wsi_gpu_alpha_mask"};
+    for (uint32_t i = 0; i < count / 2; i++) {
+        uint64_t ns;
+        if (mime_vk_timestamp_delta(rows[2 * i], rows[2 * i + 1], p->gpu_bits, p->gpu_period, age, &ns))
+            MhpAdd(c->profile, names[i], ns);
+        else
+            MhpCount(c->profile, "wsi_gpu_invalid_pair", 1);
+    }
+}
+
 static void wait_frames(MvkConnection *c, Presenter *p)
 {
     finish_copy(c, p, UINT64_MAX);
-    for (uint32_t i = 0; i < FRAMES; i++)
-        if (p->frames[i].fence)
-            c->fn.vkWaitForFences(c->device, 1, &p->frames[i].fence, VK_TRUE, UINT64_MAX);
+    for (uint32_t i = 0; i < EXPERIMENT_FRAMES; i++) {
+        Frame *f = &p->frames[i];
+        if (f->fence && !f->abandoned_fence) {
+            VkResult r = c->fn.vkWaitForFences(c->device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+            if (f->gpu_queries)
+                finish_frame_gpu(c, p, f, r);
+        }
+    }
 }
 
 static void mask_drop_views(MvkConnection *c, Presenter *p)
@@ -680,10 +804,118 @@ static void gamma_drop_views(MvkConnection *c, Presenter *p)
     g->views_of = VK_NULL_HANDLE;
 }
 
+static void early_acquire_failed(MvkConnection *, MvkReleaseSync *, VkResult, const char *);
+
+static void *fifo_present_main(void *arg)
+{
+    FifoPresent *op = arg;
+    MvkConnection *c = op->conn;
+    VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &op->done, 1, &op->chain,
+                             &op->target, nullptr};
+    MvkQueueGuard guard = MvkQueueEnter(c, op->queue);
+    pthread_rwlock_rdlock(&g_swapchain_lock);
+    uint64_t begin = op->key ? mime_now_ns() : 0;
+    op->result = c->wsi->QueuePresent(op->queue, &info);
+    uint64_t end = op->key ? mime_now_ns() : 0;
+    pthread_rwlock_unlock(&g_swapchain_lock);
+    MvkQueueLeave(&guard);
+    if (op->key)
+        mime_info("vulkan: fifo-c-present conn=%u key=%016llx queue=%p mutex=%p begin=%llu end=%llu result=%d",
+                  c->index, (unsigned long long)op->key, (void *)op->queue,
+                  (void *)MvkQueueMutex(c, op->queue), (unsigned long long)begin, (unsigned long long)end, op->result);
+    return nullptr;
+}
+
+/* One persistent worker per eligible presenter. It owns no UI or presenter
+ * lock, so retirement can wait under the presenter lock. */
+static void *fifo_worker(void *arg)
+{
+    Presenter *p = arg;
+    pthread_mutex_lock(&p->worker_lock);
+    for (;;) {
+        while (!p->worker_task && !p->worker_stop)
+            pthread_cond_wait(&p->worker_cond, &p->worker_lock);
+        if (!p->worker_task)
+            break;
+        FifoPresent *task = p->worker_task;
+        pthread_mutex_unlock(&p->worker_lock);
+        fifo_present_main(task);
+        pthread_mutex_lock(&p->worker_lock);
+        p->worker_task = nullptr;
+        pthread_cond_signal(&p->worker_cond);
+    }
+    pthread_mutex_unlock(&p->worker_lock);
+    return nullptr;
+}
+
+static bool dispatch_fifo(Presenter *p, FifoPresent *op)
+{
+    if (!p->worker_started) {
+        if (pthread_mutex_init(&p->worker_lock, nullptr))
+            return false;
+        if (pthread_cond_init(&p->worker_cond, nullptr)) {
+            pthread_mutex_destroy(&p->worker_lock);
+            return false;
+        }
+        if (pthread_create(&p->worker, nullptr, fifo_worker, p)) {
+            pthread_cond_destroy(&p->worker_cond);
+            pthread_mutex_destroy(&p->worker_lock);
+            return false;
+        }
+        p->worker_started = true;
+    }
+    pthread_mutex_lock(&p->worker_lock);
+    p->worker_task = op;
+    pthread_cond_signal(&p->worker_cond);
+    pthread_mutex_unlock(&p->worker_lock);
+    return true;
+}
+
+static void finish_fifo_present(MvkConnection *c, Presenter *p)
+{
+    FifoPresent *op = p->active_present;
+    if (!op)
+        return;
+    pthread_mutex_lock(&p->worker_lock);
+    while (p->worker_task)
+        pthread_cond_wait(&p->worker_cond, &p->worker_lock);
+    pthread_mutex_unlock(&p->worker_lock);
+    p->active_present = nullptr;
+    if (op->result != VK_SUCCESS)
+        p->stale = true;
+    if (op->result != VK_SUCCESS && op->result != VK_SUBOPTIMAL_KHR && op->result != VK_ERROR_OUT_OF_DATE_KHR)
+        early_acquire_failed(c, c->wsi->early_acquire, op->result, "FIFO present");
+}
+
+/* A successful acquire owns a target until presentation or generation teardown.
+ * The separate WSI fence covers the signal operation even with no copy submit. */
+static void discard_prefetch(MvkConnection *c, Presenter *p)
+{
+    if (!p->prefetched)
+        return;
+    VkResult r = c->fn.vkWaitForFences(c->device, 1, &p->prefetch_fence, VK_TRUE, UINT64_MAX);
+    if (r != VK_SUCCESS)
+        early_acquire_failed(c, c->wsi->early_acquire, r, "prefetch retirement");
+    c->fn.vkDestroySemaphore(c->device, p->prefetched, nullptr);
+    c->fn.vkDestroyFence(c->device, p->prefetch_fence, nullptr);
+    p->prefetched = VK_NULL_HANDLE;
+    p->prefetch_fence = VK_NULL_HANDLE;
+}
+
 /* the host swapchain goes once no present waits for its semaphores. */
 static void drop_swapchain(MvkConnection *c, Presenter *p)
 {
     MvkWsi *w = c->wsi;
+    finish_fifo_present(c, p);
+    if (p->retirement_present_queue) {
+        MvkQueueGuard guard = MvkQueueEnter(c, p->retirement_present_queue);
+        VkResult idle = c->fn.vkQueueWaitIdle(p->retirement_present_queue);
+        MvkQueueLeave(&guard);
+        if (idle != VK_SUCCESS)
+            early_acquire_failed(c, w->early_acquire, idle, "FIFO queue retirement");
+        p->retirement_present_queue = VK_NULL_HANDLE;
+    }
+    discard_prefetch(c, p);
     gamma_drop_views(c, p);
     mask_drop_views(c, p);
     for (uint32_t i = 0; i < p->count; i++) {
@@ -711,6 +943,7 @@ static void drop_last(MvkConnection *c, Presenter *p)
     p->last = VK_NULL_HANDLE;
     p->last_memory = VK_NULL_HANDLE;
     p->last_valid = false;
+    p->last_copy_queue = VK_NULL_HANDLE;
     p->readback = VK_NULL_HANDLE;
     p->readback_memory = VK_NULL_HANDLE;
     p->readback_map = nullptr;
@@ -762,6 +995,7 @@ static void drop_surface(MvkConnection *c, Presenter *p)
     if (p->surface)
         c->wsi->DestroySurface(c->instance, p->surface, nullptr);
     p->surface = VK_NULL_HANDLE;
+    p->wayland_surface = false;
     p->checked_family = UINT32_MAX;
 }
 
@@ -772,14 +1006,25 @@ static void destroy_presenter(MvkConnection *c, Presenter *p)
 {
     pthread_mutex_lock(&p->lock);
     drop_surface(c, p);
-    for (uint32_t i = 0; i < FRAMES; i++) {
+    for (uint32_t i = 0; i < EXPERIMENT_FRAMES; i++) {
         if (p->frames[i].fence)
             c->fn.vkDestroyFence(c->device, p->frames[i].fence, nullptr);
         if (p->frames[i].acquired)
             c->fn.vkDestroySemaphore(c->device, p->frames[i].acquired, nullptr);
     }
+    if (p->worker_started) {
+        pthread_mutex_lock(&p->worker_lock);
+        p->worker_stop = true;
+        pthread_cond_signal(&p->worker_cond);
+        pthread_mutex_unlock(&p->worker_lock);
+        pthread_join(p->worker, nullptr);
+        pthread_cond_destroy(&p->worker_cond);
+        pthread_mutex_destroy(&p->worker_lock);
+    }
     if (p->pool)
         c->fn.vkDestroyCommandPool(c->device, p->pool, nullptr);
+    if (p->gpu_pool)
+        c->fn.vkDestroyQueryPool(c->device, p->gpu_pool, nullptr);
     gamma_destroy(c, p);
     mask_destroy(c, p);
     bool attached = p->attached;
@@ -837,9 +1082,9 @@ static void presenter_put(MvkConnection *c, Presenter *p)
     }
     pthread_mutex_unlock(&g_presenters_lock);
     if (last) {
-        pthread_mutex_lock(&c->queue_lock);
+        MvkDeviceGuard guard = MvkDeviceEnter(c);
         c->fn.vkDeviceWaitIdle(c->device);
-        pthread_mutex_unlock(&c->queue_lock);
+        MvkDeviceLeave(&guard);
         destroy_presenter(c, p);
     }
 }
@@ -888,12 +1133,15 @@ static void *parking_main(void *arg)
             hide_gone->hide_scheduled = false;
             uint64_t cur = mime_now_ns();
             if (hide_gone->hidden && hide_gone->hide_until <= cur && has_window_images(hide_gone)) {
-                pthread_mutex_lock(&c->queue_lock);
-                if (hide_gone->last_queue)
+                if (hide_gone->last_queue) {
+                    MvkQueueGuard guard = MvkQueueEnter(c, hide_gone->last_queue);
                     c->fn.vkQueueWaitIdle(hide_gone->last_queue);
-                else
+                    MvkQueueLeave(&guard);
+                } else {
+                    MvkDeviceGuard guard = MvkDeviceEnter(c);
                     c->fn.vkDeviceWaitIdle(c->device);
-                pthread_mutex_unlock(&c->queue_lock);
+                    MvkDeviceLeave(&guard);
+                }
                 drop_window_images(c, hide_gone);
             } else if (hide_gone->hidden && hide_gone->hide_until > cur && has_window_images(hide_gone)) {
                 hide_gone->hide_scheduled = true;
@@ -1029,9 +1277,9 @@ void mime_vk_window_lost(uint32_t id)
         /* the presenting thread's last present may still use the host swapchain: the queues go idle first. */
         if (p->surface || has_window_images(p)) {
             MvkConnection *c = p->conn;
-            pthread_mutex_lock(&c->queue_lock);
+            MvkDeviceGuard guard = MvkDeviceEnter(c);
             c->fn.vkDeviceWaitIdle(c->device);
-            pthread_mutex_unlock(&c->queue_lock);
+            MvkDeviceLeave(&guard);
             drop_surface(c, p);
         }
         pthread_mutex_unlock(&p->lock);
@@ -1124,6 +1372,7 @@ static void presenter_attach(MvkConnection *c, Presenter *p, MimeRect area, uint
             VkWaylandSurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0,
                                                   native.display, native.surface};
             r = w->CreateWaylandSurface(c->instance, &info, nullptr, &p->surface);
+            p->wayland_surface = r == VK_SUCCESS;
         }
         if (r != VK_SUCCESS) {
             mime_warn("vulkan: cannot make a surface on window %#x (%d)", p->window, (int)r);
@@ -1174,7 +1423,7 @@ static VkPresentModeKHR pick_mode(MvkConnection *c, Presenter *p, VkPresentModeK
 }
 
 static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExtent2D want, bool srgb,
-                           VkPresentModeKHR mode, bool premultiplied, bool deep)
+                           VkPresentModeKHR mode, bool premultiplied, bool deep, bool opaque)
 {
     MvkWsi *w = c->wsi;
     VkSurfaceCapabilitiesKHR caps;
@@ -1193,13 +1442,16 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
         count = caps.maxImageCount;
     if (count > MAX_HOST_IMAGES)
         count = MAX_HOST_IMAGES;
+    VkPresentModeKHR selected_mode = pick_mode(c, p, mode);
     VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (premultiplied && (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR))
         alpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     else
         premultiplied = false;
     /* a layer lies among the others of its window, and its surface may be larger than what the window shows of it. */
-    bool masked = !premultiplied && p->source && !p->mask.broken &&
+    bool opaque_fast = opaque && !premultiplied && !space_of(format.format, format.colorSpace) &&
+                       (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+    bool masked = !opaque_fast && !premultiplied && p->source && !p->mask.broken &&
                   !space_of(format.format, format.colorSpace) &&
                   (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) &&
                   (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -1208,12 +1460,21 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
     if (!(caps.supportedCompositeAlpha & alpha))
         alpha = (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);
     /* the old swapchain goes first when both would not fit. */
-    VkDeviceSize bytes = (VkDeviceSize)count * extent.width * extent.height *
-                         (format.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
+    VkDeviceSize image_bytes = (VkDeviceSize)extent.width * extent.height *
+                               (format.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
+    uint32_t baseline_count = count;
+    if (w->mailbox_extra_images && selected_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+        uint32_t limit = caps.maxImageCount ? MIME_MIN(caps.maxImageCount, MAX_HOST_IMAGES) : MAX_HOST_IMAGES;
+        uint32_t extra_count = MIME_MIN(count + 2, limit);
+        if (extra_count > count && mvk_budget_fits(c, image_bytes * extra_count))
+            count = extra_count;
+    }
+    VkDeviceSize bytes = image_bytes * count;
+    finish_fifo_present(c, p);
     if (p->swapchain && !mvk_budget_fits(c, bytes)) {
-        pthread_mutex_lock(&c->queue_lock);
+        MvkQueueGuard guard = MvkQueueEnter(c, queue);
         c->fn.vkQueueWaitIdle(queue);
-        pthread_mutex_unlock(&c->queue_lock);
+        MvkQueueLeave(&guard);
         drop_swapchain(c, p);
     }
     if (!p->swapchain && !mvk_budget_fits(c, bytes))
@@ -1230,7 +1491,7 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform,
         .compositeAlpha = alpha,
-        .presentMode = pick_mode(c, p, mode),
+        .presentMode = selected_mode,
         .clipped = VK_TRUE,
         .oldSwapchain = p->swapchain,
     };
@@ -1240,16 +1501,28 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
     pthread_rwlock_unlock(&g_swapchain_lock);
     /* the old swapchain, retired by the new one, goes once no work uses it, even if replacement failed. */
     if (p->swapchain) {
-        pthread_mutex_lock(&c->queue_lock);
+        MvkQueueGuard guard = MvkQueueEnter(c, queue);
         c->fn.vkQueueWaitIdle(queue);
-        pthread_mutex_unlock(&c->queue_lock);
+        MvkQueueLeave(&guard);
         drop_swapchain(c, p);
+    }
+    if (r != VK_SUCCESS) {
+        if (count != baseline_count) {
+            /* The failed creation retired the old chain. Retry at the original
+             * count before giving up, with no old handle left to pass in. */
+            info.minImageCount = baseline_count;
+            info.oldSwapchain = VK_NULL_HANDLE;
+            pthread_rwlock_wrlock(&g_swapchain_lock);
+            r = w->CreateSwapchain(c->device, &info, nullptr, &swapchain);
+            pthread_rwlock_unlock(&g_swapchain_lock);
+        }
     }
     if (r != VK_SUCCESS) {
         mime_warn("vulkan: cannot make a %ux%u swapchain on window %#x (%d)", extent.width, extent.height, p->window,
                   (int)r);
         return false;
     }
+    p->min_images = caps.minImageCount;
     p->swapchain = swapchain;
     p->count = MAX_HOST_IMAGES;
     w->GetSwapchainImages(c->device, swapchain, &p->count, p->images);
@@ -1259,32 +1532,35 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
     p->srgb = srgb;
     p->premultiplied = premultiplied;
     p->masked = masked;
+    p->opaque_wanted = opaque;
+    p->opaque_fast = opaque_fast;
     p->space = space_of(format.format, format.colorSpace);
     p->deep_wanted = deep;
     p->extent = extent;
     p->wanted_mode = mode;
+    p->actual_mode = info.presentMode;
+    const char *audit = getenv("MIME_VK_WSI_AUDIT");
+    if (audit && !strcmp(audit, "1"))
+        mime_info("vulkan: wsi-mode window=%u owner=%llu requested=%u actual=%u extent=%ux%u alpha=%u masked=%u opaque_fast=%u opaque_wanted=%u alpha_caps=%u images=%u requested_images=%u baseline_images=%u",
+                  p->window, (unsigned long long)p->owner, (unsigned)mode, (unsigned)info.presentMode,
+                  extent.width, extent.height, (unsigned)alpha, masked, opaque_fast, opaque, caps.supportedCompositeAlpha,
+                  p->count, info.minImageCount, baseline_count);
+    if (w->mailbox_coalesce) {
+        pthread_mutex_lock(&w->lock);
+        p->mailbox_ready_floor = w->ready_value;
+        pthread_mutex_unlock(&w->lock);
+    }
     p->stale = false;
     return true;
 }
 
-static bool make_frames(MvkConnection *c, Presenter *p, uint32_t family)
+static bool fill_frames(MvkConnection *c, Presenter *p, uint32_t count)
 {
-    if (p->pool && p->pool_family == family)
-        return true;
-    wait_frames(c, p);
-    if (p->pool)
-        c->fn.vkDestroyCommandPool(c->device, p->pool, nullptr);
-    p->pool = VK_NULL_HANDLE;
-    VkCommandPoolCreateInfo info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
-    if (c->fn.vkCreateCommandPool(c->device, &info, nullptr, &p->pool) != VK_SUCCESS)
-        return false;
-    p->pool_family = family;
-    for (uint32_t i = 0; i < FRAMES; i++) {
-        Frame *f = &p->frames[i];
+    for (; p->frame_capacity < count; p->frame_capacity++) {
+        Frame *f = &p->frames[p->frame_capacity];
         VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, p->pool,
                                              VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (c->fn.vkAllocateCommandBuffers(c->device, &alloc, &f->cmd) != VK_SUCCESS)
+        if (!f->cmd && c->fn.vkAllocateCommandBuffers(c->device, &alloc, &f->cmd) != VK_SUCCESS)
             return false;
         if (!f->fence) {
             VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
@@ -1295,6 +1571,60 @@ static bool make_frames(MvkConnection *c, Presenter *p, uint32_t family)
             return false;
     }
     return true;
+}
+
+static void make_gpu_pool(MvkConnection *c, Presenter *p, uint32_t family)
+{
+    VkQueueFamilyProperties families[32];
+    uint32_t count = MIME_ARRAY_COUNT(families);
+    c->fn.vkGetPhysicalDeviceQueueFamilyProperties(c->physical_device, &count, families);
+    VkPhysicalDeviceProperties props;
+    c->fn.vkGetPhysicalDeviceProperties(c->physical_device, &props);
+    uint32_t bits = family < count ? families[family].timestampValidBits : 0;
+    double period = props.limits.timestampPeriod;
+    if (!mime_vk_timestamp_supported(bits, period) || !c->fn.vkCmdWriteTimestamp ||
+        !c->fn.vkGetQueryPoolResults) {
+        MhpCount(c->profile, "wsi_gpu_family_unsupported", 1);
+        return;
+    }
+    VkQueryPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                  .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                  .queryCount = GPU_PROFILE_QUERIES * EXPERIMENT_FRAMES };
+    if (c->fn.vkCreateQueryPool(c->device, &info, nullptr, &p->gpu_pool) != VK_SUCCESS) {
+        MhpCount(c->profile, "wsi_gpu_pool_failed", 1);
+        return;
+    }
+    p->gpu_bits = bits;
+    p->gpu_period = period;
+    mime_info("vulkan: wsi gpu profile family=%u valid_bits=%u timestampPeriod=%.9g ns every=%u",
+              family, bits, period, GPU_PROFILE_PERIOD);
+}
+
+static bool make_frames(MvkConnection *c, Presenter *p, uint32_t family)
+{
+    if (p->pool && p->pool_family == family)
+        return fill_frames(c, p, FRAMES);
+    wait_frames(c, p);
+    if (p->pool)
+        c->fn.vkDestroyCommandPool(c->device, p->pool, nullptr);
+    p->pool = VK_NULL_HANDLE;
+    if (p->gpu_pool) {
+        c->fn.vkDestroyQueryPool(c->device, p->gpu_pool, nullptr);
+        p->gpu_pool = VK_NULL_HANDLE;
+    }
+    p->gpu_frames = 0;
+    p->frame = p->frame_capacity = 0;
+    p->extra_frames_failed = false;
+    for (uint32_t i = 0; i < EXPERIMENT_FRAMES; i++)
+        p->frames[i].cmd = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
+    if (c->fn.vkCreateCommandPool(c->device, &info, nullptr, &p->pool) != VK_SUCCESS)
+        return false;
+    p->pool_family = family;
+    if (c->wsi->gpu_profile)
+        make_gpu_pool(c, p, family);
+    return fill_frames(c, p, FRAMES);
 }
 
 /* the image of the guest surface, and the buffer it is uploaded through. */
@@ -2234,15 +2564,18 @@ static Box to_pixels(const MimeUiFrame *f, MimeRect r)
 }
 
 static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Swapchain *s, uint32_t index,
-                   const MimeUiFrame *frame, MimeRect client, bool upload, bool gamma, bool mask)
+                   const MimeUiFrame *frame, MimeRect client, bool upload, bool gamma, bool mask, uint32_t queries)
 {
     VkCommandBuffer cmd = f->cmd;
+    uint32_t first = (uint32_t)(f - p->frames) * GPU_PROFILE_QUERIES;
     /* through the ramp, the frame is composed first, after the last frame's pass read it. */
     VkImage dst = gamma ? p->gamma.compose : p->images[target];
     c->fn.vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     c->fn.vkBeginCommandBuffer(cmd, &begin);
+    if (queries)
+        c->fn.vkCmdResetQueryPool(cmd, p->gpu_pool, first, queries);
     barrier(c, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT,
             gamma ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
@@ -2354,8 +2687,12 @@ static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Sw
     } else {
         area = to_pixels(frame, frame->client);
     }
+    if (queries)
+        c->fn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, p->gpu_pool, first);
     blit_in(c, cmd, from, crop, s->extent.width, s->extent.height, dst, area, lit, p->extent.width, p->extent.height,
             flip);
+    if (queries)
+        c->fn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, p->gpu_pool, first + 1);
     /* and kept, for captures of the screen. */
     if (p->last) {
         barrier(c, cmd, p->last, p->last_valid ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
@@ -2386,9 +2723,13 @@ static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Sw
                      {(uint32_t)(lit.right - lit.left), (uint32_t)(lit.bottom - lit.top)}};
     if (gamma)
         gamma_record(c, p, cmd, target, part);
-    else if (mask)
+    else if (mask) {
+        if (queries == GPU_PROFILE_QUERIES)
+            c->fn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p->gpu_pool, first + 2);
         mask_record(c, p, cmd, target, part);
-    else
+        if (queries == GPU_PROFILE_QUERIES)
+            c->fn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p->gpu_pool, first + 3);
+    } else
         barrier(c, cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                 VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     c->fn.vkEndCommandBuffer(cmd);
@@ -2406,14 +2747,35 @@ typedef struct Waits {
 
 static VkResult submit_locked(MvkConnection *c, VkQueue queue, const VkSubmitInfo *submit, VkFence fence)
 {
-    pthread_mutex_lock(&c->queue_lock);
+    MvkQueueGuard guard = MvkQueueEnter(c, queue);
     VkResult r = c->fn.vkQueueSubmit(queue, 1, submit, fence);
-    pthread_mutex_unlock(&c->queue_lock);
+    MvkQueueLeave(&guard);
     return r;
 }
 
+static void early_acquire_failed(MvkConnection *c, MvkReleaseSync *sync, VkResult result, const char *where)
+{
+    /* There is no reply to an async acquire. Do not make up a signal for an
+     * image that may still be busy; wake the guest through device removal. */
+    if (!__atomic_exchange_n(&c->header->lost, 1, __ATOMIC_ACQ_REL)) {
+        mime_warn("vulkan: DX11 FIFO release failed conn=%u at %s (%d)", c->index, where, (int)result);
+        mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+        mime_wake_signal(c->kick);
+    }
+    MvkReleaseAbort(sync);
+}
+
+static void accept_release(MvkConnection *c, Swapchain *s, uint32_t index, uint64_t ticket)
+{
+    if (ticket)
+        MvkReleaseAccepted(c->wsi->early_acquire, &s->release[index], ticket);
+    else
+        s->pending[index] = true;
+}
+
 /* a present that shows nothing: the guest's waits, and the image released. */
-static void release_only(MvkConnection *c, VkQueue queue, const Waits *waits, Swapchain *s, uint32_t index)
+static bool release_only(MvkConnection *c, VkQueue queue, const Waits *waits, Swapchain *s, uint32_t index,
+                         uint64_t ticket)
 {
     uint64_t none = 0;
     VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, waits->count,
@@ -2427,8 +2789,14 @@ static void release_only(MvkConnection *c, VkQueue queue, const Waits *waits, Sw
                            nullptr,
                            1,
                            &s->released[index]};
-    if (submit_locked(c, queue, &submit, VK_NULL_HANDLE) == VK_SUCCESS)
-        s->pending[index] = true;
+    VkResult r = submit_locked(c, queue, &submit, VK_NULL_HANDLE);
+    if (r == VK_SUCCESS) {
+        accept_release(c, s, index, ticket);
+        return true;
+    }
+    if (ticket)
+        early_acquire_failed(c, c->wsi->early_acquire, r, "release-only submit");
+    return false;
 }
 
 /* refreshes the presenter's copy of the guest surface, outside its lock. */
@@ -2453,26 +2821,141 @@ static void refresh_shadow(Presenter *p, const MimeUiFrame *frame)
     }
 }
 
+enum {
+    WSP_SETUP, WSP_RECREATE, WSP_FRAME_FENCE, WSP_ACQUIRE, WSP_RESOURCE_PREP, WSP_RECORD,
+    WSP_SUBMIT_SETUP, WSP_QUEUE_LOCK, WSP_SUBMIT, WSP_PRESENT_SETUP, WSP_SWAPCHAIN_LOCK,
+    WSP_PRESENT, WSP_FINISH, WSP_TOTAL, WSP_COUNT,
+};
+static const char *const wsi_show_names[WSP_COUNT] = {
+    "wsi_show_setup", "wsi_show_recreate", "wsi_show_frame_fence", "wsi_show_driver_acquire",
+    "wsi_show_resource_prep", "wsi_show_record", "wsi_show_submit_setup", "wsi_show_queue_lock",
+    "wsi_show_driver_submit", "wsi_show_present_setup", "wsi_show_swapchain_lock",
+    "wsi_show_driver_present", "wsi_show_finish", "wsi_show_total",
+};
+typedef struct WsiShowSample {
+    uint64_t begin, last, ticks[WSP_COUNT], first[WSP_COUNT];
+    uint32_t stage, acquires, recreates, submits, presents;
+    VkResult acquire_result, submit_result, present_result;
+    VkQueue queue;
+    pthread_mutex_t *queue_mutex;
+} WsiShowSample;
+
+/* A worker keeps its correlation id while show_ex runs; reshow and normal jobs
+ * use the same measurement boundaries. No queue age is part of service time. */
+static _Thread_local uint64_t t_profile_job, t_d11_key;
+static _Thread_local PresentJob *t_overlap_job, *t_current_job;
+
+/* With two acquired images the next FIFO call must be able to make progress.
+ * A zero-timeout miss falls back immediately, without holding the queue lock. */
+static bool prefetch_fifo(MvkConnection *c, Presenter *p)
+{
+    VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    if (c->fn.vkCreateFence(c->device, &info, nullptr, &fence) != VK_SUCCESS)
+        return false;
+    VkSemaphore sem = new_semaphore(c);
+    VkResult r = sem ? c->wsi->AcquireNextImage(c->device, p->swapchain, 0, sem, fence, &p->prefetched_target)
+                     : VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+        p->prefetched = sem;
+        p->prefetch_fence = fence;
+        p->stale |= r == VK_SUBOPTIMAL_KHR;
+        return true;
+    }
+    if (sem)
+        c->fn.vkDestroySemaphore(c->device, sem, nullptr);
+    c->fn.vkDestroyFence(c->device, fence, nullptr);
+    p->stale |= r == VK_ERROR_OUT_OF_DATE_KHR;
+    if (r != VK_NOT_READY && r != VK_TIMEOUT && r != VK_ERROR_OUT_OF_DATE_KHR &&
+        r != VK_ERROR_OUT_OF_HOST_MEMORY && r != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        early_acquire_failed(c, c->wsi->early_acquire, r, "FIFO prefetch");
+    return false;
+}
+
+static inline void wsi_show_next(WsiShowSample *sample, uint32_t next)
+{
+    if (!sample)
+        return;
+    uint64_t now = mime_now_ns();
+    sample->ticks[sample->stage] += now - sample->last;
+    sample->last = now;
+    sample->stage = next;
+    if (!sample->first[next])
+        sample->first[next] = now;
+}
+
+static uint64_t wsi_profile_extra(const Swapchain *s, const Presenter *p, bool reshow)
+{
+    return (uint64_t)(uint8_t)s->mode | (uint64_t)(uint8_t)(p ? p->actual_mode : 255) << 8 |
+           (uint64_t)s->count << 16 | (uint64_t)(p ? p->count : 0) << 24 | (uint64_t)reshow << 32;
+}
+
+/* under w->lock: timestamps describe the queue, not driver service. */
+static void wsi_profile_enqueue(MvkConnection *c, MvkWsi *w, PresentJob *job)
+{
+    if (!c->profile)
+        return;
+    /* Reshow snapshots were taken under p->lock, before the swapchain could
+     * disappear. Normal jobs are protected here by the connection's ordering. */
+    if (!job->reshow_presenter) {
+        job->profile_swapchain_serial = job->s->serial;
+        job->profile_extra = wsi_profile_extra(job->s, nullptr, false);
+    }
+    job->profile_id = MhpNextId(c->profile);
+    job->enqueued_ns = mime_now_ns();
+    job->profile_depth = ++w->profile_depth;
+    if (w->profile_depth > w->profile_peak_depth) {
+        MhpCount(c->profile, "wsi_job_depth_peak", w->profile_depth - w->profile_peak_depth);
+        w->profile_peak_depth = w->profile_depth;
+    }
+    if (!job->reshow_presenter)
+        job->s->profile_job_id[job->index] = job->profile_id;
+    MhpCount(c->profile, job->reshow_presenter ? "wsi_reshow_jobs" : "wsi_present_jobs", 1);
+    MhpCount(c->profile, "wsi_job_depth_sum", job->profile_depth);
+    if (!(job->profile_id % 64))
+        MhpTrace(c->profile, "wsi_enqueue", job->profile_id, job->profile_swapchain_serial, job->index,
+                 job->enqueued_ns, 0, job->profile_extra | (uint64_t)job->profile_depth << 40);
+}
+
+/* Only a completely covered, non-alpha SDR layer can ignore the guest's alpha.
+ * The compositor's OPAQUE contract then replaces the alpha-only mask draw; RGB,
+ * destination extent, scaling, image counts and synchronization stay identical.
+ * Any newly exposed margin changes this decision before recording the frame. */
+static bool full_opaque_frame(const Swapchain *s, const MimeUiFrame *f)
+{
+    const MimeRect *a = &f->area, *o = &f->opaque, *r = &f->client;
+    /* Layers over the window have no opaque cut-out: record() masks their
+     * whole surface. Under-window layers supply an explicit opaque rectangle. */
+    bool whole = !o->left && !o->top && !o->right && !o->bottom;
+    return !s->premultiplied && !s->space && !s->flip && f->shown && f->subsurface &&
+           f->pixel_width && f->pixel_height && a->right > a->left && a->bottom > a->top &&
+           (whole || (o->left <= a->left && o->top <= a->top && o->right >= a->right && o->bottom >= a->bottom)) &&
+           r->left <= a->left && r->top <= a->top && r->right >= a->right && r->bottom >= a->bottom;
+}
+
 /* under the presenter lock: returns false if the window will show nothing. */
-static bool show_ex(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family, const Waits *waits, Swapchain *s,
-                    uint32_t index, const MimeUiFrame *frame, MimeRect client, bool re_show)
+static bool show_ex_body(MvkConnection *c, Presenter *p, VkQueue render, uint32_t family, const Waits *waits,
+                         Swapchain *s, uint32_t index, const MimeUiFrame *frame, MimeRect client, bool re_show,
+                         bool fifo_handoff, uint64_t ticket, WsiShowSample *sample)
 {
     MvkWsi *w = c->wsi;
-    if (!p->surface || !finish_copy(c, p, 0))
+    VkQueue fifo = MvkFifoQueue(c);
+    if (!p->surface || MvkReleaseFailed(w->early_acquire) || !finish_copy(c, p, 0))
         return false;
     if (!frame->shown || !frame->pixel_width || !frame->pixel_height) {
         if (has_window_images(p)) {
-            pthread_mutex_lock(&c->queue_lock);
-            c->fn.vkQueueWaitIdle(queue);
-            pthread_mutex_unlock(&c->queue_lock);
+            VkQueue retire = fifo && p->last_queue ? p->last_queue : render;
+            MvkQueueGuard guard = MvkQueueEnter(c, retire);
+            c->fn.vkQueueWaitIdle(retire);
+            MvkQueueLeave(&guard);
             drop_window_images(c, p);
         }
         return false;
     }
     if (p->checked_family != family) {
         VkBool32 ok = VK_FALSE;
-        w->SurfaceSupport(c->physical_device, family, p->surface, &ok);
-        p->supported = ok && family_graphics(c, family);
+        p->supported = w->SurfaceSupport(c->physical_device, family, p->surface, &ok) == VK_SUCCESS &&
+                       ok && family_graphics(c, family);
         p->checked_family = family;
     }
     if (!p->supported || !make_frames(c, p, family))
@@ -2485,38 +2968,109 @@ static bool show_ex(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t fami
     bool deep = told && frame->subsurface;
     /* swapchains that share the window take turns at its settings only once the one that has them stops. */
     uint64_t now = mime_now_ns();
+    if (p->owner && p->owner != s->serial)
+        p->opaque_shared = true;
     bool owner = !p->owner || p->owner == s->serial || now - p->owner_seen > OWNER_IDLE_NS;
     if (owner) {
         p->owner = s->serial;
         p->owner_seen = now;
     }
+    bool opaque = w->opaque_fastpath && p->source && owner && !p->opaque_shared && full_opaque_frame(s, frame);
+    bool split = fifo && fifo_handoff && p->wayland_surface && frame->subsurface && owner && !re_show &&
+                 now >= p->want_last_until;
+    if (fifo && p->last_queue && (p->last_queue == fifo) != split && has_window_images(p)) {
+        /* A route change starts a new native generation. Do not carry mutable
+         * presenter images or binary present semaphores between queues. */
+        MvkQueueGuard guard = MvkQueueEnter(c, p->last_queue);
+        c->fn.vkQueueWaitIdle(p->last_queue);
+        MvkQueueLeave(&guard);
+        drop_window_images(c, p);
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
-        bool settings = !p->swapchain || (owner && (p->srgb != srgb || p->wanted_mode != s->mode ||
+        bool rebuilt = false;
+        bool settings = !p->swapchain || p->opaque_wanted != opaque ||
+                        (owner && (p->srgb != srgb || p->wanted_mode != s->mode ||
                                                     p->premultiplied_wanted != s->premultiplied ||
                                                     p->deep_wanted != deep));
         if (settings || p->stale || p->extent.width != want.width || p->extent.height != want.height) {
+            wsi_show_next(sample, WSP_RECREATE);
+            if (sample)
+                sample->recreates++;
             wait_frames(c, p);
             bool mine = owner || !p->swapchain;
             bool encoded = mine ? srgb : p->srgb, premultiplied = mine ? s->premultiplied : p->premultiplied_wanted;
             VkPresentModeKHR mode = mine ? s->mode : p->wanted_mode;
             p->premultiplied_wanted = premultiplied;
-            if (!make_swapchain(c, p, queue, want, encoded, mode, premultiplied, mine ? deep : p->deep_wanted))
+            VkQueue retire = fifo && p->last_queue ? p->last_queue : render;
+            if (!make_swapchain(c, p, retire, want, encoded, mode, premultiplied, mine ? deep : p->deep_wanted, opaque))
                 return false;
+            rebuilt = true;
         }
+        VkQueue queue = split && p->actual_mode == VK_PRESENT_MODE_FIFO_KHR ? fifo : render;
+        if (rebuilt) {
+            const char *audit = getenv("MIME_VK_WSI_AUDIT");
+            if (audit && !strcmp(audit, "1"))
+                mime_info("vulkan: wsi-queue conn=%u window=%u actual=%u distinct=%u family=%u render=%p native=%p",
+                          c->index, p->window, (unsigned)p->actual_mode, queue != render, family,
+                          (void *)render, (void *)queue);
+        }
+        uint32_t slots = FRAMES;
+        if (w->mailbox_extra_frames && p->actual_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
+            p->count >= EXPERIMENT_FRAMES && !p->extra_frames_failed) {
+            if (fill_frames(c, p, EXPERIMENT_FRAMES)) {
+                slots = EXPERIMENT_FRAMES;
+                MhpCount(c->profile, "wsi_extra_slots_frames", 1);
+            } else {
+                p->extra_frames_failed = true;
+            }
+        }
+        if (p->frame >= slots)
+            p->frame = 0;
         Frame *f = &p->frames[p->frame];
-        c->fn.vkWaitForFences(c->device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+        wsi_show_next(sample, WSP_FRAME_FENCE);
+        VkResult completed = c->fn.vkWaitForFences(c->device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+        if (f->gpu_queries)
+            finish_frame_gpu(c, p, f, completed);
+        if (ticket && completed != VK_SUCCESS) {
+            early_acquire_failed(c, w->early_acquire, completed, "native frame fence");
+            return false;
+        }
         uint32_t target;
-        VkResult r = w->AcquireNextImage(c->device, p->swapchain, ACQUIRE_TIMEOUT_NS, f->acquired, VK_NULL_HANDLE,
-                                         &target);
+        wsi_show_next(sample, WSP_ACQUIRE);
+        if (sample)
+            sample->acquires++;
+        VkResult r;
+        if (p->prefetched) {
+            target = p->prefetched_target;
+            r = c->fn.vkWaitForFences(c->device, 1, &p->prefetch_fence, VK_TRUE, UINT64_MAX);
+            if (r != VK_SUCCESS) {
+                early_acquire_failed(c, w->early_acquire, r, "FIFO prefetch fence");
+                return false;
+            }
+            c->fn.vkDestroyFence(c->device, p->prefetch_fence, nullptr);
+            p->prefetch_fence = VK_NULL_HANDLE;
+            c->fn.vkDestroySemaphore(c->device, f->acquired, nullptr);
+            f->acquired = p->prefetched;
+            p->prefetched = VK_NULL_HANDLE;
+        } else {
+            finish_fifo_present(c, p);
+            r = w->AcquireNextImage(c->device, p->swapchain, ACQUIRE_TIMEOUT_NS, f->acquired, VK_NULL_HANDLE, &target);
+        }
+        if (sample)
+            sample->acquire_result = r;
+        wsi_show_next(sample, WSP_RESOURCE_PREP);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             p->stale = true;
             continue;
         }
-        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            if (ticket && r == VK_ERROR_DEVICE_LOST)
+                early_acquire_failed(c, w->early_acquire, r, "native acquire");
             return false;
+        }
         if (r == VK_SUBOPTIMAL_KHR)
             p->stale = true;
-        p->frame = (p->frame + 1) % FRAMES;
+        p->frame = (p->frame + 1) % slots;
 
         /* the guest surface, through the staging buffer once no frame reads it. */
         VkFormat gdi_format = p->srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
@@ -2565,7 +3119,16 @@ static bool show_ex(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t fami
         if (p->tone.on)
             show_metadata(c, p, s, &color);
         bool gamma = gamma_prepare(c, p);
-        record(c, p, f, target, s, index, frame, client, upload, gamma, mask_prepare(c, p));
+        bool mask = mask_prepare(c, p);
+        uint32_t queries = 0;
+        if (p->gpu_pool && !re_show && !gamma && !p->tone.on && !(p->gpu_frames++ % GPU_PROFILE_PERIOD)) {
+            queries = mask ? GPU_PROFILE_QUERIES : 2;
+            MhpCount(c->profile, "wsi_gpu_same_format_extent", s->format == p->format &&
+                     s->extent.width == p->extent.width && s->extent.height == p->extent.height);
+        }
+        wsi_show_next(sample, WSP_RECORD);
+        record(c, p, f, target, s, index, frame, client, upload, gamma, mask, queries);
+        wsi_show_next(sample, WSP_SUBMIT_SETUP);
 
         Waits all = *waits;
         all.semaphores[all.count] = f->acquired;
@@ -2578,23 +3141,108 @@ static bool show_ex(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t fami
                                                 all.values, sig_count, signal_values};
         VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, c->timelines ? &values : nullptr, all.count, all.semaphores,
                                all.stages, 1, &f->cmd, sig_count, signals};
-        c->fn.vkResetFences(c->device, 1, &f->fence);
-        pthread_mutex_lock(&c->queue_lock);
-        if (c->fn.vkQueueSubmit(queue, 1, &submit, f->fence) != VK_SUCCESS) {
-            /* the fence stays unsignaled: a submit that only signals it keeps the next wait from hanging. */
-            VkSubmitInfo none = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            c->fn.vkQueueSubmit(queue, 1, &none, f->fence);
-            pthread_mutex_unlock(&c->queue_lock);
+        VkResult reset = c->fn.vkResetFences(c->device, 1, &f->fence);
+        if (ticket && reset != VK_SUCCESS) {
+            f->abandoned_fence = true;
+            early_acquire_failed(c, w->early_acquire, reset, "native frame fence reset");
             return false;
         }
+        wsi_show_next(sample, WSP_QUEUE_LOCK);
+        MvkQueueGuard guard = MvkQueueEnter(c, queue);
+        wsi_show_next(sample, WSP_SUBMIT);
+        if (sample) {
+            sample->queue = queue;
+            sample->queue_mutex = guard.mutex;
+        }
+        if (queries)
+            f->gpu_submit_ns = mime_now_ns();
+        VkResult submitted = c->fn.vkQueueSubmit(queue, 1, &submit, f->fence);
+        if (sample) {
+            sample->submits++;
+            sample->submit_result = submitted;
+        }
+        if (submitted != VK_SUCCESS) {
+            /* A recoverable failure still leaves a native image acquired. The
+             * experimental path consumes its acquire semaphore and retires the
+             * native generation rather than reusing that semaphore unsafely. */
+            VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkSubmitInfo none = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            if (ticket) {
+                none.waitSemaphoreCount = 1;
+                none.pWaitSemaphores = &f->acquired;
+                none.pWaitDstStageMask = &stage;
+                p->stale = true;
+                p->last_valid = false;
+                p->shown_from = nullptr;
+            }
+            VkResult repair = ticket && submitted == VK_ERROR_DEVICE_LOST ? submitted :
+                                 c->fn.vkQueueSubmit(queue, 1, &none, f->fence);
+            MvkQueueLeave(&guard);
+            if (ticket && repair != VK_SUCCESS) {
+                f->abandoned_fence = true;
+                early_acquire_failed(c, w->early_acquire, repair, "native submit/fence repair");
+            }
+            wsi_show_next(sample, WSP_FINISH);
+            return false;
+        }
+        f->gpu_queries = queries;
+        p->last_copy_queue = p->last_valid ? queue : VK_NULL_HANDLE;
+        wsi_show_next(sample, WSP_PRESENT_SETUP);
+        uint64_t accepted = t_d11_key && ticket ? mime_now_ns() : 0;
         if (!re_show)
-            s->pending[index] = true;
+            accept_release(c, s, index, ticket);
+        VkQueue present = queue;
+        if (split && ticket && queue == fifo && c->queue_sync->present_queue) {
+            MvkQueueLeave(&guard);
+            if (t_d11_key)
+                mime_info("vulkan: fifo-c-copy conn=%u key=%016llx accepted=%llu queue=%p mutex=%p",
+                          c->index, (unsigned long long)t_d11_key, (unsigned long long)accepted,
+                          (void *)queue, (void *)MvkQueueMutex(c, queue));
+            finish_fifo_present(c, p);
+            if (MvkReleaseFailed(w->early_acquire)) {
+                t_current_job->display_failed = true;
+                return true; /* release already accepted */
+            }
+            present = c->queue_sync->present_queue;
+            p->retirement_present_queue = present;
+            if (t_overlap_job && !p->stale && p->count > p->min_images && prefetch_fifo(c, p)) {
+                FifoPresent *op = &t_overlap_job->native;
+                *op = (FifoPresent){.conn=c, .queue=present, .chain=p->swapchain, .done=p->done[target],
+                                    .target=target, .window=p->window, .source=p->source, .serial=frame->serial,
+                                    .key=t_d11_key};
+                if (dispatch_fifo(p, op)) {
+                    p->active_present = op;
+                    t_overlap_job->deferred = p;
+                    p->needs_reshow = false;
+                    return true;
+                }
+            }
+            if (MvkReleaseFailed(w->early_acquire)) {
+                t_current_job->display_failed = true;
+                return true;
+            }
+            guard = MvkQueueEnter(c, present);
+        }
         VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &p->done[target], 1, &p->swapchain,
                                  &target, nullptr};
+        wsi_show_next(sample, WSP_SWAPCHAIN_LOCK);
         pthread_rwlock_rdlock(&g_swapchain_lock);
-        r = w->QueuePresent(queue, &info);
+        wsi_show_next(sample, WSP_PRESENT);
+        r = w->QueuePresent(present, &info);
+        if (sample) {
+            sample->presents++;
+            sample->present_result = r;
+        }
+        wsi_show_next(sample, WSP_FINISH);
         pthread_rwlock_unlock(&g_swapchain_lock);
-        pthread_mutex_unlock(&c->queue_lock);
+        MvkQueueLeave(&guard);
+        if (present != queue && r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            t_current_job->display_failed = true;
+            p->stale = true;
+            if (r != VK_ERROR_OUT_OF_DATE_KHR)
+                early_acquire_failed(c, w->early_acquire, r, "FIFO synchronous present");
+        } else if (ticket && r == VK_ERROR_DEVICE_LOST)
+            early_acquire_failed(c, w->early_acquire, r, "native present");
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
             p->stale = true;
         p->needs_reshow = false;
@@ -2603,10 +3251,67 @@ static bool show_ex(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t fami
     return false;
 }
 
-static bool show(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family, const Waits *waits, Swapchain *s,
-                 uint32_t index, const MimeUiFrame *frame, MimeRect client)
+static bool show_ex(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family, const Waits *waits, Swapchain *s,
+                    uint32_t index, const MimeUiFrame *frame, MimeRect client, bool re_show, bool fifo_handoff,
+                    uint64_t ticket)
 {
-    return show_ex(c, p, queue, family, waits, s, index, frame, client, false);
+    if (!c->profile)
+        return show_ex_body(c, p, queue, family, waits, s, index, frame, client, re_show, fifo_handoff, ticket, nullptr);
+    WsiShowSample sample = {};
+    sample.begin = sample.last = mime_now_ns();
+    sample.first[WSP_SETUP] = sample.begin;
+    bool shown = show_ex_body(c, p, queue, family, waits, s, index, frame, client, re_show, fifo_handoff, ticket, &sample);
+    uint64_t end = mime_now_ns();
+    sample.ticks[sample.stage] += end - sample.last;
+    sample.ticks[WSP_TOTAL] = end - sample.begin;
+    for (uint32_t i = 0; i < WSP_COUNT; i++)
+        MhpAdd(c->profile, wsi_show_names[i], sample.ticks[i]);
+    MhpCount(c->profile, re_show ? "wsi_show_reshow_calls" : "wsi_show_normal_calls", 1);
+    MhpCount(c->profile, "wsi_show_success", shown);
+    MhpCount(c->profile, "wsi_show_acquire_calls", sample.acquires);
+    MhpCount(c->profile, "wsi_show_recreate_calls", sample.recreates);
+    MhpCount(c->profile, "wsi_show_submit_calls", sample.submits);
+    MhpCount(c->profile, "wsi_show_present_calls", sample.presents);
+    MhpCount(c->profile, "wsi_requested_fifo", s->mode == VK_PRESENT_MODE_FIFO_KHR);
+    MhpCount(c->profile, "wsi_requested_immediate", s->mode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+    MhpCount(c->profile, "wsi_actual_fifo", p->actual_mode == VK_PRESENT_MODE_FIFO_KHR);
+    MhpCount(c->profile, "wsi_actual_mailbox", p->actual_mode == VK_PRESENT_MODE_MAILBOX_KHR);
+    MhpCount(c->profile, "wsi_actual_immediate", p->actual_mode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+    MhpCount(c->profile, "wsi_opaque_fast_frames", p->opaque_fast);
+    MhpCount(c->profile, "wsi_mask_frames", p->masked);
+    if (t_d11_key)
+        MhpD11Record(c->profile, &(MhpD11Row){
+            .key = t_d11_key, .swapchain = s->serial, .index = index, .at_ns = sample.begin,
+            .total_ns = sample.ticks[WSP_TOTAL], .span = MHP_D11_NATIVE,
+            .queue = (uintptr_t)sample.queue, .queue_mutex = (uintptr_t)sample.queue_mutex,
+            .native = {
+                .present_at_ns = sample.first[WSP_PRESENT], .submit_at_ns = sample.first[WSP_SUBMIT],
+                .fence_ns = sample.ticks[WSP_FRAME_FENCE], .acquire_ns = sample.ticks[WSP_ACQUIRE],
+                .record_ns = sample.ticks[WSP_RECORD], .queue_lock_ns = sample.ticks[WSP_QUEUE_LOCK],
+                .submit_ns = sample.ticks[WSP_SUBMIT], .swapchain_lock_ns = sample.ticks[WSP_SWAPCHAIN_LOCK],
+                .present_ns = sample.ticks[WSP_PRESENT], .requested = s->mode, .actual = p->actual_mode,
+                .acquires = sample.acquires, .submits = sample.submits, .presents = sample.presents,
+                .acquire_result = sample.acquire_result, .present_result = sample.present_result,
+            },
+        });
+    uint64_t id = t_profile_job ? t_profile_job : MhpNextId(c->profile);
+    if (!(id % 64)) {
+        uint64_t extra = wsi_profile_extra(s, p, re_show);
+        MhpTrace(c->profile, "wsi_show", id, s->serial, index, sample.begin, sample.ticks[WSP_TOTAL], extra);
+        static const uint32_t trace_stages[] = {WSP_FRAME_FENCE, WSP_ACQUIRE, WSP_RECORD, WSP_QUEUE_LOCK,
+                                                WSP_SUBMIT, WSP_SWAPCHAIN_LOCK, WSP_PRESENT};
+        for (uint32_t k = 0; k < MIME_ARRAY_COUNT(trace_stages); k++) {
+            uint32_t stage = trace_stages[k];
+            if (sample.first[stage])
+                MhpTrace(c->profile, wsi_show_names[stage], id, s->serial, index,
+                         sample.first[stage], sample.ticks[stage], extra);
+        }
+        MhpTrace(c->profile, "wsi_driver_acquire_result", id, s->serial,
+                 (uint64_t)(int64_t)sample.acquire_result, sample.first[WSP_ACQUIRE], 0, extra);
+        MhpTrace(c->profile, "wsi_driver_present_result", id, s->serial,
+                 (uint64_t)(int64_t)sample.present_result, sample.first[WSP_PRESENT], 0, extra);
+    }
+    return shown;
 }
 
 /* the part of the client area that shows, empty when none does. */
@@ -2619,9 +3324,90 @@ static MimeRect shown_area(const MvkTarget *t)
     return r;
 }
 
+/* A placement notice increments stamp even when its geometry is unchanged.
+ * Compare the complete placement, not the notice sequence number. Native
+ * generation is checked separately by the ready floor and presenter state. */
+static bool same_placement(const MvkTarget *a, const MvkTarget *b)
+{
+    return a->window == b->window && a->source == b->source && a->order == b->order &&
+           !memcmp(&a->client, &b->client, sizeof(a->client)) &&
+           !memcmp(&a->visible, &b->visible, sizeof(a->visible));
+}
+
+/* Called with p->lock. Only the presenter consumes jobs; destruction drains it.
+ * Lock order is p->lock -> w->lock -> queue guard. No w->lock holder takes p->lock.
+ * Keep w->lock through the release submission, so a new queue cannot signal the
+ * shared timeline between our provenance check and completion observation. */
+static bool mailbox_release_old(MvkConnection *c, Presenter *p, const PresentJob *job,
+                                const Waits *waits, const MimeUiFrame *frame)
+{
+    MvkWsi *w = c->wsi;
+    if (!w->mailbox_coalesce || !job)
+        return false;
+    MhpCount(c->profile, "wsi_mailbox_checks", 1);
+    if (!p->swapchain || !p->surface || !p->attached || p->hidden || p->stale ||
+        p->needs_reshow || p->reshow_queued || !frame->shown || !frame->subsurface ||
+        frame->pixel_width != p->extent.width || frame->pixel_height != p->extent.height ||
+        p->actual_mode != VK_PRESENT_MODE_MAILBOX_KHR || p->wanted_mode != job->s->mode ||
+        (job->s->mode != VK_PRESENT_MODE_IMMEDIATE_KHR && job->s->mode != VK_PRESENT_MODE_MAILBOX_KHR) ||
+        p->owner != job->s->serial ||
+        p->shown_from != job->s || p->last_queue != job->queue || p->last_family != job->family ||
+        job->ready <= p->mailbox_ready_floor || p->space || job->s->space ||
+        p->srgb != is_srgb(job->s->format) || p->premultiplied_wanted != job->s->premultiplied ||
+        p->want_last_until > mime_now_ns() || p->pending_copy ||
+        !same_placement(&p->last_target, &job->target)) {
+        MhpCount(c->profile, "wsi_mailbox_state_fallback", 1);
+        if (c->profile) {
+            MhpCount(c->profile, "wsi_mailbox_no_surface", !p->swapchain || !p->surface || !p->attached);
+            MhpCount(c->profile, "wsi_mailbox_hidden_stale", p->hidden || p->stale || p->needs_reshow || p->reshow_queued);
+            MhpCount(c->profile, "wsi_mailbox_frame_extent", !frame->shown || !frame->subsurface ||
+                     frame->pixel_width != p->extent.width || frame->pixel_height != p->extent.height);
+            MhpCount(c->profile, "wsi_mailbox_mode", p->actual_mode != VK_PRESENT_MODE_MAILBOX_KHR ||
+                     p->wanted_mode != job->s->mode);
+            MhpCount(c->profile, "wsi_mailbox_generation", job->ready <= p->mailbox_ready_floor);
+            MhpCount(c->profile, "wsi_mailbox_owner", p->owner != job->s->serial || p->shown_from != job->s);
+            MhpCount(c->profile, "wsi_mailbox_last_queue", p->last_queue != job->queue || p->last_family != job->family);
+            MhpCount(c->profile, "wsi_mailbox_target", !same_placement(&p->last_target, &job->target));
+            MhpCount(c->profile, "wsi_mailbox_capture", p->want_last_until > mime_now_ns() || p->pending_copy);
+        }
+        return false;
+    }
+    bool released = false;
+    pthread_mutex_lock(&w->lock);
+    const PresentJob *next = w->first;
+    if (w->stop || w->mailbox_blocked || w->mailbox_queue != job->queue ||
+        !next || next->reshow_presenter || next->s != job->s || next->queue != job->queue ||
+        next->family != job->family || next->index == job->index || next->ready <= job->ready ||
+        !same_placement(&next->target, &job->target)) {
+        MhpCount(c->profile, "wsi_mailbox_job_fallback", 1);
+    } else {
+        /* All ready signals since creation were submitted successfully, in order,
+         * on this one queue, after consuming the guest's binary waits. A later
+         * counter value therefore also proves this particular successor ready.
+         * Never infer readiness merely from the presence of a successor. */
+        uint64_t completed = 0;
+        VkResult r = c->fn.vkGetSemaphoreCounterValue(c->device, w->ready, &completed);
+        if (r == VK_SUCCESS && completed >= next->ready) {
+            released = release_only(c, job->queue, waits, job->s, job->index, 0);
+            if (!released) {
+                w->mailbox_blocked = true;
+                MhpCount(c->profile, "wsi_mailbox_release_failed", 1);
+            } else {
+                MhpCount(c->profile, "wsi_mailbox_skipped", 1);
+            }
+        } else {
+            MhpCount(c->profile, "wsi_mailbox_not_ready", 1);
+            if (r != VK_SUCCESS)
+                w->mailbox_blocked = true;
+        }
+    }
+    pthread_mutex_unlock(&w->lock);
+    return released;
+}
+
 /* presents one swapchain, or just releases its image when the window is hidden. */
 static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const Waits *waits, Swapchain *s,
-                        uint32_t index, const MvkTarget *t)
+                        uint32_t index, const MvkTarget *t, const PresentJob *job)
 {
     MvkWsi *w = c->wsi;
     /* a window of the guest keeps a presenter for each window that presents where the display has layers, else one. */
@@ -2663,16 +3449,29 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
             if (!frame.subsurface)
                 refresh_shadow(p, &frame);
             pthread_mutex_lock(&p->lock);
+            if (job && same_placement(t, &job->target) && mailbox_release_old(c, p, job, waits, &frame)) {
+                pthread_mutex_unlock(&p->lock);
+                /* A released source is not a displayed frame. Keep the last
+                 * actually submitted image/target for reshow and readback. */
+                mime_ui_vk_shown(t->window, source, frame.serial, false);
+                return;
+            }
             p->last_source = t->source;
             p->last_target = *t;
-            shown = show(c, p, queue, family, waits, s, index, &frame, t->client);
+            shown = show_ex(c, p, queue, family, waits, s, index, &frame, t->client, false,
+                            job && job->fifo_handoff, job ? job->release_ticket : 0);
             pthread_mutex_unlock(&p->lock);
-            if (frame.subsurface)
-                mime_ui_vk_shown(t->window, source, frame.serial, shown);
+            if (frame.subsurface && !(job && job->deferred))
+                mime_ui_vk_shown(t->window, source, frame.serial, shown && !(job && job->display_failed));
         }
     }
-    if (!shown)
-        release_only(c, queue, waits, s, index);
+    if (job && job->deferred) {
+        pthread_mutex_lock(&g_presenters_lock);
+        p->refs++;
+        pthread_mutex_unlock(&g_presenters_lock);
+    }
+    if (!shown && !MvkReleaseFailed(w->early_acquire))
+        release_only(c, queue, waits, s, index, job ? job->release_ticket : 0);
 }
 
 static bool start_presenting(MvkConnection *c, MvkWsi *w);
@@ -2714,10 +3513,13 @@ static void presenter_try_reshow(Presenter *p)
     *job = (PresentJob){.s = p->shown_from,
                         .index = p->shown_index,
                         .target = t,
-                        .queue = p->last_queue,
+                        /* No fresh ready wait: reread on the guest's queue. */
+                        .queue = p->last_queue == MvkFifoQueue(c) ? c->queues[0].queue : p->last_queue,
                         .family = p->last_family,
                         .reshow_presenter = p,
-                        .reshow_serial = p->last_serial};
+                        .reshow_serial = p->last_serial,
+                        .profile_swapchain_serial = c->profile ? p->shown_from->serial : 0,
+                        .profile_extra = c->profile ? wsi_profile_extra(p->shown_from, p, true) : 0};
     pthread_mutex_unlock(&p->lock);
     pthread_mutex_unlock(&g_presenters_lock);
 
@@ -2731,6 +3533,7 @@ static void presenter_try_reshow(Presenter *p)
         free(job);
         return;
     }
+    wsi_profile_enqueue(c, w, job);
     if (w->last)
         w->last->next = job;
     else
@@ -2747,7 +3550,8 @@ static void present_reshow(MvkConnection *c, PresentJob *job)
     MvkTarget placed = p->placed;
     pthread_mutex_lock(&p->lock);
     p->reshow_queued = false;
-    if (p->hidden || !p->needs_reshow || !p->shown_from || p->last_serial != job->reshow_serial) {
+    if (MvkReleaseFailed(c->wsi->early_acquire) || p->hidden || !p->needs_reshow || !p->shown_from ||
+        p->last_serial != job->reshow_serial) {
         pthread_mutex_unlock(&p->lock);
         pthread_mutex_unlock(&g_presenters_lock);
         presenter_put(c, p);
@@ -2789,7 +3593,7 @@ static void present_reshow(MvkConnection *c, PresentJob *job)
             p->last_serial == job->reshow_serial) {
             Waits waits = {};
             p->last_target = t;
-            shown = show_ex(c, p, job->queue, job->family, &waits, s, index, &frame, image, true);
+            shown = show_ex(c, p, job->queue, job->family, &waits, s, index, &frame, image, true, false, 0);
         }
         pthread_mutex_unlock(&p->lock);
         if (frame.subsurface)
@@ -2802,6 +3606,7 @@ static void *presenting_main(void *arg)
 {
     MvkConnection *c = arg;
     MvkWsi *w = c->wsi;
+    PresentJob *deferred = nullptr;
     mime_set_thread_name("mime-vk-present");
     pthread_mutex_lock(&w->lock);
     for (;;) {
@@ -2814,9 +3619,33 @@ static void *presenting_main(void *arg)
         if (!w->first)
             w->last = nullptr;
         w->busy = true;
+        uint64_t dequeued = c->profile ? mime_now_ns() : 0;
+        if (c->profile && w->profile_depth)
+            w->profile_depth--;
+        PresentJob *next = w->first;
+        t_current_job = job;
+        t_overlap_job = !deferred && job->release_ticket && next && next->release_ticket && next->s == job->s &&
+                        next->queue == job->queue && same_placement(&next->target, &job->target) ? job : nullptr;
         pthread_mutex_unlock(&w->lock);
+        if (c->profile) {
+            MhpAdd(c->profile, "wsi_job_queue_age", dequeued - job->enqueued_ns);
+            if (!(job->profile_id % 64))
+                MhpTrace(c->profile, "wsi_dequeue", job->profile_id, job->profile_swapchain_serial, job->index,
+                         dequeued, dequeued - job->enqueued_ns, job->profile_extra);
+        }
+        t_profile_job = job->profile_id;
+        t_d11_key = job->d11_key;
+        uint64_t service_begin = c->profile ? mime_now_ns() : 0;
         if (job->reshow_presenter) {
             present_reshow(c, job);
+            uint64_t service_end = c->profile ? mime_now_ns() : 0;
+            if (c->profile) {
+                MhpAdd(c->profile, "wsi_reshow_service", service_end - service_begin);
+                if (!(job->profile_id % 64))
+                    MhpTrace(c->profile, "wsi_reshow_service", job->profile_id, job->profile_swapchain_serial, job->index,
+                             service_begin, service_end - service_begin, job->profile_extra);
+            }
+            t_profile_job = t_d11_key = 0;
             pthread_mutex_lock(&w->lock);
             w->busy = false;
             pthread_cond_broadcast(&w->cond);
@@ -2830,8 +3659,44 @@ static void *presenting_main(void *arg)
             waits.values[0] = job->ready;
             waits.count = 1;
         }
-        present_one(c, job->queue, job->family, &waits, job->s, job->index, &job->target);
+        if (!MvkReleaseFailed(w->early_acquire))
+            present_one(c, job->queue, job->family, &waits, job->s, job->index, &job->target, job);
+        uint64_t service_end = c->profile ? mime_now_ns() : 0;
+        if (c->profile) {
+            MhpAdd(c->profile, "wsi_present_service", service_end - service_begin);
+            if (!(job->profile_id % 64))
+                MhpTrace(c->profile, "wsi_service", job->profile_id, job->profile_swapchain_serial, job->index,
+                         service_begin, service_end - service_begin, job->profile_extra);
+        }
+        if (job->d11_key)
+            MhpD11Record(c->profile, &(MhpD11Row){
+                .key = job->d11_key, .swapchain = job->profile_swapchain_serial, .index = job->index,
+                .at_ns = service_begin, .total_ns = service_end - service_begin, .span = MHP_D11_JOB,
+                .job = {.age_ns = dequeued - job->enqueued_ns, .depth = job->profile_depth, .async = true},
+            });
+        t_profile_job = t_d11_key = 0;
+        t_overlap_job = t_current_job = nullptr;
+        if (deferred) {
+            Presenter *owner = deferred->deferred;
+            pthread_mutex_lock(&owner->lock);
+            finish_fifo_present(c, owner);
+            pthread_mutex_unlock(&owner->lock);
+            FifoPresent *op = &deferred->native;
+            mime_ui_vk_shown(op->window, op->source, op->serial,
+                             op->result == VK_SUCCESS || op->result == VK_SUBOPTIMAL_KHR);
+            presenter_put(c, owner);
+        }
         pthread_mutex_lock(&w->lock);
+        if (deferred) {
+            deferred->s->queued[deferred->index]--;
+            free(deferred);
+            deferred = nullptr;
+        }
+        if (job->deferred) {
+            /* Its checked successor is already queued; stop drains that successor too. */
+            deferred = job;
+            continue;
+        }
         job->s->queued[job->index]--;
         w->busy = false;
         pthread_cond_broadcast(&w->cond);
@@ -2844,7 +3709,7 @@ static void *presenting_main(void *arg)
 void mvk_wsi_drain(MvkConnection *c)
 {
     MvkWsi *w = c->wsi;
-    if (!w || !w->running)
+    if (!w || !__atomic_load_n(&w->running, __ATOMIC_ACQUIRE))
         return;
     pthread_mutex_lock(&w->lock);
     while (w->first || w->busy)
@@ -2876,19 +3741,23 @@ void mvk_wsi_drain_until(MvkConnection *c, uint64_t deadline)
 static void stop_presenting(MvkConnection *c)
 {
     MvkWsi *w = c->wsi;
-    if (!w || !w->running)
+    if (!w)
         return;
     pthread_mutex_lock(&w->lock);
+    /* A show notification cannot restart the worker during device teardown. */
     w->stop = true;
+    bool running = __atomic_load_n(&w->running, __ATOMIC_ACQUIRE);
     pthread_cond_broadcast(&w->cond);
     pthread_mutex_unlock(&w->lock);
+    if (!running)
+        return;
     pthread_join(w->thread, nullptr);
-    w->running = false;
+    __atomic_store_n(&w->running, false, __ATOMIC_RELEASE);
     if (w->ready) {
         /* submissions still in flight signal it. */
-        pthread_mutex_lock(&c->queue_lock);
+        MvkDeviceGuard guard = MvkDeviceEnter(c);
         c->fn.vkDeviceWaitIdle(c->device);
-        pthread_mutex_unlock(&c->queue_lock);
+        MvkDeviceLeave(&guard);
         c->fn.vkDestroySemaphore(c->device, w->ready, nullptr);
     }
     w->ready = VK_NULL_HANDLE;
@@ -2897,23 +3766,28 @@ static void stop_presenting(MvkConnection *c)
 /* the presenting thread and its ready timeline, made at the first present. */
 static bool start_presenting(MvkConnection *c, MvkWsi *w)
 {
-    if (w->running)
+    if (__atomic_load_n(&w->running, __ATOMIC_ACQUIRE))
         return true;
     if (!c->timelines)
         return false;
-    VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
-    VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
-    if (c->fn.vkCreateSemaphore(c->device, &info, nullptr, &w->ready) != VK_SUCCESS)
-        return false;
-    w->ready_value = 0;
-    w->stop = false;
-    if (pthread_create(&w->thread, nullptr, presenting_main, c)) {
-        c->fn.vkDestroySemaphore(c->device, w->ready, nullptr);
-        w->ready = VK_NULL_HANDLE;
-        return false;
+    pthread_mutex_lock(&w->lock);
+    if (!w->stop && !__atomic_load_n(&w->running, __ATOMIC_RELAXED)) {
+        VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
+                                          VK_SEMAPHORE_TYPE_TIMELINE, 0};
+        VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+        if (c->fn.vkCreateSemaphore(c->device, &info, nullptr, &w->ready) == VK_SUCCESS) {
+            w->ready_value = 0;
+            if (!pthread_create(&w->thread, nullptr, presenting_main, c)) {
+                __atomic_store_n(&w->running, true, __ATOMIC_RELEASE);
+            } else {
+                c->fn.vkDestroySemaphore(c->device, w->ready, nullptr);
+                w->ready = VK_NULL_HANDLE;
+            }
+        }
     }
-    w->running = true;
-    return true;
+    bool running = !w->stop && __atomic_load_n(&w->running, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&w->lock);
+    return running;
 }
 
 /* (queue id, wait count, semaphore ids, count, then (swapchain id, index, window, client rect) each) */
@@ -2942,21 +3816,36 @@ void mvk_wsi_present(MvkCall *call)
      * swapchains sequentially, or signal the next ready timeline value for the presenter thread.
      */
     uint64_t ready = 0;
+    VkResult ready_result = VK_SUCCESS;
+    bool ready_submitted = false;
+    bool mailbox_track = aside && w->mailbox_coalesce;
+    if (mailbox_track) {
+        pthread_mutex_lock(&w->lock);
+        if (count != 1 || (w->mailbox_queue && w->mailbox_queue != queue))
+            w->mailbox_blocked = true;
+        if (!w->mailbox_queue)
+            w->mailbox_queue = queue;
+    }
     if (waits.count && (aside || count > 1)) {
         uint64_t value = aside ? ++w->ready_value : 0;
         VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, waits.count,
                                                 waits.values, 1, &value};
         VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, aside ? &values : nullptr, waits.count, waits.semaphores,
                                waits.stages, 0, nullptr, aside ? 1 : 0, aside ? &w->ready : nullptr};
-        submit_locked(c, queue, &submit, VK_NULL_HANDLE);
+        ready_result = submit_locked(c, queue, &submit, VK_NULL_HANDLE);
+        ready_submitted = aside && ready_result == VK_SUCCESS;
+        if (mailbox_track && ready_result != VK_SUCCESS)
+            w->mailbox_blocked = true;
         if (!aside) {
-            pthread_mutex_lock(&c->queue_lock);
+            MvkQueueGuard guard = MvkQueueEnter(c, queue);
             c->fn.vkQueueWaitIdle(queue);
-            pthread_mutex_unlock(&c->queue_lock);
+            MvkQueueLeave(&guard);
         }
         ready = value;
         waits.count = 0;
     }
+    if (mailbox_track)
+        pthread_mutex_unlock(&w->lock);
     for (uint32_t i = 0; i < count; i++) {
         Swapchain *s = (Swapchain *)(uintptr_t)mvk_get_handle(d, 0);
         uint32_t index = mvk_get_u32(d);
@@ -2979,8 +3868,25 @@ void mvk_wsi_present(MvkCall *call)
             mime_warn("vulkan: image %u of a swapchain presented twice", index);
             continue;
         }
+        uint64_t d11_key = c->profile && count == 1 ? mvk_wsi_get_trace(d) : 0;
+        bool fifo_job = s->d3d11_fifo && count == 1 && c->queue_count == 1 && queue == c->queues[0].queue;
+        bool early = aside && w->early_acquire && fifo_job;
+        if (early && ready && !ready_submitted) {
+            /* The presenter cannot wait on a ready signal the driver rejected. */
+            early_acquire_failed(c, w->early_acquire, ready_result, "ready submit");
+            break;
+        }
         if (!aside) {
-            present_one(c, queue, family, &waits, s, index, &target);
+            uint64_t begin = d11_key ? mime_now_ns() : 0;
+            uint64_t saved = t_d11_key;
+            t_d11_key = d11_key;
+            present_one(c, queue, family, &waits, s, index, &target, nullptr);
+            t_d11_key = saved;
+            if (d11_key)
+                MhpD11Record(c->profile, &(MhpD11Row){
+                    .key = d11_key, .swapchain = s->serial, .index = index, .at_ns = begin,
+                    .total_ns = mime_now_ns() - begin, .span = MHP_D11_JOB,
+                });
             waits.count = 0;
             continue;
         }
@@ -2988,9 +3894,24 @@ void mvk_wsi_present(MvkCall *call)
         if (!job)
             break;
         *job = (PresentJob){nullptr, s, index, target, queue, family, ready};
+        job->d11_key = d11_key;
+        job->fifo_handoff = fifo_job && ready_submitted;
+        if (early && ready_submitted) {
+            job->release_ticket = MvkReleaseBegin(w->early_acquire, &s->release[index]);
+            if (!job->release_ticket) {
+                early_acquire_failed(c, w->early_acquire, VK_ERROR_DEVICE_LOST, "duplicate release ticket");
+                free(job);
+                break;
+            }
+            if (!w->early_audited) {
+                mime_info("vulkan: DX11 FIFO early acquire active conn=%u", c->index);
+                w->early_audited = true;
+            }
+        }
         s->pending[index] = true;
         pthread_mutex_lock(&w->lock);
         s->queued[index]++;
+        wsi_profile_enqueue(c, w, job);
         if (w->last)
             w->last->next = job;
         else
@@ -3012,16 +3933,48 @@ void mvk_wsi_acquire(MvkCall *call)
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     if (d->error || !s || index >= s->count || !c->queue_count)
         return;
-    /* the present that releases the image must be submitted before its semaphore is waited for. */
+    bool profile = c->profile != nullptr;
+    uint64_t d11_key = profile ? mvk_wsi_get_trace(d) : 0;
+    uint64_t begin = profile ? mime_now_ns() : 0, mark = begin;
+    uint64_t wlock_ns = 0, queued_ns = 0, setup_ns = 0, qlock_ns = 0, submit_ns = 0;
+    uint64_t job_id = 0, qlock_at_ns = 0;
+    uintptr_t queue_mutex = 0;
+    uint32_t queued_rounds = 0;
+    /* The release signal must already be submitted before queuing the GPU
+     * wait. A ticket proves that, not that the image is already GPU-idle. */
     MvkWsi *w = c->wsi;
-    if (w && w->running) {
+    uint64_t ticket = 0;
+    if (w && w->early_acquire && s->d3d11_fifo) {
+        if (MvkReleaseAwait(w->early_acquire, &s->release[index], &ticket) == MVK_RELEASE_FAILED)
+            return;
+        if (profile) {
+            uint64_t now = mime_now_ns();
+            queued_ns = now - mark;
+            mark = now;
+        }
+    }
+    if (w && __atomic_load_n(&w->running, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&w->lock);
-        while (s->queued[index])
+        if (profile) {
+            uint64_t now = mime_now_ns();
+            wlock_ns = now - mark;
+            mark = now;
+            job_id = s->profile_job_id[index];
+        }
+        while (!ticket && s->queued[index]) {
+            if (profile)
+                queued_rounds++;
             pthread_cond_wait(&w->cond, &w->lock);
+        }
+        if (profile) {
+            uint64_t now = mime_now_ns();
+            queued_ns += now - mark;
+            mark = now;
+        }
         pthread_mutex_unlock(&w->lock);
     }
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    bool wait = s->pending[index];
+    bool wait = ticket || s->pending[index];
     VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO,
                            nullptr,
                            wait,
@@ -3031,10 +3984,60 @@ void mvk_wsi_acquire(MvkCall *call)
                            nullptr,
                            semaphore != VK_NULL_HANDLE,
                            &semaphore};
-    if (!wait && !semaphore && !fence)
-        return;
-    if (submit_locked(c, c->queues[0].queue, &submit, fence) == VK_SUCCESS)
-        s->pending[index] = false;
+    VkResult result = VK_SUCCESS;
+    if (wait || semaphore || fence) {
+        if (profile) {
+            uint64_t now = mime_now_ns();
+            setup_ns = now - mark;
+            mark = qlock_at_ns = now;
+        }
+        MvkQueueGuard guard = MvkQueueEnter(c, c->queues[0].queue);
+        if (profile) {
+            uint64_t now = mime_now_ns();
+            qlock_ns = now - mark;
+            mark = now;
+            queue_mutex = (uintptr_t)guard.mutex;
+        }
+        result = c->fn.vkQueueSubmit(c->queues[0].queue, 1, &submit, fence);
+        if (profile) {
+            uint64_t now = mime_now_ns();
+            submit_ns = now - mark;
+            mark = now;
+        }
+        MvkQueueLeave(&guard);
+        if (result == VK_SUCCESS) {
+            if (ticket && !MvkReleaseConsume(w->early_acquire, &s->release[index], ticket))
+                early_acquire_failed(c, w->early_acquire, VK_ERROR_DEVICE_LOST, "release ticket consume");
+            s->pending[index] = false;
+        } else if (ticket) {
+            early_acquire_failed(c, w->early_acquire, result, "virtual acquire submit");
+        }
+    }
+    if (profile) {
+        uint64_t end = mime_now_ns();
+        MhpAdd(c->profile, "wsi_virtual_acquire_wlock", wlock_ns);
+        MhpAdd(c->profile, "wsi_virtual_acquire_queued", queued_ns);
+        MhpAdd(c->profile, "wsi_virtual_acquire_setup", setup_ns);
+        MhpAdd(c->profile, "wsi_virtual_acquire_queue_lock", qlock_ns);
+        MhpAdd(c->profile, "wsi_virtual_acquire_submit", submit_ns);
+        MhpAdd(c->profile, "wsi_virtual_acquire_finish", end - mark);
+        MhpAdd(c->profile, "wsi_virtual_acquire_total", end - begin);
+        MhpCount(c->profile, "wsi_virtual_acquire_calls", 1);
+        MhpCount(c->profile, "wsi_virtual_acquire_queued_rounds", queued_rounds);
+        MhpCount(c->profile, "wsi_virtual_acquire_wait_release", wait);
+        MhpCount(c->profile, "wsi_virtual_acquire_submit_failed", result != VK_SUCCESS);
+        if (d11_key)
+            MhpD11Record(c->profile, &(MhpD11Row){
+                .key = d11_key, .swapchain = s->serial, .index = index, .at_ns = begin,
+                .total_ns = end - begin, .span = MHP_D11_ACQUIRE,
+                .queue = (uintptr_t)c->queues[0].queue, .queue_mutex = queue_mutex,
+                .acquire = {.queued_ns = queued_ns, .queue_lock_ns = qlock_ns, .submit_ns = submit_ns,
+                            .queue_lock_at_ns = qlock_at_ns, .early = ticket != 0, .result = result},
+            });
+        if (job_id && !(job_id % 64))
+            MhpTrace(c->profile, "wsi_virtual_acquire", job_id, s->serial, index, begin, end - begin,
+                     wsi_profile_extra(s, nullptr, false));
+    }
 }
 
 /* no presenter keeps the images of a swapchain that goes. */
@@ -3056,9 +4059,9 @@ static void forget_shown(Swapchain *s)
 static void free_swapchain(MvkConnection *c, Swapchain *s)
 {
     mvk_wsi_drain(c);
-    pthread_mutex_lock(&c->queue_lock);
+    MvkDeviceGuard guard = MvkDeviceEnter(c);
     c->fn.vkDeviceWaitIdle(c->device);
-    pthread_mutex_unlock(&c->queue_lock);
+    MvkDeviceLeave(&guard);
     forget_shown(s);
     if (s->presenter) {
         pthread_mutex_lock(&s->presenter->lock);
@@ -3113,6 +4116,7 @@ void mvk_wsi_close(MvkConnection *c)
     pthread_mutex_destroy(&w->convert_lock);
     pthread_mutex_destroy(&w->lock);
     pthread_cond_destroy(&w->cond);
+    MvkReleaseDestroy(w->early_acquire);
     pthread_mutex_lock(&g_capture_drain_lock);
     __atomic_store_n(&c->wsi, nullptr, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_capture_drain_lock);
@@ -3158,7 +4162,7 @@ void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue, ui
         waits.count = 1;
     }
     if (!start_presenting(c, w)) {
-        present_one(c, queue, family, &waits, s, 0, target);
+        present_one(c, queue, family, &waits, s, 0, target, nullptr);
         return;
     }
     uint64_t ready = 0;
@@ -3177,6 +4181,7 @@ void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue, ui
     s->pending[0] = true;
     pthread_mutex_lock(&w->lock);
     s->queued[0]++;
+    wsi_profile_enqueue(c, w, job);
     if (w->last)
         w->last->next = job;
     else
@@ -3190,7 +4195,7 @@ void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue, ui
 VkSemaphore mvk_wsi_chain_acquire(MvkConnection *c, MvkImageChain *s)
 {
     MvkWsi *w = c->wsi;
-    if (w && w->running) {
+    if (w && __atomic_load_n(&w->running, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&w->lock);
         while (s->queued[0])
             pthread_cond_wait(&w->cond, &w->lock);
@@ -3225,7 +4230,7 @@ static void copy_opaque(void *pixels, uint32_t stride, const uint8_t *from, uint
 }
 
 /* runs commands on the queue of the last present and waits for them, under the presenter's lock. */
-static bool run_once(MvkConnection *c, Presenter *p, uint64_t deadline,
+static bool run_once(MvkConnection *c, Presenter *p, VkQueue queue, uint64_t deadline,
                      void (*fill)(MvkConnection *c, Presenter *p, VkCommandBuffer cmd))
 {
     VkCommandBuffer cmd;
@@ -3246,10 +4251,11 @@ static bool run_once(MvkConnection *c, Presenter *p, uint64_t deadline,
         fill(c, p, cmd);
         result = c->fn.vkEndCommandBuffer(cmd);
     }
-    if (result == VK_SUCCESS && time_left(deadline) && lock_until(&c->queue_lock, deadline)) {
+    MvkQueueGuard guard = {};
+    if (result == VK_SUCCESS && queue && time_left(deadline) && MvkQueueTryUntil(c, queue, deadline, &guard)) {
         VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
-        result = c->fn.vkQueueSubmit(p->last_queue, 1, &submit, fence);
-        pthread_mutex_unlock(&c->queue_lock);
+        result = c->fn.vkQueueSubmit(queue, 1, &submit, fence);
+        MvkQueueLeave(&guard);
         if (result == VK_SUCCESS) {
             p->pending_copy = cmd;
             p->pending_copy_fence = fence;
@@ -3294,7 +4300,7 @@ static bool keep_shown(MvkConnection *c, Presenter *p, uint64_t deadline)
     Swapchain *s = p->shown_from;
     if (!s || !s->images[p->shown_index] || !p->pool || !p->last_queue)
         return false;
-    for (uint32_t i = 0; i < FRAMES; i++)
+    for (uint32_t i = 0; i < EXPERIMENT_FRAMES; i++)
         if (p->frames[i].fence &&
             c->fn.vkWaitForFences(c->device, 1, &p->frames[i].fence, VK_TRUE, time_left(deadline)) != VK_SUCCESS)
             return false;
@@ -3305,8 +4311,12 @@ static bool keep_shown(MvkConnection *c, Presenter *p, uint64_t deadline)
     MimeMonitorColor ignored;
     if (s->space && convert_target(c, p, p->space ? &p->standard : &p->convert, p->shown_extent, SPACE_SDR))
         p->tone = tone_of(s, display_hdr(&ignored));
-    if (!run_once(c, p, deadline, copy_shown))
+    /* Unlike the normal native copy, this rereads a guest image without a
+     * fresh ready wait. Order the read on the original rendering queue. */
+    VkQueue queue = p->last_queue == MvkFifoQueue(c) ? c->queues[0].queue : p->last_queue;
+    if (!run_once(c, p, queue, deadline, copy_shown))
         return false;
+    p->last_copy_queue = queue;
     p->last_valid = true;
     return true;
 }
@@ -3373,7 +4383,8 @@ bool mvk_wsi_readback(uint32_t window, uint32_t source, void *pixels, uint32_t c
     if (!lock_until(&p->lock, deadline))
         goto done;
     p->want_last_until = mime_now_ns() + LAST_KEEP_NS;
-    if (!finish_copy(c, p, 0) || (!p->last_valid && !keep_shown(c, p, deadline)) || !p->pool || !p->last_queue)
+    if (MvkReleaseFailed(c->wsi->early_acquire) || !finish_copy(c, p, 0) ||
+        (!p->last_valid && !keep_shown(c, p, deadline)) || !p->pool || !p->last_queue)
         goto out;
     *width = p->last_extent.width;
     *height = p->last_extent.height;
@@ -3423,7 +4434,7 @@ bool mvk_wsi_readback(uint32_t window, uint32_t source, void *pixels, uint32_t c
             goto out;
         p->readback_size = size;
     }
-    if (run_once(c, p, deadline, copy_last)) {
+    if (run_once(c, p, p->last_copy_queue, deadline, copy_last)) {
         if (!p->readback_coherent) {
             VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, p->readback_memory, 0,
                                          VK_WHOLE_SIZE};

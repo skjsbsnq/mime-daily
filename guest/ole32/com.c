@@ -800,6 +800,11 @@ static HRESULT get_class_object(REFCLSID clsid, DWORD context, REFIID riid, void
     CLSID treat;
     if (get_treat_as(clsid, &treat))
         clsid = &treat;
+    if (context & CLSCTX_LOCAL_SERVER) {
+        hr = OrpcGetTransferClass(clsid, riid, object);
+        if (hr != REGDB_E_CLASSNOTREG)
+            return hr;
+    }
     IUnknown *registered = find_registered_class(clsid, context & (CLSCTX_INPROC | CLSCTX_LOCAL_SERVER));
     if (registered) {
         hr = registered->lpVtbl->QueryInterface(registered, riid, object);

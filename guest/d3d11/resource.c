@@ -1024,7 +1024,7 @@ static HRESULT create_texture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimens
         UINT type_index = 0;
         hr = shared ? D3dAllocImageShared(device, r->tex.image, import ? import->share.id : 0,
                                           import ? import->blob : nullptr, &r->tex.alloc, &type_index)
-                    : D3dAllocImage(device, r->tex.image, &r->tex.alloc);
+                    : D3dAllocImage(device, r->tex.image, &info, &r->tex.alloc);
         if (FAILED(hr)) {
             destroy(r);
             return hr;

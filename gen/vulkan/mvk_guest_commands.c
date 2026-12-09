@@ -1076,31 +1076,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(VkCommandBuffer commandBuffer,
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdDraw);
-    if (!e)
-        return;
-    mvk_put_u32(e, (uint32_t)(vertexCount));
-    mvk_put_u32(e, (uint32_t)(instanceCount));
-    mvk_put_u32(e, (uint32_t)(firstVertex));
-    mvk_put_u32(e, (uint32_t)(firstInstance));
-    mvk_cmd_end(commandBuffer, e);
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdDrawIndexed);
-    if (!e)
-        return;
-    mvk_put_u32(e, (uint32_t)(indexCount));
-    mvk_put_u32(e, (uint32_t)(instanceCount));
-    mvk_put_u32(e, (uint32_t)(firstIndex));
-    mvk_put_u32(e, (uint32_t)(vertexOffset));
-    mvk_put_u32(e, (uint32_t)(firstInstance));
-    mvk_cmd_end(commandBuffer, e);
-}
-
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdDrawIndirect);

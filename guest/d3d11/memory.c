@@ -330,11 +330,32 @@ HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size,
     return hr;
 }
 
-HRESULT D3dAllocImage(D3dDevice *device, VkImage image, D3dAllocation *out)
+HRESULT D3dAllocImage(D3dDevice *device, VkImage image, const VkImageCreateInfo *info, D3dAllocation *out)
 {
     D3dVk *vk = &device->vk;
-    VkMemoryRequirements req;
-    vk->vkGetImageMemoryRequirements(vk->device, image, &req);
+    VkMemoryRequirements req = {};
+    BOOL cacheable = device->shared.profile->has_maintenance4 && !info->pNext && !info->flags &&
+                     info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
+                     info->tiling == VK_IMAGE_TILING_OPTIMAL && info->sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
+                     info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED && !info->queueFamilyIndexCount;
+    typeof(device->last_image) *last = &device->last_image;
+    if (cacheable) {
+        AcquireSRWLockShared(&device->memory_lock);
+        if (last->width == info->extent.width && last->height == info->extent.height &&
+            last->format == info->format && last->usage == info->usage && last->samples == info->samples &&
+            last->mips == info->mipLevels && last->layers == info->arrayLayers)
+            req = last->requirements;
+        ReleaseSRWLockShared(&device->memory_lock);
+    }
+    if (!req.size) {
+        vk->vkGetImageMemoryRequirements(vk->device, image, &req);
+        if (cacheable && req.size && req.memoryTypeBits && req.alignment) {
+            AcquireSRWLockExclusive(&device->memory_lock);
+            *last = (typeof(*last)){info->extent.width, info->extent.height, info->mipLevels, info->arrayLayers,
+                                    info->format, info->samples, info->usage, req};
+            ReleaseSRWLockExclusive(&device->memory_lock);
+        }
+    }
     int type = pick_type(device, D3D_MEMORY_DEVICE, req.memoryTypeBits);
     if (type < 0)
         return E_OUTOFMEMORY;

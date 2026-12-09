@@ -24,6 +24,7 @@ uint32_t mime_ui_modifiers(void);
 bool mime_ui_surface_point(void *wl_surface, double x, double y, uint32_t *window, int32_t *gx, int32_t *gy);
 /* Maps an SNI host's logical desktop point to the corresponding guest display's physical pixels. */
 bool mime_ui_desktop_point(int32_t x, int32_t y, int32_t *gx, int32_t *gy);
+void mime_ui_tray_click(bool context, int x, int y, int gx, int gy);
 /* the host surface of a guest window, null when it has none. */
 void *mime_ui_window_surface(uint32_t window);
 

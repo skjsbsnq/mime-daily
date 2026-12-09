@@ -1,0 +1,43 @@
+; Mime origin transfer engine. No genuine Delivery Optimization DLL is used.
+[HKLM\SYSTEM\CurrentControlSet\Services\DoSvc]
+"DependOnService"=multi:"RpcSs"
+"DisplayName"="Delivery Optimization"
+"Description"="Delivery Optimization HTTP origin transfers"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k MimeDo -p"
+"ObjectName"="NT AUTHORITY\\NetworkService"
+"RequiredPrivileges"=multi:"SeImpersonatePrivilege","SeChangeNotifyPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\DoSvc\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\dosvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\DoSvc\Security]
+"Security"=hex:01,00,04,80,84,00,00,00,90,00,00,00,00,00,00,00,14,00,00,00,02,00,70,00,05,00,00,00,00,00,14,00,fd,01,02,00,01,01,00,00,00,00,00,05,12,00,00,00,00,00,18,00,ff,01,0f,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,04,00,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,0b,00,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,06,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost]
+"MimeDo"=multi:"DoSvc"
+
+[HKCR\CLSID\{5B99FA76-721C-423C-ADAC-56D03C8A8007}]
+@="Delivery Optimization"
+"AppID"="{379001DE-7108-4A45-8A74-6CD0A9FBEF2C}"
+
+[HKCR\AppID\{379001DE-7108-4A45-8A74-6CD0A9FBEF2C}]
+@="Delivery Optimization"
+"LocalService"="DoSvc"
+
+[HKCR\CLSID\{3A29F217-62D1-4EB4-91EF-C99D992F8034}\InprocServer32]
+@=expand:"%SystemRoot%\\System32\\mimedops.dll"
+"ThreadingModel"="Both"
+
+[HKCR\Interface\{400E2D4A-1431-4C1A-A748-39CA472CFDB1}\ProxyStubClsid32]
+@="{3A29F217-62D1-4EB4-91EF-C99D992F8034}"
+
+[HKCR\Interface\{FBBD7FC0-C147-4727-A38D-827EF071EE77}\ProxyStubClsid32]
+@="{3A29F217-62D1-4EB4-91EF-C99D992F8034}"
+
+[HKCR\Interface\{D166E8E3-A90E-4392-8E87-05E996D3747D}\ProxyStubClsid32]
+@="{3A29F217-62D1-4EB4-91EF-C99D992F8034}"

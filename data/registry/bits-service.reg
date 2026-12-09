@@ -1,0 +1,35 @@
+; Mime BITS: isolated demand-start host and protected versioned store.
+; Old Mime qmgr.dll remains available for explicit CLSCTX_INPROC_SERVER callers.
+[HKLM\SYSTEM\CurrentControlSet\Services\BITS]
+"DependOnService"=multi:"RpcSs"
+"DisplayName"="Background Intelligent Transfer Service"
+"Description"="Background transfer of files to and from HTTP(S) servers"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k MimeBits -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeImpersonatePrivilege","SeChangeNotifyPrivilege","SeTcbPrivilege","SeAssignPrimaryTokenPrivilege","SeIncreaseQuotaPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\BITS\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\qmgrsvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\BITS\Security]
+"Security"=hex:01,00,04,80,84,00,00,00,90,00,00,00,00,00,00,00,14,00,00,00,02,00,70,00,05,00,00,00,00,00,14,00,fd,01,02,00,01,01,00,00,00,00,00,05,12,00,00,00,00,00,18,00,ff,01,0f,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,04,00,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,0b,00,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,06,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost]
+"MimeBits"=multi:"BITS"
+
+[HKLM\SOFTWARE\Mime\Transfer\BITS-v1]
+#security O:SYG:SYD:P(A;CI;KA;;;SY)
+"Version"=dword:00000001
+
+[HKCR\CLSID\{4991D34B-80A1-4291-83B6-3328366B9097}]
+@="Background Intelligent Transfer Control Class"
+"AppID"="{69AD4AEE-51BE-439B-A92C-86AE490E8B30}"
+
+[HKCR\AppID\{69AD4AEE-51BE-439B-A92C-86AE490E8B30}]
+@="Background Intelligent Transfer Service"
+"LocalService"="BITS"

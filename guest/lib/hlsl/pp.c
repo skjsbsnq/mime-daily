@@ -126,6 +126,7 @@ static HlToken *tokenize(Pp *pp, uint32_t file)
     uint32_t line = 1;
     HlToken head = {}, *tail = &head;
     uint8_t flags = TF_BOL;
+    uint32_t error_text_line = 0;
     while (p < end) {
         char c = *p;
         if (c == '\n') {
@@ -169,6 +170,10 @@ static HlToken *tokenize(Pp *pp, uint32_t file)
                 p++;
             t = new_token(h, TK_IDENT, start, (uint32_t)(p - start), loc);
             t->ident = hl_intern(h, start, (size_t)(p - start));
+            /* The remainder of #error is diagnostic text and may contain apostrophes. */
+            if (t->ident == pp->k_error && !(flags & TF_BOL) && (tail->flags & TF_BOL) &&
+                hl_is_punct(tail, '#') && tail->loc.line == line)
+                error_text_line = line;
         } else if (is_digit(c) || (c == '.' && p + 1 < end && is_digit(p[1]))) {
             p++;
             while (p < end) {
@@ -193,9 +198,10 @@ static HlToken *tokenize(Pp *pp, uint32_t file)
                     p++;
                 p++;
             }
-            if (p >= end || *p != c)
-                hl_error(h, loc, 1005, c == '"' ? "newline in string constant" : "newline in character constant");
-            else
+            if (p >= end || *p != c) {
+                if (line != error_text_line)
+                    hl_error(h, loc, 1005, c == '"' ? "newline in string constant" : "newline in character constant");
+            } else
                 p++;
             t = new_token(h, c == '"' ? TK_STRING : TK_CHAR, start, (uint32_t)(p - start), loc);
         } else {

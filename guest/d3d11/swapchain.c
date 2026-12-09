@@ -10,6 +10,10 @@
  * its intervals, and Present waits when more frames than the latency allows are still to show.
  */
 #include "d3d11_private.h"
+#include "present_latency.h"
+#include "present_profile.h"
+#include <mime/ntapi.h>
+#include <mime/mvk_wsi_fifo.h>
 #include <mime/vblank.h>
 
 #define MAX_IMAGES 8
@@ -54,8 +58,12 @@ typedef struct D3dSwapChain {
 
     UINT present_count;
     UINT64 frame_serials[16];
+    LONGLONG pace_hz, pace_start, pace_deadline, pace_period;
+    LONGLONG pace_previous, pace_longest;
+    UINT pace_frames;
     UINT max_latency;
     HANDLE latency;
+    D11PresentProfile *present_profile;
     DXGI_COLOR_SPACE_TYPE color_space;
     VkColorSpaceKHR space;
     BOOL has_metadata;
@@ -97,6 +105,7 @@ static D3dSwapChain *media_impl(IDXGISwapChainMedia *iface) { return CONTAINING_
 static void destroy_swapchain(D3dSwapChain *sc)
 {
     D3dVk *vk = &sc->device->vk;
+    sc->pace_start = 0;
     if (!sc->swapchain)
         return;
     D3dContextFlush(sc->device->immediate);
@@ -245,13 +254,20 @@ static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode)
     info.presentMode = chosen;
     info.clipped = TRUE;
     info.oldSwapchain = sc->swapchain;
+    PFN_vkCreateSwapchainKHR create = vk->vkCreateSwapchainKHR;
+    if (mode == VK_PRESENT_MODE_FIFO_KHR && chosen == mode && sc->window && !sc->fullscreen_state) {
+        PFN_vkCreateSwapchainKHR window_fifo =
+            (PFN_vkCreateSwapchainKHR)vk->vkGetDeviceProcAddr(vk->device, MVK_D3D11_FIFO_SWAPCHAIN);
+        if (window_fifo)
+            create = window_fifo;
+    }
     VkSwapchainKHR swapchain;
-    r = vk->vkCreateSwapchainKHR(vk->device, &info, nullptr, &swapchain);
+    r = create(vk->device, &info, nullptr, &swapchain);
     /* the old one may be what keeps the new one from fitting. */
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && sc->swapchain) {
         destroy_swapchain(sc);
         info.oldSwapchain = VK_NULL_HANDLE;
-        r = vk->vkCreateSwapchainKHR(vk->device, &info, nullptr, &swapchain);
+        r = create(vk->device, &info, nullptr, &swapchain);
     }
     if (r != VK_SUCCESS)
         return r;
@@ -309,7 +325,67 @@ static HRESULT create_back_buffer(D3dSwapChain *sc)
 
 /* ------------------------------------------------------------------ presenting */
 
-static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
+static VkResult present_acquire(D3dSwapChain *sc, UINT slot, UINT *index, const D11PresentSample *sample)
+{
+    D3dVk *vk = &sc->device->vk;
+    if (sample && sc->present_profile->traced_acquire)
+        return sc->present_profile->traced_acquire(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot],
+                                                  VK_NULL_HANDLE, index, sample->key);
+    return vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE, index);
+}
+
+/* Measure the achieved rate across a whole group (including blocked calls).
+ * Bound the short returns below that rate, leaving headroom for work between
+ * Presents. The copy and its dependencies must be submitted before pacing. */
+static LONGLONG fifo_pacing_delay(D3dSwapChain *sc)
+{
+    LARGE_INTEGER qpc;
+    if (!sc->pace_hz) {
+        if (!QueryPerformanceFrequency(&qpc) || qpc.QuadPart <= 0)
+            return 0;
+        sc->pace_hz = qpc.QuadPart;
+    }
+    if (!QueryPerformanceCounter(&qpc))
+        return 0;
+    LONGLONG now = qpc.QuadPart;
+    if (!sc->pace_start || now - sc->pace_deadline > sc->pace_hz / 10) {
+        sc->pace_previous = now;
+        sc->pace_longest = 0;
+        sc->pace_start = now;
+        sc->pace_deadline = now;
+        sc->pace_frames = 0;
+        sc->pace_period = 0;
+        return 0;
+    }
+    LONGLONG elapsed = now - sc->pace_previous;
+    sc->pace_previous = now;
+    if (elapsed > sc->pace_longest)
+        sc->pace_longest = elapsed;
+    if (++sc->pace_frames == 8) {
+        LONGLONG period = (now - sc->pace_start) / 8;
+        LONGLONG refresh_period = sc->pace_hz / MimeRefreshRate();
+        LONGLONG other_seven = (now - sc->pace_start - sc->pace_longest) / 7;
+        sc->pace_longest = 0;
+        /* At the panel's cadence, a blocked Present is not a new target
+         * rate. One isolated late submission can skew the whole group. */
+        if (period >= refresh_period * 7 / 8 &&
+            (period <= refresh_period * 9 / 8 || (other_seven >= refresh_period * 7 / 8 &&
+                                                 other_seven <= refresh_period * 9 / 8)))
+            sc->pace_period = refresh_period;
+        else
+            sc->pace_period = period > 0 && period < sc->pace_hz / 30 ? period * 15 / 16 : 0;
+        sc->pace_frames = 0;
+        sc->pace_start = now;
+    }
+    LONGLONG remaining = sc->pace_deadline + sc->pace_period - now;
+    if (remaining < 0 || remaining > sc->pace_period)
+        remaining = 0;
+    sc->pace_deadline = now + remaining;
+    /* Preserve the fractional millisecond on high-refresh outputs. */
+    return remaining * 10000000 / sc->pace_hz;
+}
+
+static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags, D11PresentSample *sample, LONGLONG *delay)
 {
     D3dDevice *device = sc->device;
     D3dVk *vk = &device->vk;
@@ -328,25 +404,28 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
         (made = create_swapchain(sc, mode)) != VK_SUCCESS)
         return present_failed(sc, made);
 
+    D11PresentNext(sample, D11P_SLOT_WAIT);
     UINT slot = sc->present_count % SEMAPHORES;
+    if (sample)
+        sample->slot_target = sc->acquire_serial[slot];
     D3dWaitSerial(device, sc->acquire_serial[slot]);
     if (!sc->acquire[slot]) {
         VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->acquire[slot]);
     }
+    D11PresentNext(sample, D11P_ACQUIRE);
     UINT index = 0;
-    VkResult r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
-                                           &index);
+    VkResult r = present_acquire(sc, slot, &index, sample);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         /* the window was resized. */
         if ((made = create_swapchain(sc, mode)) != VK_SUCCESS)
             return present_failed(sc, made);
-        r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
-                                      &index);
+        r = present_acquire(sc, slot, &index, sample);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
         return present_failed(sc, r);
 
+    D11PresentNext(sample, D11P_RECORD);
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return E_OUTOFMEMORY;
@@ -401,6 +480,7 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
     vk->vkCmdPipelineBarrier2(cmd, &dep);
     D3dContextUse(c, sc->back);
 
+    D11PresentNext(sample, D11P_SUBMIT);
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     wait.semaphore = sc->acquire[slot];
     wait.stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
@@ -409,6 +489,8 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     UINT64 serial = D3dContextSubmit(c, &wait, &signal);
     sc->acquire_serial[slot] = serial;
+    if (sample)
+        sample->submit_serial = serial;
 
     VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     info.waitSemaphoreCount = 1;
@@ -416,20 +498,53 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
+    D11PresentNext(sample, D11P_QUEUE_LOCK);
     AcquireSRWLockExclusive(device->queue_lock);
-    VkResult presented = vk->vkQueuePresentKHR(device->queue, &info);
+    D11PresentNext(sample, D11P_WIRE_PRESENT);
+    VkResult presented = sample && sc->present_profile->traced_present
+                             ? sc->present_profile->traced_present(device->queue, &info, sample->key)
+                             : vk->vkQueuePresentKHR(device->queue, &info);
     ReleaseSRWLockExclusive(device->queue_lock);
     if (presented == VK_ERROR_DEVICE_LOST)
         return D3dCheckResult(device, presented);
 
-    /* keep the gpu at most the latency's worth of frames behind. */
-    UINT latency = sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT ? sc->max_latency
-                                                                                        : device->max_frame_latency;
+    D11PresentNext(sample, D11P_LATENCY_WAIT);
+    /* Keep the GPU at most the latency's worth of frames behind. The
+     * opt-in tightens this budget only for ordinary windowed VSync. */
+    UINT request = __atomic_load_n(&device->requested_frame_latency, __ATOMIC_RELAXED);
+    UINT latency = D11WindowFrameLatency(request, sc->max_latency,
+                                         (sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0,
+                                         device->vsync_low_latency, sc->fullscreen_state, interval, flags);
     sc->frame_serials[sc->present_count % 16] = serial;
     sc->present_count++;
     latency = D3D_MAX(1, D3D_MIN(latency, 15));
-    if (sc->present_count > latency)
-        D3dWaitSerial(device, sc->frame_serials[(sc->present_count - latency - 1) % 16]);
+    if (sample)
+        sample->latency = latency;
+    if (sc->present_count > latency) {
+        UINT64 target = sc->frame_serials[(sc->present_count - latency - 1) % 16];
+        if (sample)
+            sample->latency_target = target;
+        if (device->recheck_present_serial && target > device->completed && (latency == 1 || latency == 3) && interval == 1 &&
+            !flags && !sc->fullscreen_state && !(sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+            /* The shared timeline counter can advance while the explicit wake request
+             * is still in the wire queue. Recheck briefly before arming a blocking wait. */
+            LARGE_INTEGER pause = {.QuadPart = -5000}; /* relative 100 ns units, 0.5 ms */
+            for (UINT i = 0; i < 32; ++i) {
+                UINT64 value;
+                if (vk->vkGetSemaphoreCounterValue(vk->device, device->timeline, &value) != VK_SUCCESS || value >= target)
+                    break;
+                if (NtDelayExecution(FALSE, &pause) != STATUS_SUCCESS)
+                    break;
+            }
+        }
+        D3dWaitSerial(device, target);
+    }
+    D11PresentNext(sample, D11P_FINISH);
+    if (presented == VK_SUCCESS && (latency == 1 || latency == 3) && interval == 1 && !flags && !sc->fullscreen_state &&
+        !(sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+        *delay = fifo_pacing_delay(sc);
+    else
+        sc->pace_start = 0;
     if (sc->latency)
         ReleaseSemaphore(sc->latency, 1, nullptr);
     return device->removed != S_OK ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
@@ -548,7 +663,7 @@ static HRESULT present_composition(D3dSwapChain *sc, UINT interval, UINT flags, 
     QueryPerformanceCounter(&counter);
     UINT64 now = (UINT64)counter.QuadPart;
     UINT latency = sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT ? sc->max_latency
-                                                                                        : device->max_frame_latency;
+        : D11DeviceFrameLatency(__atomic_load_n(&device->requested_frame_latency, __ATOMIC_RELAXED));
     latency = D3D_MAX(1, D3D_MIN(latency, 15));
     for (;;) {
         UINT64 current = MimeVblankIndex(&vblank, now), oldest = 0;
@@ -668,6 +783,7 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
     if (sc->latency)
         CloseHandle(sc->latency);
     MimePrivateClear(&sc->data);
+    D11PresentProfileDestroy(sc->present_profile, sc);
     sc->factory->lpVtbl->Release(sc->factory);
     device->iface.lpVtbl->Release(&device->iface);
     HeapFree(GetProcessHeap(), 0, sc);
@@ -705,9 +821,28 @@ static HRESULT STDMETHODCALLTYPE sc_get_device(IDXGISwapChain4 *iface, REFIID ri
 
 static HRESULT present_locked(D3dSwapChain *sc, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS *params)
 {
+    D11PresentProfile *profile = sc->present_profile;
+    D11PresentSample row;
+    D11PresentSample *sample = profile && D11PresentBegin(profile, &row, interval, flags) ? &row : nullptr;
     EnterCriticalSection(&sc->device->immediate->lock);
-    HRESULT hr = sc->composition ? present_composition(sc, interval, flags, params) : present(sc, interval, flags);
+    D11PresentNext(sample, D11P_PRELUDE);
+    LONGLONG delay = 0;
+    HRESULT hr = sc->composition ? present_composition(sc, interval, flags, params) : present(sc, interval, flags, sample, &delay);
+    if (sample)
+        D11PresentEnd(sample, hr);
     LeaveCriticalSection(&sc->device->immediate->lock);
+    if (sample) {
+        sample->delay_ms = (UINT)(delay / 10000);
+        sample->sleep_begin = MimeStageProfileNow();
+    }
+    if (delay) {
+        LARGE_INTEGER relative = {.QuadPart = -delay};
+        NtDelayExecution(FALSE, &relative);
+    }
+    if (sample) {
+        sample->sleep_end = MimeStageProfileNow();
+        D11PresentPublish(profile, sample);
+    }
     /* notify only once the device is free again. */
     if (SUCCEEDED(hr) && sc->composition && !(flags & DXGI_PRESENT_TEST))
         notify_listeners(sc);
@@ -1439,6 +1574,7 @@ HRESULT D3dCreateSwapChain(D3dDevice *device, IDXGIFactory *factory, HWND window
         sc->fullscreen_state = FALSE;
         sc_set_fullscreen_state(&sc->iface, TRUE, nullptr);
     }
+    sc->present_profile = D11PresentProfileCreate(&device->vk);
     *out = (IDXGISwapChain1 *)&sc->iface;
     return S_OK;
 }

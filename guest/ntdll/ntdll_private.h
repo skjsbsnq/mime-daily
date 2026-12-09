@@ -30,6 +30,7 @@ FORCEINLINE HANDLE NtCurrentThreadId(void)
 }
 
 void LdrpInitializeProcessHeap(void);
+void LdrpEnableHeapArenas(void);
 PVOID LdrpImageDirectory(PVOID base, USHORT index, PULONG size);
 PIMAGE_NT_HEADERS LdrpNtHeaders(PVOID base);
 #if defined(__x86_64__) && !defined(MIME_X64_NATIVE)

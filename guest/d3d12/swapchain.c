@@ -4,9 +4,27 @@
  * the queue after the program's work, then presents it. sync interval 0 presents immediately, others use fifo.
  */
 #include "d3d12_private.h"
+#include "../d3d11/stage_profile.h"
+#include <mime/vk_gpu_clock.h>
 
 #define MAX_IMAGES 8
 #define SLOTS 16
+#define GPU_PROFILE_PERIOD 61
+#define GPU_PROFILE_PAIRS 512
+
+/* Fresh pairs are reserved for the whole diagnostic run. Read them only at
+ * teardown, after the existing queue idle wait, so there is no synchronous
+ * Vulkan RPC in the render loop just to collect a result. */
+typedef struct D12PresentGpuProfile {
+    VkQueryPool pool;
+    PFN_vkGetQueryPoolResults get_results;
+    UINT bits, pairs, skipped, pending[SLOTS];
+    double period;
+    UINT64 frequency;
+    struct {
+        UINT64 submitted, retired;
+    } samples[GPU_PROFILE_PAIRS];
+} D12PresentGpuProfile;
 
 typedef struct D12SwapChain {
     IDXGISwapChain4 iface;
@@ -25,6 +43,9 @@ typedef struct D12SwapChain {
     LONG windowed_style, windowed_ex_style;
     D12Resource *buffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     MimePrivateData data;
+    MimeStageProfile *profile;
+    D12PresentGpuProfile *gpu;
+    BOOL copy_present, copy_logged;
 
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
@@ -54,16 +75,111 @@ typedef struct D12SwapChain {
 
 static D12SwapChain *impl(IDXGISwapChain4 *iface) { return CONTAINING_RECORD(iface, D12SwapChain, iface); }
 
-static void wait_serial(D12SwapChain *sc, UINT64 serial)
+static VkResult wait_serial(D12SwapChain *sc, UINT64 serial)
 {
     if (!serial)
-        return;
+        return VK_SUCCESS;
     D12Vk *vk = &sc->device->vk;
     VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &sc->queue->timeline;
     wait.pValues = &serial;
-    vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX);
+    return vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX);
+}
+
+static D12PresentGpuProfile *gpu_profile_create(D12SwapChain *sc)
+{
+    char enabled[2];
+    if (GetEnvironmentVariableA("MIME_D3D12_GPU_PROFILE", enabled, sizeof(enabled)) != 1 || enabled[0] != '1')
+        return nullptr;
+    D12Vk *vk = &sc->device->vk;
+    VkQueueFamilyProperties families[32];
+    UINT count = RTL_NUMBER_OF(families), family = sc->queue->family;
+    vk->vkGetPhysicalDeviceQueueFamilyProperties(vk->physical, &count, families);
+    UINT bits = family < count ? families[family].timestampValidBits : 0;
+    float period = sc->device->properties.limits.timestampPeriod;
+    LARGE_INTEGER frequency;
+    PFN_vkGetQueryPoolResults get = (PFN_vkGetQueryPoolResults)vk->vkGetDeviceProcAddr(vk->device,
+                                                                                   "vkGetQueryPoolResults");
+    if (!get || !mime_vk_timestamp_supported(bits, period) ||
+        !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
+        D12Log("mime-gpu-profile d12-transfer unsupported family=%u valid_bits=%u", family, bits);
+        return nullptr;
+    }
+    D12PresentGpuProfile *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*p));
+    if (!p)
+        return nullptr;
+    VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                  .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * GPU_PROFILE_PAIRS};
+    VkResult r = vk->vkCreateQueryPool(vk->device, &info, nullptr, &p->pool);
+    if (r != VK_SUCCESS) {
+        D12Log("mime-gpu-profile d12-transfer query_pool_error=%d", (int)r);
+        HeapFree(GetProcessHeap(), 0, p);
+        return nullptr;
+    }
+    /* Each pair is written at most once, even across swapchain recreation. */
+    vk->vkResetQueryPool(vk->device, p->pool, 0, info.queryCount);
+    p->bits = bits;
+    p->period = period;
+    p->frequency = (UINT64)frequency.QuadPart;
+    p->get_results = get;
+    return p;
+}
+
+static void gpu_profile_retire(D12PresentGpuProfile *p, UINT slot, VkResult result)
+{
+    UINT n = p->pending[slot];
+    if (!n)
+        return;
+    if (result == VK_SUCCESS)
+        p->samples[n - 1].retired = MimeStageProfileNow();
+    p->pending[slot] = 0;
+}
+
+static void gpu_profile_destroy(D12SwapChain *sc, VkResult idle)
+{
+    D12PresentGpuProfile *p = sc->gpu;
+    if (!p)
+        return;
+    D12Vk *vk = &sc->device->vk;
+    for (UINT i = 0; i < SLOTS; i++)
+        gpu_profile_retire(p, i, idle);
+    MimeStageStat stat = {};
+    if (idle == VK_SUCCESS) {
+        /* Skip unretired pairs. Bound the reply size and group contiguous pairs. */
+        for (UINT first = 0, end; first < p->pairs; first = end) {
+            if (!p->samples[first].retired) {
+                end = first + 1;
+                continue;
+            }
+            MimeVkTimestamp rows[32][2] = {};
+            for (end = first + 1; end < p->pairs && end - first < RTL_NUMBER_OF(rows) && p->samples[end].retired; end++)
+                ;
+            VkResult r = p->get_results(vk->device, p->pool, 2 * first, 2 * (end - first),
+                                         sizeof(rows[0]) * (end - first), rows, sizeof(rows[0][0]),
+                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            if (r != VK_SUCCESS && r != VK_NOT_READY)
+                continue;
+            for (UINT i = first; i < end; i++) {
+                uint64_t ns;
+                UINT64 before = p->samples[i].submitted, after = p->samples[i].retired;
+                if (after >= before && mime_vk_timestamp_delta(rows[i - first][0], rows[i - first][1],
+                        p->bits, p->period, (double)(after - before) * 1e9 / p->frequency, &ns)) {
+                    stat.count++;
+                    stat.total += ns;
+                    stat.maximum = D12_MAX(stat.maximum, ns);
+                    stat.buckets[MimeStageProfileBucket(ns)]++;
+                }
+            }
+        }
+    }
+    D12Log("mime-gpu-profile d12-transfer family=%u valid_bits=%u period_ps=%llu every=%u issued=%u cap_dropped=%u",
+           sc->queue->family, p->bits, (UINT64)(p->period * 1000), GPU_PROFILE_PERIOD, p->pairs, p->skipped);
+    D12Log("mime-gpu-profile d12-transfer count=%llu total_ns=%llu max_ns=%llu", stat.count, stat.total, stat.maximum);
+    D12Log("mime-gpu-profile d12-transfer p50_upper_ns=%llu p95_upper_ns=%llu p99_upper_ns=%llu",
+           MimeStageProfileQuantile(&stat, 50), MimeStageProfileQuantile(&stat, 95), MimeStageProfileQuantile(&stat, 99));
+    vk->vkDestroyQueryPool(vk->device, p->pool, nullptr);
+    HeapFree(GetProcessHeap(), 0, p);
 }
 
 /* ------------------------------------------------------------------ the vulkan swap chain */
@@ -262,7 +378,48 @@ static void release_buffers(D12SwapChain *sc)
 
 /* ------------------------------------------------------------------ presenting */
 
-static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
+enum {
+    DP_PRELUDE, DP_MODE_CREATE, DP_SLOT_WAIT, DP_SLOT_INIT, DP_ACQUIRE, DP_ACQUIRE_RECREATE,
+    DP_RECORD, DP_SUBMIT, DP_QUEUE_SETUP, DP_QUEUE_LOCK, DP_QUEUE_PRESENT, DP_LATENCY_SETUP,
+    DP_LATENCY_WAIT, DP_FINISH, DP_TOTAL, DP_STAGE_COUNT,
+};
+enum {
+    DP_INTERVAL_ZERO, DP_INTERVAL_NONZERO, DP_SLOT_WAIT_CALLS, DP_SLOT_WAIT_NONZERO,
+    DP_SLOT_INIT_CALLS, DP_ACQUIRE_CALLS, DP_ACQUIRE_RETRIES, DP_RECREATE_CALLS,
+    DP_SUBMIT_CALLS, DP_QUEUE_PRESENT_CALLS, DP_LATENCY_WAIT_CALLS, DP_LATENCY_WAIT_NONZERO,
+    DP_COMPLETED, DP_EARLY_RETURN, DP_COUNTER_COUNT,
+};
+static const char *const present_profile_stages[] = {
+    "prelude", "mode_create", "slot_wait", "slot_init", "acquire", "acquire_recreate",
+    "record_blit", "queue_submit", "queue_setup", "queue_lock", "queue_present", "latency_setup",
+    "latency_wait", "finish", "total",
+};
+static const char *const present_profile_counters[] = {
+    "interval_zero", "interval_nonzero", "slot_wait_calls", "slot_wait_nonzero",
+    "slot_init_calls", "acquire_calls", "acquire_retries", "recreate_calls",
+    "submit_calls", "queue_present_calls", "latency_wait_calls", "latency_wait_nonzero",
+    "completed", "early_return",
+};
+
+typedef struct D12PresentSample {
+    UINT64 ticks[DP_STAGE_COUNT], counters[DP_COUNTER_COUNT];
+    UINT64 begin, last;
+    UINT stage;
+} D12PresentSample;
+
+/* Only clock reads and stack accumulation happen between checkpoints. Histogram
+ * updates run after total ends. Repeated acquire attempts share one per-call bin. */
+static inline void present_profile_next(D12PresentSample *sample, UINT stage)
+{
+    if (!sample)
+        return;
+    UINT64 now = MimeStageProfileNow();
+    sample->ticks[sample->stage] += now - sample->last;
+    sample->last = now;
+    sample->stage = stage;
+}
+
+static HRESULT present_body(D12SwapChain *sc, UINT interval, UINT flags, D12PresentSample *sample)
 {
     D12Device *device = sc->device;
     D12Vk *vk = &device->vk;
@@ -275,12 +432,28 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     D12Resource *back = sc->buffers[sc->current];
     sc->current = (sc->current + 1) % sc->desc.BufferCount;
     VkPresentModeKHR mode = interval ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
-    if ((!sc->swapchain || sc->mode != mode) && !create_swapchain(sc, mode))
-        return S_OK;
+    if (!sc->swapchain || sc->mode != mode) {
+        present_profile_next(sample, DP_MODE_CREATE);
+        if (sample)
+            sample->counters[DP_RECREATE_CALLS]++;
+        if (!create_swapchain(sc, mode))
+            return S_OK;
+    }
 
     UINT slot = sc->present_count % SLOTS;
-    wait_serial(sc, sc->slot_serial[slot]);
+    present_profile_next(sample, DP_SLOT_WAIT);
+    if (sample) {
+        sample->counters[DP_SLOT_WAIT_CALLS]++;
+        sample->counters[DP_SLOT_WAIT_NONZERO] += sc->slot_serial[slot] != 0;
+    }
+    VkResult retired = wait_serial(sc, sc->slot_serial[slot]);
+    D12PresentGpuProfile *gpu = sc->gpu;
+    if (gpu)
+        gpu_profile_retire(gpu, slot, retired);
+    present_profile_next(sample, DP_SLOT_INIT);
     if (!sc->acquire[slot]) {
+        if (sample)
+            sample->counters[DP_SLOT_INIT_CALLS]++;
         VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->acquire[slot]);
         VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -290,17 +463,29 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
         vk->vkAllocateCommandBuffers(vk->device, &alloc, &sc->commands[slot]);
     }
     UINT index = 0;
+    present_profile_next(sample, DP_ACQUIRE);
+    if (sample)
+        sample->counters[DP_ACQUIRE_CALLS]++;
     VkResult r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
                                            &index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        present_profile_next(sample, DP_ACQUIRE_RECREATE);
+        if (sample) {
+            sample->counters[DP_RECREATE_CALLS]++;
+            sample->counters[DP_ACQUIRE_RETRIES]++;
+        }
         if (!create_swapchain(sc, mode))
             return S_OK;
+        present_profile_next(sample, DP_ACQUIRE);
+        if (sample)
+            sample->counters[DP_ACQUIRE_CALLS]++;
         r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
                                       &index);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
         return S_OK;
 
+    present_profile_next(sample, DP_RECORD);
     VkCommandBuffer cmd = sc->commands[slot];
     vk->vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -336,8 +521,34 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     blit.srcOffsets[1] = (VkOffset3D){(INT)width, (INT)height, 1};
     blit.dstSubresource = blit.srcSubresource;
     blit.dstOffsets[1] = (VkOffset3D){(INT)sc->extent.width, (INT)sc->extent.height, 1};
-    vk->vkCmdBlitImage(cmd, back->image, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    BOOL measure = gpu && !(sc->present_count % GPU_PROFILE_PERIOD);
+    if (measure && gpu->pairs == GPU_PROFILE_PAIRS) {
+        gpu->skipped++;
+        measure = FALSE;
+    }
+    if (measure)
+        vk->vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, gpu->pool, 2 * gpu->pairs);
+    /* The pixel centers coincide and no color/alpha conversion is needed.
+     * Never substitute a copy for scaling, cropping, sRGB, or HDR. */
+    if (sc->copy_present && width && height && width == back->desc.Width && height == back->desc.Height &&
+        width == sc->extent.width && height == sc->extent.height && sc->format == back->fmt->vk &&
+        (sc->format == VK_FORMAT_R8G8B8A8_UNORM || sc->format == VK_FORMAT_B8G8R8A8_UNORM) &&
+        (sc->desc.AlphaMode == DXGI_ALPHA_MODE_UNSPECIFIED || sc->desc.AlphaMode == DXGI_ALPHA_MODE_IGNORE) &&
+        sc->color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && sc->space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        VkImageCopy copy = {.srcSubresource = blit.srcSubresource, .dstSubresource = blit.dstSubresource,
+                            .extent = {width, height, 1}};
+        vk->vkCmdCopyImage(cmd, back->image, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        if (!sc->copy_logged) {
+            D12Log("mime-d3d12-present-copy format=%u extent=%ux%u", (unsigned)sc->format, width, height);
+            sc->copy_logged = TRUE;
+        }
+    } else {
+        vk->vkCmdBlitImage(cmd, back->image, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
+    if (measure)
+        vk->vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, gpu->pool, 2 * gpu->pairs + 1);
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
@@ -353,7 +564,15 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = sc->present[index];
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    present_profile_next(sample, DP_SUBMIT);
+    if (sample)
+        sample->counters[DP_SUBMIT_CALLS]++;
+    if (measure) {
+        gpu->samples[gpu->pairs].submitted = MimeStageProfileNow();
+        gpu->pending[slot] = ++gpu->pairs;
+    }
     UINT64 serial = D12QueueSubmit(sc->queue, &cmd, 1, &wait, 1, &signal, 1);
+    present_profile_next(sample, DP_QUEUE_SETUP);
     sc->slot_serial[slot] = serial;
 
     VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -362,19 +581,55 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
+    present_profile_next(sample, DP_QUEUE_LOCK);
     AcquireSRWLockExclusive(sc->queue->queue_lock);
+    present_profile_next(sample, DP_QUEUE_PRESENT);
+    if (sample)
+        sample->counters[DP_QUEUE_PRESENT_CALLS]++;
     vk->vkQueuePresentKHR(sc->queue->queue, &info);
+    present_profile_next(sample, DP_LATENCY_SETUP);
     ReleaseSRWLockExclusive(sc->queue->queue_lock);
 
     /* no more frames ahead of the gpu than the latency allows, 3 by default like dxgi. */
     sc->present_count++;
     UINT latency = sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT ? sc->max_latency : 3;
     latency = D12_MAX(1u, D12_MIN(latency, (UINT)SLOTS - 1));
-    if (sc->present_count > latency)
-        wait_serial(sc, sc->slot_serial[(sc->present_count - latency - 1) % SLOTS]);
+    present_profile_next(sample, DP_LATENCY_WAIT);
+    if (sc->present_count > latency) {
+        UINT64 latency_serial = sc->slot_serial[(sc->present_count - latency - 1) % SLOTS];
+        if (sample) {
+            sample->counters[DP_LATENCY_WAIT_CALLS]++;
+            sample->counters[DP_LATENCY_WAIT_NONZERO] += latency_serial != 0;
+        }
+        wait_serial(sc, latency_serial);
+    }
+    present_profile_next(sample, DP_FINISH);
     if (sc->latency)
         ReleaseSemaphore(sc->latency, 1, nullptr);
+    if (sample)
+        sample->counters[DP_COMPLETED]++;
     return S_OK;
+}
+
+static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
+{
+    MimeStageProfile *p = sc->profile;
+    if (!MimeStageProfileSample(p))
+        return present_body(sc, interval, flags, nullptr);
+    D12PresentSample sample = {};
+    sample.counters[interval ? DP_INTERVAL_NONZERO : DP_INTERVAL_ZERO] = 1;
+    sample.begin = sample.last = MimeStageProfileNow();
+    sample.stage = DP_PRELUDE;
+    HRESULT hr = present_body(sc, interval, flags, &sample);
+    UINT64 end = MimeStageProfileNow();
+    sample.ticks[sample.stage] += end - sample.last;
+    sample.ticks[DP_TOTAL] = end - sample.begin;
+    sample.counters[DP_EARLY_RETURN] = !sample.counters[DP_COMPLETED];
+    for (UINT i = 0; i < DP_STAGE_COUNT; i++)
+        MimeStageProfileAdd(p, i, sample.ticks[i]);
+    for (UINT i = 0; i < DP_COUNTER_COUNT; i++)
+        p->counters[i] += sample.counters[i];
+    return hr;
 }
 
 /* ------------------------------------------------------------------ IDXGISwapChain4 */
@@ -408,7 +663,8 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
     D12Vk *vk = &sc->device->vk;
     if (sc->fullscreen_state)
         leave_fullscreen(sc);
-    D12QueueWaitIdle(sc->queue);
+    VkResult idle = D12QueueWaitIdle(sc->queue);
+    gpu_profile_destroy(sc, idle);
     destroy_swapchain(sc);
     for (UINT i = 0; i < SLOTS; i++)
         if (sc->acquire[i])
@@ -422,6 +678,8 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
     MimePrivateClear(&sc->data);
     sc->factory->lpVtbl->Release(sc->factory);
     sc->queue->iface.lpVtbl->Release(&sc->queue->iface);
+    MimeStageProfileDestroy(sc->profile, "d3d12_present", sc, present_profile_stages, DP_STAGE_COUNT,
+                            present_profile_counters, DP_COUNTER_COUNT, D12Log);
     HeapFree(GetProcessHeap(), 0, sc);
     return 0;
 }
@@ -963,6 +1221,10 @@ HRESULT D12CreateSwapChain(D12Queue *queue, IDXGIFactory *factory, HWND window, 
         sc->fullscreen_state = FALSE;
         sc_set_fullscreen_state(&sc->iface, TRUE, nullptr);
     }
+    sc->profile = MimeStageProfileCreate("MIME_D3D12_PROFILE");
+    sc->gpu = gpu_profile_create(sc);
+    char copy[2];
+    sc->copy_present = GetEnvironmentVariableA("MIME_D3D12_PRESENT_COPY", copy, sizeof(copy)) == 1 && copy[0] == '1';
     *out = (IDXGISwapChain1 *)&sc->iface;
     return S_OK;
 }

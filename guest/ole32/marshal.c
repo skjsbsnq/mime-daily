@@ -500,6 +500,13 @@ static HRESULT read_objref(IStream *stream, OBJREF_HEAD *head)
     if (head->Signature != OBJREF_SIGNATURE ||
         (head->Flags != OBJREF_STANDARD && head->Flags != OBJREF_CUSTOM && head->Flags != OBJREF_MIME_DIRECT))
         return RPC_E_INVALID_OBJREF;
+    /* Never activate a caller-supplied marshaler or dereference its private
+     * address in a strong-policy service's inbound ORPC call. */
+    if (head->Flags != OBJREF_STANDARD && OleStrongUnmarshal()) {
+        OLE_THREAD *t = OleThreadState(FALSE);
+        if (t && t->OrpcCall)
+            return RPC_E_INVALID_OBJREF;
+    }
     return S_OK;
 }
 

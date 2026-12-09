@@ -662,18 +662,18 @@ UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT coun
     return serial;
 }
 
-void D12QueueWaitIdle(D12Queue *queue)
+VkResult D12QueueWaitIdle(D12Queue *queue)
 {
     D12Device *device = queue->child.device;
     settle(queue);
     UINT64 serial = queue->next_serial - 1;
     if (!serial)
-        return;
+        return VK_SUCCESS;
     VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &queue->timeline;
     wait.pValues = &serial;
-    device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
+    return device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_query(ID3D12CommandQueue *iface, REFIID riid, void **out)

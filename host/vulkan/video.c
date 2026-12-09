@@ -4,6 +4,7 @@
  * device. see video.h.
  */
 #include "video.h"
+#include "queue_sync.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -362,7 +363,9 @@ void mvk_video_close(MvkConnection *c)
     MvkVideo *v = c->video;
     if (!v)
         return;
+    MvkDeviceGuard guard = MvkDeviceEnter(c);
     c->fn.vkDeviceWaitIdle(c->device);
+    MvkDeviceLeave(&guard);
     if (v->decoded)
         mime_info("video: %llu pictures decoded by the gpu", (unsigned long long)v->decoded);
     while (v->sessions) {
@@ -953,9 +956,9 @@ static void finish_skipped_decode(MvkConnection *c, const MvkVideoDecodeInfo *in
                                    in->signal_value, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
         VkSubmitInfo2 sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0,
                              wait_sem ? 1u : 0u, wait_sem ? &w : nullptr, 0, nullptr, 1u, &s};
-        pthread_mutex_lock(&c->queue_lock);
+        MvkQueueGuard guard = MvkQueueEnter(c, q);
         VkResult r = c->fn.vkQueueSubmit2(q, 1, &sub, VK_NULL_HANDLE);
-        pthread_mutex_unlock(&c->queue_lock);
+        MvkQueueLeave(&guard);
         if (r == VK_SUCCESS)
             return;
     }
@@ -1070,9 +1073,9 @@ void mvk_video_decode(MvkCall *call)
     submit.pCommandBufferInfos = &buffer;
     submit.signalSemaphoreInfoCount = signal_count;
     submit.pSignalSemaphoreInfos = signals;
-    pthread_mutex_lock(&c->queue_lock);
+    MvkQueueGuard guard = MvkQueueEnter(c, v->queue);
     VkResult result = c->fn.vkQueueSubmit2(v->queue, 1, &submit, VK_NULL_HANDLE);
-    pthread_mutex_unlock(&c->queue_lock);
+    MvkQueueLeave(&guard);
     mvk_check(call, result, "video decode submit");
     if (result == VK_SUCCESS) {
         job->done = value;

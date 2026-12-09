@@ -12,6 +12,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 CASES = {
+    "contended-heap": ["kernel32"],
+    "wsi-alpha-contract": ["kernel32", "user32", "vulkan-1"],
+    "game-timer-contract": ["kernel32", "ntdll", "winmm", "msvcrt"],
+    "wsi-mailbox-lifecycle": ["kernel32", "user32", "d3d11", "dxgi"],
     "batch17-nlm-contract": ["kernel32", "advapi32", "ole32", "oleaut32", "ws2_32", "iphlpapi", "user32", "msvcrt"],
     "batch17-nlm-user-contract": ["kernel32", "ole32", "oleaut32", "msvcrt"],
     "batch17-dns-contract": ["kernel32", "advapi32", "user32", "msvcrt"],
@@ -363,6 +367,8 @@ def main():
                             "-I", ROOT / "include", "-I", ROOT / "guest/include", "-I", ROOT / "guest/rtl"]
             if name == "rsa-decode":
                 compile_args.append(rsa_define)
+            if name == "wsi-alpha-contract":
+                compile_args += ["-I", ROOT / "third_party/khronos"]
             command(compile_args + ["-c", HERE / (name + ".c"), "-o", obj])
             imports = [library_directory / (library + ".lib") for library in libraries]
             if not all(path.is_file() for path in imports):

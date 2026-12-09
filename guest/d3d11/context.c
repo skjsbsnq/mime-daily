@@ -10,8 +10,22 @@
  * leaves a full barrier for whatever comes next.
  */
 #include "d3d11_private.h"
+#include "stage_profile.h"
 
 #define VTBL_FN(f) ((void *)(f))
+
+/* One sampled draw keeps boundaries on the stack; histogram updates happen afterwards. */
+typedef struct D3dDrawSample {
+    UINT64 ticks[7];
+    UINT phases;
+    UINT table_checks, table_entries, stale_tables, table_rebuilds, epoch_resources;
+} D3dDrawSample;
+
+static inline __attribute__((always_inline)) void draw_checkpoint(D3dDrawSample *sample)
+{
+    if (sample)
+        sample->ticks[++sample->phases] = MimeStageProfileNow();
+}
 
 static D3dContext *impl(ID3D11DeviceContext4 *iface) { return CONTAINING_RECORD(iface, D3dContext, iface); }
 
@@ -458,9 +472,11 @@ static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT 
         D3dView *v = views ? D3dViewFrom(views[i], D3D_VIEW_SRV) : nullptr;
         if (v && bound_as_output(c, v->resource))
             v = nullptr;
-        ref_view(c, &s->srv[slot + i], v);
+        if (s->srv[slot + i] != v) {
+            ref_view(c, &s->srv[slot + i], v);
+            s->table_valid = FALSE;
+        }
     }
-    s->table_valid = FALSE;
 }
 
 static void set_samplers(D3dContext *c, D3dStage stage, UINT slot, UINT count, ID3D11SamplerState *const *samplers)
@@ -759,7 +775,7 @@ static void STDMETHODCALLTYPE rs_set_scissor_rects(ID3D11DeviceContext4 *iface, 
     count = D3D_MIN(count, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
     memcpy(c->scissors, rects, count * sizeof(*rects));
     c->scissor_count = count;
-    c->viewports_dirty = TRUE;
+    c->scissors_dirty = TRUE;
 }
 
 static void STDMETHODCALLTYPE rs_get_state(ID3D11DeviceContext4 *iface, ID3D11RasterizerState **state)
@@ -1166,13 +1182,12 @@ static const D3D11_DEPTH_STENCIL_DESC DEFAULT_DS = {
     {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS},
     {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS}};
 
-static void emit_viewports(D3dContext *c, VkCommandBuffer cmd, VkExtent2D area)
+static VkExtent2D render_area(D3dContext *c, UINT *layers);
+
+static void emit_viewports(D3dContext *c, VkCommandBuffer cmd)
 {
-    D3dVk *vk = &c->child.device->vk;
-    const D3D11_RASTERIZER_DESC2 *rs = c->rasterizer ? &c->rasterizer->desc : &DEFAULT_RS;
     UINT count = D3D_MAX(c->viewport_count, 1);
     VkViewport viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-    VkRect2D scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     for (UINT i = 0; i < count; i++) {
         D3D11_VIEWPORT v = i < c->viewport_count ? c->viewports[i] : (D3D11_VIEWPORT){0, 0, 0, 0, 0, 1};
         /* direct3d's y points down, so a negative height viewport flips vulkan's. */
@@ -1180,6 +1195,21 @@ static void emit_viewports(D3dContext *c, VkCommandBuffer cmd, VkExtent2D area)
             v.Width = v.Height = 1;
         viewports[i] = (VkViewport){v.TopLeftX, v.TopLeftY + v.Height, v.Width, -v.Height,
                                     D3D_MAX(0.0f, D3D_MIN(v.MinDepth, 1.0f)), D3D_MAX(0.0f, D3D_MIN(v.MaxDepth, 1.0f))};
+    }
+    c->child.device->vk.vkCmdSetViewportWithCount(cmd, count, viewports);
+}
+
+static void emit_scissors(D3dContext *c, VkCommandBuffer cmd)
+{
+    D3dVk *vk = &c->child.device->vk;
+    const D3D11_RASTERIZER_DESC2 *rs = c->rasterizer ? &c->rasterizer->desc : &DEFAULT_RS;
+    UINT count = D3D_MAX(c->viewport_count, 1);
+    UINT layers;
+    VkExtent2D area = {0};
+    if (!rs->ScissorEnable)
+        area = render_area(c, &layers);
+    VkRect2D scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (UINT i = 0; i < count; i++) {
         if (rs->ScissorEnable) {
             D3D11_RECT r = i < c->scissor_count ? c->scissors[i] : (D3D11_RECT){0};
             LONG left = D3D_MAX(r.left, 0), top = D3D_MAX(r.top, 0);
@@ -1189,7 +1219,6 @@ static void emit_viewports(D3dContext *c, VkCommandBuffer cmd, VkExtent2D area)
             scissors[i] = (VkRect2D){{0, 0}, area};
         }
     }
-    vk->vkCmdSetViewportWithCount(cmd, count, viewports);
     vk->vkCmdSetScissorWithCount(cmd, count, scissors);
 }
 
@@ -1484,12 +1513,23 @@ static void build_table(D3dContext *c, D3dStage stage, D3dBindingTable *t)
 }
 
 /* stale when a buffer the table read was renamed since. */
-static BOOL table_stale(const D3dStageState *s)
+static inline __attribute__((always_inline)) BOOL table_stale(const D3dStageState *s, D3dDrawSample *sample)
 {
-    for (UINT k = 0; k < s->shader->info.table_count; k++) {
+    UINT count = s->shader->info.table_count;
+    for (UINT k = 0; k < count; k++) {
         const D3dResource *r = s->table_resources[k];
-        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && r->buf.version != s->table_versions[k])
+        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && r->buf.version != s->table_versions[k]) {
+            if (sample) {
+                sample->table_checks++;
+                sample->table_entries += k + 1;
+                sample->stale_tables++;
+            }
             return TRUE;
+        }
+    }
+    if (sample) {
+        sample->table_checks++;
+        sample->table_entries += count;
     }
     return FALSE;
 }
@@ -1498,7 +1538,7 @@ static BOOL table_stale(const D3dStageState *s)
  * uploads and binds the tables of stages whose bindings changed. the other
  * stages only mark their resources used, once per submission or list.
  */
-static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
+static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute, D3dDrawSample *sample)
 {
     D3dDevice *device = c->child.device;
     BOOL changed = FALSE;
@@ -1508,8 +1548,10 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
         D3dStageState *s = &c->stages[stage];
         if (!s->shader)
             continue;
-        if (s->table_valid && !table_stale(s)) {
+        if (s->table_valid && !table_stale(s, sample)) {
             if (s->table_epoch != epoch) {
+                if (sample)
+                    sample->epoch_resources += s->shader->info.table_count;
                 for (UINT k = 0; k < s->shader->info.table_count; k++)
                     D3dContextUse(c, s->table_resources[k]);
                 s->table_epoch = epoch;
@@ -1518,6 +1560,8 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
         }
         UINT count = s->shader->info.table_count;
         D3dBindingTable table;
+        if (sample)
+            sample->table_rebuilds++;
         build_table(c, stage, &table);
         s->table_epoch = epoch;
         /* the set's descriptors span a whole table: reserve room for one, give back the rest. */
@@ -1545,7 +1589,7 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
             c->tables_bound[0] = c->tables_bound[1] = FALSE;
             if (stage != first) {
                 /* the stages before this one have tables in the old chunk: start over. */
-                return emit_tables(c, cmd, compute);
+                return emit_tables(c, cmd, compute, sample);
             }
         }
         changed = TRUE;
@@ -1731,13 +1775,14 @@ static BOOL writes_views(D3dContext *c)
 }
 
 /* FALSE when the draw cannot happen. */
-static BOOL prepare_draw(D3dContext *c)
+static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *c, D3dDrawSample *sample)
 {
     D3dDevice *device = c->child.device;
     D3dVk *vk = &device->vk;
     if (!c->stages[D3D_VS].shader)
         return FALSE;
     begin_commands(c);
+    draw_checkpoint(sample);
     if (!c->cmd)
         return FALSE;
     VkCommandBuffer cmd = c->cmd->buffer;
@@ -1753,7 +1798,10 @@ static BOOL prepare_draw(D3dContext *c)
     }
     if (c->query_count)
         D3dQueriesOpen(c, cmd, TRUE);
-    if (!emit_tables(c, cmd, FALSE))
+    draw_checkpoint(sample);
+    BOOL tables_ready = emit_tables(c, cmd, FALSE, sample);
+    draw_checkpoint(sample);
+    if (!tables_ready)
         return FALSE;
     D3dShader *gs = c->stages[D3D_GS].shader;
     VkShaderEXT gs_shader = gs ? D3dShaderVariant(gs, input_primitive(c)) : VK_NULL_HANDLE;
@@ -1792,6 +1840,7 @@ static BOOL prepare_draw(D3dContext *c)
         c->shaders_dirty = FALSE;
         c->compute_bound = FALSE;
     }
+    draw_checkpoint(sample);
     if (c->state_dirty || c->rs_dirty) {
         emit_rasterizer(c, cmd);
         c->rs_dirty = FALSE;
@@ -1801,15 +1850,20 @@ static BOOL prepare_draw(D3dContext *c)
         c->om_dirty = FALSE;
     }
     if (c->state_dirty || c->viewports_dirty) {
-        UINT layers;
-        emit_viewports(c, cmd, render_area(c, &layers));
+        emit_viewports(c, cmd);
+        c->scissors_dirty = TRUE;
         c->viewports_dirty = FALSE;
+    }
+    if (c->state_dirty || c->scissors_dirty) {
+        emit_scissors(c, cmd);
+        c->scissors_dirty = FALSE;
     }
     if (c->state_dirty || c->vertex_input_dirty) {
         emit_vertex_input(c, cmd);
         c->vertex_input_dirty = FALSE;
     }
     c->state_dirty = FALSE;
+    draw_checkpoint(sample);
     if (so && !c->xfb_active)
         begin_stream_output(c, cmd);
     emit_buffers(c, cmd);
@@ -1826,6 +1880,45 @@ static BOOL prepare_draw(D3dContext *c)
             if (c->om_uav[i])
                 D3dResourceMarkWritten(c->om_uav[i]->resource);
     return TRUE;
+}
+
+static const char *const DRAW_PROFILE_STAGES[] = {
+    "prepare_total", "begin_commands", "rendering_queries", "emit_tables", "shader_binding", "dirty_states",
+    "buffers_tracking",
+};
+
+static const char *const DRAW_PROFILE_COUNTERS[] = {
+    "sampled_success", "sampled_failure", "table_checks", "table_entries_scanned", "tables_stale",
+    "table_rebuilds", "table_epoch_resources",
+};
+
+/* The NULL specialization has no QPC reads. A sampled draw records only boundaries
+ * and local table counters; histogram updates stay outside the measured interval. */
+static BOOL prepare_draw(D3dContext *c)
+{
+    MimeStageProfile *p = c->draw_profile;
+    if (!MimeStageProfileSample(p))
+        return prepare_draw_core(c, nullptr);
+    D3dDrawSample sample = {};
+    sample.ticks[0] = MimeStageProfileNow();
+    BOOL ready = prepare_draw_core(c, &sample);
+    UINT64 end = MimeStageProfileNow();
+    if (ready)
+        sample.phases++;
+    else if (!sample.phases)
+        sample.phases = 1;
+    /* A failed command allocation or table upload finishes the last reached phase. */
+    sample.ticks[sample.phases] = end;
+    MimeStageProfileAdd(p, 0, end - sample.ticks[0]);
+    for (UINT i = 0; i < sample.phases; i++)
+        MimeStageProfileAdd(p, i + 1, sample.ticks[i + 1] - sample.ticks[i]);
+    p->counters[ready ? 0 : 1]++;
+    p->counters[2] += sample.table_checks;
+    p->counters[3] += sample.table_entries;
+    p->counters[4] += sample.stale_tables;
+    p->counters[5] += sample.table_rebuilds;
+    p->counters[6] += sample.epoch_resources;
+    return ready;
 }
 
 /* a draw that wrote views ends rendering with a barrier, so what follows sees its writes. */
@@ -1931,7 +2024,7 @@ static BOOL prepare_dispatch(D3dContext *c)
     if (!c->stages[D3D_CS].shader)
         return FALSE;
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
-    if (!cmd || !emit_tables(c, cmd, TRUE))
+    if (!cmd || !emit_tables(c, cmd, TRUE, nullptr))
         return FALSE;
     if (c->query_count)
         D3dQueriesOpen(c, cmd, FALSE);
@@ -2829,12 +2922,16 @@ HRESULT D3dCreateContext(D3dDevice *device, D3D11_DEVICE_CONTEXT_TYPE type, D3dC
         return E_FAIL;
     }
     clear_state(c);
+    c->draw_profile = MimeStageProfileCreate("MIME_D3D11_PROFILE");
     *out = c;
     return S_OK;
 }
 
 void D3dContextDestroy(D3dContext *c)
 {
+    MimeStageProfileDestroy(c->draw_profile, "d3d11", c, DRAW_PROFILE_STAGES,
+                            RTL_NUMBER_OF(DRAW_PROFILE_STAGES), DRAW_PROFILE_COUNTERS,
+                            RTL_NUMBER_OF(DRAW_PROFILE_COUNTERS), D3dLog);
     D3dDevice *device = c->child.device;
     clear_state(c);
     D3dQueriesRelease(c);

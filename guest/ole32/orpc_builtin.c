@@ -248,7 +248,7 @@ BOOL OrpcBuiltinServer(REFCLSID clsid, const WCHAR **dll)
 
 /* ------------------------------------------------------------------ process global options */
 
-/* CLSID_GlobalOptions settings are kept, but nothing reads them. */
+/* Transfer services select the strong policy in their isolated host. */
 typedef struct IGlobalOptions IGlobalOptions;
 typedef struct IGlobalOptionsVtbl {
     HRESULT(STDMETHODCALLTYPE *QueryInterface)(IGlobalOptions *This, REFIID riid, void **object);
@@ -264,7 +264,12 @@ struct IGlobalOptions {
 static const GUID g_clsid_global_options = {0x0000034B, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
 static const GUID g_iid_global_options = {0x0000015B, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
 /* the runtime settings default to 0x100: the class catalog is the machine's only. */
-static ULONG_PTR g_global_options[6] = {0, 0, 0, 0, 0x100, 0};
+static volatile ULONG_PTR g_global_options[6] = {0, 0, 0, 0, 0x100, 0};
+
+BOOL OleStrongUnmarshal(void)
+{
+    return g_global_options[5] == 1;
+}
 
 static HRESULT STDMETHODCALLTYPE gopt_query(IGlobalOptions *This, REFIID riid, void **object)
 {

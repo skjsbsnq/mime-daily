@@ -108,6 +108,8 @@ HRESULT OrpcReleaseMarshalData(IStream *stream);
 IPSFactoryBuffer *OrpcFactoryFor(REFIID iid);
 BOOL OrpcAutomationClass(REFIID iid, CLSID *clsid);
 BOOL OrpcBuiltinServer(REFCLSID clsid, const WCHAR **dll);
+BOOL OleStrongUnmarshal(void);
+HRESULT OrpcGetTransferClass(REFCLSID clsid, REFIID iid, void **object);
 /* the marshaling class of an interface ole32 carries itself, and its class object, which lives in no dll. */
 BOOL OrpcBuiltinClass(REFIID iid, CLSID *clsid);
 BOOL OrpcBuiltinClassObject(REFCLSID clsid, REFIID iid, void **object, HRESULT *hr);

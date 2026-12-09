@@ -18,6 +18,9 @@ typedef struct MvkConnection MvkConnection;
 struct MvkConnection {
     MimeVm *vm;
     uint32_t index;
+    /* Opt-in diagnostics, owned for the complete connection lifetime. */
+    struct MimeHostProfile *profile;
+    struct MvkMirrorProfile *mirror_profile;
     MvkHeader *header;
     uint8_t *ring;
     uint8_t *reply;
@@ -44,7 +47,9 @@ struct MvkConnection {
     bool pageable;    /* the device enabled pageable device-local memory. */
     bool timelines;   /* the device has timeline semaphores, whether the guest asked for them or not. */
     bool hdr_metadata; /* and VK_EXT_hdr_metadata. */
-    pthread_mutex_t queue_lock; /* the queues, which the presenting thread submits to as well. */
+    pthread_mutex_t queue_lock; /* compatibility fallback when per-queue synchronization is disabled. */
+    struct MvkQueueSync *queue_sync;
+    bool queue_sync_initialized;
     uint32_t queue_count;
     struct {
         VkQueue queue;

@@ -5,8 +5,11 @@
  */
 #include "display.h"
 #include "mvk_host.h"
+#include "fifo_device.h"
+#include "host_profile.h"
 #include "video.h"
 #include "import-buffer.h"
+#include <mime/mvk_wsi_fifo.h>
 
 #ifdef __APPLE__
 #include "../vkmetal/vkmetal.h"
@@ -23,6 +26,137 @@
 #include <unistd.h>
 
 static void dump_hook(MvkConnection *c);
+
+/* Diagnostic state is independent of the watch lock and never protects Vulkan
+ * object lifetime. The connection owns notes/resets; watcher and idle polling
+ * may observe/publish concurrently. No profiler API is called under this lock. */
+typedef struct MvkMirrorSample {
+    uint64_t semaphore, value, serial, submitted_ns, id, last_incomplete_ns;
+    bool observed, published;
+} MvkMirrorSample;
+
+typedef struct MvkMirrorProfile {
+    pthread_mutex_t lock;
+    MvkMirrorSample slots[MVK_MIRRORS];
+} MvkMirrorProfile;
+
+static void mirror_profile_reset(MvkConnection *c, uint32_t slot)
+{
+    MvkMirrorProfile *p = c->mirror_profile;
+    if (!p)
+        return;
+    pthread_mutex_lock(&p->lock);
+    if (slot < MVK_MIRRORS)
+        memset(&p->slots[slot], 0, sizeof(p->slots[slot]));
+    else
+        memset(p->slots, 0, sizeof(p->slots));
+    pthread_mutex_unlock(&p->lock);
+}
+
+static void mirror_profile_note(MvkConnection *c, uint32_t slot, VkSemaphore sem, uint64_t value,
+                                uint64_t serial, uint64_t submitted_ns)
+{
+    MvkMirrorProfile *p = c->mirror_profile;
+    if (!p)
+        return;
+    uint64_t id = MhpNextId(c->profile);
+    pthread_mutex_lock(&p->lock);
+    MvkMirrorSample previous = p->slots[slot];
+    p->slots[slot] = (MvkMirrorSample){.semaphore = (uint64_t)sem, .value = value, .serial = serial,
+        .submitted_ns = submitted_ns, .id = id};
+    pthread_mutex_unlock(&p->lock);
+    MhpCount(c->profile, "mirror_signal_notes", 1);
+    if (previous.id && !previous.observed)
+        MhpCount(c->profile, "mirror_latest_target_replaced_unobserved", 1);
+    if (__atomic_load_n(&c->header->mirror[slot], __ATOMIC_ACQUIRE) >= value)
+        MhpCount(c->profile, "mirror_already_published_before_note", 1);
+    if (!(id % 64)) {
+        MhpTrace(c->profile, "mirror_submit", id, (uint64_t)sem, value, submitted_ns, 0, slot);
+        MhpTrace(c->profile, "mirror_submit_serial", id, (uint64_t)sem, serial, submitted_ns, 0, slot);
+    }
+}
+
+/* These ages start at host driver submit return. The first successful counter
+ * observation is an upper bound on completion visibility, not the GPU's exact
+ * completion instant. Only the latest noted target per slot is correlated. */
+static MvkMirrorSample mirror_profile_capture(MvkConnection *c, uint32_t slot, VkSemaphore sem, uint64_t value,
+                                              uint64_t at_ns, uint64_t read_begin_ns, bool published)
+{
+    MvkMirrorProfile *p = c->mirror_profile;
+    MvkMirrorSample sample = {};
+    if (!p || slot >= MVK_MIRRORS)
+        return sample;
+    pthread_mutex_lock(&p->lock);
+    MvkMirrorSample *s = &p->slots[slot];
+    bool already = published ? s->published : s->observed;
+    if (s->id && s->semaphore == (uint64_t)sem && !already && at_ns >= s->submitted_ns) {
+        if (value >= s->value) {
+            if (published)
+                s->published = true;
+            else
+                s->observed = true;
+            sample = *s;
+        } else if (!published && read_begin_ns >= s->submitted_ns && read_begin_ns > s->last_incomplete_ns) {
+            /* A driver read returned an older value. Its start (not the
+             * return) conservatively bounds timeline visibility from below. */
+            s->last_incomplete_ns = read_begin_ns;
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+    return sample;
+}
+
+static void mirror_profile_observed(MvkConnection *c, const MvkMirrorSample *sample, uint32_t slot,
+                                    VkSemaphore sem, uint64_t value, uint64_t observed_ns)
+{
+    if (!sample->id)
+        return;
+    uint64_t age = observed_ns - sample->submitted_ns;
+    MhpAdd(c->profile, "mirror_submit_to_observed", age);
+    if (!(sample->id % 64))
+        MhpTrace(c->profile, "mirror_observed", sample->id, (uint64_t)sem, value, observed_ns, age, slot);
+}
+
+static void mirror_profile_published(MvkConnection *c, const MvkMirrorSample *sample, uint32_t slot,
+                                     VkSemaphore sem, uint64_t value, uint64_t published_ns,
+                                     uint64_t wait_begin_ns, uint64_t wait_return_ns, uint64_t lock_begin_ns,
+                                     uint64_t lock_end_ns, uint64_t observed_ns, uint64_t get_ns, uint64_t irq_ns)
+{
+    MhpCount(c->profile, "mirror_publications", 1);
+    if (wait_return_ns && published_ns >= wait_return_ns)
+        MhpAdd(c->profile, "watch_return_to_publish", published_ns - wait_return_ns);
+    if (irq_ns && irq_ns >= published_ns)
+        MhpAdd(c->profile, "watch_publish_to_irq", irq_ns - published_ns);
+    if (!sample->id) {
+        MhpCount(c->profile, "mirror_publications_without_latest_note", 1);
+        return;
+    }
+    uint64_t age = published_ns - sample->submitted_ns;
+    MhpAdd(c->profile, "mirror_submit_to_publish", age);
+    /* Both endpoints are host MONOTONIC. A successful driver counter read
+     * bounds when the target became visible, not when the GPU executed it. */
+    if (published_ns >= observed_ns)
+        MhpAdd(c->profile, "mirror_ready_to_publish_lower", published_ns - observed_ns);
+    if (sample->last_incomplete_ns && sample->last_incomplete_ns <= observed_ns && published_ns >= observed_ns) {
+        MhpAdd(c->profile, "mirror_ready_to_publish_upper", published_ns - sample->last_incomplete_ns);
+        MhpAdd(c->profile, "mirror_visibility_bracket_width", observed_ns - sample->last_incomplete_ns);
+    } else {
+        MhpCount(c->profile, "mirror_ready_to_publish_no_upper", 1);
+    }
+    if (!(sample->id % 64)) {
+        MhpTrace(c->profile, "mirror_published", sample->id, (uint64_t)sem, value, published_ns, age, slot);
+        if (wait_return_ns) {
+            MhpTrace(c->profile, "mirror_wait", sample->id, (uint64_t)sem, value,
+                      wait_return_ns, wait_return_ns - wait_begin_ns, slot);
+            MhpTrace(c->profile, "mirror_watch_lock", sample->id, (uint64_t)sem, value,
+                      lock_end_ns, lock_end_ns - lock_begin_ns, slot);
+        }
+        MhpTrace(c->profile, "mirror_counter", sample->id, (uint64_t)sem, value, observed_ns, get_ns, slot);
+        if (irq_ns)
+            MhpTrace(c->profile, "mirror_irq", sample->id, (uint64_t)sem, value, irq_ns, irq_ns - published_ns, slot);
+    }
+}
+
 
 #define MAX_CONNECTIONS 64
 #define MAX_PHYSICAL_DEVICES 16
@@ -677,6 +811,21 @@ static HostInstance *instance_make(VkInstanceCreateInfo info, MvkDecoder *d, VkR
     for (uint32_t i = 0; hi->enabled && i < n; i++)
         snprintf(hi->enabled[i].extensionName, sizeof(hi->enabled[i].extensionName), "%s", names[i]);
     hi->enabled_count = hi->enabled ? n : 0;
+    /* The native instance is shared with later guest instances, including DXGI's.
+     * Keep its core API available independently of which guest component probes first. */
+    VkApplicationInfo native_app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    if (info.pApplicationInfo)
+        native_app = *info.pApplicationInfo;
+    PFN_vkEnumerateInstanceVersion version =
+        (PFN_vkEnumerateInstanceVersion)b->gipa(nullptr, "vkEnumerateInstanceVersion");
+    uint32_t available = VK_API_VERSION_1_0;
+    if (version && version(&available) == VK_SUCCESS) {
+        uint32_t supported = available < VK_API_VERSION_1_4 ? available : VK_API_VERSION_1_4;
+        if (requested_api(&info) < supported) {
+            native_app.apiVersion = supported;
+            info.pApplicationInfo = &native_app;
+        }
+    }
     hi->api_version = requested_api(&info);
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)b->gipa(nullptr, "vkCreateInstance");
     *result = hi->enabled ? create(&info, nullptr, &b->instance) : VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1051,7 +1200,7 @@ static void device_extensions(MvkCall *call)
  * nothing.
  */
 static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice physical, uint64_t id,
-                              VkDeviceCreateInfo info, uint32_t queues)
+                              VkDeviceCreateInfo info, uint32_t queues, bool reserve_fifo)
 {
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
     if (!d->error && physical && !c->device) {
@@ -1142,8 +1291,10 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
         bool swapchain = false;
         for (uint32_t i = 0; i < n; i++)
             swapchain |= !strcmp(names[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-        if (!swapchain && host_has(list, count, VK_KHR_SWAPCHAIN_EXTENSION_NAME))
+        if (!swapchain && host_has(list, count, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
             names[n++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+            swapchain = true;
+        }
         /* and what describes their frames to a compositor that shows high dynamic range. */
         c->hdr_metadata = host_has(list, count, VK_EXT_HDR_METADATA_EXTENSION_NAME);
         bool metadata = false;
@@ -1235,7 +1386,10 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             info.pNext = has_vp9 ? (void *)&vp9_features : vp9_features.pNext;
             info.enabledExtensionCount = n;
         }
-        result = c->fn.vkCreateDevice(physical, &info, nullptr, &c->device);
+        VkQueue fifo = VK_NULL_HANDLE;
+        if (!d->error)
+            result = MvkCreateDeviceWithFifo(c, physical, &info,
+                                             reserve_fifo && swapchain && timeline.timelineSemaphore, &fifo);
         if (result == VK_SUCCESS) {
             c->physical_device = physical;
             PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)c->gipa(c->instance, "vkGetDeviceProcAddr");
@@ -1247,9 +1401,13 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             if (c->host_import && c->fn.vkCreateBuffer) {
                 if (!mime_import_buffer_register(c->device, c->fn.vkCreateBuffer)) {
                     mvk_budget_forget(c->device);
+                    MvkDeviceGuard destroy = MvkDeviceEnter(c);
                     c->fn.vkDestroyDevice(c->device, nullptr);
+                    MvkDeviceLeave(&destroy);
                     c->device = VK_NULL_HANDLE;
                     c->physical_device = VK_NULL_HANDLE;
+                    if (c->queue_sync)
+                        c->queue_sync->present_queue = VK_NULL_HANDLE;
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
                 c->fn.vkCreateBuffer = mime_import_buffer_create;
@@ -1271,6 +1429,11 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
                 bind(c, qid, (uint64_t)(uintptr_t)q);
                 if (q && c->queue_count < sizeof(c->queues) / sizeof(c->queues[0]))
                     c->queues[c->queue_count++] = (typeof(c->queues[0])){q, family};
+            }
+            if (fifo && c->timelines && c->queue_count == 1 && fifo != c->queues[0].queue) {
+                c->queue_sync->fifo_queue = fifo;
+                mime_info("vulkan: DX11 FIFO queue reserved conn=%u family=%u visible=%u render=%p native=%p",
+                          c->index, c->queues[0].family, c->queue_count, (void *)c->queues[0].queue, (void *)fifo);
             }
         }
     }
@@ -1441,13 +1604,18 @@ static uint32_t g_shells_destroyed;
 static void shell_destroy(MvkConnection *s)
 {
     __atomic_fetch_add(&g_shells_destroyed, 1, __ATOMIC_RELAXED);
+    MvkDeviceGuard idle = MvkDeviceEnter(s);
     s->fn.vkDeviceWaitIdle(s->device);
+    MvkDeviceLeave(&idle);
     mvk_video_close(s);
     mime_gpu_teardown_enter();
     mvk_budget_forget(s->device);
     mime_import_buffer_forget(s->device);
+    MvkDeviceGuard destroy = MvkDeviceEnter(s);
     s->fn.vkDestroyDevice(s->device, nullptr);
+    MvkDeviceLeave(&destroy);
     mime_gpu_teardown_leave();
+    MvkQueueSyncDestroy(s);
     free(s);
 }
 
@@ -1542,6 +1710,8 @@ static void device_adopt(MvkConnection *c, MvkDecoder *d, uint64_t id, MvkConnec
         bind(c, mvk_get_u64(d), (uint64_t)(uintptr_t)s->queues[i].queue);
         c->queues[c->queue_count++] = s->queues[i];
     }
+    /* Adopt handles, never pthread lock objects; no spare worker uses them now. */
+    MvkQueueSyncDestroy(s);
     free(s);
 }
 
@@ -1561,7 +1731,26 @@ static bool device_request(Request *key, const MvkDecoder *d, uint32_t queues)
         mvk_get_u64(&scan);
         ids[n++] = (size_t)(scan.p - 8 - scan.start);
     }
-    return !scan.error && request_make(key, d, ids, n);
+    /* The hint doesn't affect the default device or its existing spare key. */
+    MvkDecoder base = *d;
+    if (mvk_has_d3d11_fifo_hint(&scan))
+        base.end = scan.p;
+    return !scan.error && request_make(key, &base, ids, n);
+}
+
+static bool fifo_device_request(MvkConnection *c, const MvkDecoder *d, const VkDeviceCreateInfo *info,
+                                uint32_t queues)
+{
+    if (!c->queue_sync || !c->queue_sync->fifo_enabled || queues != 1 || info->queueCreateInfoCount != 1 ||
+        !info->pQueueCreateInfos || !mime_ui_vk_layers() || !c->gipa(c->instance, "vkCreateWaylandSurfaceKHR"))
+        return false;
+    const VkDeviceQueueCreateInfo *q = info->pQueueCreateInfos;
+    if (q->queueCount != 1 || q->flags || q->pNext)
+        return false;
+    MvkDecoder tail = *d;
+    if (mvk_get_u32(&tail) != q->queueFamilyIndex || mvk_get_u32(&tail) != 0 || !mvk_get_u64(&tail))
+        return false;
+    return mvk_has_d3d11_fifo_hint(&tail);
 }
 
 static uint64_t realtime_ns(void)
@@ -1654,6 +1843,10 @@ static void spare_make_on(const Learned *want, uint8_t *arena)
     MvkConnection *s = calloc(1, sizeof(*s));
     if (!s)
         return;
+    if (!MvkQueueSyncInit(s)) {
+        free(s);
+        return;
+    }
     s->library = hi->base.library;
     s->gipa = hi->base.gipa;
     s->instance = hi->base.instance;
@@ -1666,7 +1859,7 @@ static void spare_make_on(const Learned *want, uint8_t *arena)
     mvk_get_VkDeviceCreateInfo(&d, &dinfo);
     uint32_t queues = mvk_get_u32(&d);
     uint64_t began = mime_now_ns();
-    r = d.error ? VK_ERROR_INITIALIZATION_FAILED : device_create(s, &d, physical, 0, dinfo, queues);
+    r = d.error ? VK_ERROR_INITIALIZATION_FAILED : device_create(s, &d, physical, 0, dinfo, queues, false);
     uint64_t took = (mime_now_ns() - began) / 1000000;
     if (r == VK_SUCCESS && s->queue_count == queues) {
         pthread_mutex_lock(&g_instance_lock);
@@ -1683,8 +1876,10 @@ static void spare_make_on(const Learned *want, uint8_t *arena)
     if (s) {
         if (s->device)
             shell_destroy(s);
-        else
+        else {
+            MvkQueueSyncDestroy(s);
             free(s);
+        }
     }
 }
 
@@ -1804,14 +1999,17 @@ static void create_device(MvkCall *call)
     if (!d->error && physical && !c->device) {
         Request key = {};
         HostInstance *hi = c->host_instance;
-        bool known = !g_no_spare && device_request(&key, d, queues);
+        bool reserve_fifo = fifo_device_request(c, d, &info, queues);
+        /* The expanded request never reuses a single-queue spare and is not
+         * learned or persisted by the spare-device cache. */
+        bool known = !reserve_fifo && !g_no_spare && device_request(&key, d, queues);
         uint64_t began = mime_now_ns();
         MvkConnection *spare = known && hi ? spare_take(hi, &key, physical, queues) : nullptr;
         if (spare) {
             device_adopt(c, d, id, spare, queues);
             result = VK_SUCCESS;
         } else {
-            result = device_create(c, d, physical, id, info, queues);
+            result = device_create(c, d, physical, id, info, queues, reserve_fifo);
         }
         mime_info("vulkan: connection %u has its device after %llu us, %s", c->index,
                   (unsigned long long)((mime_now_ns() - began) / 1000), spare ? "made ahead" : "made now");
@@ -1832,12 +2030,20 @@ static void destroy_device(MvkCall *call)
         return;
     mvk_wsi_close(c);
     stop_watcher(c);
+    MvkDeviceGuard idle = MvkDeviceEnter(c);
     c->fn.vkDeviceWaitIdle(c->device);
+    MvkDeviceLeave(&idle);
     mvk_video_close(c);
     destroy_leftovers(c);
     mvk_budget_forget(c->device);
     mime_import_buffer_forget(c->device);
+    MvkDeviceGuard destroy = MvkDeviceEnter(c);
     c->fn.vkDestroyDevice(c->device, nullptr);
+    if (c->queue_sync) {
+        c->queue_sync->fifo_queue = VK_NULL_HANDLE;
+        c->queue_sync->present_queue = VK_NULL_HANDLE;
+    }
+    MvkDeviceLeave(&destroy);
     bind(c, id, 0);
     c->device = VK_NULL_HANDLE;
     c->physical_device = VK_NULL_HANDLE;
@@ -1846,6 +2052,7 @@ static void destroy_device(MvkCall *call)
     c->mirror_count = 0;
     c->mirror_hi = 0;
     c->mirrors_pending = false;
+    mirror_profile_reset(c, MVK_MIRRORS);
 }
 
 /* ------------------------------------------------------------------ memory. */
@@ -2254,15 +2461,21 @@ static void destroy_command_pool(MvkCall *call)
 
 /* ------------------------------------------------------------------ queues and synchronization. */
 
-static void mirror_publish(MvkConnection *c, uint32_t slot, uint64_t value)
+static uint64_t mirror_publish(MvkConnection *c, uint32_t slot, uint64_t value)
 {
     uint64_t cur = __atomic_load_n(&c->header->mirror[slot], __ATOMIC_RELAXED);
-    while (value > cur && !__atomic_compare_exchange_n(&c->header->mirror[slot], &cur, value, true,
-                                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-        ;
+    while (value > cur) {
+        if (__atomic_compare_exchange_n(&c->header->mirror[slot], &cur, value, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            uint64_t published_ns = c->profile ? mime_now_ns() : 0;
+            return published_ns;
+        }
+    }
+    return 0;
 }
 
-static void note_mirror_signal(MvkConnection *c, VkSemaphore sem, uint64_t value)
+static void note_mirror_signal(MvkConnection *c, VkSemaphore sem, uint64_t value,
+                                uint64_t serial, uint64_t submitted_ns)
 {
     if (!c->mirror_count || !sem || !value)
         return;
@@ -2271,6 +2484,7 @@ static void note_mirror_signal(MvkConnection *c, VkSemaphore sem, uint64_t value
             if (value > c->mirrors[i].target) {
                 c->mirrors[i].target = value;
                 c->mirrors_pending = true;
+                mirror_profile_note(c, i, sem, value, serial, submitted_ns);
             }
             return;
         }
@@ -2283,6 +2497,7 @@ static void forget_mirror(MvkConnection *c, VkSemaphore sem)
         return;
     for (uint32_t i = 0; i < c->mirror_hi; i++) {
         if (c->mirrors[i].semaphore == sem) {
+            mirror_profile_reset(c, i);
             c->mirrors[i].semaphore = VK_NULL_HANDLE;
             c->mirrors[i].target = 0;
             c->mirrors[i].lazy = false;
@@ -2304,9 +2519,26 @@ static void queue_submit(MvkCall *call)
         mvk_get_VkSubmitInfo(d, &submits[i]);
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     if (!d->error && queue) {
-        pthread_mutex_lock(&call->conn->queue_lock);
+        uint64_t lock_begin = call->conn->profile ? mime_now_ns() : 0;
+        MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
+        uint64_t driver_begin = call->conn->profile ? mime_now_ns() : 0;
         VkResult result = call->fn->vkQueueSubmit(queue, count, submits, fence);
-        pthread_mutex_unlock(&call->conn->queue_lock);
+        uint64_t driver_end = call->conn->profile ? mime_now_ns() : 0;
+        MvkQueueLeave(&guard);
+        MhpAdd(call->conn->profile, "queue_submit_lock", driver_begin - lock_begin);
+        MhpAdd(call->conn->profile, "queue_submit_driver", driver_end - driver_begin);
+        MhpCount(call->conn->profile, "queue_submit_batches", count);
+        if (call->conn->profile && call->conn->queue_count) {
+            VkQueue zero = call->conn->queues[0].queue;
+            unsigned bucket = MvkQueueLockIndex(queue), zero_bucket = MvkQueueLockIndex(zero);
+            MhpCount(call->conn->profile, "queue_submit_same_queue0", queue == zero);
+            MhpCount(call->conn->profile, "queue_submit_queue0_hash_collision", queue != zero && bucket == zero_bucket);
+            if (!(call->header.serial % 64))
+                MhpTrace(call->conn->profile, "queue_submit_actual_queue", call->header.serial,
+                         (uint64_t)(uintptr_t)queue, bucket, driver_end, driver_end - driver_begin, zero_bucket);
+        }
+        if (result != VK_SUCCESS)
+            MhpCount(call->conn->profile, "queue_submit_errors", 1);
         mvk_check(call, result, "vkQueueSubmit");
         if (result == VK_SUCCESS && call->conn->mirror_count) {
             for (uint32_t i = 0; i < count; i++) {
@@ -2316,7 +2548,7 @@ static void queue_submit(MvkCall *call)
                         uint32_t n = MIME_MIN(submits[i].signalSemaphoreCount, t->signalSemaphoreValueCount);
                         for (uint32_t k = 0; k < n; k++)
                             note_mirror_signal(call->conn, submits[i].pSignalSemaphores[k],
-                                               t->pSignalSemaphoreValues[k]);
+                                               t->pSignalSemaphoreValues[k], call->header.serial, driver_end);
                     }
                 }
             }
@@ -2334,15 +2566,32 @@ static void queue_submit2(MvkCall *call)
         mvk_get_VkSubmitInfo2(d, &submits[i]);
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     if (!d->error && queue) {
-        pthread_mutex_lock(&call->conn->queue_lock);
+        uint64_t lock_begin = call->conn->profile ? mime_now_ns() : 0;
+        MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
+        uint64_t driver_begin = call->conn->profile ? mime_now_ns() : 0;
         VkResult result = call->fn->vkQueueSubmit2(queue, count, submits, fence);
-        pthread_mutex_unlock(&call->conn->queue_lock);
+        uint64_t driver_end = call->conn->profile ? mime_now_ns() : 0;
+        MvkQueueLeave(&guard);
+        MhpAdd(call->conn->profile, "queue_submit2_lock", driver_begin - lock_begin);
+        MhpAdd(call->conn->profile, "queue_submit2_driver", driver_end - driver_begin);
+        MhpCount(call->conn->profile, "queue_submit2_batches", count);
+        if (call->conn->profile && call->conn->queue_count) {
+            VkQueue zero = call->conn->queues[0].queue;
+            unsigned bucket = MvkQueueLockIndex(queue), zero_bucket = MvkQueueLockIndex(zero);
+            MhpCount(call->conn->profile, "queue_submit2_same_queue0", queue == zero);
+            MhpCount(call->conn->profile, "queue_submit2_queue0_hash_collision", queue != zero && bucket == zero_bucket);
+            if (!(call->header.serial % 64))
+                MhpTrace(call->conn->profile, "queue_submit2_actual_queue", call->header.serial,
+                         (uint64_t)(uintptr_t)queue, bucket, driver_end, driver_end - driver_begin, zero_bucket);
+        }
+        if (result != VK_SUCCESS)
+            MhpCount(call->conn->profile, "queue_submit2_errors", 1);
         mvk_check(call, result, "vkQueueSubmit2");
         if (result == VK_SUCCESS && call->conn->mirror_count) {
             for (uint32_t i = 0; i < count; i++)
                 for (uint32_t k = 0; k < submits[i].signalSemaphoreInfoCount; k++)
                     note_mirror_signal(call->conn, submits[i].pSignalSemaphoreInfos[k].semaphore,
-                                       submits[i].pSignalSemaphoreInfos[k].value);
+                                       submits[i].pSignalSemaphoreInfos[k].value, call->header.serial, driver_end);
         }
     }
 }
@@ -2364,9 +2613,9 @@ static void queue_bind_sparse(MvkCall *call)
         mvk_get_VkBindSparseInfo(d, &infos[i]);
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     if (!d->error && infos && queue) {
-        pthread_mutex_lock(&call->conn->queue_lock);
+        MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
         VkResult result = call->fn->vkQueueBindSparse(queue, count, infos, fence);
-        pthread_mutex_unlock(&call->conn->queue_lock);
+        MvkQueueLeave(&guard);
         mvk_check(call, result, "vkQueueBindSparse");
     }
 }
@@ -2374,11 +2623,19 @@ static void queue_bind_sparse(MvkCall *call)
 /* idle waits take the presents sent before them in too. */
 static void queue_wait_idle(MvkCall *call)
 {
+    MvkConnection *c = call->conn;
     VkQueue queue = (VkQueue)(uintptr_t)mvk_get_handle(&call->in, 1);
-    mvk_wsi_drain(call->conn);
-    pthread_mutex_lock(&call->conn->queue_lock);
+    mvk_wsi_drain(c);
+    MvkQueueGuard guard = MvkQueueEnter(c, queue);
     VkResult result = queue ? call->fn->vkQueueWaitIdle(queue) : VK_ERROR_DEVICE_LOST;
-    pthread_mutex_unlock(&call->conn->queue_lock);
+    MvkQueueLeave(&guard);
+    VkQueue fifo = MvkFifoQueue(c);
+    if (result == VK_SUCCESS && fifo && c->queue_count == 1 && queue == c->queues[0].queue) {
+        /* The guest's queue wait used to include native present submissions. */
+        guard = MvkQueueEnter(c, fifo);
+        result = call->fn->vkQueueWaitIdle(fifo);
+        MvkQueueLeave(&guard);
+    }
     reply_result(call, result);
 }
 
@@ -2386,9 +2643,9 @@ static void device_wait_idle(MvkCall *call)
 {
     MvkConnection *c = call->conn;
     mvk_wsi_drain(c);
-    pthread_mutex_lock(&c->queue_lock);
+    MvkDeviceGuard guard = MvkDeviceEnter(c);
     VkResult result = c->device ? call->fn->vkDeviceWaitIdle(c->device) : VK_ERROR_DEVICE_LOST;
-    pthread_mutex_unlock(&c->queue_lock);
+    MvkDeviceLeave(&guard);
     reply_result(call, result);
 }
 
@@ -3097,6 +3354,18 @@ static void wake_watcher(MvkConnection *c)
     pthread_cond_broadcast(&c->watch_round);
 }
 
+/* Per-round diagnostics are bounded and flushed after releasing watch_lock.
+ * An unusually large registration set records omitted-stat counters explicitly. */
+#define MIRROR_PROFILE_EVENTS 256
+
+typedef struct MvkMirrorEvent {
+    VkSemaphore semaphore;
+    int32_t slot;
+    uint64_t value, observed_ns, published_ns, get_ns, publish_ns;
+    VkResult result;
+    MvkMirrorSample observed, published;
+} MvkMirrorEvent;
+
 static void *watcher_main(void *arg)
 {
     MvkConnection *c = arg;
@@ -3105,6 +3374,9 @@ static void *watcher_main(void *arg)
     uint64_t *values = nullptr;
     uint32_t capacity = 0;
     uint64_t seen_wake = 0;
+    MvkMirrorEvent *events = c->profile ? calloc(MIRROR_PROFILE_EVENTS, sizeof(*events)) : nullptr;
+    if (c->profile && !events)
+        MhpCount(c->profile, "watch_event_alloc_failed", 1);
     for (;;) {
         pthread_mutex_lock(&c->watch_lock);
         while (!c->watch_stop && c->watch_count == 0) {
@@ -3135,22 +3407,52 @@ static void *watcher_main(void *arg)
         }
         pthread_mutex_unlock(&c->watch_lock);
 
+        uint64_t wait_begin = 0, wait_end = 0;
+        VkResult waited = VK_SUCCESS;
         if (need_wait) {
             VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, VK_SEMAPHORE_WAIT_ANY_BIT,
                                         (uint32_t)n, semaphores, values};
-            c->fn.vkWaitSemaphores(c->device, &wait, UINT64_MAX);
+            wait_begin = c->profile ? mime_now_ns() : 0;
+            waited = c->fn.vkWaitSemaphores(c->device, &wait, UINT64_MAX);
+            wait_end = c->profile ? mime_now_ns() : 0;
         }
 
+        uint32_t event_count = 0, omitted = 0;
+        uint64_t lock_begin = c->profile ? mime_now_ns() : 0;
         pthread_mutex_lock(&c->watch_lock);
+        uint64_t lock_end = c->profile ? mime_now_ns() : 0;
         c->watch_waiting = false;
         seen_wake = c->wake_value;
         bool reached = false;
         for (uint32_t i = 0; i < c->watch_count;) {
             uint64_t value = 0;
-            VkResult got = c->fn.vkGetSemaphoreCounterValue(c->device, c->watches[i].semaphore, &value);
+            VkSemaphore semaphore = c->watches[i].semaphore;
+            int32_t slot = c->watches[i].slot >= 0 ? c->watches[i].slot : c->watches[i].notify_slot;
+            uint64_t get_begin = c->profile ? mime_now_ns() : 0;
+            VkResult got = c->fn.vkGetSemaphoreCounterValue(c->device, semaphore, &value);
+            uint64_t get_end = c->profile ? mime_now_ns() : 0;
+            MvkMirrorEvent *event = nullptr;
+            if (c->profile) {
+                if (events && event_count < MIRROR_PROFILE_EVENTS) {
+                    event = &events[event_count++];
+                    *event = (MvkMirrorEvent){.semaphore = semaphore, .slot = slot, .value = value,
+                        .observed_ns = get_end, .get_ns = get_end - get_begin, .result = got};
+                    if (got == VK_SUCCESS && slot >= 0)
+                        event->observed = mirror_profile_capture(c, (uint32_t)slot, semaphore, value, get_end, get_begin, false);
+                } else {
+                    omitted++;
+                }
+            }
             if (c->watches[i].slot >= 0 && got == VK_SUCCESS) {
                 if (value >= c->watches[i].value) {
-                    mirror_publish(c, (uint32_t)c->watches[i].slot, value);
+                    uint64_t publish_begin = c->profile ? mime_now_ns() : 0;
+                    uint64_t published_ns = mirror_publish(c, (uint32_t)c->watches[i].slot, value);
+                    if (event) {
+                        event->published_ns = published_ns;
+                        event->publish_ns = (c->profile ? mime_now_ns() : 0) - publish_begin;
+                        if (published_ns)
+                            event->published = mirror_profile_capture(c, (uint32_t)slot, semaphore, value, published_ns, get_begin, true);
+                    }
                     if (c->watches[i].target && value >= c->watches[i].target) {
                         c->watches[i] = c->watches[--c->watch_count];
                         continue;
@@ -3161,8 +3463,16 @@ static void *watcher_main(void *arg)
                 continue;
             }
             if (got != VK_SUCCESS || value >= c->watches[i].value) {
-                if (got == VK_SUCCESS && c->watches[i].notify_slot >= 0)
-                    mirror_publish(c, (uint32_t)c->watches[i].notify_slot, value);
+                if (got == VK_SUCCESS && c->watches[i].notify_slot >= 0) {
+                    uint64_t publish_begin = c->profile ? mime_now_ns() : 0;
+                    uint64_t published_ns = mirror_publish(c, (uint32_t)c->watches[i].notify_slot, value);
+                    if (event) {
+                        event->published_ns = published_ns;
+                        event->publish_ns = (c->profile ? mime_now_ns() : 0) - publish_begin;
+                        if (published_ns)
+                            event->published = mirror_profile_capture(c, (uint32_t)slot, semaphore, value, published_ns, get_begin, true);
+                    }
+                }
                 c->watches[i] = c->watches[--c->watch_count];
                 reached = true;
             } else {
@@ -3172,13 +3482,44 @@ static void *watcher_main(void *arg)
         c->rounds++;
         pthread_cond_broadcast(&c->watch_round);
         pthread_mutex_unlock(&c->watch_lock);
+        uint64_t irq_begin = 0, irq_end = 0;
         if (reached) {
+            irq_begin = c->profile ? mime_now_ns() : 0;
             __atomic_add_fetch(&c->header->events, 1, __ATOMIC_RELEASE);
             mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+            irq_end = c->profile ? mime_now_ns() : 0;
+        }
+        if (c->profile) {
+            if (need_wait) {
+                MhpAdd(c->profile, "watch_driver_wait", wait_end - wait_begin);
+                if (waited != VK_SUCCESS)
+                    MhpCount(c->profile, "watch_driver_wait_errors", 1);
+            }
+            MhpAdd(c->profile, "watch_lock_reacquire", lock_end - lock_begin);
+            MhpCount(c->profile, "watch_rounds", 1);
+            MhpCount(c->profile, "watch_event_stats_omitted", omitted);
+            if (reached)
+                MhpAdd(c->profile, "watch_irq", irq_end - irq_begin);
+            for (uint32_t i = 0; i < event_count; i++) {
+                const MvkMirrorEvent *event = &events[i];
+                MhpAdd(c->profile, "watch_get_counter", event->get_ns);
+                if (event->result != VK_SUCCESS)
+                    MhpCount(c->profile, "watch_get_counter_errors", 1);
+                if (event->result == VK_SUCCESS && event->slot >= 0)
+                    mirror_profile_observed(c, &event->observed, (uint32_t)event->slot, event->semaphore,
+                                             event->value, event->observed_ns);
+                if (event->publish_ns)
+                    MhpAdd(c->profile, "watch_mirror_publish", event->publish_ns);
+                if (event->published_ns)
+                    mirror_profile_published(c, &event->published, (uint32_t)event->slot, event->semaphore, event->value,
+                                              event->published_ns, wait_begin, wait_end, lock_begin, lock_end,
+                                              event->observed_ns, event->get_ns, irq_end);
+            }
         }
     }
     free(semaphores);
     free(values);
+    free(events);
     return nullptr;
 }
 
@@ -3232,11 +3573,29 @@ static void poll_mirrors(MvkConnection *c)
         if (__atomic_load_n(&c->header->mirror[i], __ATOMIC_RELAXED) >= target)
             continue;
         uint64_t value = 0;
-        if (c->fn.vkGetSemaphoreCounterValue(c->device, sem, &value) == VK_SUCCESS) {
-            mirror_publish(c, i, value);
+        uint64_t get_begin = c->profile ? mime_now_ns() : 0;
+        VkResult got = c->fn.vkGetSemaphoreCounterValue(c->device, sem, &value);
+        uint64_t get_end = c->profile ? mime_now_ns() : 0;
+        if (got == VK_SUCCESS) {
+            uint64_t publish_begin = c->profile ? mime_now_ns() : 0;
+            uint64_t published_ns = mirror_publish(c, i, value);
+            uint64_t publish_end = c->profile ? mime_now_ns() : 0;
+            if (c->profile) {
+                MvkMirrorSample observed = mirror_profile_capture(c, i, sem, value, get_end, get_begin, false);
+                mirror_profile_observed(c, &observed, i, sem, value, get_end);
+                MhpAdd(c->profile, "poll_mirror_publish", publish_end - publish_begin);
+                if (published_ns) {
+                    MvkMirrorSample published = mirror_profile_capture(c, i, sem, value, published_ns, get_begin, true);
+                    mirror_profile_published(c, &published, i, sem, value, published_ns,
+                                              0, 0, 0, 0, get_end, get_end - get_begin, 0);
+                }
+            }
             if (value < target)
                 pending = true;
         }
+        MhpAdd(c->profile, "poll_get_counter", get_end - get_begin);
+        if (got != VK_SUCCESS)
+            MhpCount(c->profile, "poll_get_counter_errors", 1);
     }
     c->mirrors_pending = pending;
 }
@@ -3302,6 +3661,7 @@ static void mirror_semaphore(MvkCall *call)
         c->mirror_count++;
     if (slot + 1 > c->mirror_hi)
         c->mirror_hi = slot + 1;
+    mirror_profile_reset(c, slot);
     c->mirrors[slot].semaphore = semaphore;
     c->mirrors[slot].target = value;
     c->mirrors[slot].lazy = lazy;
@@ -3561,6 +3921,22 @@ static void run_stream(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *st
         memcpy(&h, stream + at, sizeof(h));
         if (h.size < sizeof(h) || (h.size & 7) || h.size > size - at)
             break;
+        /* Direct draws have fixed-size records in the snapshotted stream.
+         * The generic decoder handles any other size or missing entry point. */
+        if (h.op == MVK_OP_vkCmdDraw && h.size == sizeof(h) + 4 * sizeof(uint32_t) && c->fn.vkCmdDraw) {
+            uint32_t args[4];
+            memcpy(args, stream + at + sizeof(h), sizeof(args));
+            c->fn.vkCmdDraw(buffer, args[0], args[1], args[2], args[3]);
+            at += h.size;
+            continue;
+        }
+        if (h.op == MVK_OP_vkCmdDrawIndexed && h.size == sizeof(h) + 6 * sizeof(uint32_t) && c->fn.vkCmdDrawIndexed) {
+            uint32_t args[5];
+            memcpy(args, stream + at + sizeof(h), sizeof(args));
+            c->fn.vkCmdDrawIndexed(buffer, args[0], args[1], args[2], (int32_t)args[3], args[4]);
+            at += h.size;
+            continue;
+        }
         MvkCall call = {.conn = c, .fn = &c->fn, .command_buffer = buffer};
         call.header.op = h.op;
         call.header.size = h.size;
@@ -3586,7 +3962,7 @@ static void *connection_main(void *arg)
     mime_set_thread_name("mime-vulkan");
     MvkHeader *h = c->header;
     uint64_t get = h->get;
-    for (;;) {
+    while (!__atomic_load_n(&h->lost, __ATOMIC_ACQUIRE)) {
         uint64_t put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
         if (put == get) {
             /* drain queued calls, including final destructions, before closing. */
@@ -3666,8 +4042,12 @@ static void *connection_main(void *arg)
  */
 bool mvk_internal_instance(MvkConnection *c, uint32_t api)
 {
-    if (!load_library(c))
+    if (!MvkQueueSyncInit(c))
         return false;
+    if (!load_library(c)) {
+        MvkQueueSyncDestroy(c);
+        return false;
+    }
     PFN_vkEnumerateInstanceExtensionProperties enumerate =
         (PFN_vkEnumerateInstanceExtensionProperties)c->gipa(nullptr, "vkEnumerateInstanceExtensionProperties");
     uint32_t count = 0;
@@ -3686,11 +4066,12 @@ bool mvk_internal_instance(MvkConnection *c, uint32_t api)
     info.enabledExtensionCount = n;
     free(list);
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)c->gipa(nullptr, "vkCreateInstance");
-    if (create(&info, nullptr, &c->instance) != VK_SUCCESS)
+    if (create(&info, nullptr, &c->instance) != VK_SUCCESS) {
+        MvkQueueSyncDestroy(c);
         return false;
+    }
     mvk_load_dispatch(&c->fn, c->gipa, c->instance, nullptr, nullptr);
     mvk_budget_hook(c);
-    pthread_mutex_init(&c->queue_lock, nullptr);
     pthread_mutex_init(&c->live_lock, nullptr);
     return true;
 }
@@ -3729,6 +4110,12 @@ uint64_t mime_vk_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *index)
     if (!base)
         return MIME_HC_STATUS_INVALID;
     MvkConnection *c = calloc(1, sizeof(*c));
+    if (!c)
+        return MIME_HC_STATUS_NO_MEMORY;
+    if (!MvkQueueSyncInit(c)) {
+        free(c);
+        return MIME_HC_STATUS_NO_MEMORY;
+    }
     c->vm = vm;
     c->header = (MvkHeader *)base;
     c->ring = base + MVK_RING_OFFSET;
@@ -3740,7 +4127,6 @@ uint64_t mime_vk_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *index)
     pthread_cond_init(&c->job_done, nullptr);
     pthread_mutex_init(&c->watch_lock, nullptr);
     pthread_cond_init(&c->watch_round, nullptr);
-    pthread_mutex_init(&c->queue_lock, nullptr);
     pthread_mutex_init(&c->record_lock, nullptr);
     pthread_cond_init(&c->record_done, nullptr);
     pthread_mutex_init(&c->live_lock, nullptr);
@@ -3748,6 +4134,7 @@ uint64_t mime_vk_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *index)
         free(c->call);
         free(c->arena);
         free(c->handle_chunks);
+        MvkQueueSyncDestroy(c);
         free(c);
         return MIME_HC_STATUS_NO_MEMORY;
     }
@@ -3763,10 +4150,22 @@ uint64_t mime_vk_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *index)
         free(c->call);
         free(c->arena);
         free(c->handle_chunks);
+        MvkQueueSyncDestroy(c);
         free(c);
         return MIME_HC_STATUS_NO_MEMORY;
     }
     c->index = i;
+    c->profile = MhpCreate();
+    if (c->profile) {
+        MhpCount(c->profile, "queue_sync_per_queue", c->queue_sync && c->queue_sync->per_queue);
+        c->mirror_profile = calloc(1, sizeof(*c->mirror_profile));
+        if (c->mirror_profile && pthread_mutex_init(&c->mirror_profile->lock, nullptr)) {
+            free(c->mirror_profile);
+            c->mirror_profile = nullptr;
+        }
+        if (!c->mirror_profile)
+            MhpCount(c->profile, "mirror_profile_alloc_failed", 1);
+    }
     g_connections[i] = c;
     pthread_mutex_unlock(&g_lock);
     pthread_create(&c->thread, nullptr, connection_main, c);
@@ -3857,13 +4256,17 @@ void mime_vk_close(uint64_t index)
     if (c->device)
         stop_watcher(c);
     if (c->device) {
+        MvkDeviceGuard idle = MvkDeviceEnter(c);
         c->fn.vkDeviceWaitIdle(c->device);
+        MvkDeviceLeave(&idle);
         mvk_video_close(c);
         destroy_leftovers(c);
         mime_gpu_teardown_enter();
         mvk_budget_forget(c->device);
         mime_import_buffer_forget(c->device);
+        MvkDeviceGuard destroy = MvkDeviceEnter(c);
         c->fn.vkDestroyDevice(c->device, nullptr);
+        MvkDeviceLeave(&destroy);
         mime_gpu_teardown_leave();
     }
     free(c->live);
@@ -3884,6 +4287,12 @@ void mime_vk_close(uint64_t index)
     mime_wake_destroy(c->vm, c->kick);
     g_connections[index] = nullptr;
     pthread_mutex_unlock(&g_lock);
+    if (c->mirror_profile) {
+        pthread_mutex_destroy(&c->mirror_profile->lock);
+        free(c->mirror_profile);
+    }
+    MhpDestroy(c->profile, c->index);
+    MvkQueueSyncDestroy(c);
     free(c);
 }
 
@@ -4097,6 +4506,7 @@ static void *warm_run(void)
         }
         spare_expire();
     }
+    MvkQueueSyncDestroy(&warm);
     return nullptr;
 }
 

@@ -190,6 +190,7 @@ static int item_click(sd_bus_message *m, void *userdata, sd_bus_error *error, ui
         return r;
     int32_t gx = 0, gy = 0;
     bool positioned = mime_ui_desktop_point(x, y, &gx, &gy);
+    mime_ui_tray_click(positioned && kind == MIME_TRAY_EVENT_CONTEXT, x, y, gx, gy);
     emit_event(item, kind, gx, gy, positioned);
     return sd_bus_reply_method_return(m, nullptr);
 }

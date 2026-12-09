@@ -3,6 +3,7 @@
  * its queues and their locks. the first to ask describes it, the last to release it destroys it.
  */
 #include "dxgi_private.h"
+#include <mime/mvk_wsi_fifo.h>
 
 typedef struct DxgiShared DxgiShared;
 typedef struct DxgiSemaphore DxgiSemaphore;
@@ -49,7 +50,14 @@ HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const voi
     HRESULT hr = S_FALSE;
     if (create_info && profile_size <= MIME_VK_PROFILE_BYTES) {
         const VkDeviceCreateInfo *info = create_info;
-        PFN_vkCreateDevice create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, "vkCreateDevice");
+        PFN_vkCreateDevice create = nullptr;
+        /* Only a DX11-first device with one application queue may request a
+         * private host queue. Never add it to DXGI's visible queue count. */
+        if (info->queueCreateInfoCount == 1 && info->pQueueCreateInfos[0].queueCount == 1 &&
+            !GetModuleHandleW(L"d3d12.dll"))
+            create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, MVK_D3D11_FIFO_DEVICE);
+        if (!create)
+            create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, "vkCreateDevice");
         PFN_vkGetDeviceProcAddr device_proc =
             (PFN_vkGetDeviceProcAddr)vk->get_instance_proc(vk->instance, "vkGetDeviceProcAddr");
         shared = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*shared));

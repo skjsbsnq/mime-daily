@@ -165,7 +165,7 @@ static HRESULT null_stand_ins(D3dDevice *device)
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (vk->vkCreateImage(vk->device, &image, nullptr, &device->null_image) != VK_SUCCESS ||
-        FAILED(D3dAllocImage(device, device->null_image, &device->null_image_memory)))
+        FAILED(D3dAllocImage(device, device->null_image, &image, &device->null_image_memory)))
         return E_FAIL;
     VkImageViewCreateInfo view = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view.image = device->null_image;

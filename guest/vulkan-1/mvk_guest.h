@@ -125,6 +125,8 @@ extern const MvkProc mvk_video_procs[];
 /* share.c: memory and semaphores shared with other processes' devices. */
 extern const MvkProc mvk_share_procs[];
 extern const MvkProc mvk_wsi_procs[];
+VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d11_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                                     const VkAllocationCallbacks *allocator, VkDevice *out);
 
 /* generated entry points the hand written ones extend. */
 VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physical,

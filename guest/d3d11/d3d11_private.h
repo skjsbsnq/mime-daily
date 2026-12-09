@@ -657,7 +657,9 @@ struct D3dDevice {
     D3D_FEATURE_LEVEL feature_level;
     UINT flags;
     UINT exception_mode;
-    UINT max_frame_latency;
+    UINT requested_frame_latency; /* atomic; zero until the app explicitly sets it */
+    BOOL vsync_low_latency;
+    BOOL recheck_present_serial;
     MimePrivateData data;
 
     D3dVk vk;
@@ -706,6 +708,14 @@ struct D3dDevice {
 
     SRWLOCK memory_lock;
     D3dBlock *blocks;
+    /* Last unextended 2D image. maintenance4 makes equivalent descriptors interchangeable here. */
+    struct {
+        UINT width, height, mips, layers;
+        VkFormat format;
+        VkSampleCountFlagBits samples;
+        VkImageUsageFlags usage;
+        VkMemoryRequirements requirements;
+    } last_image;
     /* when empty blocks were last looked for, to give back the ones that stayed empty. */
     ULONGLONG blocks_swept;
     UINT buffer_types[D3D_MEMORY_KINDS];
@@ -804,7 +814,7 @@ VkCommandBuffer D3dTakeInitCommands(D3dDevice *device);
 /* memory.c. */
 HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size, VkDeviceSize align,
                        D3dAllocation *out);
-HRESULT D3dAllocImage(D3dDevice *device, VkImage image, D3dAllocation *out);
+HRESULT D3dAllocImage(D3dDevice *device, VkImage image, const VkImageCreateInfo *info, D3dAllocation *out);
 /* an image with its own memory that other devices can import, or memory imported by the object's shared id. */
 HRESULT D3dAllocImageShared(D3dDevice *device, VkImage image, UINT64 import_id, const MimeShareBlob *blob,
                             D3dAllocation *out, UINT *type_index);
@@ -875,6 +885,8 @@ struct D3dContext {
     /* the device's one recursive lock, held by Enter and by every call while protected_ is set. */
     CRITICAL_SECTION lock;
     BOOL protected_;
+    /* Allocated only when MIME_D3D11_PROFILE selects a diagnostic sample period. */
+    struct MimeStageProfile *draw_profile;
 
     VkCommandPool pool;
     D3dCommandBuffer *buffers;
@@ -940,7 +952,7 @@ struct D3dContext {
     D3dView *dsv;
     D3dView *om_uav[D3D11_1_UAV_SLOT_COUNT];
     UINT om_uav_start;
-    BOOL targets_dirty, rs_dirty, om_dirty, viewports_dirty;
+    BOOL targets_dirty, rs_dirty, om_dirty, viewports_dirty, scissors_dirty;
     /* every resource bound for output, to check inputs against. */
     D3dResource *outputs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1 + 2 * D3D11_1_UAV_SLOT_COUNT +
                          D3D11_SO_BUFFER_SLOT_COUNT];

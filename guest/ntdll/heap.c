@@ -26,7 +26,7 @@ typedef struct HEAP_BLOCK {
     ULONG Size;      /* granules of this block, header included */
     USHORT Unused;   /* bytes past the requested size, for RtlSizeHeap */
     UCHAR Flags;
-    UCHAR Pad;
+    UCHAR Arena;
     USHORT Magic;
     USHORT Pad2;
 } HEAP_BLOCK;
@@ -69,8 +69,16 @@ typedef struct HEAP {
     BOOLEAN Growable;
     BOOLEAN External; /* memory supplied by the caller */
     SIZE_T TotalSegments;
+    struct HEAP *Parent;
+    struct HEAP *Additional;
+    RTL_CRITICAL_SECTION RegionLock;
+    UCHAR ArenaIndex;
+    BOOLEAN TriedArenas;
+    BOOLEAN AllowArenas;
 } HEAP, *PHEAP;
 
+/* Copied into each heap so native and translated allocation paths share policy. */
+static BOOLEAN g_allow_arenas;
 static PHEAP g_heaps[64];
 static ULONG g_heap_count;
 static RTL_CRITICAL_SECTION g_heap_list_lock = {nullptr, -1, 0, nullptr, nullptr, 0};
@@ -146,13 +154,95 @@ static void unlock_heap(PHEAP heap, ULONG flags)
         RtlLeaveCriticalSection(&heap->Lock);
 }
 
+/* Keep one public heap and one walk order. Only bins and their segment
+ * boundary tags are private to an arena. RegionLock protects the shared
+ * lists while a grow or a large allocation holds an individual arena. */
+#define HEAP_ARENAS 8
+
+static PHEAP region_owner(PHEAP arena)
+{
+    return arena->Parent ? arena->Parent : arena;
+}
+
+static void lock_regions(PHEAP root)
+{
+    if (__atomic_load_n(&root->Additional, __ATOMIC_ACQUIRE))
+        RtlEnterCriticalSection(&root->RegionLock);
+}
+
+static void unlock_regions(PHEAP root)
+{
+    if (__atomic_load_n(&root->Additional, __ATOMIC_RELAXED))
+        RtlLeaveCriticalSection(&root->RegionLock);
+}
+
+/* Called with the primary lock held. Heaps with no actual contention
+ * allocate no additional bins or segments. Allocation failure keeps the
+ * original arena usable. */
+static void create_arenas(PHEAP root)
+{
+    if (root->TriedArenas || !root->Growable || root->External ||
+        NtCurrentPeb()->NumberOfProcessors <= 1 || root->Lock.RecursionCount != 1)
+        return;
+    root->TriedArenas = TRUE;
+    PVOID base = nullptr;
+    SIZE_T size = (HEAP_ARENAS - 1) * sizeof(HEAP);
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, MEM_RESERVE | MEM_COMMIT,
+                                             PAGE_READWRITE)))
+        return;
+    PHEAP extra = base;
+    RtlInitializeCriticalSection(&root->RegionLock);
+    for (ULONG i = 0; i < HEAP_ARENAS - 1; ++i) {
+        extra[i].Flags = root->Flags;
+        extra[i].Growable = TRUE;
+        extra[i].Parent = root;
+        extra[i].ArenaIndex = (UCHAR)(i + 1);
+        RtlInitializeCriticalSection(&extra[i].Lock);
+    }
+    __atomic_store_n(&root->Additional, extra, __ATOMIC_RELEASE);
+}
+
+static PHEAP lock_allocation_arena(PHEAP root, ULONG flags)
+{
+    if (!root->AllowArenas) {
+        lock_heap(root, flags);
+        return root;
+    }
+    if ((flags | root->Flags) & HEAP_NO_SERIALIZE)
+        return root;
+    PHEAP extra = __atomic_load_n(&root->Additional, __ATOMIC_ACQUIRE);
+    if (!extra) {
+        if (RtlTryEnterCriticalSection(&root->Lock))
+            return root;
+        RtlEnterCriticalSection(&root->Lock);
+        if (!root->Additional)
+            create_arenas(root);
+        return root;
+    }
+    ULONG index = ((ULONG_PTR)NtCurrentThreadId() >> 2) % HEAP_ARENAS;
+    PHEAP arena = index ? &extra[index - 1] : root;
+    RtlEnterCriticalSection(&arena->Lock);
+    return arena;
+}
+
+static PHEAP block_arena(PHEAP root, const HEAP_BLOCK *b)
+{
+    if (!b->Arena)
+        return root;
+    PHEAP extra = __atomic_load_n(&root->Additional, __ATOMIC_ACQUIRE);
+    return extra && b->Arena < HEAP_ARENAS ? &extra[b->Arena - 1] : nullptr;
+}
+
 static void add_region(PHEAP heap, PVOID base, SIZE_T size, BOOLEAN separate)
 {
     HEAP_SEGMENT *seg = base;
     seg->Size = size;
     seg->Separate = separate;
-    InsertTailList(&heap->Segments, &seg->Links);
-    heap->TotalSegments += size;
+    PHEAP root = region_owner(heap);
+    lock_regions(root);
+    InsertTailList(&root->Segments, &seg->Links);
+    root->TotalSegments += size;
+    unlock_regions(root);
     HEAP_BLOCK *b = (HEAP_BLOCK *)(seg + 1);
     memset(b, 0, sizeof(*b));
     b->Size = (ULONG)((size - sizeof(HEAP_SEGMENT)) / HEAP_GRANULE);
@@ -209,8 +299,12 @@ static PVOID allocate_large(PHEAP heap, SIZE_T size)
     HEAP_LARGE *large = base;
     large->Reserved = total;
     large->Requested = size;
-    InsertTailList(&heap->LargeBlocks, &large->Links);
+    PHEAP root = region_owner(heap);
+    lock_regions(root);
+    InsertTailList(&root->LargeBlocks, &large->Links);
+    unlock_regions(root);
     HEAP_BLOCK *b = (HEAP_BLOCK *)(large + 1);
+    b->Arena = heap->ArenaIndex;
     b->Flags = BLOCK_BUSY | BLOCK_LARGE | BLOCK_LAST;
     b->Magic = BLOCK_MAGIC;
     return b + 1;
@@ -247,6 +341,7 @@ static PVOID allocate_locked(PHEAP heap, SIZE_T size)
         set_size(t, rest);
         insert_free(heap, t);
     }
+    b->Arena = heap->ArenaIndex;
     b->Flags |= BLOCK_BUSY;
     b->Unused = (USHORT)((SIZE_T)b->Size * HEAP_GRANULE - sizeof(HEAP_BLOCK) - size);
     return b + 1;
@@ -264,7 +359,10 @@ static void free_locked(PHEAP heap, HEAP_BLOCK *b)
 {
     if (b->Flags & BLOCK_LARGE) {
         HEAP_LARGE *large = (HEAP_LARGE *)b - 1;
+        PHEAP root = region_owner(heap);
+        lock_regions(root);
         RemoveEntryList(&large->Links);
+        unlock_regions(root);
         PVOID base = large;
         SIZE_T size = 0;
         NtFreeVirtualMemory(NtCurrentProcess(), &base, &size, MEM_RELEASE);
@@ -306,6 +404,7 @@ NTDLL_EXPORT PVOID NTAPI RtlCreateHeap(ULONG flags, PVOID base, SIZE_T reserve, 
     heap->Flags = flags;
     heap->Growable = !reserve || (flags & HEAP_GROWABLE);
     heap->External = external;
+    heap->AllowArenas = g_allow_arenas && heap->Growable && !external && !(flags & HEAP_NO_SERIALIZE);
     RtlInitializeCriticalSection(&heap->Lock);
     InitializeListHead(&heap->Segments);
     InitializeListHead(&heap->LargeBlocks);
@@ -355,6 +454,14 @@ NTDLL_EXPORT PVOID NTAPI RtlDestroyHeap(PVOID handle)
         }
         e = next;
     }
+    if (heap->Additional) {
+        for (ULONG i = 0; i < HEAP_ARENAS - 1; ++i)
+            RtlDeleteCriticalSection(&heap->Additional[i].Lock);
+        RtlDeleteCriticalSection(&heap->RegionLock);
+        PVOID base = heap->Additional;
+        SIZE_T size = 0;
+        NtFreeVirtualMemory(NtCurrentProcess(), &base, &size, MEM_RELEASE);
+    }
     RtlDeleteCriticalSection(&heap->Lock);
     heap->Signature = 0;
     if (!heap->External) {
@@ -380,7 +487,7 @@ NTDLL_EXPORT PVOID NTAPI RtlAllocateHeap(PVOID handle, ULONG flags, SIZE_T size)
         heap_failure(flags | heap->Flags, STATUS_NO_MEMORY);
         return nullptr;
     }
-    lock_heap(heap, flags);
+    heap = lock_allocation_arena(heap, flags);
     PVOID p = allocate_locked(heap, size);
     unlock_heap(heap, flags);
     if (!p) {
@@ -427,6 +534,9 @@ NTDLL_EXPORT BOOLEAN NTAPI RtlFreeHeap(PVOID handle, ULONG flags, PVOID p)
         report_invalid_free(p, heap);
         return FALSE;
     }
+    heap = block_arena(heap, b);
+    if (!heap)
+        return FALSE;
     lock_heap(heap, flags);
     free_locked(heap, b);
     unlock_heap(heap, flags);
@@ -455,6 +565,9 @@ NTDLL_EXPORT PVOID NTAPI RtlReAllocateHeap(PVOID handle, ULONG flags, PVOID p, S
         return nullptr;
     HEAP_BLOCK *b = block_of(p);
     if (!b)
+        return nullptr;
+    heap = block_arena(heap, b);
+    if (!heap)
         return nullptr;
     SIZE_T old = usable_size(b);
     lock_heap(heap, flags);
@@ -508,13 +621,21 @@ NTDLL_EXPORT PVOID NTAPI RtlReAllocateHeap(PVOID handle, ULONG flags, PVOID p, S
 
 NTDLL_EXPORT BOOLEAN NTAPI RtlLockHeap(PVOID handle)
 {
-    RtlEnterCriticalSection(&((PHEAP)handle)->Lock);
+    PHEAP root = handle;
+    RtlEnterCriticalSection(&root->Lock);
+    if (root->Additional)
+        for (ULONG i = 0; i < HEAP_ARENAS - 1; ++i)
+            RtlEnterCriticalSection(&root->Additional[i].Lock);
     return TRUE;
 }
 
 NTDLL_EXPORT BOOLEAN NTAPI RtlUnlockHeap(PVOID handle)
 {
-    RtlLeaveCriticalSection(&((PHEAP)handle)->Lock);
+    PHEAP root = handle;
+    if (root->Additional)
+        for (ULONG i = HEAP_ARENAS - 1; i; --i)
+            RtlLeaveCriticalSection(&root->Additional[i - 1].Lock);
+    RtlLeaveCriticalSection(&root->Lock);
     return TRUE;
 }
 
@@ -615,7 +736,10 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlWalkHeap(PVOID handle, PVOID walk)
     if (!heap || heap->Signature != HEAP_SIGNATURE || !entry)
         return STATUS_INVALID_PARAMETER;
     NTSTATUS status = STATUS_SUCCESS;
-    lock_heap(heap, 0);
+    if (heap->AllowArenas)
+        RtlLockHeap(heap);
+    else
+        lock_heap(heap, 0);
     if (!entry->DataAddress) {
         if (!IsListEmpty(&heap->Segments))
             walk_segment(heap, CONTAINING_RECORD(heap->Segments.Flink, HEAP_SEGMENT, Links), entry);
@@ -653,7 +777,10 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlWalkHeap(PVOID handle, PVOID walk)
                 status = walk_from_segment_end(heap, seg->Links.Flink, entry);
         }
     }
-    unlock_heap(heap, 0);
+    if (heap->AllowArenas)
+        RtlUnlockHeap(heap);
+    else
+        unlock_heap(heap, 0);
     return status;
 }
 
@@ -696,6 +823,13 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlQueryHeapInformation(PVOID heap, ULONG klass, PVO
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_PARAMETER;
+}
+
+/* Called once by the loader, after normalizing the image path and environment. */
+void LdrpEnableHeapArenas(void)
+{
+    g_allow_arenas = TRUE;
+    ((PHEAP)NtCurrentPeb()->ProcessHeap)->AllowArenas = TRUE;
 }
 
 void LdrpInitializeProcessHeap(void)

@@ -4,6 +4,7 @@
  * query results.
  */
 #include "mvk_guest.h"
+#include <mime/mvk_wsi_fifo.h>
 
 /* ------------------------------------------------------------------ guest side maps */
 
@@ -114,8 +115,8 @@ static void zfree(void *p)
 
 VkResult mvk_device_extensions(VkPhysicalDevice physical, VkExtensionProperties **list, uint32_t *count);
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
-                                              const VkAllocationCallbacks *allocator, VkDevice *out)
+static VkResult create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, VkDevice *out,
+                              bool d3d11_fifo)
 {
     VkExtensionProperties *list;
     uint32_t n;
@@ -162,6 +163,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const V
             mvk_put_u64(e, queue->obj.id);
         }
     }
+    if (d3d11_fifo)
+        mvk_put_d3d11_fifo_hint(e);
     MvkDecoder *d = mvk_call_wait(e);
     r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_INITIALIZATION_FAILED;
     mvk_call_done(d);
@@ -176,6 +179,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const V
     }
     *out = device;
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                              const VkAllocationCallbacks *allocator, VkDevice *out)
+{
+    return create_device(physical, info, out, false);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d11_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                                     const VkAllocationCallbacks *allocator, VkDevice *out)
+{
+    return create_device(physical, info, out, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator)
@@ -462,6 +477,38 @@ static void stream_append(VkCommandBuffer buffer, const uint8_t *data, size_t n)
         data += take;
         n -= take;
     }
+}
+
+/* The two direct draws have fixed-size wire records. A draw remains one
+ * command, including its arguments and the normal eight-byte alignment. */
+static inline void record_direct_draw(VkCommandBuffer buffer, const uint32_t *record, size_t size)
+{
+    if (!buffer || !buffer->recording || !buffer->stream)
+        return;
+    Chunk *chunk = buffer->stream->last;
+    if (chunk && size <= MVK_STREAM_CHUNK - sizeof(MvkStreamChunk) - chunk->memory->used) {
+        uint8_t *dst = (uint8_t *)(chunk->memory + 1) + chunk->memory->used;
+        MVK_COPY(dst, record, size);
+        chunk->memory->used += (uint32_t)size;
+        buffer->bytes += size;
+    } else {
+        stream_append(buffer, (const uint8_t *)record, size);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
+{
+    const uint32_t record[] = {MVK_OP_vkCmdDraw, 24, vertexCount, instanceCount, firstVertex, firstInstance};
+    static_assert(sizeof(record) == 24 && sizeof(MvkStreamCommand) == 8);
+    record_direct_draw(commandBuffer, record, sizeof(record));
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
+{
+    const uint32_t record[] = {MVK_OP_vkCmdDrawIndexed, 32, indexCount, instanceCount, firstIndex,
+                               (uint32_t)vertexOffset, firstInstance, 0};
+    static_assert(sizeof(record) == 32);
+    record_direct_draw(commandBuffer, record, sizeof(record));
 }
 
 static int cmd_grow(MvkEncoder *e, size_t n)

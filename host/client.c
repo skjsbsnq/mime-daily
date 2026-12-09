@@ -5,6 +5,8 @@
 #include "invoker.h"
 #include "ipc.h"
 #include "mime_cli.h"
+#include "presenter_policy.h"
+#include "timer_policy.h"
 #include "vmm/pci.h"
 
 #include <mime/abi.h>
@@ -322,6 +324,30 @@ int mime_cmd_config(const MimePaths *paths, int argc, char **argv)
         fprintf(stderr, "usage: mime config [get <name> | set <name> <value>]\n");
         return 2;
     }
+    if ((get || set) && !strcmp(argv[1], "timer-precision")) {
+        if (set) {
+            if (!mime_timer_set(paths, argv[2])) {
+                mime_error("cannot save timer-precision: use compatible or precise");
+                return 1;
+            }
+            printf("Timer precision takes effect when the machine starts again.\n");
+        } else {
+            printf("%s\n", mime_timer_precise(paths) ? "precise" : "compatible");
+        }
+        return 0;
+    }
+    if ((get || set) && !strcmp(argv[1], "presenter-buffering")) {
+        if (set) {
+            if (!mime_presenter_set_buffering(paths, argv[2])) {
+                mime_error("cannot save presenter-buffering: use standard or expanded");
+                return 1;
+            }
+            printf("Presenter buffering takes effect when the machine starts again.\n");
+        } else {
+            printf("%s\n", mime_presenter_buffered(paths) ? "expanded" : "standard");
+        }
+        return 0;
+    }
     if ((get || set) && strcmp(argv[1], "locale") == 0) {
         MimeIdentity id;
         if (set) {
@@ -342,6 +368,8 @@ int mime_cmd_config(const MimePaths *paths, int argc, char **argv)
         MimeIdentity id;
         mime_identity_load(paths, &id);
         printf("%-10s %s\n", "locale", id.locale);
+        printf("%-16s %s (next start)\n", "timer-precision", mime_timer_precise(paths) ? "precise" : "compatible");
+        printf("%-20s %s (next start)\n", "presenter-buffering", mime_presenter_buffered(paths) ? "expanded" : "standard");
         MimeIpcStatus status;
         if (!query_status(paths, &status))
             return 0;

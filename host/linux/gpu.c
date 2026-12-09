@@ -9,6 +9,7 @@
 #include "../gpu/gpu.h"
 #include "../gpu/shader.h"
 #include "../vulkan/mvk_host.h"
+#include "../vulkan/queue_sync.h"
 #include "spirv_patch.h"
 
 #include <glslang/Include/glslang_c_interface.h>
@@ -119,11 +120,11 @@ static void init_device(void)
 {
     glslang_initialize_process();
     if (!mvk_internal_instance(&g_vk, VK_API_VERSION_1_3))
-        return;
+        goto instance_failed;
     uint32_t count = 8;
     VkPhysicalDevice devices[8];
     if (g_vk.fn.vkEnumeratePhysicalDevices(g_vk.instance, &count, devices) < 0 || !count)
-        return;
+        goto failed;
     /* the first discrete GPU, else the first one with Vulkan 1.3. */
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     for (int pass = 0; pass < 2 && !physical; pass++) {
@@ -138,7 +139,7 @@ static void init_device(void)
     }
     if (!physical) {
         mime_warn("gpu: opengl needs a vulkan 1.3 gpu on the host");
-        return;
+        goto failed;
     }
     g_vk.fn.vkGetPhysicalDeviceProperties(physical, &g_props);
     g_vk.fn.vkGetPhysicalDeviceMemoryProperties(physical, &g_memory);
@@ -151,7 +152,7 @@ static void init_device(void)
         if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)
             g_family = i;
     if (g_family == UINT32_MAX)
-        return;
+        goto failed;
 
     uint32_t ne = 0;
     g_vk.fn.vkEnumerateDeviceExtensionProperties(physical, nullptr, &ne, nullptr);
@@ -160,7 +161,7 @@ static void init_device(void)
     if (!has_extension(list, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
         mime_warn("gpu: opengl needs VK_EXT_external_memory_host on the host");
         free(list);
-        return;
+        goto failed;
     }
     const char *names[14];
     uint32_t n = 0;
@@ -211,7 +212,7 @@ static void init_device(void)
     g_vk.fn.vkGetPhysicalDeviceFeatures2(physical, &all);
     if (!v13.dynamicRendering || !v13.synchronization2 || !v12.timelineSemaphore) {
         mime_warn("gpu: opengl needs dynamic rendering and timeline semaphores");
-        return;
+        goto failed;
     }
     VkPhysicalDeviceFeatures want = {
         .fillModeNonSolid = all.features.fillModeNonSolid,
@@ -295,7 +296,7 @@ static void init_device(void)
     VkResult r = g_vk.fn.vkCreateDevice(physical, &info, nullptr, &device);
     if (r != VK_SUCCESS) {
         mime_warn("gpu: cannot make the opengl device (%d)", (int)r);
-        return;
+        goto failed;
     }
     mvk_internal_device(&g_vk, physical, device, g_family);
     g_queue = g_vk.queues[0].queue;
@@ -319,6 +320,11 @@ static void init_device(void)
                                  "layout(location = 6) out vec4 o6; layout(location = 7) out vec4 o7;\n"
                                  "void main() { o0 = o1 = o2 = o3 = o4 = o5 = o6 = o7 = p.color; }\n");
     g_ok = g_clear_vs && g_clear_fs;
+    return;
+failed:
+    MvkQueueSyncDestroy(&g_vk);
+instance_failed:
+    return;
 }
 
 /* ---------------------------------------------------------------- formats */
@@ -1200,9 +1206,9 @@ static void commit(Channel *c, uint64_t fence)
     VkCommandBufferSubmitInfo cb = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, b->cmd};
     VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, c->wait_count, waits, 1, &cb,
                             signal_count, signals};
-    pthread_mutex_lock(&g_vk.queue_lock);
+    MvkQueueGuard guard = MvkQueueEnter(&g_vk, g_queue);
     VkResult r = g_vk.fn.vkQueueSubmit2(g_queue, 1, &submit, VK_NULL_HANDLE);
-    pthread_mutex_unlock(&g_vk.queue_lock);
+    MvkQueueLeave(&guard);
     if (r != VK_SUCCESS) {
         lose(c, "the gpu refused a submission");
         signal_fence(c, UINT64_MAX >> 1);
@@ -2483,9 +2489,9 @@ static void surface_release(Channel *c, Surface *s)
                 VkSemaphoreSubmitInfo w = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, wait, 0,
                                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
                 VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &w};
-                pthread_mutex_lock(&g_vk.queue_lock);
+                MvkQueueGuard guard = MvkQueueEnter(&g_vk, g_queue);
                 g_vk.fn.vkQueueSubmit2(g_queue, 1, &submit, VK_NULL_HANDLE);
-                pthread_mutex_unlock(&g_vk.queue_lock);
+                MvkQueueLeave(&guard);
             }
         }
         mvk_wsi_chain_destroy(&g_vk, s->chain);

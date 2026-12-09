@@ -580,6 +580,9 @@ typedef struct {
 
 static int sort_cmp(const SORTCMP *c, const void *a, const void *b)
 {
+    /* A pivot is equal to itself. The Windows CRT avoids invoking comparators on it. */
+    if (a == b)
+        return 0;
     return c->cmp ? c->cmp(a, b) : c->cmp_s(c->context, a, b);
 }
 

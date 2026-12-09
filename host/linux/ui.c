@@ -75,6 +75,7 @@ typedef struct UiWindow {
     MimeWinConfig config;
     bool configured;
     bool shown;
+    bool tray_anchored, tray_menu;
     bool popup;          /* created as a popup of its owner. */
     struct wl_subsurface *panel; /* and as a subsurface of it, which the compositor stacks with the owner. */
     uint32_t owner;
@@ -585,6 +586,64 @@ bool mime_ui_desktop_point(int32_t x, int32_t y, int32_t *gx, int32_t *gy)
     }
     pthread_mutex_unlock(&g_monitor_lock);
     return found;
+}
+
+/* SNI supplies a global logical point. A helper process may create the menu on behalf
+ * of the process that owns the icon. Match the guest's requested menu corner, in either
+ * raw or DPI-converted coordinates, while that one right-click is outstanding. */
+static struct {
+    uint64_t deadline;
+    int x, y, gx, gy;
+} tray_click;
+
+void mime_ui_tray_click(bool context, int x, int y, int gx, int gy)
+{
+    pthread_mutex_lock(&g_monitor_lock);
+    tray_click.deadline = context ? now_ms() + 3000 : 0;
+    tray_click.x = x;
+    tray_click.y = y;
+    tray_click.gx = gx;
+    tray_click.gy = gy;
+    pthread_mutex_unlock(&g_monitor_lock);
+}
+
+static bool near_menu_corner(const MimeRect *rect, int x, int y)
+{
+    return (llabs((long long)rect->left - x) <= 16 || llabs((long long)rect->right - x) <= 16) &&
+           (llabs((long long)rect->top - y) <= 32 || llabs((long long)rect->bottom - y) <= 32);
+}
+
+static bool take_tray_click(bool known_menu, const MimeWinConfig *cfg, int *x, int *y, bool *defer)
+{
+    if (!(cfg->flags & (MIME_WIN_VISIBLE | MIME_WIN_PREPARE)) || !(cfg->flags & MIME_WIN_TOPMOST) ||
+        (cfg->flags & (MIME_WIN_RESIZABLE | MIME_WIN_FULLSCREEN | MIME_WIN_MAXIMIZED)) ||
+        !(cfg->owner_id || (cfg->flags & MIME_WIN_TOOL)) || !mime_wl_has_placement_anchor())
+        return false;
+    pthread_mutex_lock(&g_monitor_lock);
+    bool pending = now_ms() < tray_click.deadline;
+    bool match = pending && (cfg->flags & MIME_WIN_VISIBLE) &&
+        (known_menu || near_menu_corner(&cfg->rect, tray_click.x, tray_click.y) ||
+         near_menu_corner(&cfg->rect, tray_click.gx, tray_click.gy));
+    if (match) {
+        *x = tray_click.x;
+        *y = tray_click.y;
+        tray_click.deadline = 0;
+    } else if (pending && g_monitor_count) {
+        /* Some applications briefly show the menu at a parking coordinate before
+         * moving it to the pointer. Wayland would map that first show at the
+         * screen centre. Leave it unmapped until its actual rectangle arrives. */
+        *defer = true;
+        for (uint32_t i = 0; i < g_monitor_count; ++i) {
+            const MimeRect *r = &g_monitors[i].info.rect;
+            if (cfg->rect.left < r->right && cfg->rect.right > r->left &&
+                cfg->rect.top < r->bottom && cfg->rect.bottom > r->top) {
+                *defer = false;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_monitor_lock);
+    return match;
 }
 
 void mime_ui_get_display(MimeDisplayInfo *info)
@@ -1234,7 +1293,7 @@ static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *
     w->draw_key = 0;
     update_pixel_size(w);
     UiWindow *parent = !popup && cfg->owner_id ? find_window(cfg->owner_id) : nullptr;
-    if (parent && parent->window)
+    if (!w->tray_anchored && parent && parent->window)
         mime_wl_window_parent(w->window, parent->window);
     return true;
 }
@@ -1613,7 +1672,18 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         (sized.rect.right <= sized.rect.left || sized.rect.bottom <= sized.rect.top))
         sized.flags &= ~(uint32_t)(MIME_WIN_VISIBLE | MIME_WIN_PREPARE);
     /* a popup sits on its owner from its creation: another owner or kind makes a new window. */
-    UiWindow *owner = popup_owner(w, cfg);
+    int anchor_x = 0, anchor_y = 0;
+    bool defer = false;
+    bool anchor = !w->shown && take_tray_click(w->tray_menu, cfg, &anchor_x, &anchor_y, &defer);
+    if (defer)
+        sized.flags &= ~(uint32_t)(MIME_WIN_VISIBLE | MIME_WIN_PREPARE);
+    if (!(cfg->flags & (MIME_WIN_VISIBLE | MIME_WIN_PREPARE)) && w->tray_anchored) {
+        mime_wl_tray_anchor(w->window, false, 0, 0);
+        w->tray_anchored = false;
+    }
+    if (anchor)
+        w->tray_menu = w->tray_anchored = true;
+    UiWindow *owner = w->tray_anchored ? nullptr : popup_owner(w, cfg);
     bool panel = is_panel(cfg, owner);
     /* a popup hangs from a window of the compositor, which a panel is not. */
     while (owner && !panel && owner->panel)
@@ -1646,6 +1716,10 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     bool fresh = !w->window;
     if (fresh && !create_host_window(w, cfg, owner, panel))
         return;
+    if (anchor) {
+        mime_wl_window_parent(w->window, nullptr);
+        mime_wl_tray_anchor(w->window, true, anchor_x, anchor_y);
+    }
     if (fresh)
         set_geometry(w);
 

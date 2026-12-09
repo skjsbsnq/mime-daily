@@ -54,6 +54,7 @@ typedef struct MimeVkProfile {
 
     UINT queue_family;
     UINT queue_count;
+    BOOL has_maintenance4;
 } MimeVkProfile;
 
 /*

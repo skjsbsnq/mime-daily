@@ -141,6 +141,7 @@ typedef struct MimeFileWindow {
 
 struct MimeVm {
     const MimePaths *paths;
+    bool presenter_buffered; /* native MAILBOX buffering policy, read once at boot. */
     uint8_t *ram;
     uint64_t ram_size;
     MimeBootInfo *boot;

@@ -20,6 +20,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "cursor-shape-v1.h"
+#include "cutefish-window-hints-v1.h"
 #include "ext-background-effect-v1.h"
 #include "fractional-scale-v1.h"
 #include "pointer-constraints-unstable-v1.h"
@@ -139,6 +140,7 @@ static struct {
     struct wl_seat *seat;
     uint32_t seat_version;
     struct xdg_wm_base *base;
+    struct cutefish_window_hints_v1 *window_hints;
     struct wp_viewporter *viewporter;
     struct wp_fractional_scale_manager_v1 *fractional;
     struct ext_background_effect_manager_v1 *effects;
@@ -983,6 +985,22 @@ MimeWlWindow *mime_wl_window_create(MimeWlKind kind, MimeWlWindow *parent, int x
 void *mime_wl_window_user(const MimeWlWindow *w)
 {
     return w->user;
+}
+
+bool mime_wl_has_placement_anchor(void)
+{
+    return g.window_hints != nullptr;
+}
+
+void mime_wl_tray_anchor(MimeWlWindow *w, bool enable, int x, int y)
+{
+    if (!g.window_hints || !w || !w->surface)
+        return;
+    if (enable)
+        cutefish_window_hints_v1_set_placement_anchor(g.window_hints, w->surface, x, y, 0, 0,
+            CUTEFISH_WINDOW_HINTS_V1_PLACEMENT_EDGE_BOTTOM, CUTEFISH_WINDOW_HINTS_V1_PLACEMENT_EDGE_BOTTOM_RIGHT);
+    else
+        cutefish_window_hints_v1_unset_placement_anchor(g.window_hints, w->surface);
 }
 
 struct wl_surface *mime_wl_window_surface(const MimeWlWindow *w)
@@ -2071,6 +2089,42 @@ static bool typed_key(uint32_t key, uint32_t *out)
     return false;
 }
 
+/* Accelerators handled by the compositor can consume a release. Reconcile only
+ * physical modifier presses that were actually delivered to the guest. */
+static struct {
+    uint32_t key, mask;
+    bool down;
+} forwarded_modifiers[] = {
+    {KEY_LEFTCTRL, MIME_WL_MOD_CTRL}, {KEY_RIGHTCTRL, MIME_WL_MOD_CTRL},
+    {KEY_LEFTSHIFT, MIME_WL_MOD_SHIFT}, {KEY_RIGHTSHIFT, MIME_WL_MOD_SHIFT},
+    {KEY_LEFTALT, MIME_WL_MOD_ALT}, {KEY_RIGHTALT, MIME_WL_MOD_ALT},
+    {KEY_LEFTMETA, MIME_WL_MOD_LOGO}, {KEY_RIGHTMETA, MIME_WL_MOD_LOGO},
+};
+
+static void reconcile_modifiers(MimeWlWindow *w, struct wl_array *held, uint32_t released)
+{
+    if (!w || !g.h.key)
+        return;
+    for (size_t i = 0; i < MIME_ARRAY_COUNT(forwarded_modifiers); ++i) {
+        if (!forwarded_modifiers[i].down)
+            continue;
+        bool missing = false;
+        if (held) {
+            missing = true;
+            uint32_t *key;
+            wl_array_for_each(key, held)
+                if (*key == forwarded_modifiers[i].key) {
+                    missing = false;
+                    break;
+                }
+        }
+        if (missing || (released & forwarded_modifiers[i].mask)) {
+            forwarded_modifiers[i].down = false;
+            g.h.key(w, forwarded_modifiers[i].key, false, false);
+        }
+    }
+}
+
 static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface,
                            struct wl_array *keys)
 {
@@ -2079,6 +2133,7 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t se
     g.focus_serial = serial;
     if (w && g.h.focus)
         g.h.focus(w, true);
+    reconcile_modifiers(w, keys, 0);
 }
 
 static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface)
@@ -2156,8 +2211,13 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t seri
     if (!w)
         return;
     uint32_t typed;
-    if (g.h.key && typed_key(key, &typed))
+    if (g.h.key && typed_key(key, &typed)) {
+        if (!g.played && !repeat)
+            for (size_t i = 0; i < MIME_ARRAY_COUNT(forwarded_modifiers); ++i)
+                if (forwarded_modifiers[i].key == typed)
+                    forwarded_modifiers[i].down = down;
         g.h.key(w, typed, down, repeat);
+    }
     if (!window_alive(w) || g.keyboard_focus != w)
         return;
     if (down) {
@@ -2177,9 +2237,11 @@ static void keyboard_modifiers(void *data, struct wl_keyboard *keyboard, uint32_
     if (!g.state)
         return;
     xkb_layout_index_t before = xkb_state_serialize_layout(g.state, XKB_STATE_LAYOUT_EFFECTIVE);
+    uint32_t old_mods = mime_wl_mods();
     xkb_state_update_mask(g.state, depressed, latched, locked, 0, 0, group);
     if (g.played)
         return;
+    reconcile_modifiers(g.keyboard_focus, nullptr, old_mods & ~mime_wl_mods());
     g.typed_layout = xkb_state_serialize_layout(g.state, XKB_STATE_LAYOUT_EFFECTIVE);
     /* another layout of the keymap types other characters. */
     if (before != g.typed_layout && g.h.keymap)
@@ -2283,6 +2345,14 @@ static void base_ping(void *data, struct xdg_wm_base *base, uint32_t serial)
 
 static const struct xdg_wm_base_listener base_listener = {base_ping};
 
+/* These advisory events do not change xdg-shell configuration. */
+static void hints_resize(void *data, struct cutefish_window_hints_v1 *hints, struct wl_surface *surface, uint32_t active) {}
+static void hints_work(void *data, struct cutefish_window_hints_v1 *hints, const char *output, int32_t x, int32_t y,
+                       int32_t width, int32_t height, uint32_t primary) {}
+static void hints_reveal(void *data, struct cutefish_window_hints_v1 *hints, struct wl_surface *surface,
+                         int32_t offset, uint32_t duration) {}
+static const struct cutefish_window_hints_v1_listener hints_listener = {hints_resize, hints_work, hints_reveal};
+
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface,
                             uint32_t version)
 {
@@ -2304,6 +2374,9 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         g.viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
     } else if (!strcmp(interface, wp_fractional_scale_manager_v1_interface.name)) {
         g.fractional = wl_registry_bind(registry, name, &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (!strcmp(interface, cutefish_window_hints_v1_interface.name)) {
+        g.window_hints = wl_registry_bind(registry, name, &cutefish_window_hints_v1_interface, 1);
+        cutefish_window_hints_v1_add_listener(g.window_hints, &hints_listener, nullptr);
     } else if (!strcmp(interface, ext_background_effect_manager_v1_interface.name)) {
         g.effects = wl_registry_bind(registry, name, &ext_background_effect_manager_v1_interface, 1);
     } else if (!strcmp(interface, zwp_text_input_manager_v3_interface.name)) {

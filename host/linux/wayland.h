@@ -112,6 +112,8 @@ MimeWlWindow *mime_wl_window_create(MimeWlKind kind, MimeWlWindow *parent, int x
                                     void *user);
 void mime_wl_window_destroy(MimeWlWindow *w);
 void *mime_wl_window_user(const MimeWlWindow *w);
+bool mime_wl_has_placement_anchor(void);
+void mime_wl_tray_anchor(MimeWlWindow *w, bool enable, int x, int y);
 struct wl_surface *mime_wl_window_surface(const MimeWlWindow *w);
 MimeWlWindow *mime_wl_window_of(const struct wl_surface *surface);
 void mime_wl_window_show(MimeWlWindow *w);
