@@ -624,7 +624,7 @@ NTSTATUS PsWin32ThreadCallout(PETHREAD thread, BOOLEAN initialize);
 ULONG PsWin32ShutdownProcess(PEPROCESS process, const MX_SHUTDOWN_CONTEXT *context);
 /* ps/shutdown.c. */
 void PsShutdownInitialize(void);
-NTSTATUS PsShutdownSystem(ULONG action);
+NTSTATUS PsShutdownSystem(ULONG action, BOOLEAN short_drain);
 
 /* arch/<processor>/cpu.c: boot processor identification. */
 void KiReadProcessorIds(void);

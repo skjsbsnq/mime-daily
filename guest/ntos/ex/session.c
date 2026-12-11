@@ -230,7 +230,7 @@ static void handle_shutdown(const MimeCtrlShutdown *request, ULONG size)
     }
     /* a forced shutdown does not wait for the programs, and cuts short one that does. */
     if (flags & MIME_SHUTDOWN_FORCE) {
-        NTSTATUS status = PsShutdownSystem(ShutdownPowerOff);
+        NTSTATUS status = PsShutdownSystem(ShutdownPowerOff, TRUE);
         KiLogPrintf("forced shutdown request: %08x", status);
         return;
     }

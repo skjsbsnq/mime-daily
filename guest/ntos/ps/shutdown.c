@@ -358,8 +358,14 @@ static NTSTATUS user_phase(void)
 
 /* ------------------------------------------------------------------ the machine */
 
-/* ends what is left and waits a while, so that handles get closed and files written. */
-static NTSTATUS end_everything(void)
+/* Services may still be releasing files after the notification phase. This fits
+ * inside the normal host's extra 30-second shutdown margin. */
+#define PROCESS_EXIT_DRAIN_MS 20000u
+#define PROCESS_EXIT_SHORT_DRAIN_MS 5000u
+#define PROCESS_EXIT_POLL_MS 50u
+
+/* ends what is left and waits for handles and mappings to be released. */
+static NTSTATUS end_everything(ULONG timeout_ms)
 {
     ULONG64 start = now_ms();
     for (;;) {
@@ -378,13 +384,28 @@ static NTSTATUS end_everything(void)
             }
         }
         KiReleaseDispatcherLock(s);
-        if (!wait_for)
+        /* Rescan after every wait, even at the deadline: a process may have just exited. */
+        ULONG64 elapsed = now_ms() - start;
+        if (!wait_for) {
+            KiLogPrintf("shutdown: process cleanup completed after %u ms", (ULONG)elapsed);
             return STATUS_SUCCESS;
-        LARGE_INTEGER t = {.QuadPart = -500000};
+        }
+        if (elapsed >= timeout_ms) {
+            if (wait_for->Exited) {
+                ObDereferenceObject(wait_for);
+                continue;
+            }
+            KiLogPrintf("shutdown: still waiting for process %u (%.15s) after %u ms",
+                        (ULONG)(ULONG_PTR)wait_for->UniqueProcessId, wait_for->ImageFileName, (ULONG)elapsed);
+            ObDereferenceObject(wait_for);
+            return STATUS_DEVICE_BUSY;
+        }
+        ULONG slice = timeout_ms - (ULONG)elapsed;
+        if (slice > PROCESS_EXIT_POLL_MS)
+            slice = PROCESS_EXIT_POLL_MS;
+        LARGE_INTEGER t = {.QuadPart = -(LONGLONG)slice * 10000};
         KeWaitForSingleObject(&wait_for->Pcb, Executive, KernelMode, FALSE, &t);
         ObDereferenceObject(wait_for);
-        if (now_ms() - start > 5000)
-            return STATUS_DEVICE_BUSY;
     }
 }
 
@@ -395,7 +416,7 @@ static NTSTATUS drain_files(void)
     return NT_SUCCESS(mapped) ? buffered : mapped;
 }
 
-NTSTATUS PsShutdownSystem(ULONG action)
+NTSTATUS PsShutdownSystem(ULONG action, BOOLEAN short_drain)
 {
     ExAcquireFastMutex(&g.Lock);
     if (g.Stopping) {
@@ -410,7 +431,7 @@ NTSTATUS PsShutdownSystem(ULONG action)
        Drain again after their handles and mappings have been released. */
     NTSTATUS status = drain_files();
     if (NT_SUCCESS(status))
-        status = end_everything();
+        status = end_everything(short_drain ? PROCESS_EXIT_SHORT_DRAIN_MS : PROCESS_EXIT_DRAIN_MS);
     if (NT_SUCCESS(status)) {
         if (!(g.Control & MX_SHUTDOWN_IMMEDIATE))
             TmShutdownSystem();
@@ -477,11 +498,13 @@ static void NTAPI shutdown_thread(PVOID context)
         g.Flags |= EWX_FORCE;
         status = user_phase();
     }
-    if (NT_SUCCESS(status) && (g.Flags & MX_EWX_MACHINE))
-        status = PsShutdownSystem((g.Flags & EWX_REBOOT) ? ShutdownReboot :
-                                  (g.Flags & (EWX_POWEROFF | EWX_HYBRID_SHUTDOWN)) ? ShutdownPowerOff : ShutdownNoReboot);
+    if (NT_SUCCESS(status) && (g.Flags & MX_EWX_MACHINE)) {
+        ULONG action = (g.Flags & EWX_REBOOT) ? ShutdownReboot :
+                       (g.Flags & (EWX_POWEROFF | EWX_HYBRID_SHUTDOWN)) ? ShutdownPowerOff : ShutdownNoReboot;
+        status = PsShutdownSystem(action, (g.Control & MX_SHUTDOWN_IMMEDIATE) != 0);
+    }
     if (NT_SUCCESS(status) && (g.Control & MX_SHUTDOWN_IMMEDIATE))
-        status = end_everything();
+        status = end_everything(PROCESS_EXIT_SHORT_DRAIN_MS);
     finish(status);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -592,7 +615,7 @@ NTSTATUS NTAPI NtShutdownSystem(SHUTDOWN_ACTION action)
         return STATUS_INVALID_PARAMETER;
     if (!SepSinglePrivilegeCheck(SHUTDOWN_PRIVILEGE, KeGetPreviousMode()))
         return STATUS_PRIVILEGE_NOT_HELD;
-    return PsShutdownSystem((ULONG)action);
+    return PsShutdownSystem((ULONG)action, FALSE);
 }
 
 /*
