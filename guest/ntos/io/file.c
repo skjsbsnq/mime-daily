@@ -300,8 +300,7 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
     BOOLEAN at_end = to_end && IopIsMimeFs(file);
     lock_file(file);
     if (at_end) {
-        ULONG64 size = 0;
-        offset.QuadPart = FsLocksHeld(file) && NT_SUCCESS(IoQueryFileSize(file, &size)) ? (LONGLONG)size : 0;
+        offset.QuadPart = IO_WRITE_TO_END;
     } else if (to_end) {
         ULONG64 size = 0;
         /* a device with no size is written at its current position. */
@@ -310,7 +309,8 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
         offset = file->CurrentByteOffset;
     }
 
-    status = FsLocksCheck(file, write, offset.QuadPart, length, lock_key);
+    FS_IO_RANGE range;
+    status = FsLocksBeginIo(&range, file, PsCurrentProcess(), write, offset.QuadPart, length, lock_key, at_end);
     if (!NT_SUCCESS(status)) {
         unlock_file(file);
         IO_STATUS_BLOCK denied = {{status}, 0};
@@ -321,7 +321,8 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
     ULONG done = 0;
     IO_STATUS_BLOCK io = {};
     if (!pages && IopIsLoadedDriverDevice(file)) {
-        status = IopDriverReadWrite(file, write, buffer, length, offset.QuadPart, lock_key, mode, &io);
+        status = IopDriverReadWrite(file, write, buffer, length, offset.QuadPart, lock_key, mode,
+                                    mode == UserMode ? iosb : nullptr, &io);
         done = (ULONG)io.Information;
     } else {
         PUCHAR bounce = nullptr;
@@ -329,6 +330,7 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
         if (mode == UserMode && length) {
             bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < bounce_size ? length : bounce_size, KI_TAG('I', 'o', 'B', 'n'));
             if (!bounce) {
+                FsLocksEndIo(&range);
                 unlock_file(file);
                 ObDereferenceObject(file);
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -344,13 +346,26 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
                 if (!NT_SUCCESS(status))
                     break;
             }
-            IO_STACK_LOCATION params;
-            memset(&params, 0, sizeof(params));
-            params.Parameters.Read.Length = chunk;
-            params.Parameters.Read.ByteOffset.QuadPart = at_end ? IO_WRITE_TO_END : offset.QuadPart + done;
-            status = IopSynchronousRequest(file, write ? IRP_MJ_WRITE : IRP_MJ_READ, 0, buf, chunk, &params, &io);
-            if (!NT_SUCCESS(status))
+            ULONG64 position = at_end ? IO_WRITE_TO_END : (ULONG64)offset.QuadPart + done;
+            if (!write && bounce && MimeFsReadGenuineIntoBounce(file, position, bounce, chunk, &io)) {
+                status = io.Status;
+            } else {
+                IO_STACK_LOCATION params = {};
+                params.Parameters.Read.Length = chunk;
+                params.Parameters.Read.Key = lock_key;
+                params.Parameters.Read.ByteOffset.QuadPart = position;
+                io.Information = 0;
+                status = IopSynchronousRequest(file, write ? IRP_MJ_WRITE : IRP_MJ_READ, 0, buf, chunk, &params, &io);
+            }
+            if (io.Information > chunk) {
+                status = STATUS_DATA_ERROR;
                 break;
+            }
+            if (!NT_SUCCESS(status)) {
+                if (write)
+                    done += (ULONG)io.Information;
+                break;
+            }
             ULONG got = (ULONG)io.Information;
             if (!write && bounce && got) {
                 status = copy_user(TRUE, buffer, pages, done, bounce, got);
@@ -364,10 +379,13 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
         if (bounce)
             ExFreePool(bounce);
     }
+    FsLocksEndIo(&range);
     if (status == STATUS_END_OF_FILE && done)
         status = STATUS_SUCCESS;
     /* the file system leaves the position of a handle that wrote at the end where the data ended. */
-    if (NT_SUCCESS(status) && !at_end && (use_position || (file->Flags & FO_SYNCHRONOUS_IO)))
+    if ((NT_SUCCESS(status) || (write && done)) && !at_end &&
+        (use_position || (file->Flags & FO_SYNCHRONOUS_IO)) &&
+        (ULONG64)offset.QuadPart <= 0x7fffffffffffffffULL - done)
         file->CurrentByteOffset.QuadPart = offset.QuadPart + done;
     unlock_file(file);
     io.Status = status;
@@ -614,13 +632,24 @@ NTSTATUS NTAPI NtQueryInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOI
         if (!NT_SUCCESS(status))
             return status;
     }
-    PUCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, length ? length : 1, KI_TAG('I', 'o', 'Q', 'i'));
-    if (!buf) {
-        ObDereferenceObject(file);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    FILE_BASIC_INFORMATION basic = {};
+    PUCHAR buf;
     ULONG written = 0;
-    status = query_file(file, buf, length, klass, &written);
+    if (klass == FileBasicInformation && length >= sizeof(basic) && MimeFsQueryRomBasic(file, &basic)) {
+        buf = (PUCHAR)&basic;
+        written = sizeof(basic);
+        status = STATUS_SUCCESS;
+    } else {
+        const BOOLEAN on_stack = klass == FileBasicInformation && length == sizeof(basic) && !MmVerifyPool &&
+            IopIsMimeFs(file) && !__atomic_load_n(&file->DeviceObject->AttachedDevice, __ATOMIC_ACQUIRE);
+        buf = on_stack ? (PUCHAR)&basic :
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, length ? length : 1, KI_TAG('I', 'o', 'Q', 'i'));
+        if (!buf) {
+            ObDereferenceObject(file);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        status = query_file(file, buf, length, klass, &written);
+    }
     if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
         if (KeGetPreviousMode() == UserMode) {
             NTSTATUS st = KiCopyToUser(info, buf, written);
@@ -636,7 +665,8 @@ NTSTATUS NTAPI NtQueryInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOI
         IopCountOperation(IO_COUNT_OTHER, TRUE);
     IO_STATUS_BLOCK io = {.Status = status, .Information = written};
     store_iosb(iosb, &io);
-    ExFreePool(buf);
+    if (buf != (PUCHAR)&basic)
+        ExFreePool(buf);
     ObDereferenceObject(file);
     return status;
 }
@@ -789,7 +819,10 @@ NTSTATUS NTAPI NtSetInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOID 
         ObDereferenceObject(file);
         return STATUS_ACCESS_DENIED;
     }
-    PUCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, length ? length : 1, KI_TAG('I', 'o', 'S', 'i'));
+    FILE_POSITION_INFORMATION position;
+    BOOLEAN local = klass == FilePositionInformation && length == sizeof(position);
+    PUCHAR buf = local ? (PUCHAR)&position :
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, length ? length : 1, KI_TAG('I', 'o', 'S', 'i'));
     if (!buf) {
         ObDereferenceObject(file);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -846,7 +879,8 @@ NTSTATUS NTAPI NtSetInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOID 
         IopCountOperation(IO_COUNT_OTHER, TRUE);
     io.Status = status;
     store_iosb(iosb, &io);
-    ExFreePool(buf);
+    if (!local)
+        ExFreePool(buf);
     ObDereferenceObject(file);
     return status;
 }
@@ -930,12 +964,14 @@ static NTSTATUS query_by_name(POBJECT_ATTRIBUTES attributes, PVOID info, ULONG l
 {
     OBJECT_ATTRIBUTES oa;
     UNICODE_STRING name;
-    NTSTATUS status = ObCaptureObjectAttributes(attributes, &oa, &name);
+    WCHAR short_name[128];
+    NTSTATUS status = ObCaptureObjectAttributesBuffered(attributes, &oa, &name, short_name, sizeof(short_name));
     if (!NT_SUCCESS(status))
         return status;
     NTSTATUS fast_status;
     if (try_fast_query_c(&oa, &name, info, klass, &fast_status)) {
-        KiFreeCapturedString(&name);
+        if (name.Buffer != short_name)
+            KiFreeCapturedString(&name);
         return fast_status;
     }
     HANDLE h;
@@ -962,7 +998,8 @@ static NTSTATUS query_by_name(POBJECT_ATTRIBUTES attributes, PVOID info, ULONG l
         ObCloseHandle(h, KernelMode);
     }
     t->PreviousMode = old;
-    KiFreeCapturedString(&name);
+    if (name.Buffer != short_name)
+        KiFreeCapturedString(&name);
     return status;
 }
 
@@ -1128,6 +1165,17 @@ NTSTATUS NTAPI NtFlushBuffersFile(HANDLE handle, PIO_STATUS_BLOCK iosb)
     return NT_SUCCESS(status) ? stored : status;
 }
 
+NTSTATUS NTAPI ZwFlushBuffersFile(HANDLE handle, PIO_STATUS_BLOCK iosb)
+{
+    ZW_WRAP(NtFlushBuffersFile(handle, iosb));
+}
+
+NTSTATUS NTAPI ZwSetInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOID info, ULONG length,
+                                    FILE_INFORMATION_CLASS klass)
+{
+    ZW_WRAP(NtSetInformationFile(handle, iosb, info, length, klass));
+}
+
 /* the flags choose the data or the metadata too, and the file systems of the machine flush a file whole either way. */
 NTSTATUS NTAPI NtFlushBuffersFileEx(HANDLE handle, ULONG flags, PVOID parameters, ULONG length, PIO_STATUS_BLOCK iosb)
 {
@@ -1137,22 +1185,34 @@ NTSTATUS NTAPI NtFlushBuffersFileEx(HANDLE handle, ULONG flags, PVOID parameters
 }
 
 /* a device or file system control with buffered input and output, completed before it returns. */
-static NTSTATUS buffered_control(PFILE_OBJECT file, UCHAR major, HANDLE event, PVOID apc_context,
+static NTSTATUS buffered_control(PFILE_OBJECT file, UCHAR major, HANDLE event, PVOID apc, PVOID apc_context,
                                  PIO_STATUS_BLOCK iosb, ULONG code, PVOID input, ULONG in_len, PVOID output,
                                  ULONG out_len)
 {
     NTSTATUS status = STATUS_SUCCESS;
+    KPROCESSOR_MODE mode = KeGetPreviousMode();
+    if (mode == UserMode && IopIsLoadedDriverDevice(file))
+        return IopSubmitUserControl(file, major, event, apc, apc_context, iosb, code, input, in_len, output, out_len);
     IO_STATUS_BLOCK io = {};
+    PKEVENT ev = nullptr;
+    if (event) {
+        status = ObReferenceHandleFor(event, EVENT_MODIFY_STATE, ExEventType, mode, &ev);
+        if (!NT_SUCCESS(status))
+            return status;
+        KeClearEvent(ev);
+    } else if (!(file->Flags & FO_SKIP_SET_EVENT)) {
+        KeClearEvent(&file->Event);
+    }
     PUCHAR buf = nullptr;
     ULONG size = in_len > out_len ? in_len : out_len;
     if (IopIsLoadedDriverDevice(file)) {
-        status = IopDriverControl(file, major, code, input, in_len, output, out_len, KeGetPreviousMode(), &io);
+        status = IopDriverControl(file, major, code, input, in_len, output, out_len, mode, &io);
     } else {
         buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, size ? size : 1, KI_TAG('I', 'o', 'C', 't'));
         if (!buf)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        if (in_len)
-            status = KiCopyFromUser(buf, input, in_len);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        else if (in_len)
+            status = mode == UserMode ? KiCopyFromUser(buf, input, in_len) : (memcpy(buf, input, in_len), STATUS_SUCCESS);
     }
     if (buf && NT_SUCCESS(status)) {
         IO_STACK_LOCATION params;
@@ -1163,22 +1223,28 @@ static NTSTATUS buffered_control(PFILE_OBJECT file, UCHAR major, HANDLE event, P
         status = IopSynchronousRequest(file, major, 0, buf, size, &params, &io);
         /* an overflow is a partial answer, copied like a whole one. */
         if ((NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) && out_len && io.Information) {
-            NTSTATUS copied = KiCopyToUser(output, buf, (ULONG)(io.Information < out_len ? io.Information : out_len));
+            ULONG n = io.Information < out_len ? (ULONG)io.Information : out_len;
+            NTSTATUS copied = mode == UserMode ? KiCopyToUser(output, buf, n) : (memcpy(output, buf, n), STATUS_SUCCESS);
+            io.Information = NT_SUCCESS(copied) ? n : 0;
             if (!NT_SUCCESS(copied))
                 status = copied;
         }
     }
     io.Status = status;
-    store_iosb(iosb, &io);
-    if (event) {
-        PKEVENT ev;
-        if (NT_SUCCESS(ObReferenceHandleFor(event, EVENT_MODIFY_STATE, ExEventType, KeGetPreviousMode(), &ev))) {
-            KeSetEvent(ev, 0, FALSE);
-            ObDereferenceObject(ev);
-        }
+    NTSTATUS stored = store_iosb(iosb, &io);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(stored))
+        status = stored;
+    if (ev) {
+        KeSetEvent(ev, 0, FALSE);
+        ObDereferenceObject(ev);
     }
-    if (!NT_ERROR(status))
-        IopPostCompletion(file, apc_context, status, io.Information, TRUE);
+    IopSignalFile(file);
+    if (!NT_ERROR(status)) {
+        if (apc)
+            IopQueueCompletionApc(PsCurrentThread(), apc, apc_context, iosb);
+        else
+            IopPostCompletion(file, apc_context, status, io.Information, TRUE);
+    }
     if (buf)
         ExFreePool(buf);
     return status;
@@ -1204,7 +1270,7 @@ NTSTATUS NTAPI NtDeviceIoControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTIN
     else if (IopIsPad(file))
         status = PadDeviceControl(file, event, routine, apc_context, iosb, code, input, in_len, output, out_len);
     else
-        status = buffered_control(file, IRP_MJ_DEVICE_CONTROL, event, apc_context, iosb, code, input, in_len, output,
+        status = buffered_control(file, IRP_MJ_DEVICE_CONTROL, event, routine, apc_context, iosb, code, input, in_len, output,
                                   out_len);
     IopCountDone();
     ObDereferenceObject(file);
@@ -1226,14 +1292,13 @@ NTSTATUS NTAPI NtFsControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
     if (IopIsNamedPipe(file))
         status = NpfsFsControl(file, event, routine, apc_context, iosb, code, input, in_len, output, out_len);
     else
-        status = buffered_control(file, IRP_MJ_FILE_SYSTEM_CONTROL, event, apc_context, iosb, code, input, in_len,
+        status = buffered_control(file, IRP_MJ_FILE_SYSTEM_CONTROL, event, routine, apc_context, iosb, code, input, in_len,
                                   output, out_len);
     IopCountDone();
     ObDereferenceObject(file);
     return status;
 }
 
-/* only named pipes and sockets have requests that stay pending; everything else completed already. */
 NTSTATUS NTAPI NtCancelIoFile(HANDLE handle, PIO_STATUS_BLOCK iosb)
 {
     PFILE_OBJECT file;
@@ -1241,6 +1306,7 @@ NTSTATUS NTAPI NtCancelIoFile(HANDLE handle, PIO_STATUS_BLOCK iosb)
     if (!NT_SUCCESS(status))
         return status;
     IopCountOperation(IO_COUNT_OTHER, FALSE);
+    IopCancelUserControls(file, PsCurrentProcess(), PsCurrentThread(), nullptr, FALSE, FALSE);
     if (IopIsNamedPipe(file))
         NpfsCancel(file, PsCurrentProcess(), FALSE, nullptr);
     else if (IopIsAfd(file))
@@ -1266,6 +1332,7 @@ NTSTATUS NTAPI NtCancelIoFileEx(HANDLE handle, PIO_STATUS_BLOCK request, PIO_STA
     if (!NT_SUCCESS(status))
         return status;
     IopCountOperation(IO_COUNT_OTHER, FALSE);
+    NTSTATUS controls = IopCancelUserControls(file, PsCurrentProcess(), nullptr, request, FALSE, FALSE);
     /* the request is identified by its i/o status block, the start of its OVERLAPPED. */
     if (IopIsNamedPipe(file))
         status = NpfsCancel(file, PsCurrentProcess(), request != nullptr, request);
@@ -1280,11 +1347,29 @@ NTSTATUS NTAPI NtCancelIoFileEx(HANDLE handle, PIO_STATUS_BLOCK request, PIO_STA
         NTSTATUS locks = FsLocksCancel(file, nullptr, request);
         if (NT_SUCCESS(locks))
             status = locks;
-    }
-    else
-        status = STATUS_NOT_FOUND;
+    } else
+        status = controls;
+    if (NT_SUCCESS(controls))
+        status = controls;
     ObDereferenceObject(file);
     IO_STATUS_BLOCK io = {{status}, 0};
     store_iosb(iosb, &io);
     return status;
+}
+
+NTSTATUS NTAPI NtCancelSynchronousIoFile(HANDLE handle, PIO_STATUS_BLOCK request, PIO_STATUS_BLOCK iosb)
+{
+    PETHREAD thread;
+    NTSTATUS status = PsReferenceThreadHandle(handle, THREAD_TERMINATE, &thread);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = IopCancelUserControls(nullptr, nullptr, thread, request, TRUE, FALSE);
+    NTSTATUS locks = FsLocksCancelThread(thread, request, TRUE);
+    NTSTATUS transfers = IopCancelWaitRequests(thread, request);
+    if (NT_SUCCESS(locks) || NT_SUCCESS(transfers))
+        status = STATUS_SUCCESS;
+    ObDereferenceObject(thread);
+    IO_STATUS_BLOCK io = {{status}, 0};
+    NTSTATUS stored = store_iosb(iosb, &io);
+    return NT_SUCCESS(stored) ? status : stored;
 }

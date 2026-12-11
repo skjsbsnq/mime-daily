@@ -524,6 +524,7 @@ static void parse_specifiers(Parser *p, Specifiers *s)
     s->type = parse_type(p, true);
     while (parse_modifier(p, s))
         ;
+    p->prog->has_precise |= (s->storage & ST_PRECISE) != 0;
 }
 
 static HlType *apply_modifiers(Parser *p, HlType *t, uint8_t modifiers)

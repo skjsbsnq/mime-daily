@@ -20,6 +20,8 @@
 #define PTE_D (1ull << 6)
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ull
 
+#define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x80u
+#define IMAGE_SCN_MEM_DISCARDABLE 0x02000000u
 #define IMAGE_SCN_MEM_EXECUTE 0x20000000u
 #define IMAGE_SCN_MEM_WRITE 0x80000000u
 
@@ -107,16 +109,18 @@ static inline uint64_t rd64(const uint8_t *p)
 
 static bool apply_relocations(uint8_t *image, uint32_t image_size, uint32_t reloc_rva, uint32_t reloc_size, int64_t delta)
 {
+    if (reloc_rva > image_size || reloc_size > image_size - reloc_rva)
+        return false;
     uint32_t off = 0;
-    while (off + 8 <= reloc_size) {
+    while (reloc_size - off >= 8) {
         uint32_t page = rd32(image + reloc_rva + off);
         uint32_t block = rd32(image + reloc_rva + off + 4);
-        if (block < 8 || off + block > reloc_size)
+        if (block < 8 || (block & 1) || block > reloc_size - off)
             return false;
         for (uint32_t i = 8; i + 2 <= block; i += 2) {
             uint16_t entry = rd16(image + reloc_rva + off + i);
             uint32_t type = entry >> 12;
-            uint32_t rva = page + (entry & 0xFFF);
+            uint64_t rva = (uint64_t)page + (entry & 0xFFF);
             if (type == 0)
                 continue;
             if (type != 10 || rva + 8 > image_size)
@@ -126,7 +130,16 @@ static bool apply_relocations(uint8_t *image, uint32_t image_size, uint32_t relo
         }
         off += block;
     }
-    return true;
+    return off == reloc_size;
+}
+
+/* The pinned kernel layout names its empty discardable alignment sections Pad1 through Pad4. */
+static bool is_kernel_padding(const uint8_t *s)
+{
+    uint32_t flags = rd32(s + 36);
+    uint32_t required = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_DISCARDABLE;
+    return !memcmp(s, "Pad", 3) && s[3] >= '1' && s[3] <= '4' && !rd32(s + 4) &&
+           rd32(s + 16) == 0 && (flags & required) == required;
 }
 
 bool mime_vm_load_kernel(MimeVm *vm)
@@ -143,13 +156,13 @@ bool mime_vm_load_kernel(MimeVm *vm)
     if (file_size < 0x200 || rd16(file) != 0x5A4D)
         goto out;
     uint32_t pe = rd32(file + 0x3C);
-    if (pe + 0x108 > file_size || rd32(file + pe) != 0x00004550)
+    if ((uint64_t)pe + 0x108 > file_size || rd32(file + pe) != 0x00004550)
         goto out;
     uint16_t machine = rd16(file + pe + 4);
     uint16_t nsections = rd16(file + pe + 6);
     uint16_t opt_size = rd16(file + pe + 20);
     const uint8_t *opt = file + pe + 24;
-    if (machine != 0x8664 || rd16(opt) != 0x20B) {
+    if (machine != 0x8664 || opt_size < 160 || opt_size > file_size - pe - 24 || rd16(opt) != 0x20B) {
         mime_error("kernel image is not a pe32+ x64 image");
         goto out;
     }
@@ -160,7 +173,8 @@ bool mime_vm_load_kernel(MimeVm *vm)
     uint32_t reloc_rva = rd32(opt + 112 + 5 * 8);
     uint32_t reloc_size = rd32(opt + 112 + 5 * 8 + 4);
     const uint8_t *sections = opt + opt_size;
-    if ((size_t)(sections - file) + (size_t)nsections * 40 > file_size)
+    if (!image_size || !headers_size || headers_size > image_size || headers_size > file_size ||
+        entry_rva >= image_size || (size_t)(sections - file) + (size_t)nsections * 40 > headers_size)
         goto out;
 
     MimeBootInfo *boot = vm->boot;
@@ -170,8 +184,10 @@ bool mime_vm_load_kernel(MimeVm *vm)
     uint8_t *image = mime_vm_phys(vm, kernel_phys, span);
     if (!image)
         goto out;
-    memset(image, 0, span);
-    memcpy(image, file, MIME_MIN((size_t)headers_size, file_size));
+    /* This loader runs once on fresh anonymous KVM RAM. Untouched BSS and holes already read as zero. */
+    memcpy(image, file, headers_size);
+    uint64_t previous_end = MIME_ALIGN_UP((uint64_t)headers_size, MIME_PAGE_SIZE);
+    bool executable_entry = false;
 
     for (uint16_t i = 0; i < nsections; i++) {
         const uint8_t *s = sections + i * 40;
@@ -180,13 +196,23 @@ bool mime_vm_load_kernel(MimeVm *vm)
         uint32_t raw_size = rd32(s + 16);
         uint32_t raw_ptr = rd32(s + 20);
         uint32_t copy = MIME_MIN(raw_size, vsize ? vsize : raw_size);
-        if ((uint64_t)rva + MIME_MAX(vsize, copy) > span || (uint64_t)raw_ptr + copy > file_size)
+        uint32_t mapped = vsize ? vsize : raw_size;
+        if (!mapped)
+            continue;
+        if ((rva & (MIME_PAGE_SIZE - 1)) || rva < previous_end || (uint64_t)rva + mapped > image_size ||
+            (copy && (uint64_t)raw_ptr + copy > file_size))
             goto out;
-        memcpy(image + rva, file + raw_ptr, copy);
+        previous_end = (uint64_t)rva + mapped;
+        if (copy)
+            memcpy(image + rva, file + raw_ptr, copy);
+        if ((rd32(s + 36) & IMAGE_SCN_MEM_EXECUTE) && entry_rva >= rva && entry_rva - rva < copy)
+            executable_entry = true;
     }
 
+    if (!executable_entry)
+        goto out;
     int64_t delta = (int64_t)(kernel_virt - image_base);
-    if (delta && reloc_size && !apply_relocations(image, (uint32_t)span, reloc_rva, reloc_size, delta)) {
+    if (delta && (!reloc_size || !apply_relocations(image, image_size, reloc_rva, reloc_size, delta))) {
         mime_error("bad relocations in kernel image");
         goto out;
     }
@@ -194,6 +220,8 @@ bool mime_vm_load_kernel(MimeVm *vm)
     /* page tables follow the kernel: 256 kernel root entries, a 2 MiB-page RAM physmap, ROM and kernel pages. */
     uint64_t tables = MIME_ALIGN_UP(kernel_phys + span, 1ull << 21);
     uint64_t table_pages = 1 + 256 + (vm->ram_size >> 30) + 2 + (boot->rom_size >> 21) + 2 + (span >> 21) + 10;
+    if (!mime_vm_phys(vm, tables, table_pages * MIME_PAGE_SIZE))
+        goto out;
     TableAlloc ta = {vm, tables, tables + table_pages * MIME_PAGE_SIZE};
     uint64_t root = alloc_table(&ta);
     uint64_t *root_table = table_ptr(&ta, root);
@@ -212,6 +240,12 @@ bool mime_vm_load_kernel(MimeVm *vm)
         uint32_t vsize = rd32(s + 8);
         uint32_t rva = rd32(s + 12);
         uint32_t chars = rd32(s + 36);
+        if (is_kernel_padding(s))
+            continue;
+        if (!vsize)
+            vsize = rd32(s + 16);
+        if (!vsize)
+            continue;
         uint64_t attrs = PTE_G | PTE_D;
         if (!(chars & IMAGE_SCN_MEM_EXECUTE))
             attrs |= PTE_NX;

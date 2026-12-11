@@ -1,6 +1,6 @@
 #pragma once
 #define MIME_NT_SERVICES_BASE 0x0000
-#define MIME_NT_SERVICES_COUNT 489
+#define MIME_NT_SERVICES_COUNT 490
 #define MIME_SVC_NtAccessCheck 0x0000
 #define MIME_SVC_NtWorkerFactoryWorkerReady 0x0001
 #define MIME_SVC_NtAcceptConnectPort 0x0002
@@ -491,6 +491,8 @@
 #define MIME_SVC_NtWaitForWorkViaWorkerFactory 0x01E6
 #define MIME_SVC_NtWaitHighEventPair 0x01E7
 #define MIME_SVC_NtWaitLowEventPair 0x01E8
+/* Private service used by the native x86 thunks. */
+#define MIME_SVC_MimeMapViewOfSection32 0x01E9
 #ifdef MIME_NT_SERVICES_DEFINE_NAMES
 static const char *const MIME_NT_SERVICES_NAMES[MIME_NT_SERVICES_COUNT] = {
     [0x000] = "NtAccessCheck",
@@ -982,5 +984,6 @@ static const char *const MIME_NT_SERVICES_NAMES[MIME_NT_SERVICES_COUNT] = {
     [0x1E6] = "NtWaitForWorkViaWorkerFactory",
     [0x1E7] = "NtWaitHighEventPair",
     [0x1E8] = "NtWaitLowEventPair",
+    [0x1E9] = "MimeMapViewOfSection32",
 };
 #endif

@@ -688,29 +688,22 @@ WINGDIAPI NTSTATUS APIENTRY D3DKMTDestroyDCFromMemory(const D3DKMT_DESTROYDCFROM
     return NtGdiDdDDIDestroyDCFromMemory(desc);
 }
 
-/*
- * mime has no gpu scheduler, so every process runs in the normal class. a request for another is accepted and kept so
- * that a query answers what was asked.
- */
-static volatile LONG g_gpu_priority_class = 1; /* D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL */
-
+/* The current backend exposes only normal scheduling. */
 WINGDIAPI NTSTATUS APIENTRY D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, LONG priority_class)
 {
-    /* classes run from idle, 0, to realtime, 5. */
     if (!process || priority_class < 0 || priority_class > 5)
-        return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
-    /* only the current process's class is kept, which is all a program asking for its own needs. */
-    if (process == (HANDLE)(LONG_PTR)-1)
-        g_gpu_priority_class = priority_class;
-    return 0;
+        return STATUS_INVALID_PARAMETER;
+    return process == GetCurrentProcess() && priority_class == 1 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 }
 
 WINGDIAPI NTSTATUS APIENTRY D3DKMTGetProcessSchedulingPriorityClass(HANDLE process, LONG *priority_class)
 {
     if (!process || !priority_class)
-        return (NTSTATUS)0xC000000D;
-    *priority_class = process == (HANDLE)(LONG_PTR)-1 ? g_gpu_priority_class : 1;
-    return 0;
+        return STATUS_INVALID_PARAMETER;
+    if (process != GetCurrentProcess())
+        return STATUS_NOT_SUPPORTED;
+    *priority_class = 1;
+    return STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ gamma */

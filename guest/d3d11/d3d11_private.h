@@ -203,6 +203,7 @@ typedef struct D3dVk {
     PFN_vkMxShareImportMemory vkMxShareImportMemory;
     PFN_vkMxShareExportSemaphore vkMxShareExportSemaphore;
     PFN_vkMxShareImportSemaphore vkMxShareImportSemaphore;
+    PFN_vkWaitSemaphores wait_present_serial;
 } D3dVk;
 
 /* ------------------------------------------------------------------ formats */
@@ -254,6 +255,9 @@ typedef struct D3dDevice D3dDevice;
 typedef struct D3dContext D3dContext;
 typedef struct D3dResource D3dResource;
 typedef struct D3dView D3dView;
+typedef struct D3dSwapChain D3dSwapChain;
+typedef struct D3dSwapchainView D3dSwapchainView;
+#define D3D_SWAPCHAIN_IMAGES 8
 
 /* the direct3d 10 interface an object also answers to, see d3d10_objects.c. */
 typedef struct D3d10Iface {
@@ -367,6 +371,11 @@ struct D3dResource {
         ID3D11Texture3D1 texture3d;
     } u;
     BOOL swapchain;
+    /* A direct swap chain rotates WSI images under this resource's COM identity. */
+    VkImage backing_image;
+    SRWLOCK swapchain_views_lock;
+    D3dSwapchainView *swapchain_views;
+    UINT swapchain_image; /* D3D_SWAPCHAIN_IMAGES selects the original backing. */
     D3d10Iface d3d10;
     /*
      * sharing: the description a shared texture was made with, the kernel object once it has or came from a
@@ -394,7 +403,7 @@ HRESULT D3dCreateTexture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimension, 
 HRESULT D3dShareCheck(D3D11_RESOURCE_DIMENSION dimension, UINT usage, UINT misc, UINT mips, UINT samples);
 /* stores the shared texture's description in its kernel object's blob. */
 void D3dShareDescribe(D3dResource *r, const VkImageCreateInfo *info, UINT type_index, UINT64 memory_size);
-HRESULT D3dShareHandle(D3dResource *r, BOOL nt, const SECURITY_ATTRIBUTES *attributes, LPCWSTR name, HANDLE *out);
+HRESULT D3dShareHandle(D3dResource *r, BOOL nt, const SECURITY_ATTRIBUTES *attributes, DWORD access, LPCWSTR name, HANDLE *out);
 HRESULT D3dShareOpen(D3dDevice *device, HANDLE handle, BOOL nt, REFIID riid, void **out);
 void D3dShareDestroy(D3dResource *r);
 void *D3dShareKeyedMutex(D3dResource *r);
@@ -441,6 +450,7 @@ struct D3dView {
         D3D11_UNORDERED_ACCESS_VIEW_DESC1 uav;
     } desc;
     VkImageView image_view;
+    D3dSwapchainView *swapchain_view;
     VkBufferView buffer_view;
     /* the buffer version the buffer view was made for. */
     UINT buffer_version;
@@ -461,6 +471,11 @@ struct D3dView {
 
 D3dView *D3dViewFrom(void *iface, D3dViewKind kind);
 void D3dViewRefresh(D3dView *view);
+BOOL D3dResourceRotateSwapchainImage(D3dResource *resource, VkImage image, UINT index);
+void D3dResourceRestoreSwapchainImage(D3dResource *resource);
+void D3dDisableDirectSwapchains(D3dDevice *device);
+void D3dPinSwapchainBacking(D3dResource *resource);
+BOOL D3dPreserveDirectBackBuffers(D3dContext *context, const D3dResource *overwrite);
 
 /* ------------------------------------------------------------------ states */
 
@@ -541,6 +556,8 @@ typedef struct D3dShader {
     UINT so_count;
     UINT so_strides[D3D11_SO_BUFFER_SLOT_COUNT];
     VkShaderEXT so_variants[8];
+    /* Vertex-to-hull or vertex/domain-to-geometry variants compiled on first use. */
+    VkShaderEXT next_stage_variants[2];
     /*
      * a pixel shader with a second output keeps its source: blending with that output takes it at location 0 and
      * index 1 in vulkan, which is another shader, compiled on the first draw that blends so.
@@ -552,6 +569,7 @@ typedef struct D3dShader {
 } D3dShader;
 
 VkShaderEXT D3dShaderVariant(D3dShader *shader, UINT primitive);
+VkShaderEXT D3dShaderFeeding(D3dShader *shader, VkShaderStageFlagBits next);
 VkShaderEXT D3dShaderDual(D3dShader *shader);
 
 /* per stage table of the heap indices the shader reads, laid out as dxbc.h says. */
@@ -643,10 +661,14 @@ typedef struct D3dCommandBuffer {
 } D3dCommandBuffer;
 
 struct D3dDevice {
+    D3dSwapChain *direct_swapchains;
+    UINT direct_preserves;
+    BOOL direct_disabled;
     ID3D11Device5 iface;
     IDXGIDevice4 dxgi;
     IMimeDXGIPresenter presenter;
     IMimeD3D11Device mime;
+    IMimeD3D11CompositionDevice composition_device;
     ID3D11Multithread multithread;
     ID3D11VideoDevice1 video;
     /* ID3D10Device1, for devices d3d10.dll and d3d10_1.dll make. */
@@ -673,6 +695,8 @@ struct D3dDevice {
     BOOL has_logic_op, has_depth_bounds, has_geometry, has_tessellation;
     BOOL has_null_descriptor;
     UINT inf_nan_widths;
+    BOOL fast_math;
+    BOOL lazy_shader_stages;
     BOOL has_video;
     /* features the shared device enables for direct3d 12, whose state shader objects need before every draw. */
     BOOL has_vrs, has_conservative, has_mesh;
@@ -797,16 +821,17 @@ void D3dCbvForgetBuffer(D3dDevice *device, VkBuffer buffer);
 
 D3dDevice *D3dDeviceFrom(ID3D11Device *iface);
 HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count,
-                        D3dDevice **out);
+                        BOOL windowed, D3dDevice **out);
 void D3dChildInit(D3dChild *child, D3dDevice *device);
 void D3dChildRelease(D3dChild *child);
 
 /* the device's queue and timeline. */
 UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
-                 const VkSemaphoreSubmitInfo *signal);
+                 const VkSemaphoreSubmitInfo *signal, BOOL checked);
 UINT64 D3dCompleted(D3dDevice *device);
 void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value);
 void D3dWaitSerial(D3dDevice *device, UINT64 serial);
+void D3dWaitPresentSerial(D3dDevice *device, UINT64 serial);
 VkCommandBuffer D3dInitCommands(D3dDevice *device);
 void D3dInitDone(D3dDevice *device);
 VkCommandBuffer D3dTakeInitCommands(D3dDevice *device);
@@ -875,6 +900,12 @@ typedef struct D3dStageState {
     D3dBindingTable table;
 } D3dStageState;
 
+typedef enum D3dPendingBarrier {
+    D3D_BARRIER_NONE,
+    D3D_BARRIER_FULL,
+    D3D_BARRIER_CLEARS,
+} D3dPendingBarrier;
+
 struct D3dContext {
     ID3D11DeviceContext4 iface;
     ID3DUserDefinedAnnotation annotation;
@@ -893,8 +924,10 @@ struct D3dContext {
     UINT buffer_count;
     D3dCommandBuffer *cmd;
     BOOL rendering;
-    /* rendering ended after a draw that wrote views, so the next draws reload the targets. */
-    BOOL pending_barrier;
+    D3dPendingBarrier pending_barrier;
+    /* Private images written by standalone clears since the last barrier. */
+    VkImage clear_images[16];
+    UINT clear_image_count;
     BOOL state_dirty;
     /* the dynamic state set in the command buffer, so draws set only what changed. */
     struct {
@@ -1046,8 +1079,15 @@ void *D3dMultithreadInterface(D3dContext *context);
 BOOL D3dSetProtected(D3dContext *context, BOOL protect);
 /* records into the context's command buffer, ending rendering for transfers. */
 VkCommandBuffer D3dContextCommands(D3dContext *context, BOOL transfer);
+VkCommandBuffer D3dContextCommandsRaw(D3dContext *context, BOOL transfer);
+VkCommandBuffer D3dContextOverwriteCommands(D3dContext *context, const D3dResource *overwrite);
+VkCommandBuffer D3dContextClearCommands(D3dContext *context, const D3dResource *resource, BOOL full);
+void D3dContextCleared(D3dContext *context, const D3dResource *resource);
 void D3dContextFlush(D3dContext *context);
 void D3dContextUnbindResource(D3dContext *context, D3dResource *resource);
+void D3dContextRefreshResource(D3dContext *context, D3dResource *resource);
+UINT64 D3dContextSubmitChecked(D3dContext *context, const VkSemaphoreSubmitInfo *wait,
+                               const VkSemaphoreSubmitInfo *signal, BOOL checked);
 UINT64 D3dContextSubmit(D3dContext *context, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal);
 void D3dContextUseList(D3dContext *context, D3dResource *resource);
 /* marks the resource used by the recording: a serial on the immediate context. */

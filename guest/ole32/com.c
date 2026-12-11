@@ -805,7 +805,11 @@ static HRESULT get_class_object(REFCLSID clsid, DWORD context, REFIID riid, void
         if (hr != REGDB_E_CLASSNOTREG)
             return hr;
     }
-    IUnknown *registered = find_registered_class(clsid, context & (CLSCTX_INPROC | CLSCTX_LOCAL_SERVER));
+    DWORD registered_context = context & (CLSCTX_INPROC | CLSCTX_LOCAL_SERVER);
+    if ((context & CLSCTX_ACTIVATE_32_BIT_SERVER) ? sizeof(void *) != 4 :
+        (context & CLSCTX_ACTIVATE_64_BIT_SERVER) && sizeof(void *) != 8)
+        registered_context &= ~CLSCTX_LOCAL_SERVER;
+    IUnknown *registered = find_registered_class(clsid, registered_context);
     if (registered) {
         hr = registered->lpVtbl->QueryInterface(registered, riid, object);
         registered->lpVtbl->Release(registered);

@@ -3,6 +3,7 @@
  * its queues and their locks. the first to ask describes it, the last to release it destroys it.
  */
 #include "dxgi_private.h"
+#include "../d3d11/vkprofile.h"
 #include <mime/mvk_wsi_fifo.h>
 
 typedef struct DxgiShared DxgiShared;
@@ -28,6 +29,8 @@ struct DxgiSemaphore {
 
 static DxgiShared *g_shared[8];
 static SRWLOCK g_shared_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_shared_idle = CONDITION_VARIABLE_INIT;
+static UINT g_shared_destroying;
 
 HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const void *profile, UINT profile_size,
                           MIME_DXGI_SHARED_VK **out)
@@ -40,6 +43,12 @@ HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const voi
     if (index >= vk->count)
         return E_INVALIDARG;
     AcquireSRWLockExclusive(&g_shared_lock);
+    while (create_info && !g_shared[index] && g_shared_destroying) {
+        if (!SleepConditionVariableSRW(&g_shared_idle, &g_shared_lock, INFINITE, 0)) {
+            ReleaseSRWLockExclusive(&g_shared_lock);
+            return E_FAIL;
+        }
+    }
     DxgiShared *shared = g_shared[index];
     if (shared) {
         shared->refs++;
@@ -50,12 +59,17 @@ HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const voi
     HRESULT hr = S_FALSE;
     if (create_info && profile_size <= MIME_VK_PROFILE_BYTES) {
         const VkDeviceCreateInfo *info = create_info;
+        const MimeVkProfile *options = profile_size == sizeof(MimeVkProfile) ? profile : nullptr;
         PFN_vkCreateDevice create = nullptr;
-        /* Only a DX11-first device with one application queue may request a
-         * private host queue. Never add it to DXGI's visible queue count. */
-        if (info->queueCreateInfoCount == 1 && info->pQueueCreateInfos[0].queueCount == 1 &&
-            !GetModuleHandleW(L"d3d12.dll"))
-            create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, MVK_D3D11_FIFO_DEVICE);
+        /* Keep any host presentation queue outside DXGI's visible queue count. */
+        if (info->queueCreateInfoCount == 1) {
+            if (GetModuleHandleW(L"d3d12.dll"))
+                create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, MVK_D3D12_PRESENT_DEVICE);
+            /* An ordinary device can present through its graphics queue if
+             * the caller creates a window swapchain later. */
+            else if (options && options->windowed && info->pQueueCreateInfos[0].queueCount == 1)
+                create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, MVK_D3D11_FIFO_DEVICE);
+        }
         if (!create)
             create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, "vkCreateDevice");
         PFN_vkGetDeviceProcAddr device_proc =
@@ -103,13 +117,20 @@ void DxgiReleaseShared(MIME_DXGI_SHARED_VK *pub)
     DxgiShared *shared = CONTAINING_RECORD(pub, DxgiShared, pub);
     AcquireSRWLockExclusive(&g_shared_lock);
     BOOL last = --shared->refs == 0;
-    if (last)
+    if (last) {
         g_shared[shared->gpu_index] = nullptr;
+        g_shared_destroying++;
+    }
     ReleaseSRWLockExclusive(&g_shared_lock);
     if (last) {
         shared->wait_idle(shared->pub.Device);
         shared->destroy(shared->pub.Device, nullptr);
         HeapFree(GetProcessHeap(), 0, shared);
+        /* A new device must follow the destroy command in the process ring. */
+        AcquireSRWLockExclusive(&g_shared_lock);
+        g_shared_destroying--;
+        WakeAllConditionVariable(&g_shared_idle);
+        ReleaseSRWLockExclusive(&g_shared_lock);
     }
 }
 

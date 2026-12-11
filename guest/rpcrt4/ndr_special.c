@@ -73,6 +73,17 @@ static const USER_MARSHAL_ROUTINE_QUADRUPLE *user_routines(NDRC *c, PFORMAT_STRI
     return &c->M->StubDesc->aUserMarshalQuadruple[*(const USHORT *)(f + 2)];
 }
 
+/* User and transmit routines own the resources inside their presented value. Save the original value for their
+ * destructor. Its storage and any ordinary NDR pointees have separate allocation records. */
+static void save_presented_value(NDR_INPUT_FREE *entry, uchar *snapshot, uchar *memory, SIZE_T size)
+{
+    if (entry) {
+        if (snapshot)
+            memcpy(snapshot, memory, size);
+        entry->Memory = snapshot ? snapshot : memory;
+    }
+}
+
 static void user_object(NDRC *c, uchar *memory, PFORMAT_STRING f, ULONG flags)
 {
     PMIDL_STUB_MESSAGE m = c->M;
@@ -96,10 +107,22 @@ static void user_object(NDRC *c, uchar *memory, PFORMAT_STRING f, ULONG flags)
         user_flags(c, &cb, f, USER_MARSHAL_CB_MARSHALL);
         m->Buffer = q->pfnMarshall(&cb.Flags, m->Buffer, memory);
         break;
-    case NDR_UNMARSHAL:
+    case NDR_UNMARSHAL: {
+        USHORT memory_size = *(const USHORT *)(f + 4);
+        NDR_INPUT_CLEANUP *cleanup = c->Q->InputCleanup;
+        NDR_INPUT_FREE *entry = NdrpReserveInput(cleanup, f);
+        uchar *snapshot = NdrpReserveSnapshot(cleanup, memory_size);
         user_flags(c, &cb, f, USER_MARSHAL_CB_UNMARSHALL);
-        m->Buffer = q->pfnUnmarshall(&cb.Flags, m->Buffer, memory);
+        /* The user routine's own resources are released by its free routine. */
+        c->Q->InputCleanup = nullptr;
+        __try {
+            m->Buffer = q->pfnUnmarshall(&cb.Flags, m->Buffer, memory);
+        } __finally {
+            c->Q->InputCleanup = cleanup;
+        }
+        save_presented_value(entry, snapshot, memory, memory_size);
         break;
+    }
     case NDR_MEMSIZE:
         if (!wire_size)
             NDR_RAISE(RPC_X_WRONG_STUB_VERSION);
@@ -159,23 +182,31 @@ static void user_marshal(NDRC *c, uchar **pm, PFORMAT_STRING f, ULONG flags)
  * transmit_as: the stub's routines turn the presented type into the transmitted one on the way out, and back on the way
  * in. the transmitted object is walked by itself, pointees included, since the routines free it right after.
  */
-static void walk_isolated(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_STRING f, ULONG flags)
+static void walk_isolated(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_STRING f, ULONG flags,
+                          NDR_INPUT_CLEANUP *cleanup)
 {
     NDR_QUEUE *saved = m->pPointerQueueState;
     m->pPointerQueueState = nullptr;
     __try {
-        NdrpWalkTop(m, pass, memory, f, flags);
+        NdrpWalkWithInput(m, pass, memory, f, flags, cleanup);
     }
     __finally {
         m->pPointerQueueState = saved;
     }
 }
 
+static void free_transmitted(PMIDL_STUB_MESSAGE m, uchar *object, PFORMAT_STRING format)
+{
+    walk_isolated(m, NDR_FREE, &object, format, 0, nullptr);
+    if (!NdrpInBuffer(m, object))
+        NdrpFree(m, object);
+}
+
 static void transmit_as(NDRC *c, uchar **pm, PFORMAT_STRING f, ULONG flags)
 {
     PMIDL_STUB_MESSAGE m = c->M;
     const XMIT_ROUTINE_QUINTUPLE *q = &m->StubDesc->aXmitQuintuple[*(const USHORT *)(f + 2)];
-    ULONG presented_size = *(const USHORT *)(f + 4);
+    USHORT presented_size = *(const USHORT *)(f + 4);
     PFORMAT_STRING xmit = f + 8 + *(const short *)(f + 8);
     uchar *saved_presented = m->pPresentedType;
     uchar *saved_transmit = m->pTransmitType;
@@ -188,27 +219,44 @@ static void transmit_as(NDRC *c, uchar **pm, PFORMAT_STRING f, ULONG flags)
         m->pTransmitType = nullptr;
         q->pfnTranslateToXmit(m);
         uchar *object = m->pTransmitType;
-        walk_isolated(m, c->Pass, &object, xmit, 0);
+        walk_isolated(m, c->Pass, &object, xmit, 0, nullptr);
         m->pTransmitType = object;
         q->pfnFreeXmit(m);
         break;
     }
     case NDR_UNMARSHAL: {
         uchar *object = nullptr;
-        walk_isolated(m, NDR_UNMARSHAL, &object, xmit, NDRF_MUSTALLOC);
-        uchar *presented = NdrpAllocObject(c, pm, presented_size, flags);
-        m->pPresentedType = presented;
-        m->pTransmitType = object;
-        q->pfnTranslateFromXmit(m);
+        NDR_INPUT_CLEANUP transmitted;
+        NdrpInitInputs(&transmitted, m->pfnFree);
+        NDR_INPUT_CLEANUP *cleanup = c->Q->InputCleanup;
+        __try {
+            walk_isolated(m, NDR_UNMARSHAL, &object, xmit, NDRF_MUSTALLOC, &transmitted);
+            uchar *presented = NdrpAllocObject(c, pm, presented_size, flags);
+            NDR_INPUT_FREE *entry = NdrpReserveInput(cleanup, f);
+            uchar *snapshot = NdrpReserveSnapshot(cleanup, presented_size);
+            m->pPresentedType = presented;
+            m->pTransmitType = object;
+            c->Q->InputCleanup = nullptr;
+            q->pfnTranslateFromXmit(m);
+            save_presented_value(entry, snapshot, presented, presented_size);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ULONG fault = GetExceptionCode();
+            c->Q->InputCleanup = cleanup;
+            /* The representation may be incomplete, so release only allocations recorded during decoding. */
+            NdrpReleaseInputs(&transmitted, m);
+            m->pPresentedType = saved_presented;
+            m->pTransmitType = saved_transmit;
+            NDR_RAISE(fault);
+        }
+        c->Q->InputCleanup = cleanup;
+        NdrpReleaseInputs(&transmitted, nullptr);
         /* the stub frees what the transmitted object holds, not the routines. */
-        walk_isolated(m, NDR_FREE, &object, xmit, 0);
-        if (!NdrpInBuffer(m, object))
-            NdrpFree(m, object);
+        free_transmitted(m, object, xmit);
         break;
     }
     case NDR_MEMSIZE: {
         uchar *object = nullptr;
-        walk_isolated(m, NDR_MEMSIZE, &object, xmit, NDRF_MUSTALLOC);
+        walk_isolated(m, NDR_MEMSIZE, &object, xmit, NDRF_MUSTALLOC, nullptr);
         NdrpAllocObject(c, pm, presented_size, flags);
         break;
     }

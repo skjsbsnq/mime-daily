@@ -381,11 +381,19 @@ void KiReleaseKernelLock(void);
 /* arch/x64/foreign.c: the drivers mime did not build. a lock held for their calls is named by this reason. */
 #define KI_LOCK_REASON_FOREIGN (0x2001 + 0xF1)
 extern BOOLEAN KiForeignDirect, KiForeignUnlock;
+BOOLEAN KiFaultStackBounds(ULONG_PTR address, ULONG_PTR *top);
 void KiForeignRun(PKSTART_ROUTINE routine, PVOID context);
 BOOLEAN KiIsForeignCaller(ULONG_PTR return_address);
 void KiForeignTrapTaken(PKTRAP_FRAME frame);
 void KiForeignRestore(PCONTEXT context);
-void KiNoteForeignImage(PVOID base, SIZE_T size);
+typedef struct _KI_FOREIGN_IMAGE {
+    struct _KI_FOREIGN_IMAGE *Next;
+    ULONG_PTR Base;
+    SIZE_T Size;
+} KI_FOREIGN_IMAGE;
+void KiNoteForeignImage(KI_FOREIGN_IMAGE *image, PVOID base, SIZE_T size);
+void KiForgetForeignImage(KI_FOREIGN_IMAGE *image);
+void KiInitializeForeignImports(PVOID (*resolve)(const char *name));
 BOOLEAN KiIsForeignCode(ULONG_PTR pc);
 PVOID KiForeignImport(PVOID target, const char *name);
 void KiObserveKernelInterrupt(PKTRAP_FRAME frame, KIRQL irql);
@@ -528,7 +536,24 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
                        BOOLEAN alertable, PLARGE_INTEGER timeout, PKWAIT_BLOCK blocks);
 void KiSignalWaiters(PDISPATCHER_HEADER object, KPRIORITY increment);
 void KiUnwaitThread(PKTHREAD thread, LONG_PTR status);
+void KiLeaveKernelQueue(PETHREAD thread);
 extern ULONG64 KiActiveCpuMask;
+enum { KI_TIMER2_NOTIFICATION_OBJECT = 24, KI_TIMER2_SYNCHRONIZATION_OBJECT = 25 };
+void KiTimer2Expired(PKTIMER timer, ULONG64 now);
+ULONG ExpCalendarDate(LONG64 filetime, PULONG month, PULONG day);
+void ExpInitializeCallbacks(void);
+typedef void (NTAPI *WORK_ROUTINE)(PVOID parameter);
+typedef struct {
+    LIST_ENTRY List;
+    WORK_ROUTINE Routine;
+    PVOID Parameter;
+} WORK_QUEUE_ITEM;
+
+NTSTATUS ExpInitializeWorkQueues(void);
+void NTAPI ExQueueWorkItem(WORK_QUEUE_ITEM *item, ULONG type);
+void HalMarkProcessorStarted(void);
+void KiRunBugCheckCallbacks(void);
+NTSTATUS DbgkCheckLiveKernelDumpAvailability(void);
 void KiInitializeTimers(void);
 void KiClockInterrupt(PKTRAP_FRAME frame);
 void KiCatchUpClockTick(void);
@@ -599,7 +624,7 @@ NTSTATUS PsWin32ThreadCallout(PETHREAD thread, BOOLEAN initialize);
 ULONG PsWin32ShutdownProcess(PEPROCESS process, const MX_SHUTDOWN_CONTEXT *context);
 /* ps/shutdown.c. */
 void PsShutdownInitialize(void);
-DECLSPEC_NORETURN void PsShutdownSystem(ULONG action);
+NTSTATUS PsShutdownSystem(ULONG action);
 
 /* arch/<processor>/cpu.c: boot processor identification. */
 void KiReadProcessorIds(void);
@@ -646,6 +671,9 @@ void KiApplyFaultStatus(PEXCEPTION_RECORD record);
 NTSTATUS KiCopyToUser(void *user_dst, const void *src, SIZE_T length);
 BOOLEAN KiIsUserRange(const void *address, SIZE_T length);
 NTSTATUS KiCaptureUnicodeString(PUNICODE_STRING kernel_copy, PCUNICODE_STRING user_string);
+NTSTATUS KiCaptureUnicodeStringBuffered(PUNICODE_STRING copy, PCUNICODE_STRING src, PWSTR storage, SIZE_T bytes);
+NTSTATUS ObCaptureObjectAttributesBuffered(POBJECT_ATTRIBUTES user, POBJECT_ATTRIBUTES copy, PUNICODE_STRING name,
+                                           PWSTR storage, SIZE_T bytes);
 /* captures the buffer of a string whose descriptor is already in kernel memory. */
 NTSTATUS KiCaptureUnicodeStringValue(PUNICODE_STRING kernel_copy, UNICODE_STRING string);
 NTSTATUS KiProbeReturnLength(PULONG returned);
@@ -699,6 +727,7 @@ typedef struct _MMVAD {
     ULONG64 SectionOffset;
     ULONG Flags;
     LONG64 RelocDelta; /* MM_VAD_RELOCATED: distance from the preferred base. */
+    ULONG64 SectionViewId; /* identifies a syscall's view across unlocked copy-out. */
 } MMVAD, *PMMVAD;
 
 typedef struct _MMVAD_SPAN {
@@ -729,6 +758,7 @@ typedef struct _MMADDRESS_SPACE {
     SIZE_T PageFaults;
     ULONG_PTR AllocationLimit;
     ULONG_PTR NextTebLimit;      /* exclusive top-down limit for the next native TEB, under Lock. */
+    ULONG64 NextSectionViewId;   /* section view identities, assigned under Lock. */
     ULONG_PTR LastFaultEnd[8]; /* ends of recent demand zero windows, to spot sequential touching by several threads. */
     ULONG NextFaultStream;
     /* counts lock-free faults in progress. the Lock holder sets the writer bit and waits for them to leave. */
@@ -821,10 +851,14 @@ typedef struct _SECTION {
      */
     ULONG *RelocIndex;
     ULONG RelocIndexState; /* 0 not tried, 1 built, 2 the table is one the index cannot describe. */
-    ULONG_PTR RelocBase;   /* where the first view away from the preferred base went, and where later ones go. */
-    ULONG64 *RelocPages;   /* relocated pages of the views at RelocBase, built on touch. */
+    KSPIN_LOCK RelocLock;  /* serializes publication of the index and the shared page cache. */
+    _Atomic(ULONG_PTR) RelocBase; /* publishes RelocPages and identifies the one shared relocation base. */
+    ULONG64 *RelocPages;   /* immutable array pointer after publication, pages built on touch. */
     LIST_ENTRY ImageLinks; /* file images: hash bucket chain of images processes share. */
     BOOLEAN ImageHashed;
+    BOOLEAN RomUserImage; /* the image source is the exact immutable OS ROM entry. */
+    struct _SECTION *WriteBackReserve; /* preallocated owner for dirty pages after final release */
+    BOOLEAN WriteBackRetired;
     ULONG64 *PageHash;     /* MI_SECTION_WRITE_BACK: a hash of each page as the file has it. */
     LIST_ENTRY WriteBackLinks; /* MI_SECTION_WRITE_BACK: among the sections reads and writes of their file look at. */
     ULONG FileVolume;      /* a data section of a host file: what names the file, see IoFileIdentity. */
@@ -840,14 +874,16 @@ typedef struct _SECTION {
 void MmWindowRedirect(ULONG volume, ULONG64 file_id, PSECTION copy);
 
 /* writes the pages of the range that views changed to the file of a MI_SECTION_WRITE_BACK section. */
-void MiSectionWriteBack(PSECTION s, ULONG64 offset, ULONG64 length);
+NTSTATUS MiSectionWriteBack(PSECTION s, ULONG64 offset, ULONG64 length);
 /*
  * a file that views write a copy of stays one with its handles: before a read or a write of the file its views'
  * changes in the range reach the file, and after a write the views see what was written.
  */
 extern volatile LONG MmWriteBackSections;
-void MmSyncMappedFile(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length);
-void MmMappedFileWritten(ULONG volume, ULONG64 file_id, ULONG64 offset, const void *data, ULONG64 length);
+NTSTATUS MmSyncMappedFile(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length);
+NTSTATUS MmFlushMappedFile(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length, PULONG_PTR written);
+NTSTATUS MmFlushMappedVolume(ULONG volume);
+NTSTATUS MmFlushAllMappedFiles(void);
 /* io/mimefs.c: what names a host file whatever handle opened it, false for a file that is not one. */
 BOOLEAN IoFileIdentity(PFILE_OBJECT file, PULONG volume, PULONG64 file_id);
 
@@ -884,6 +920,8 @@ ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages); /* up to MM_BATCH_PAGE
 ULONG64 MmAllocateContiguous(SIZE_T pages); /* zeroed run. */
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages);
 PMMPFN MiGetPfn(ULONG64 pa);
+BOOLEAN MiReferenceMdlPage(ULONG64 pa);
+NTSTATUS MiProbeAndLockMdl(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operation);
 SIZE_T MmGetFreePages(void);
 /* free pages a program could have now, counting only what the host would back of the memory it holds nothing for. */
 SIZE_T MmGetAvailablePages(void);
@@ -931,6 +969,7 @@ void MmDrainKernelStackCache(void);
 
 void ExInitializePool(void);
 SIZE_T ExQueryPoolUsage(void);
+SIZE_T MiLargePoolCapacity(PVOID buffer);
 
 /* the verifying pool, kernel option verify-pool, see mm/specpool.c. */
 extern BOOLEAN MmVerifyPool;
@@ -938,6 +977,7 @@ extern BOOLEAN MmVerifyPoolFill;
 PVOID MiSpecialPoolAllocate(SIZE_T size, ULONG tag, BOOLEAN zero, PVOID caller);
 void MiSpecialPoolFree(PVOID block, ULONG tag, PVOID caller);
 BOOLEAN MiSpecialPoolContains(PVOID block);
+SIZE_T MiSpecialPoolCapacity(PVOID block);
 ULONG MiSpecialPoolSweep(BOOLEAN fatal);
 void MiSpecialPoolBugCheckReport(void);
 void MiSpecialPoolFault(ULONG_PTR address, ULONG error, ULONG_PTR rip);
@@ -972,7 +1012,7 @@ typedef struct _MI_EXTENDED {
 
 BOOLEAN MiProtectionIsValid(ULONG protect);
 NTSTATUS MiCaptureExtendedParameters(const MEM_EXTENDED_PARAMETER *parameters, ULONG count, ULONG allowed,
-                                     BOOLEAN user, MI_EXTENDED *out);
+                                     BOOLEAN user, BOOLEAN wow32, MI_EXTENDED *out);
 NTSTATUS MiAllocateVirtualEx(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG type, ULONG protect,
                              ULONG_PTR zero_bits, const MI_EXTENDED *extended);
 ULONG MmQueryVmCounters(PEPROCESS process, PVOID out, ULONG length);
@@ -980,6 +1020,7 @@ SIZE_T MmGetCommittedPages(void);
 SIZE_T MmGetPeakCommittedPages(void);
 SIZE_T MmGetCommitLimitPages(void);
 NTSTATUS MiAllocateVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG type, ULONG protect);
+NTSTATUS MiCommitSectionView(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG protect, ULONG64 view_id);
 NTSTATUS MiAllocateNativeTeb(PEPROCESS process, PVOID *base, SIZE_T *size);
 NTSTATUS MiFreeVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG type);
 NTSTATUS MiProtectVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG protect, PULONG old);
@@ -1034,12 +1075,40 @@ MIME_STATIC_ASSERT(sizeof(KLDR_DATA_TABLE_ENTRY) == 0xA0, "KLDR_DATA_TABLE_ENTRY
 extern LIST_ENTRY PsLoadedModuleList;
 extern BOOLEAN MiTraceRoutines;
 void MiInitializeLoadedModules(void);
+ULONG SepImageIntegrityOptions(void);
+BOOLEAN MiVerifiedCallbackAddress(PVOID address);
+void MiDisableDriverCallbacks(PKLDR_DATA_TABLE_ENTRY module);
+void ObpDrainImageCallbacks(PKLDR_DATA_TABLE_ENTRY module);
 PKLDR_DATA_TABLE_ENTRY MiKernelModule(void);
 PKLDR_DATA_TABLE_ENTRY MiLookupModule(ULONG_PTR address);
+NTSTATUS MiLoadBootWin32k(PKLDR_DATA_TABLE_ENTRY *out);
 NTSTATUS MmLoadSystemImage(PCUNICODE_STRING path, PKLDR_DATA_TABLE_ENTRY *out);
 NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry, PCUNICODE_STRING service,
                                PKLDR_DATA_TABLE_ENTRY module, PDRIVER_OBJECT *out);
 void IopDeleteDriverObject(PVOID object);
+void IopInitializePnpTree(void);
+struct FX_DEVICE;
+NTSTATUS IopPnpRegisterPowerFramework(PDEVICE_OBJECT endpoint, struct FX_DEVICE *device);
+NTSTATUS PopPublishFxDevice(struct FX_DEVICE *device);
+void PopRemoveFxEndpoint(PDEVICE_OBJECT endpoint);
+BOOLEAN IopPdoStarted(PDEVICE_OBJECT device);
+BOOLEAN IopDeviceDeleting(PDEVICE_OBJECT device);
+typedef NTSTATUS (*IOP_POWER_READBACK)(PDEVICE_OBJECT device, DEVICE_POWER_STATE *state);
+void IopSetDevicePowerReadback(PDEVICE_OBJECT device, IOP_POWER_READBACK readback);
+BOOLEAN IopHasDevicePowerReadback(PDEVICE_OBJECT device);
+NTSTATUS IopReadDevicePowerState(PDEVICE_OBJECT device, DEVICE_POWER_STATE *state);
+void PopDrainFxDriver(PDRIVER_OBJECT driver);
+BOOLEAN PopCanUnloadDriver(PDRIVER_OBJECT driver);
+BOOLEAN PopPowerIrpsActive(PDRIVER_OBJECT driver);
+NTSTATUS IopReferencePowerStack(PDEVICE_OBJECT device, PDEVICE_OBJECT top, PDEVICE_OBJECT *stack,
+                                ULONG capacity, PULONG count);
+typedef struct IOP_STACK_REFERENCE IOP_STACK_REFERENCE;
+NTSTATUS IopHoldDeviceStack(PDEVICE_OBJECT base, PDEVICE_OBJECT top, IOP_STACK_REFERENCE **held);
+void IopDropDeviceStack(IOP_STACK_REFERENCE *held);
+BOOLEAN IopDriverStackBusy(PDRIVER_OBJECT driver);
+void IopInitializeWmi(void);
+void FsRtlpFreeFileObjectExtension(PFILE_OBJECT file);
+void IopDrainWmiDriver(PDRIVER_OBJECT driver);
 BOOLEAN KiDispatchKernelTrap(struct _KTRAP_FRAME *frame);
 NTSTATUS NTAPI IopInvalidDeviceRequest(PDEVICE_OBJECT device, PIRP irp);
 
@@ -1216,6 +1285,7 @@ extern const UCHAR SeSidSystem[12], SeSidAdministrators[16], SeSidUsers[16], SeS
  */
 #define SE_ACCESS_AS_SELF 0x1       /* the process's token, like OpenThreadToken with OpenAsSelf. */
 #define SE_ACCESS_BACKUP_INTENT 0x2 /* a file or key opened for backup or restore, which those privileges open up. */
+#define SE_LOAD_DRIVER_PRIVILEGE 10
 #ifndef SE_BACKUP_PRIVILEGE
 #define SE_BACKUP_PRIVILEGE 17
 #define SE_RESTORE_PRIVILEGE 18
@@ -1282,12 +1352,15 @@ NTSTATUS ObCheckCreateAccess(PVOID directory, KPROCESSOR_MODE mode);
 /* the whole descriptor in its own blob, from the object or its file system. */
 NTSTATUS ObReferenceSecurity(PVOID object, SD_BLOB **sd);
 NTSTATUS ObStoreSecurity(PVOID object, SD_BLOB *sd);
+NTSTATUS ObStoreDefaultSecurity(PVOID object, SD_BLOB *sd);
 NTSTATUS ObCreateHandle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle);
 NTSTATUS ObpQueryNameString(PVOID object, PUNICODE_STRING name, PWSTR buffer, ULONG buffer_chars);
 BOOLEAN ObpObjectCallbacksPresent(PVOID object);
-ACCESS_MASK ObpCallPreCallbacks(PVOID object, ACCESS_MASK access, BOOLEAN duplicate, BOOLEAN kernel_handle,
-                                PEPROCESS source, PEPROCESS target);
-void ObpCallPostCallbacks(PVOID object, ACCESS_MASK granted, NTSTATUS result, BOOLEAN duplicate, BOOLEAN kernel_handle);
+struct OB_CALLS;
+NTSTATUS ObpCallPreCallbacks(PVOID object, ACCESS_MASK *access, BOOLEAN duplicate, BOOLEAN kernel_handle,
+                             PEPROCESS source, PEPROCESS target, struct OB_CALLS **out);
+void ObpCallPostCallbacks(struct OB_CALLS *calls, PVOID object, ACCESS_MASK granted, NTSTATUS result,
+                          BOOLEAN duplicate, BOOLEAN kernel_handle);
 NTSTATUS ObInheritHandles(PEPROCESS parent, PEPROCESS child);
 NTSTATUS ObInheritHandleList(PEPROCESS parent, PEPROCESS child, const HANDLE *list, ULONG count);
 NTSTATUS ObCloseHandle(HANDLE handle, KPROCESSOR_MODE mode);
@@ -1351,6 +1424,10 @@ typedef struct _ETHREAD {
     PVOID CreateEa;             /* the extended attributes of the file being created, a kernel copy. */
     ULONG CreateEaLength;
     UCHAR IoCountKind; /* pending service byte-accounting kind, plus one. */
+    ULONG SubjectLockDepth;
+    PKQUEUE KernelQueue;
+    LIST_ENTRY KernelQueueLink;
+    BOOLEAN KernelQueueActive, ResumeQueueSlot;
 } ETHREAD;
 
 #define MIME_IMAGE_NAME_CHARS 260
@@ -1443,11 +1520,12 @@ typedef struct _EPROCESS {
     LONG ShutdownState;  /* PS_SHUTDOWN_* of the shutdown in progress. */
     BOOLEAN ServiceController; /* services.exe, which shutdown gives the services' time. */
     ULONG SessionId;           /* from the creation token, 0 for the services and the system. */
+    EX_RUNDOWN_REF ExitRundown;
 } EPROCESS;
 
 extern LIST_ENTRY PsActiveProcessHead;
 void ExReleaseTimerResolution(PEPROCESS process);
-NTSTATUS ExSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current);
+NTSTATUS ExpSetProcessTimerResolution(ULONG desired, BOOLEAN set, PULONG current);
 /* ps/job.c: what a process's jobs impose on it. */
 ULONG PspJobForcedErrorMode(PEPROCESS process);
 PVOID *PspJobAtomTableSlot(PEPROCESS process);
@@ -1496,7 +1574,8 @@ BOOLEAN PspImageNotifyRegistered(void);
 NTSTATUS PspSuspendResumeProcess(PEPROCESS process, BOOLEAN suspend);
 NTSTATUS PspTerminateProcess(PEPROCESS process, NTSTATUS status);
 /* ps/mitigation.c. */
-void PspApplyMitigationOptions(PEPROCESS process, PEPROCESS parent, const ULONG64 requested[3]);
+NTSTATUS PspResolveMitigationOptions(PEPROCESS parent, const ULONG64 requested[3], ULONG64 effective[3]);
+void PspApplyMitigationOptions(PEPROCESS process, const ULONG64 effective[3]);
 void PspApplyChildProcessPolicy(PEPROCESS process, ULONG policy);
 NTSTATUS PspSetMitigationPolicy(HANDLE handle, PVOID info, ULONG length);
 NTSTATUS PspQueryMitigationPolicy(PEPROCESS process, PVOID info, ULONG length, PULONG returned);
@@ -1547,7 +1626,7 @@ extern PSECTION PspX64NtdllSection;
 /* se/token.c: a process's primary token and a thread's identity. */
 void SepInitialize(void);
 NTSTATUS SepAssignProcessToken(PEPROCESS child, PEPROCESS parent);
-void SepSetProcessToken(PEPROCESS process, struct _TOKEN *token);
+NTSTATUS SepSetProcessToken(PEPROCESS process, struct _TOKEN *token);
 struct _TOKEN *SepCreateServiceControllerToken(void);
 struct _TOKEN *SepCreateElevatedUserToken(void);
 NTSTATUS SepAssignNewProcessSecurity(PEPROCESS process, PETHREAD thread, SD_BLOB *process_offer, SD_BLOB *thread_offer,
@@ -1585,7 +1664,7 @@ NTSTATUS IoRenameFileObject(PFILE_OBJECT file, PCWSTR new_name, BOOLEAN replace)
 const MimeRomEntry *IoGetRomFile(PFILE_OBJECT file);
 BOOLEAN IoGetFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref);
 /* the same for an image section, whose file then cannot be deleted. */
-BOOLEAN IoGetImageFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref);
+BOOLEAN IoGetImageFileWindow(PFILE_OBJECT file, BOOLEAN warm, PULONG64 pa, PULONG64 size, PVOID *ref);
 /*
  * for a data file section: a window that is the file's own pages both ways. writable asks for one the guest
  * may write, which first extends the file to minimum_size, as Windows does for a section.
@@ -1604,7 +1683,7 @@ void CmInitSystem1(void);
 /* answers the thread's pending registry notifications with the clean up status. */
 void CmNotifyRunDown(PETHREAD thread);
 /* makes the registry journal durable before power off. */
-void CmpJournalShutdown(void);
+NTSTATUS CmpJournalShutdown(void);
 NTSTATUS CmQueryValue(PCWSTR key_path, PCWSTR name, PULONG type, PVOID data, PULONG length);
 NTSTATUS CmQueryValueUnlessBusy(PCWSTR key_path, PCWSTR name, PULONG type, PVOID data, PULONG length);
 NTSTATUS CmSetValue(PCWSTR key_path, PCWSTR name, ULONG type, const void *data, ULONG length);
@@ -1624,7 +1703,7 @@ MIMEFS_CACHE *FsCacheOpen(ULONG volume, const MimeFsInfo *info);
 void FsCacheClose(MIMEFS_CACHE *cache);
 void FsCacheInvalidate(ULONG volume, ULONG64 file_id);
 BOOLEAN FsCacheRead(MIMEFS_CACHE *cache, ULONG64 host_handle, ULONG64 offset, PUCHAR out, ULONG length, PULONG done);
-BOOLEAN FsCacheGetWindow(MIMEFS_CACHE *cache, ULONG64 host_handle, PULONG64 pa, PULONG64 size);
+BOOLEAN FsCacheGetWindow(MIMEFS_CACHE *cache, ULONG64 host_handle, BOOLEAN warm, PULONG64 pa, PULONG64 size);
 /* a private, unshared window of a host handle. unmap it with FsCacheUnmapPrivate. */
 BOOLEAN FsCacheMapPrivate(ULONG64 host_handle, BOOLEAN writable, PULONG64 pa);
 void FsCacheUnmapPrivate(ULONG64 pa);
@@ -1644,7 +1723,9 @@ typedef struct _FS_WB {
     ULONG64 FileId;
     ULONG64 Host;        /* the host handle flushes write to. */
     PCUNICODE_STRING Name;
-    NTSTATUS Failed;     /* the first failed flush, returned by every later write and flush so nothing lands past the gap. */
+    NTSTATUS Failed;     /* last writeback status; a successful retry clears it. */
+    UNICODE_STRING ClosedName; /* moved from the final file object on failed close. */
+    PVOID ClosedOwner;   /* closed FCB retained with its host handle until writeback completes. */
     BOOLEAN Kept;
 } FS_WB;
 NTSTATUS MimeFsHostStatus(ULONG64 host_status, BOOLEAN path_missing);
@@ -1654,27 +1735,31 @@ void FsWbOpen(FS_WB *wb, ULONG volume, ULONG64 file_id, ULONG64 host, PCUNICODE_
 BOOLEAN FsWbWrite(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, NTSTATUS *status);
 /* flushes this handle's buffer and those of the file's other handles. */
 NTSTATUS FsWbSync(FS_WB *wb);
+NTSTATUS FsWbFlushRange(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length, PULONG_PTR written);
+NTSTATUS FsWbSetSize(FS_WB *wb, ULONG64 size, BOOLEAN allocation);
 /* the end of what this handle buffered and the host has not got yet, 0 when nothing. */
 ULONG64 FsWbPendingEnd(FS_WB *wb);
 /* flushes only the file's other handles. */
-void FsWbSyncOthers(FS_WB *wb);
+NTSTATUS FsWbSyncOthers(FS_WB *wb);
 /* flushes buffers for the file of this name, or for every file below it when it is a directory. */
-void FsWbSyncPath(ULONG volume, PCUNICODE_STRING path, BOOLEAN directory);
+NTSTATUS FsWbSyncPath(ULONG volume, PCUNICODE_STRING path, BOOLEAN directory);
 /* held while a file object's name is replaced, since matching by name reads it. */
 void FsWbNameLock(void);
 void FsWbNameUnlock(void);
 /* flushes the handle's buffer and releases it. */
 void FsWbClose(FS_WB *wb);
+BOOLEAN FsWbFinishClose(FS_WB *wb, PVOID owner, PUNICODE_STRING closing_name);
 /* flushes everything, for shutdown. */
-void FsWbFlushAll(void);
-void FsWbFlushVolume(ULONG volume);
+NTSTATUS FsWbFlushAll(void);
+NTSTATUS FsWbZeroRange(FS_WB *wb, ULONG64 op, ULONG64 start, ULONG64 end, PULONG64 zeroed);
+NTSTATUS MmZeroMappedFile(FS_WB *wb, ULONG64 op, ULONG64 start, ULONG64 end);
+NTSTATUS MmWriteMappedFile(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, PULONG64 written);
+NTSTATUS FsWbFlushVolume(ULONG volume);
 /* a file with a section or window in use buffers no writes, see io/fswrite.c. */
-void FsWbMapped(ULONG volume, ULONG64 file_id, LONG delta);
-/* the file has more than one name, so a look by any name flushes what its handles buffered by the others. */
-void FsWbNoteLinked(ULONG volume, ULONG64 file_id);
+BOOLEAN FsWbPinMapping(ULONG volume, ULONG64 file_id, BOOLEAN image);
+void FsWbUnpinMapping(ULONG volume, ULONG64 file_id, BOOLEAN image);
 BOOLEAN FsWbIsMapped(ULONG volume, ULONG64 file_id);
 /* a file whose image section is in use cannot be deleted, as in windows. */
-void FsWbImageMapped(ULONG volume, ULONG64 file_id, LONG delta);
 BOOLEAN FsWbIsImageMapped(ULONG volume, ULONG64 file_id);
 BOOLEAN FsWbAnyMapped(void);
 NTSTATUS IoReadFileObject(PFILE_OBJECT file, PVOID buffer, ULONG length, ULONG64 offset, PULONG read);
@@ -1682,6 +1767,13 @@ NTSTATUS IoWriteFileObject(PFILE_OBJECT file, const void *buffer, ULONG length, 
 void IopInitializeCompletion(void);
 void IopInitializeWaitPackets(void);
 void IopInitializeNull(void);
+void IopInitializeBluetooth(void);
+void IopInitializeTpm(void);
+BOOLEAN CmBootAccepted(void);
+ULONG64 IopBeginBootDriverAttempt(PCUNICODE_STRING name);
+void IopEndBootDriverAttempt(ULONG64 attempt, NTSTATUS status);
+void KiInitializeTransactions(void);
+void NTAPI TmShutdownSystem(void);
 void IopInitializeCodec(void);
 void IopInitializeNamedPipes(void);
 void IopQueueCompletionApc(PETHREAD thread, PVOID routine, PVOID context, PIO_STATUS_BLOCK iosb);
@@ -1742,9 +1834,23 @@ NTSTATUS IopPendUserRequest(IO_USER_REQUEST *r);
 void FsLocksInitialize(void);
 void FsLocksCleanup(PFILE_OBJECT file, PEPROCESS process);
 NTSTATUS FsLocksCancel(PFILE_OBJECT file, PETHREAD thread, PVOID iosb);
-NTSTATUS FsLocksCheck(PFILE_OBJECT file, BOOLEAN write, ULONG64 start, ULONG length, ULONG key);
-BOOLEAN FsLocksHeld(PFILE_OBJECT file);
+typedef struct FS_IO_RANGE {
+    struct FS_IO_RANGE *Next;
+    PFILE_OBJECT File;
+    PEPROCESS Process;
+    ULONG Volume;
+    ULONG64 FileId, Start, Length;
+    ULONG Key;
+    BOOLEAN Write, Append, Held;
+} FS_IO_RANGE;
+NTSTATUS FsLocksBeginIo(FS_IO_RANGE *range, PFILE_OBJECT file, PEPROCESS process, BOOLEAN write,
+                         ULONG64 start, ULONG64 length, ULONG key, BOOLEAN append);
+void FsLocksEndIo(FS_IO_RANGE *range);
+NTSTATUS FsLocksCancelThread(PETHREAD thread, PVOID iosb, BOOLEAN synchronous);
 BOOLEAN MimeFsLockIdentity(PFILE_OBJECT file, PULONG volume, PULONG64 file_id);
+BOOLEAN MimeFsQueryRomBasic(PFILE_OBJECT file, PFILE_BASIC_INFORMATION basic);
+BOOLEAN MimeFsReadGenuineIntoBounce(PFILE_OBJECT file, ULONG64 offset, PUCHAR buffer, ULONG length,
+                                    PIO_STATUS_BLOCK io);
 
 /* fsnotify.c: file changes reported to watched directories. */
 #define FILE_NOTIFY_CHANGE_FILE_NAME 0x00000001
@@ -1789,7 +1895,16 @@ NTSTATUS FsNotifyCancel(PFILE_OBJECT file, PETHREAD thread, PVOID iosb);
 BOOLEAN IopIsMimeFs(PFILE_OBJECT file);
 BOOLEAN IopIsLoadedDriverDevice(PFILE_OBJECT file);
 NTSTATUS IopDriverReadWrite(PFILE_OBJECT file, BOOLEAN write, PVOID buffer, ULONG length, LONGLONG offset, ULONG key,
-                            KPROCESSOR_MODE mode, PIO_STATUS_BLOCK iosb);
+                            KPROCESSOR_MODE mode, PIO_STATUS_BLOCK user_iosb, PIO_STATUS_BLOCK iosb);
+PIRP IopAllocateWaitIrp(PDEVICE_OBJECT device);
+void IopSetFinalCompletion(PIO_STACK_LOCATION owner, PIO_COMPLETION_ROUTINE completion, PVOID context);
+NTSTATUS IopCallAndWait(PDEVICE_OBJECT device, PIRP irp, PIO_STATUS_BLOCK user_iosb);
+NTSTATUS IopCancelWaitRequests(PETHREAD thread, PVOID iosb);
+NTSTATUS IopSubmitUserControl(PFILE_OBJECT file, UCHAR major, HANDLE event, PVOID apc, PVOID context,
+                              PIO_STATUS_BLOCK iosb, ULONG code, PVOID input, ULONG in_len, PVOID output, ULONG out_len);
+PIRP IopAllocateRequestIrp(CCHAR stack_size);
+NTSTATUS IopCancelUserControls(PFILE_OBJECT file, PEPROCESS process, PETHREAD thread, PVOID iosb,
+                               BOOLEAN synchronous, BOOLEAN drain);
 NTSTATUS IopDriverControl(PFILE_OBJECT file, UCHAR major, ULONG code, PVOID input, ULONG in_len, PVOID output,
                           ULONG out_len, KPROCESSOR_MODE mode, PIO_STATUS_BLOCK iosb);
 NTSTATUS MimeFsDirectoryVolume(PFILE_OBJECT file, PULONG volume, PULONG64 host_handle);
@@ -1916,6 +2031,8 @@ void CmRefreshTimeZoneRules(ULONG year);
 void ExInitialize(void);
 void ExpInitializeAtoms(void);
 void ExpInitializeWnf(void);
+void ExpInitializeEtw(void);
+NTSTATUS ExpEtwTraceControl(PVOID in, ULONG in_len, PVOID out, ULONG out_len);
 void ExpInitializeErrorPort(void);
 NTSTATUS ExpSetErrorPort(PVOID info, ULONG length);
 void DbgkReportError(PEXCEPTION_RECORD record);

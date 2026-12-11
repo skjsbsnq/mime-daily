@@ -33,4 +33,13 @@ typedef struct IMimeD3D11Device IMimeD3D11Device;
 MIME_COM_INTERFACE(IMimeD3D11Device)
 MIME_DEFINE_GUID(IID_IMimeD3D11Device, 0x6B1E8F42, 0x3C7D, 0x4E19, 0x9A, 0x2F, 0x51, 0xD8, 0x0C, 0x7E, 0x93, 0xB4);
 
+/* Used by dcomp.dll for command lists that only reference stable snapshots and compositor-owned targets. */
+typedef struct IMimeD3D11CompositionDevice IMimeD3D11CompositionDevice;
+#define IMimeD3D11CompositionDevice_METHODS(T) \
+    MIME_IUNKNOWN_METHODS(T) \
+    HRESULT(STDMETHODCALLTYPE *CreateContext)(T *This, ID3D11DeviceContext **context); \
+    void(STDMETHODCALLTYPE *PinTexture)(T *This, ID3D11Resource *texture);
+MIME_COM_INTERFACE(IMimeD3D11CompositionDevice)
+MIME_DEFINE_GUID(IID_IMimeD3D11CompositionDevice, 0xA1D8E552, 0xD7EB, 0x4D28, 0x8D, 0x91, 0x72, 0xE0, 0xAB, 0x89, 0x8E, 0xEF);
+
 #endif

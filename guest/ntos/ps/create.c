@@ -273,16 +273,12 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
         return status;
     }
     /* the token given for the new process, or else the creator's. */
-    if (token) {
-        SepSetProcessToken(process, token);
-    } else {
-        status = SepAssignProcessToken(process, parent);
-        if (!NT_SUCCESS(status)) {
-            ObDereferenceObject(section);
-            PspTerminateProcess(process, status);
-            ObDereferenceObject(process);
-            return status;
-        }
+    status = token ? SepSetProcessToken(process, token) : SepAssignProcessToken(process, parent);
+    if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(section);
+        PspTerminateProcess(process, status);
+        ObDereferenceObject(process);
+        return status;
     }
     process->SessionId = SepTokenSessionId(process);
     process->ImageSection = section;
@@ -652,7 +648,6 @@ typedef struct PSP_ATTRIBUTES {
     BOOLEAN HasHandleList;
     PHANDLE JobList;
     ULONG JobCount;
-    BOOLEAN HasMitigation;
     ULONG64 Mitigation[3];
     BOOLEAN HasChildPolicy;
     ULONG ChildPolicy;
@@ -765,9 +760,7 @@ static NTSTATUS capture_one(const PS_ATTRIBUTE *attribute, PSP_ATTRIBUTES *a)
     case PS_ATTRIBUTE_MITIGATION_OPTIONS:
         if (size != 8 && size != 16 && size != 24)
             return STATUS_INVALID_PARAMETER;
-        status = KiCopyFromUser(a->Mitigation, attribute->ValuePtr, size);
-        a->HasMitigation = TRUE;
-        return status;
+        return KiCopyFromUser(a->Mitigation, attribute->ValuePtr, size);
     case PS_ATTRIBUTE_CHILD_PROCESS_POLICY:
         VALUE(4, &word);
         if (word & ~7u)
@@ -879,12 +872,9 @@ static void return_attributes(const PSP_ATTRIBUTES *a, PEPROCESS process, PETHRE
     }
 }
 
-static void apply_attributes(PEPROCESS process, PEPROCESS parent, const PSP_ATTRIBUTES *a)
+static void apply_attributes(PEPROCESS process, const PSP_ATTRIBUTES *a, const ULONG64 mitigation[3])
 {
-    ULONG64 requested[3] = {};
-    if (a->HasMitigation)
-        memcpy(requested, a->Mitigation, sizeof(requested));
-    PspApplyMitigationOptions(process, parent, requested);
+    PspApplyMitigationOptions(process, mitigation);
     if (a->HasChildPolicy)
         PspApplyChildProcessPolicy(process, a->ChildPolicy);
     memcpy(process->Win32kFilter, a->Win32kFilter, sizeof(process->Win32kFilter));
@@ -956,6 +946,9 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
             parent_referenced = TRUE;
         }
     }
+    ULONG64 effective_mitigation[3];
+    if (NT_SUCCESS(status))
+        status = PspResolveMitigationOptions(parent, attrs.Mitigation, effective_mitigation);
     struct _TOKEN *token = nullptr;
     if (NT_SUCCESS(status) && attrs.Token)
         status = SepReferenceTokenForNewProcess(attrs.Token, &token);
@@ -979,7 +972,7 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
     if (token)
         ObDereferenceObject(token);
     if (NT_SUCCESS(status)) {
-        apply_attributes(process, parent, &attrs);
+        apply_attributes(process, &attrs, effective_mitigation);
         if (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES)
             status = attrs.HasHandleList ? ObInheritHandleList(parent, process, attrs.HandleList, attrs.HandleCount)
                                          : ObInheritHandles(parent, process);

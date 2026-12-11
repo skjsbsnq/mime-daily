@@ -1,5 +1,6 @@
 #include "trust_private.h"
 #include <crypto/crypto.h>
+#include <crypto/authenticode.h>
 
 static constexpr BYTE oid_signed[] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,1,7,2};
 static constexpr BYTE oid_indirect[] = {0x2b,6,1,4,1,0x82,0x37,2,1,4};
@@ -142,11 +143,13 @@ static BOOL image_digest_matches(ALG_ID id, const WT_SUBJECT *subject, WT_BYTES 
         return FALSE;
     MimeHashCtx ctx;
     BYTE hash[64];
-    alg->init(&ctx);
-    if (!hash_range(alg, &ctx, subject->mapping, 0, subject->checksum) ||
-        !hash_range(alg, &ctx, subject->mapping, subject->checksum + 4, subject->directory) ||
-        !hash_range(alg, &ctx, subject->mapping, subject->directory + 8, subject->certificate))
+    MimePeHashSpan spans[3];
+    if (!mime_pe_hash_spans(subject->checksum, subject->directory, subject->certificate, spans))
         return FALSE;
+    alg->init(&ctx);
+    for (DWORD i = 0; i < 3; i++)
+        if (!hash_range(alg, &ctx, subject->mapping, spans[i].begin, spans[i].end))
+            return FALSE;
     alg->final(&ctx, hash);
     return !memcmp(hash, expected.data, expected.size);
 }

@@ -51,12 +51,8 @@ static void bind_tiles(D12Queue *queue, D12Resource *r, const UINT *tiles, const
         HeapFree(GetProcessHeap(), 0, b.boxes);
         return;
     }
-    AcquireSRWLockExclusive(&r->tiles_lock);
-    for (UINT i = 0; i < count; i++) {
-        r->tiles[tiles[i]] = to[i];
+    for (UINT i = 0; i < count; i++)
         add_bind(r, &b, tiles[i], &to[i]);
-    }
-    ReleaseSRWLockExclusive(&r->tiles_lock);
 
     VkSparseBufferMemoryBindInfo buffer = {r->buffer, b.range_count, b.ranges};
     VkSparseImageOpaqueMemoryBindInfo opaque = {r->image, b.range_count, b.ranges};
@@ -72,8 +68,15 @@ static void bind_tiles(D12Queue *queue, D12Resource *r, const UINT *tiles, const
         bind.pBufferBinds = &buffer;
     }
     D12QueueSettle(queue);
+    AcquireSRWLockExclusive(&device->submit_lock);
+    /* Sparse binding waits on the last serial. Check that the host accepted
+     * prior submissions before handing that wait directly to Vulkan. */
+    if (FAILED(D12DeviceStatus(device, TRUE))) {
+        ReleaseSRWLockExclusive(&device->submit_lock);
+        goto done;
+    }
     AcquireSRWLockExclusive(queue->queue_lock);
-    UINT64 serial = queue->next_serial++, last = serial - 1;
+    UINT64 serial = queue->next_serial, last = serial - 1;
     VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     values.waitSemaphoreValueCount = last ? 1 : 0;
     values.pWaitSemaphoreValues = &last;
@@ -84,10 +87,21 @@ static void bind_tiles(D12Queue *queue, D12Resource *r, const UINT *tiles, const
     bind.pWaitSemaphores = &queue->timeline;
     bind.signalSemaphoreCount = 1;
     bind.pSignalSemaphores = &queue->timeline;
-    if (device->vk.vkQueueBindSparse(queue->queue, 1, &bind, VK_NULL_HANDLE) != VK_SUCCESS)
+    VkResult result = device->vk.vkQueueBindSparse(queue->queue, 1, &bind, VK_NULL_HANDLE);
+    if (result == VK_SUCCESS) {
+        queue->next_serial++;
+        queue->bind_serial = serial;
+        AcquireSRWLockExclusive(&r->tiles_lock);
+        for (UINT i = 0; i < count; i++)
+            r->tiles[tiles[i]] = to[i];
+        ReleaseSRWLockExclusive(&r->tiles_lock);
+    } else {
+        D12DeviceFail(device, D12VkError(result));
         D12Log("d3d12: vkQueueBindSparse failed");
-    queue->bind_serial = serial;
+    }
     ReleaseSRWLockExclusive(queue->queue_lock);
+    ReleaseSRWLockExclusive(&device->submit_lock);
+done:
     HeapFree(GetProcessHeap(), 0, b.ranges);
     HeapFree(GetProcessHeap(), 0, b.boxes);
 }

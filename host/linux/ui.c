@@ -116,7 +116,9 @@ typedef struct UiWindow {
     bool config_queued;
 } UiWindow;
 
-static UiWindow g_windows[MAX_WINDOWS];
+/* Store a window only after its first use. Keep slot addresses stable for
+ * callbacks that have dropped the windows lock before operating on a window. */
+static UiWindow *g_windows[MAX_WINDOWS];
 /* guest processors take it, so the main thread never waits for the guest with it. */
 static pthread_mutex_t g_windows_lock = PTHREAD_MUTEX_INITIALIZER;
 static MimeUiInputSink g_sink;
@@ -188,11 +190,18 @@ bool mime_ui_call_main(void (*fn)(void *), void *arg)
     return true;
 }
 
+static UiWindow *window_slot(int index)
+{
+    return __atomic_load_n(&g_windows[index], __ATOMIC_ACQUIRE);
+}
+
 static UiWindow *find_window(uint32_t id)
 {
-    for (int i = 0; i < MAX_WINDOWS; i++)
-        if (g_windows[i].used && g_windows[i].id == id)
-            return &g_windows[i];
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        UiWindow *w = window_slot(i);
+        if (w && w->used && w->id == id)
+            return w;
+    }
     return nullptr;
 }
 
@@ -379,8 +388,8 @@ void *mime_ui_window_surface(uint32_t id)
 bool mime_ui_surface_point(void *surface, double x, double y, uint32_t *window, int32_t *gx, int32_t *gy)
 {
     for (int i = 0; i < MAX_WINDOWS; i++) {
-        UiWindow *w = &g_windows[i];
-        if (!w->used || !w->window || !w->shown)
+        UiWindow *w = window_slot(i);
+        if (!w || !w->used || !w->window || !w->shown)
             continue;
         void *main_surface = mime_wl_window_surface(w->window);
         double ox = 0, oy = 0;
@@ -1129,10 +1138,11 @@ static void destroy_layers(UiWindow *w);
 
 static bool has_open_popup(const UiWindow *w)
 {
-    for (int i = 0; i < MAX_WINDOWS; i++)
-        if (g_windows[i].used && g_windows[i].popup && g_windows[i].window && g_windows[i].shown &&
-            g_windows[i].owner == w->id)
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        UiWindow *popup = window_slot(i);
+        if (popup && popup->used && popup->popup && popup->window && popup->shown && popup->owner == w->id)
             return true;
+    }
     return false;
 }
 
@@ -1778,6 +1788,8 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     /* the compositor places a top level window itself, and stacks it. */
 
     if (cfg->flags & MIME_WIN_MINIMIZED) {
+        if (w->vk)
+            mime_vk_window_hidden(w->id);
         if (cfg->flags & MIME_WIN_VISIBLE) {
             bool opening = !w->shown;
             mime_wl_window_minimize(w->window);
@@ -1789,8 +1801,6 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
             mime_wl_window_hide(w->window);
         }
         w->shown = (cfg->flags & MIME_WIN_VISIBLE) != 0;
-        if (w->vk)
-            mime_vk_window_hidden(w->id);
         if (w->shown)
             mark_dirty(w);
         return;
@@ -1818,7 +1828,6 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         mime_wl_window_prepare(w->window);
     } else {
         bool was_shown = w->shown;
-        mime_wl_window_hide(w->window);
         w->shown = false;
         if (was_shown) {
             /* the window that shows again is a new one to the compositor. */
@@ -1827,6 +1836,7 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
             if (w->vk)
                 mime_vk_window_hidden(w->id);
         }
+        mime_wl_window_hide(w->window);
     }
     bool fullscreen = (cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE)) == (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE);
     /* matches the guest's maximized state on the window's monitor. */
@@ -2031,13 +2041,22 @@ void mime_ui_window_create(uint32_t id)
     pthread_mutex_lock(&g_windows_lock);
     if (!find_window(id)) {
         for (int i = 0; i < MAX_WINDOWS; i++) {
-            if (!g_windows[i].used) {
-                memset(&g_windows[i], 0, sizeof(g_windows[i]));
-                g_windows[i].used = true;
-                g_windows[i].id = id;
-                pthread_mutex_init(&g_windows[i].lock, nullptr);
+            UiWindow *w = window_slot(i);
+            if (w && w->used)
+                continue;
+            bool fresh = !w;
+            if (fresh)
+                w = calloc(1, sizeof(*w));
+            if (!w)
                 break;
-            }
+            if (!fresh)
+                memset(w, 0, sizeof(*w));
+            w->id = id;
+            pthread_mutex_init(&w->lock, nullptr);
+            w->used = true;
+            if (fresh)
+                __atomic_store_n(&g_windows[i], w, __ATOMIC_RELEASE);
+            break;
         }
     }
     pthread_mutex_unlock(&g_windows_lock);
@@ -2052,11 +2071,13 @@ static void destroy_main(void *arg)
         return;
     }
     /* popups go first: they cannot outlive the window they hang from. */
-    for (int i = 0; i < MAX_WINDOWS; i++)
-        if (g_windows[i].used && g_windows[i].popup && g_windows[i].owner == w->id) {
-            destroy_host_window(&g_windows[i]);
-            g_windows[i].shown = false;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        UiWindow *popup = window_slot(i);
+        if (popup && popup->used && popup->popup && popup->owner == w->id) {
+            destroy_host_window(popup);
+            popup->shown = false;
         }
+    }
     destroy_host_window(w);
     pthread_mutex_lock(&w->lock);
     free(w->pixels);
@@ -2114,22 +2135,27 @@ void mime_ui_window_icon(uint32_t id, const void *pixels, uint32_t width, uint32
 }
 
 /* copies the dirty part into the window's staging buffer; the main thread uploads it. */
-void mime_ui_window_present(uint32_t id, const void *pixels, uint32_t width, uint32_t height, uint32_t stride,
+bool mime_ui_window_present(uint32_t id, const void *pixels, uint32_t width, uint32_t height, uint32_t stride,
                             MimeRect dirty)
 {
     if (!g_video)
-        return;
+        return false;
     pthread_mutex_lock(&g_windows_lock);
     UiWindow *w = find_window(id);
     if (!w) {
         pthread_mutex_unlock(&g_windows_lock);
-        return;
+        return false;
     }
     pthread_mutex_lock(&w->lock);
     pthread_mutex_unlock(&g_windows_lock);
     if (!w->pixels || w->width != width || w->height != height) {
+        uint8_t *replacement = malloc((size_t)width * height * 4);
+        if (!replacement) {
+            pthread_mutex_unlock(&w->lock);
+            return false;
+        }
         free(w->pixels);
-        w->pixels = malloc((size_t)width * height * 4);
+        w->pixels = replacement;
         w->width = width;
         w->height = height;
         dirty = (MimeRect){0, 0, (int32_t)width, (int32_t)height};
@@ -2137,7 +2163,7 @@ void mime_ui_window_present(uint32_t id, const void *pixels, uint32_t width, uin
     }
     if (!w->pixels) {
         pthread_mutex_unlock(&w->lock);
-        return;
+        return false;
     }
     int32_t left = MIME_MAX(dirty.left, 0), top = MIME_MAX(dirty.top, 0);
     int32_t right = MIME_MIN(dirty.right, (int32_t)width), bottom = MIME_MIN(dirty.bottom, (int32_t)height);
@@ -2164,6 +2190,7 @@ void mime_ui_window_present(uint32_t id, const void *pixels, uint32_t width, uin
     pthread_mutex_unlock(&w->lock);
     if (queue)
         on_main(present_main, (void *)(uintptr_t)id);
+    return left < right && top < bottom;
 }
 
 /* ------------------------------------------------------------------ Vulkan presentation. */
@@ -3253,8 +3280,8 @@ void mime_ui_beep(uint32_t type)
 static void regrade_main(void *arg)
 {
     for (int i = 0; i < MAX_WINDOWS; i++) {
-        UiWindow *w = &g_windows[i];
-        if (!w->used || !w->window || !w->pixels || !w->shown)
+        UiWindow *w = window_slot(i);
+        if (!w || !w->used || !w->window || !w->pixels || !w->shown)
             continue;
         mark_dirty(w);
         draw(w);
@@ -3361,8 +3388,8 @@ static void displays_changed(void *arg)
         emit(&ev);
         /* the indices of the windows' displays moved with the list. */
         for (int i = 0; i < MAX_WINDOWS; i++) {
-            UiWindow *w = &g_windows[i];
-            if (w->used && w->window && w->shown && !w->popup) {
+            UiWindow *w = window_slot(i);
+            if (w && w->used && w->window && w->shown && !w->popup) {
                 w->display = 0;
                 report_window_display(w, mime_wl_window_output(w->window));
             }
@@ -3646,9 +3673,11 @@ void mime_ui_run(void)
             alt_char_flush();
         }
     }
-    for (int i = 0; i < MAX_WINDOWS; i++)
-        if (g_windows[i].used)
-            destroy_host_window(&g_windows[i]);
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        UiWindow *w = window_slot(i);
+        if (w && w->used)
+            destroy_host_window(w);
+    }
     mime_presence_shutdown();
     mime_color_stop();
     mime_wl_quit();

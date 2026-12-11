@@ -1,5 +1,6 @@
 /* shared VM code: guest memory access, boot information and event queues. */
 #include "vmm.h"
+#include "boot_record.h"
 #include "input_queue.h"
 
 #include "../firmware.h"
@@ -186,6 +187,8 @@ void mime_vm_request_stop(MimeVm *vm, int exit_code)
     pthread_mutex_unlock(&vm->lock);
     for (uint32_t i = 0; i < vm->vcpu_count; i++)
         mime_vcpu_kick(&vm->vcpus[i]);
+    if (exit_code)
+        mime_boot_note(MIME_BOOT_FAILED, 0);
 }
 
 void mime_vm_queue_ctrl(MimeVm *vm, const void *msg, uint32_t size)

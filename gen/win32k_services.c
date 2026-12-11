@@ -211,6 +211,35 @@ void NtUserEnableWindow(void);
 void NtUserEndMenu(void);
 void NtUserEndPaint(void);
 void NtUserEnumClipboardFormats(void);
+void NtUserGetDisplayConfigBufferSizes(void);
+void NtUserQueryDisplayConfig(void);
+void NtUserDisplayConfigGetDeviceInfo(void);
+/* KMT entry points return NTSTATUS. The generic unimplemented USER
+ * service returns zero, which callers would interpret as completed work. */
+void NtGdiDdDDICreateDevice(void);
+void NtGdiDdDDIDestroyDevice(void);
+void NtGdiDdDDICreateContextVirtual(void);
+void NtGdiDdDDIDestroyContext(void);
+void NtGdiDdDDICreateAllocation(void);
+void NtGdiDdDDIDestroyAllocation(void);
+void NtGdiDdDDIDestroyAllocation2(void);
+void NtGdiDdDDICreateSynchronizationObject(void);
+void NtGdiDdDDIDestroySynchronizationObject(void);
+void NtGdiDdDDIWaitForSynchronizationObjectFromGpu(void);
+void NtGdiDdDDIQueryAllocationResidency(void);
+void NtGdiDdDDIGetDeviceState(void);
+void NtGdiDdDDISignalSynchronizationObjectFromGpu2(void);
+static long kmt_unsupported(void *request) { (void)request; return (long)0xC00000BBu; }
+void NtGdiDdDDIOpenAdapterFromLuid(void);
+void NtGdiDdDDIEnumAdapters(void);
+void NtGdiDdDDIEnumAdapters2(void);
+void NtGdiDdDDIGetSharedResourceAdapterLuid(void);
+void NtDxgkEnumAdapters3(void);
+void NtGdiDdDDIOpenAdapterFromDeviceName(void);
+void NtGdiDdDDIOpenAdapterFromHdc(void);
+void NtGdiDdDDICloseAdapter(void);
+void NtGdiDdDDIGetDisplayModeList(void);
+void NtGdiDdDDIQueryAdapterInfo(void);
 void NtUserEnumDisplaySettings(void);
 void NtUserFindWindowEx(void);
 void NtUserForceWindowToDpiForTest(void);
@@ -1181,6 +1210,66 @@ void Win32kInitializeServices(SERVICE *table)
 #else
 #warning "NtUserEnumClipboardFormats has no syscall number"
 #endif
+#ifdef MIME_SVC_NtUserGetDisplayConfigBufferSizes
+    table[MIME_SVC_NtUserGetDisplayConfigBufferSizes & 0xFFF] = (SERVICE){(void *)NtUserGetDisplayConfigBufferSizes, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtUserGetDisplayConfigBufferSizes has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserQueryDisplayConfig
+    table[MIME_SVC_NtUserQueryDisplayConfig & 0xFFF] = (SERVICE){(void *)NtUserQueryDisplayConfig, STACK_ARGS(5), 1, 0};
+#else
+#warning "NtUserQueryDisplayConfig has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserDisplayConfigGetDeviceInfo
+    table[MIME_SVC_NtUserDisplayConfigGetDeviceInfo & 0xFFF] = (SERVICE){(void *)NtUserDisplayConfigGetDeviceInfo, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtUserDisplayConfigGetDeviceInfo has no syscall number"
+#endif
+    table[MIME_SVC_NtGdiDdDDIOpenAdapterFromLuid & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIOpenAdapterFromLuid, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIEnumAdapters & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIEnumAdapters, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIEnumAdapters2 & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIEnumAdapters2, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIGetSharedResourceAdapterLuid & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIGetSharedResourceAdapterLuid, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtDxgkEnumAdapters3 & 0xFFF] = (SERVICE){(void *)NtDxgkEnumAdapters3, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIOpenAdapterFromDeviceName & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIOpenAdapterFromDeviceName, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIOpenAdapterFromHdc & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIOpenAdapterFromHdc, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDICloseAdapter & 0xFFF] = (SERVICE){(void *)NtGdiDdDDICloseAdapter, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIGetDisplayModeList & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIGetDisplayModeList, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIQueryAdapterInfo & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIQueryAdapterInfo, STACK_ARGS(1), 1, 0};
+#define KMT_UNAVAILABLE(name) table[MIME_SVC_##name & 0xFFF] = (SERVICE){(void *)kmt_unsupported, 0, 0, 0};
+#include "kmt_unavailable.inc"
+#undef KMT_UNAVAILABLE
+    table[MIME_SVC_NtGdiDdDDICreateDevice & 0xFFF] = (SERVICE){(void *)NtGdiDdDDICreateDevice, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIDestroyDevice & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIDestroyDevice, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDICreateContext & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDICreateContextVirtual & 0xFFF] = (SERVICE){(void *)NtGdiDdDDICreateContextVirtual, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIDestroyContext & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIDestroyContext, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDICreateAllocation & 0xFFF] = (SERVICE){(void *)NtGdiDdDDICreateAllocation, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIDestroyAllocation & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIDestroyAllocation, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIDestroyAllocation2 & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIDestroyAllocation2, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDICreateSynchronizationObject & 0xFFF] = (SERVICE){(void *)NtGdiDdDDICreateSynchronizationObject, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIDestroySynchronizationObject & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIDestroySynchronizationObject, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIWaitForSynchronizationObjectFromGpu & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIWaitForSynchronizationObjectFromGpu, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIWaitForSynchronizationObjectFromCpu & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIWaitForSynchronizationObject & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDISignalSynchronizationObject & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDISignalSynchronizationObjectFromCpu & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDISignalSynchronizationObjectFromGpu & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDISignalSynchronizationObjectFromGpu2 & 0xFFF] = (SERVICE){(void *)NtGdiDdDDISignalSynchronizationObjectFromGpu2, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIQueryAllocationResidency & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIQueryAllocationResidency, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIGetDeviceState & 0xFFF] = (SERVICE){(void *)NtGdiDdDDIGetDeviceState, STACK_ARGS(1), 1, 0};
+    table[MIME_SVC_NtGdiDdDDIRender & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDISubmitCommand & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIPresent & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDILock & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDILock2 & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIUnlock & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIUnlock2 & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIMakeResident & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIEvict & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIOpenResource & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIOpenResourceFromNtHandle & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIQueryResourceInfo & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
+    table[MIME_SVC_NtGdiDdDDIQueryResourceInfoFromNtHandle & 0xFFF] = (SERVICE){(void *)kmt_unsupported, STACK_ARGS(1), 0, 0};
 #ifdef MIME_SVC_NtUserEnumDisplaySettings
     table[MIME_SVC_NtUserEnumDisplaySettings & 0xFFF] = (SERVICE){(void *)NtUserEnumDisplaySettings, STACK_ARGS(4), 1, 0};
 #else

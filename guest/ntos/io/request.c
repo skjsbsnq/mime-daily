@@ -59,7 +59,7 @@ NTSTATUS IopCopyToProcess(PEPROCESS process, PVOID dst, const void *src, SIZE_T 
 {
     if (!length)
         return STATUS_SUCCESS;
-    if (process == PsCurrentProcess())
+    if (process == (PEPROCESS)KiCurrentThread()->ApcStateProcess)
         return MimeCopyToUser(dst, src, length);
     SIZE_T done = MmCopyToProcessFast(process, dst, src, length);
     if (done == length)

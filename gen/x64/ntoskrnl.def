@@ -1,210 +1,370 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
-    CmRegisterCallback
-    CmRegisterCallbackEx
-    CmUnRegisterCallback
-    DbgPrint
-    DbgPrintEx
-    ExAcquireFastMutex
-    ExAcquireFastMutexUnsafe
-    ExAcquireResourceExclusiveLite
-    ExAcquireResourceSharedLite
-    ExAllocatePool
-    ExAllocatePool2
-    ExAllocatePoolWithTag
-    ExAllocatePoolZero
-    ExDeleteResourceLite
-    ExEnumHandleTable
-    ExEventObjectType=ExEventType DATA
-    ExEventType DATA
-    ExFreePool
-    ExFreePoolWithTag
-    ExGetFirmwareEnvironmentVariable
-    ExGetFirmwareType
-    ExGetPreviousMode
-    ExInitialize
-    ExInitializeFastMutex
-    ExInitializePool
-    ExInitializePushLock
-    ExInitializeResourceLite
-    ExInitializeTimeZone
-    ExMutantType DATA
-    ExQueryPoolUsage
-    ExRaiseAccessViolation
-    ExRaiseDatatypeMisalignment
-    ExRaiseStatus
-    ExReleaseFastMutex
-    ExReleaseFastMutexUnsafe
-    ExReleaseResourceLite
-    ExReleaseTimerResolution
-    ExSemaphoreObjectType=ExSemaphoreType DATA
-    ExSemaphoreType DATA
-    ExSetFirmwareEnvironmentVariable
-    ExTimerType DATA
-    ExWaitHandles
-    ExWaitHandlesAndObject
-    ExfAcquirePushLockExclusive
-    ExfAcquirePushLockShared
-    ExfReleasePushLockExclusive
-    ExfReleasePushLockShared
-    ExfUnblockPushLock
-    FsAttrBegin
-    FsAttrChanged
-    FsAttrHostChange
-    FsAttrInitialize
-    FsAttrIsHostWatch
-    FsAttrKeep
-    FsAttrLookup
-    FsCacheClose
-    FsCacheGetWindow
-    FsCacheInitialize
-    FsCacheInvalidate
-    FsCacheMapPrivate
-    FsCacheOpen
-    FsCacheRead
-    FsCacheUnmapPrivate
-    FsCacheWindowLost
-    FsNotifyCancel
-    FsNotifyCleanup
-    FsNotifyHostInterrupt
-    FsNotifyHostStart
-    FsNotifyInitialize
-    FsNotifyRename
-    FsNotifyReport
-    FsWbAnyMapped
-    FsWbClose
-    FsWbFlushAll
-    FsWbInitialize
-    FsWbIsMapped
-    FsWbMapped
-    FsWbNameLock
-    FsWbNameUnlock
-    FsWbOpen
-    FsWbSync
-    FsWbSyncOthers
-    FsWbSyncPath
-    FsWbWrite
-    HalArmTimer
-    HalBootInfo DATA
-    HalCounterToHns
-    HalDisarmTimer
-    HalEndOfInterrupt
-    HalHnsToCounter
-    HalHypercall
-    HalHypercallUnlocked
-    HalInitialize
-    HalInitializeArch
-    HalInitializeProcessor
-    HalIsRomPhysical
-    HalLog
+    CmRegisterCallback @45
+    CmRegisterCallbackEx @46
+    CmUnRegisterCallback @47
+    DbgPrint @48
+    DbgPrintEx @49
+    ExAcquireFastMutex @50
+    ExAcquireFastMutexUnsafe @51
+    ExAcquireResourceExclusiveLite @52
+    ExAcquireResourceSharedLite @53
+    ExAllocatePool @54
+    ExAllocatePool2 @55
+    ExAllocatePoolWithTag @56
+    ExAllocatePoolZero @57
+    ExDeleteResourceLite @58
+    ExEnumHandleTable @59
+    ExEventObjectType=ExEventType @60 DATA
+    ExEventType @61 DATA
+    ExFreePool @62
+    ExFreePoolWithTag @63
+    ExGetFirmwareEnvironmentVariable @64
+    ExGetFirmwareType @65
+    ExGetPreviousMode @66
+    ExInitialize @67
+    ExInitializeFastMutex @68
+    ExInitializePool @69
+    ExInitializePushLock @70
+    ExInitializeResourceLite @71
+    ExInitializeTimeZone @72
+    ExMutantType @73 DATA
+    ExQueryPoolUsage @74
+    ExRaiseAccessViolation @75
+    ExRaiseDatatypeMisalignment @76
+    ExRaiseStatus @77
+    ExReleaseFastMutex @78
+    ExReleaseFastMutexUnsafe @79
+    ExReleaseResourceLite @80
+    ExAcquireRundownProtection @890
+    ExAcquireRundownProtectionCacheAware @891
+    ExAcquireRundownProtectionCacheAwareEx @892
+    ExAcquireRundownProtectionEx @893
+    ExAllocateCacheAwareRundownProtection @896
+    ExFreeCacheAwareRundownProtection @913
+    ExInitializeRundownProtection @923
+    ExInitializeRundownProtectionCacheAware @924
+    ExReInitializeRundownProtection @931
+    ExReInitializeRundownProtectionCacheAware @932
+    ExReleaseRundownProtection @937
+    ExReleaseRundownProtectionCacheAware @938
+    ExReleaseRundownProtectionCacheAwareEx @939
+    ExReleaseRundownProtectionEx @940
+    ExRundownCompleted @941
+    ExRundownCompletedCacheAware @942
+    ExSizeOfRundownProtectionCacheAware @945
+    ExWaitForRundownProtectionRelease @948
+    ExWaitForRundownProtectionReleaseCacheAware @949
+    DbgkWerCaptureLiveKernelDump @887
+    DbgkWerCaptureLiveKernelDump2 @888
+    InbvCheckDisplayOwnership @1042
+    InbvEnableBootDriver @1043
+    InbvNotifyDisplayOwnershipChange @1044
+    InbvSetVirtualFrameBuffer @1045
+    ZwSystemDebugControl @1386
+    ExAllocateTimer @900
+    ExCancelTimer @902
+    ExDeleteTimer @908
+    ExSetTimer @943
+    KeSetCoalescableTimer @1147
+    KiBugCheckData @1151 DATA
+    ExInitializeResourceLite2 @922
+    ExReinitializeResourceLite @934
+    ExTryToAcquireResourceExclusiveLite @946
+    ExAcquireSharedStarveExclusive @894
+    ExAcquireSharedWaitForExclusive @895
+    ExReleaseResourceForThreadLite @936
+    ExEnterCriticalRegionAndAcquireResourceExclusive @909
+    ExEnterCriticalRegionAndAcquireResourceShared @910
+    ExEnterCriticalRegionAndAcquireSharedWaitForExclusive @911
+    ExReleaseResourceAndLeaveCriticalRegion @935
+    ExConvertExclusiveToSharedLite @903
+    ExIsResourceAcquiredExclusiveLite @925
+    ExIsResourceAcquiredSharedLite @926
+    ExGetExclusiveWaiterCount @917
+    ExGetSharedWaiterCount @918
+    ExCallbackObjectType @901 DATA
+    ExCreateCallback @904
+    ExNotifyCallback @927
+    ExRegisterCallback @933
+    ExUnregisterCallback @947
+    ExQueueWorkItem @930
+    IoAllocateWorkItem @1050
+    IoFreeWorkItem @1060
+    IoInitializeWorkItem @1067
+    IoUninitializeWorkItem @1079
+    IoQueueWorkItem @1070
+    IoQueueWorkItemEx @1071
+    IoTryQueueWorkItem @1078
+    IoSizeofWorkItem @1077
+    WheaInitializeRecordHeader @1383
+    WheaGetCurrentProcessName @1382
+    EtwActivityIdControl @889
+    KeRegisterBugCheckCallback @1135
+    KeDeregisterBugCheckCallback @1100
+    HalAllProcessorsStarted @1035
+    HvlIsSchedulerAssistAvailable @1039
+    HvlRegisterWheaErrorNotification @1040
+    HvlUnregisterWheaErrorNotification @1041
+    HalGetProcessorIdByNtNumber @1036
+    ExQueryTimerResolution @929
+    ExReleaseTimerResolution @81
+    ExSetTimerResolution @944
+    ExSemaphoreObjectType=ExSemaphoreType @82 DATA
+    ExSemaphoreType @83 DATA
+    ExSetFirmwareEnvironmentVariable @84
+    ExTimerType @85 DATA
+    ExWaitHandles @86
+    ExWaitHandlesAndObject @87
+    ExfAcquirePushLockExclusive @88
+    ExfAcquirePushLockShared @89
+    ExfReleasePushLockExclusive @90
+    ExfReleasePushLockShared @91
+    ExfUnblockPushLock @92
+    FsAttrBegin @93
+    FsAttrChanged @94
+    FsAttrHostChange @95
+    FsAttrInitialize @96
+    FsAttrIsHostWatch @97
+    FsAttrKeep @98
+    FsAttrLookup @99
+    FsCacheClose @100
+    FsCacheGetWindow @101
+    FsCacheInitialize @102
+    FsCacheInvalidate @103
+    FsCacheMapPrivate @104
+    FsCacheOpen @105
+    FsCacheRead @106
+    FsCacheUnmapPrivate @107
+    FsCacheWindowLost @108
+    FsNotifyCancel @109
+    FsNotifyCleanup @110
+    FsNotifyHostInterrupt @111
+    FsNotifyHostStart @112
+    FsNotifyInitialize @113
+    FsNotifyRename @114
+    FsNotifyReport @115
+    FsWbAnyMapped @116
+    FsWbClose @117
+    FsWbFlushAll @118
+    FsWbInitialize @119
+    FsWbIsMapped @120
+    FsWbNameLock @122
+    FsWbNameUnlock @123
+    FsWbOpen @124
+    FsWbSync @125
+    FsWbSyncOthers @126
+    FsWbSyncPath @127
+    FsWbWrite @128
+    HalArmTimer @129
+    HalBootInfo @130 DATA
+    HalCounterToHns @131
+    HalDisarmTimer @132
+    HalEndOfInterrupt @133
+    HalHnsToCounter @134
+    HalHypercall @135
+    HalHypercallUnlocked @136
+    HalInitialize @137
+    HalInitializeArch @138
+    HalInitializeProcessor @139
+    HalIsRomPhysical @140
+    HalLog @141
     HalMimeGetBootInfo @1 NONAME
     HalMimeGetGpuEvent @2 NONAME
     HalMimeGetInputEvent @3 NONAME
     HalMimeHypercall @4 NONAME
     HalMimeHypercallUnlocked @5 NONAME
-    HalPanic
-    HalPhysicalOf
-    HalPhysmap
-    HalReadCounter
-    HalRomEntry
-    HalRomFind
-    HalRomPhysical
-    HalSendFlushIpi
-    HalSendIpi
-    HalSendIpiMask
-    IoAllocateIrp
-    IoAllocateMdl
-    IoAttachDeviceToDeviceStack
-    IoBuildDeviceIoControlRequest
-    IoBuildSynchronousFsdRequest
-    IoCompletionObjectType DATA
-    IoCreateDevice
-    IoCreateDriver
-    IoCreateFile
-    IoCreateSymbolicLink
-    IoDeleteDevice
-    IoDeleteSymbolicLink
-    IoDetachDevice
-    IoDeviceObjectType DATA
-    IoDriverObjectType DATA
-    IoFileObjectType=IoFileObjectTypeObject DATA
-    IoFileObjectTypeObject DATA
-    IoFreeIrp
-    IoFreeMdl
-    IoGetAttachedDevice
-    IoGetCurrentProcess
-    IoGetDeviceObjectPointer
-    IoGetFileWindow
-    IoGetFileWindowEx
-    IoGetRelatedDeviceObject
-    IoGetRomFile
-    IoGetTopLevelIrp
-    IoInitialize
-    IoQueryFileDosDeviceName
-    IoQueryFileSize
-    IoReadFileObject
-    IoReleaseFileWindow
-    IoRenameFileObject
-    IoSetTopLevelIrp
-    IoThreadToProcess
-    IofCallDriver
-    IofCompleteRequest
-    KeAcquireGuardedMutex
-    KeAcquireSpinLockAtDpcLevel
-    KeAcquireSpinLockRaiseToDpc
-    KeAddSystemServiceTable
-    KeBugCheck
-    KeBugCheckEx
-    KeCancelTimer
-    KeClearEvent
-    KeDelayExecutionThread
-    KeEnterCriticalRegion
-    KeEnterGuardedRegion
-    KeGetCurrentIrql
-    KeGetCurrentProcessorNumber
-    KeGetCurrentThread
-    KeGetPreviousMode
-    KeInitializeApc
-    KeInitializeDpc
-    KeInitializeEvent
-    KeInitializeGuardedMutex
-    KeInitializeMutant
-    KeInitializeMutex
-    KeInitializeSemaphore
-    KeInitializeTimer
-    KeInitializeTimerEx
-    KeInsertQueueApc
-    KeInsertQueueDpc
-    KeLeaveCriticalRegion
-    KeLeaveGuardedRegion
-    KeLowerIrql
-    KePulseEvent
-    KeQueryInterruptTime
-    KeQueryPerformanceCounter
-    KeQuerySystemTime
-    KeQueryTickCount
-    KeQueryTimeIncrement
-    KeRaiseIrqlToDpcLevel
-    KeReadStateEvent
-    KeReadStateTimer
-    KeRegisterSystemServices
-    KeReleaseGuardedMutex
-    KeReleaseMutant
-    KeReleaseMutex
-    KeReleaseSemaphore
-    KeReleaseSpinLock
-    KeReleaseSpinLockFromDpcLevel
-    KeRemoveQueueDpc
-    KeResetEvent
-    KeSetEvent
-    KeSetTimer
-    KeSetTimerEx
-    KeStackAttachProcess
-    KeUnstackDetachProcess
-    KeUserModeCallback
-    KeWaitForMultipleObjects
-    KeWaitForSingleObject
-    KfRaiseIrql
+    HalPanic @142
+    HalPhysicalOf @143
+    HalPhysmap @144
+    HalReadCounter @145
+    HalRomEntry @146
+    HalRomFind @147
+    HalRomPhysical @148
+    HalSendFlushIpi @149
+    HalSendIpi @150
+    HalSendIpiMask @151
+    IoAllocateIrp @152
+    IoAllocateMdl @153
+    IoAttachDeviceToDeviceStack @154
+    IoBuildDeviceIoControlRequest @155
+    IoBuildSynchronousFsdRequest @156
+    IoCompletionObjectType @157 DATA
+    IoCreateDevice @158
+    IoCreateDriver @159
+    IoCreateFile @160
+    IoCreateSymbolicLink @161
+    IoDeleteDevice @162
+    IoDeleteSymbolicLink @163
+    IoDetachDevice @164
+    IoDeviceObjectType @165 DATA
+    IoDriverObjectType @166 DATA
+    IoFileObjectType=IoFileObjectTypeObject @167 DATA
+    IoFileObjectTypeObject @168 DATA
+    IoFreeIrp @169
+    IoFreeMdl @170
+    IoGetAttachedDevice @171
+    IoGetCurrentProcess @172
+    IoGetDeviceObjectPointer @173
+    IoGetFileWindow @174
+    IoGetFileWindowEx @175
+    IoGetRelatedDeviceObject @176
+    IoGetRomFile @177
+    IoGetTopLevelIrp @178
+    IoInitialize @179
+    IoQueryFileDosDeviceName @180
+    IoQueryFileSize @181
+    IoReadFileObject @182
+    IoReleaseFileWindow @183
+    IoRenameFileObject @184
+    IoSetTopLevelIrp @185
+    IoThreadToProcess @186
+    IoGetRequestorProcess @1063
+    IoGetRequestorProcessId @1064
+    IoGetRequestorSessionId @1065
+    IoIs32bitProcess @1068
+    IofCallDriver @187
+    IofCompleteRequest @188
+    KeAcquireGuardedMutex @189
+    KeAcquireSpinLockAtDpcLevel @190
+    KeAcquireSpinLockRaiseToDpc @191
+    KeAddSystemServiceTable @192
+    KeBugCheck @193
+    KeBugCheckEx @194
+    KeCancelTimer @195
+    KeClearEvent @196
+    KeDelayExecutionThread @197
+    KeEnterCriticalRegion @198
+    KeEnterGuardedRegion @199
+    KeGetCurrentIrql @200
+    KeGetCurrentProcessorNumber @201
+    KeGetCurrentThread @202
+    KeGetPreviousMode @203
+    KeInitializeApc @204
+    KeInitializeDpc @205
+    KeInitializeEvent @206
+    KeInitializeGuardedMutex @207
+    KeInitializeMutant @208
+    KeInitializeMutex @209
+    KeInitializeSemaphore @210
+    KeInitializeTimer @211
+    KeInitializeTimerEx @212
+    KeInsertQueueApc @213
+    KeInsertQueueDpc @214
+    KeLeaveCriticalRegion @215
+    KeLeaveGuardedRegion @216
+    KeLowerIrql @217
+    KePulseEvent @218
+    KeQueryInterruptTime @219
+    KeQueryPerformanceCounter @220
+    KeQuerySystemTime @221
+    KeQueryTickCount @222
+    KeQueryTimeIncrement @223
+    KeRaiseIrqlToDpcLevel @224
+    KeReadStateEvent @225
+    KeReadStateTimer @226
+    KeRegisterSystemServices @227
+    KeReleaseGuardedMutex @228
+    KeReleaseMutant @229
+    KeReleaseMutex @230
+    KeReleaseSemaphore @231
+    KeReleaseSpinLock @232
+    KeReleaseSpinLockFromDpcLevel @233
+    KeRemoveQueueDpc @234
+    KeResetEvent @235
+    KeSetEvent @236
+    KeSetTimer @237
+    KeSetTimerEx @238
+    KeStackAttachProcess @239
+    KeUnstackDetachProcess @240
+    KeUserModeCallback @241
+    KeWaitForMultipleObjects @242
+    KeInitializeAffinityEx @1107
+    KeInitializeAffinityEx2 @1108
+    KeReinitializeAffinityEx @1136
+    KeSizeOfAffinityEx @1148
+    KeCopyAffinityEx @1096
+    KeCopyAffinityEx2 @1097
+    KeAndAffinityEx @1089
+    KeAndAffinityEx2 @1090
+    KeOrAffinityEx @1124
+    KeOrAffinityEx2 @1125
+    KeSubtractAffinityEx @1149
+    KeSubtractAffinityEx2 @1150
+    KeComplementAffinityEx @1094
+    KeComplementAffinityEx2 @1095
+    KeAddProcessorAffinityEx @1087
+    KeRemoveProcessorAffinityEx @1142
+    KeCheckProcessorAffinityEx @1092
+    KeInterlockedSetProcessorAffinityEx @1119
+    KeInterlockedClearProcessorAffinityEx @1118
+    KeAddGroupAffinityEx @1086
+    KeRemoveGroupAffinityEx @1141
+    KeQueryGroupAffinityEx @1129
+    KeAndGroupAffinityEx @1091
+    KeFirstGroupAffinityEx @1106
+    KeCountSetBitsAffinityEx @1098
+    KeIsEmptyAffinityEx @1120
+    KeIsEqualAffinityEx @1121
+    KeIsSubsetAffinityEx @1123
+    KeIsSingleGroupAffinityEx @1122
+    KeFindFirstSetRightAffinityEx @1104
+    KeFindFirstSetLeftAffinityEx @1102
+    KeQueryActiveProcessorAffinity @1127
+    KeQueryActiveProcessorAffinity2 @1128
+    KeProcessorGroupAffinity @1126
+    KeCheckProcessorGroupAffinity @1093
+    KeAddProcessorGroupAffinity @1088
+    KeRemoveProcessorGroupAffinity @1143
+    KeCountSetBitsGroupAffinity @1099
+    KeFindFirstSetRightGroupAffinity @1105
+    KeFindFirstSetLeftGroupAffinity @1103
+    KeInitializeEnumerationContext @1110
+    KeInitializeEnumerationContextFromGroup @1112
+    KeInitializeEnumerationContextFromAffinity @1111
+    KeEnumerateNextProcessor @1101
+    KeQueryNodeActiveAffinity2 @1130
+    KeQueryNodeActiveProcessorCount @1131
+    KeQueryNodeMaximumProcessorCount @1132
+    KeQuerySystemCpuPartitionAffinity @1133
+    HalIsHyperThreadingEnabled @1037
+    HalQueryMaximumProcessorCount @1038
+    KeInitializeDeviceQueue @1109
+    KeInsertDeviceQueue @1115
+    KeInsertByKeyDeviceQueue @1114
+    KeRemoveDeviceQueue @1139
+    KeRemoveByKeyDeviceQueue @1137
+    KeRemoveByKeyDeviceQueueIfBusy @1138
+    KeRemoveEntryDeviceQueue @1140
+    InitializeSListHead @1046
+    ExpInterlockedPushEntrySList @952
+    ExpInterlockedFlushSList @950
+    InterlockedPushListSList @1047
+    ExQueryDepthSList @928
+    FirstEntrySList @953
+    ExInitializeNPagedLookasideList @920
+    ExInitializePagedLookasideList @921
+    ExAllocateFromNPagedLookasideList @898
+    ExFreeToNPagedLookasideList @915
+    ExAllocateFromPagedLookasideList @899
+    ExFreeToPagedLookasideList @916
+    ExDeleteNPagedLookasideList @906
+    ExDeletePagedLookasideList @907
+    ExInitializeLookasideListEx @919
+    ExAllocateFromLookasideListEx @897
+    ExFreeToLookasideListEx @914
+    ExFlushLookasideListEx @912
+    ExDeleteLookasideListEx @905
+    ExpInterlockedPopEntrySList @951
+    KeInitializeQueue @1113
+    KeReadStateQueue @1134
+    KeInsertQueue @1117
+    KeInsertHeadQueue @1116
+    KeRemoveQueueEx @1145
+    KeRemoveQueue @1144
+    KeRundownQueue @1146
+    KeWaitForSingleObject @243
+    KfRaiseIrql @244
     MimeAddGlobalAtom @44 NONAME
     MimeCameraEvent @6 NONAME
     MimeCopyFromUser @7 NONAME
@@ -243,604 +403,991 @@ EXPORTS
     MimeShutdownStart @39 NONAME
     MimeUnmapReadOnlyFile @43 NONAME
     MimeUserSid @40 NONAME
-    MmAccessFault
-    MmAllocateContiguous
-    MmAllocateContiguousMemory
-    MmAllocateContiguousPages
-    MmAllocateContiguousPagesUnlocked
-    MmAllocateKernelStack
-    MmAllocatePage
-    MmAllocatePageNoZero
-    MmAllocateSystemVa
-    MmAllocateZeroedPages
-    MmBuildMdlForNonPagedPool
-    MmCopyMemory
-    MmCopyToProcessFast
-    MmCopyVirtualMemory
-    MmCreateAddressSpace
-    MmCreateMdl
+    MmAccessFault @245
+    MmAllocateContiguous @246
+    MmAllocateContiguousMemory @247
+    MmAllocateContiguousPages @248
+    MmAllocateContiguousPagesUnlocked @249
+    MmAllocateKernelStack @250
+    MmAllocatePage @251
+    MmAllocatePageNoZero @252
+    MmAllocateSystemVa @253
+    MmAllocateZeroedPages @254
+    MmBuildMdlForNonPagedPool @255
+    MmCopyMemory @256
+    MmCopyToProcessFast @257
+    MmCopyVirtualMemory @258
+    MmCreateAddressSpace @259
+    MmCreateMdl @260
     MmCreatePhysicalSection @20 NONAME
-    MmCreateSharedSection
-    MmDeleteAddressSpace
-    MmDiscardIdle
-    MmFastFault
-    MmFreeContiguous
-    MmFreeContiguousMemory
-    MmFreeContiguousPages
-    MmFreeKernelStack
-    MmFreePage
-    MmFreePages
-    MmFreePagesQuiet
-    MmFreeSystemVa
-    MmFreeZeroedPagesQuiet
-    MmGetCommitLimitPages
-    MmGetCommittedPages
-    MmGetFreePages
-    MmGetPeakCommittedPages
-    MmGetPhysicalAddress
-    MmGetSystemRoutineAddress
-    MmGetTotalPages
-    MmHighestUserAddress DATA
-    MmInitialize
-    MmIsAddressValid
-    MmLoadSystemImage
-    MmMapIoSpace
-    MmMapIoSpaceEx
-    MmMapLockedPages
-    MmMapLockedPagesSpecifyCache
-    MmMapPagesInSystem
-    MmMapSharedSectionUser
-    MmMapViewInSystemSpace
-    MmMapWritableSection
-    MmProbeAndLockPages
-    MmProtectMdlSystemAddress
-    MmQueryVmCounters
-    MmSectionObjectType DATA
-    MmSectionType DATA
-    MmSetProcessCallbackTable
-    MmSizeOfMdl
-    MmSystemRangeStart DATA
-    MmUnlockPages
-    MmUnmapIoSpace
-    MmUnmapLockedPages
-    MmUnmapViewInSystemSpace
-    MmUnmapViewOfSection
-    MmUserProbeAddress DATA
-    MmWindowLostFault
-    MmWindowLostInitialize
-    MmWindowLostInterrupt
-    MmWindowSectionAttach
-    MmWindowSectionDetach
-    NtAccessCheck
-    NtAddAtom
-    NtAddAtomEx
-    NtAdjustGroupsToken
-    NtAdjustPrivilegesToken
-    NtAlertThread
-    NtAlertThreadByThreadId
-    NtAllocateLocallyUniqueId
-    NtAllocateVirtualMemory
-    NtAllocateVirtualMemoryEx
-    NtApphelpCacheControl
-    NtAssignProcessToJobObject
-    NtBuildNumber DATA
-    NtCallbackReturn
-    NtCancelIoFile
-    NtCancelIoFileEx
-    NtCancelTimer
-    NtClearEvent
-    NtClose
-    NtContinue
-    NtCreateDirectoryObject
-    NtCreateEvent
-    NtCreateFile
-    NtCreateIoCompletion
-    NtCreateJobObject
-    NtCreateKey
-    NtCreateLowBoxToken
-    NtCreateMutant
-    NtCreateNamedPipeFile
-    NtCreateSection
-    NtCreateSemaphore
-    NtCreateSymbolicLinkObject
-    NtCreateThreadEx
-    NtCreateTimer
-    NtCreateToken
-    NtCreateUserProcess
-    NtCreateWnfStateName
-    NtDelayExecution
-    NtDeleteAtom
-    NtDeleteKey
-    NtDeleteValueKey
-    NtDeleteWnfStateData
-    NtDeleteWnfStateName
-    NtDeviceIoControlFile
-    NtDisplayString
-    NtDuplicateObject
-    NtDuplicateToken
-    NtEnumerateKey
-    NtEnumerateValueKey
-    NtFilterToken
-    NtFindAtom
-    NtFlushBuffersFile
-    NtFlushInstructionCache
-    NtFlushKey
-    NtFlushProcessWriteBuffers
-    NtFreeVirtualMemory
-    NtFsControlFile
-    NtGetCompleteWnfStateSubscription
-    NtGetContextThread
-    NtGetCurrentProcessorNumber
-    NtGetTickCount
-    NtGetWriteWatch
-    NtImpersonateAnonymousToken
-    NtInitiatePowerAction
-    NtIsProcessInJob
-    NtLoadKey
-    NtLoadKey2
-    NtLoadKeyEx
-    NtMakeTemporaryObject
-    NtMapViewOfSection
-    NtMapViewOfSectionEx
-    NtNotifyChangeDirectoryFile
-    NtNotifyChangeDirectoryFileEx
-    NtNotifyChangeKey
-    NtNotifyChangeMultipleKeys
-    NtOpenDirectoryObject
-    NtOpenEvent
-    NtOpenFile
-    NtOpenIoCompletion
-    NtOpenJobObject
-    NtOpenKey
-    NtOpenKeyEx
-    NtOpenMutant
-    NtOpenProcess
-    NtOpenProcessToken
-    NtOpenProcessTokenEx
-    NtOpenSection
-    NtOpenSemaphore
-    NtOpenSymbolicLinkObject
-    NtOpenThread
-    NtOpenThreadToken
-    NtOpenThreadTokenEx
-    NtOpenTimer
-    NtPlugPlayControl
-    NtProtectVirtualMemory
-    NtPulseEvent
-    NtQueryAttributesFile
-    NtQueryDebugFilterState
-    NtQueryDefaultLocale
-    NtQueryDefaultUILanguage
-    NtQueryDirectoryFile
-    NtQueryDirectoryFileEx
-    NtQueryDirectoryObject
-    NtQueryFullAttributesFile
-    NtQueryInformationAtom
-    NtQueryInformationFile
-    NtQueryInformationJobObject
-    NtQueryInformationProcess
-    NtQueryInformationThread
-    NtQueryInformationToken
-    NtQueryInstallUILanguage
-    NtQueryIoCompletion
-    NtQueryKey
-    NtQueryLicenseValue
-    NtQueryObject
-    NtQueryPerformanceCounter
-    NtQuerySection
-    NtQuerySecurityObject
-    NtQuerySymbolicLinkObject
-    NtQuerySystemInformation
-    NtQuerySystemTime
-    NtQueryTimerResolution
-    NtQueryValueKey
-    NtQueryVirtualMemory
-    NtQueryVolumeInformationFile
-    NtQueryWnfStateData
-    NtQueryWnfStateNameInformation
-    NtQueueApcThread
-    NtRaiseException
-    NtReadFile
-    NtReadVirtualMemory
-    NtReleaseMutant
-    NtReleaseSemaphore
-    NtRemoveIoCompletion
-    NtRemoveIoCompletionEx
-    NtResetEvent
-    NtResetWriteWatch
-    NtResumeProcess
-    NtResumeThread
-    NtSetContextThread
-    NtSetEvent
-    NtSetInformationFile
-    NtSetInformationJobObject
-    NtSetInformationObject
-    NtSetInformationProcess
-    NtSetInformationThread
-    NtSetInformationToken
-    NtSetInformationVirtualMemory
-    NtSetIoCompletion
-    NtSetIoCompletionEx
-    NtSetSecurityObject
-    NtSetSystemInformation
-    NtSetTimer
-    NtSetTimerResolution
-    NtSetValueKey
-    NtSetWnfProcessNotificationEvent
-    NtShutdownSystem
-    NtSignalAndWaitForSingleObject
-    NtSubscribeWnfStateChange
-    NtSuspendProcess
-    NtSuspendThread
-    NtTerminateJobObject
-    NtTerminateProcess
-    NtTerminateThread
-    NtTestAlert
-    NtTraceControl
-    NtTraceEvent
-    NtUnloadKey
-    NtUnloadKey2
-    NtUnloadKeyEx
-    NtUnmapViewOfSection
-    NtUnmapViewOfSectionEx
-    NtUnsubscribeWnfStateChange
-    NtUpdateWnfStateData
-    NtWaitForAlertByThreadId
-    NtWaitForMultipleObjects
-    NtWaitForSingleObject
-    NtWriteFile
-    NtWriteVirtualMemory
-    NtYieldExecution
-    ObAssignBootSecurity
-    ObAssignSecurity
-    ObAttachSecurity
-    ObCaptureObjectAttributes
-    ObCheckCreateAccess
-    ObCheckOpenAccess
-    ObCheckOpenAccessEx
-    ObCloseHandle
-    ObComputeSecurity
-    ObCreateDirectory
-    ObCreateHandle
-    ObCreateObject
-    ObCreateObjectType
-    ObCreateSymbolicLink
-    ObCreateSymbolicLinkObject
-    ObDereferenceObjectDeferDelete
-    ObDirectoryHasName
-    ObDirectoryType DATA
-    ObDuplicateHandle
-    ObGetFilterVersion
-    ObGetObjectType
-    ObGetWaitObject
-    ObInheritHandleList
-    ObInheritHandles
-    ObInitialize
-    ObInitializeHandleTable
-    ObInsertIntoDirectory
-    ObInsertObject
-    ObInsertObjectNamed
-    ObKillProcessHandles
-    ObLookupObjectName
-    ObMakeTemporaryObject
-    ObMapGenericAccess
-    ObOpenObjectByName
-    ObOpenObjectByPointer
-    ObQueryAllTypesInformation
-    ObQueryNameString
-    ObReferenceHandle
-    ObReferenceObjectByHandle
-    ObReferenceObjectByName
-    ObReferenceObjectByPointer
-    ObReferenceSecurity
-    ObRegisterCallbacks
-    ObReplaceSecurity
-    ObSetInteractiveSecurity
-    ObStoreHandle
-    ObStoreSecurity
-    ObSymbolicLinkType DATA
-    ObTypeType DATA
-    ObUnRegisterCallbacks
-    ObfDereferenceObject
-    ObfReferenceObject
-    ProbeForRead
-    ProbeForWrite
-    PsAcquireProcessExitSynchronization
-    PsCreateIdleThread
-    PsCreateSystemThread
-    PsCreateUserProcess
-    PsDumpThreads
-    PsDynamicCodeBlocked
-    PsEstablishWin32Callouts
-    PsGetContextThread
-    PsGetCurrentProcess
-    PsGetCurrentProcessId
-    PsGetCurrentThread
-    PsGetCurrentThreadId
-    PsGetCurrentThreadTeb
-    PsGetCurrentThreadWin32Thread
-    PsGetProcessExitStatus
-    PsGetProcessId
-    PsGetProcessImageFileName
-    PsGetProcessInheritedFromUniqueProcessId
-    PsGetProcessPeb
-    PsGetProcessSessionId
-    PsGetProcessWin32Process
-    PsGetProcessWow64Process
-    PsGetThreadId
-    PsGetThreadProcess
-    PsGetThreadProcessId
-    PsGetThreadTeb
-    PsGetThreadWin32Thread
-    PsInitialSystemProcess DATA
-    PsInitialize
-    PsInitializeIdleThread
-    PsIsThreadTerminating
-    PsJobType DATA
-    PsLoadedModuleList DATA
-    PsLoadedModuleResource DATA
-    PsLookupProcessByProcessId
-    PsLookupThreadByThreadId
-    PsProcessType=PsProcessTypeObject DATA
-    PsProcessTypeObject DATA
-    PsReferenceProcessHandle
-    PsReferenceThreadHandle
-    PsReleaseProcessExitSynchronization
-    PsRemoveCreateThreadNotifyRoutine
-    PsRemoveLoadImageNotifyRoutine
-    PsResumeProcess
-    PsSetCreateProcessNotifyRoutine
-    PsSetCreateProcessNotifyRoutineEx
-    PsSetCreateThreadNotifyRoutine
-    PsSetLoadImageNotifyRoutine
-    PsSetLoadImageNotifyRoutineEx
-    PsSetProcessWin32Process
-    PsSetThreadWin32Thread
-    PsShutdownInitialize
-    PsShutdownSystem
-    PsStartServiceController
-    PsSuspendProcess
-    PsTerminateSystemThread
-    PsThreadType=PsThreadTypeObject DATA
-    PsThreadTypeObject DATA
-    PsWin32ProcessCallout
-    PsWin32ShutdownProcess
-    PsWin32ThreadCallout
-    PsWin32TimeChange
-    RtlAbsoluteToSelfRelativeSD
-    RtlAddAccessAllowedAce
-    RtlAddAccessAllowedAceEx
-    RtlAddAccessAllowedObjectAce
-    RtlAddAccessDeniedAce
-    RtlAddAccessDeniedAceEx
-    RtlAddAccessDeniedObjectAce
-    RtlAddAccessFilterAce
-    RtlAddAce
-    RtlAddAuditAccessAce
-    RtlAddAuditAccessAceEx
-    RtlAddAuditAccessObjectAce
-    RtlAddCompoundAce
-    RtlAddMandatoryAce
-    RtlAddProcessTrustLabelAce
-    RtlAddResourceAttributeAce
-    RtlAddScopedPolicyIDAce
-    RtlAllocateAndInitializeSid
-    RtlAllocateAndInitializeSidEx
-    RtlAnsiStringToUnicodeString
-    RtlAppendUnicodeStringToString
-    RtlAppendUnicodeToString
-    RtlAreAllAccessesGranted
-    RtlAreAnyAccessesGranted
-    RtlCaptureContext
-    RtlCompareUnicodeString
-    RtlCompareUnicodeStrings
-    RtlConvertToAutoInheritSecurityObject
-    RtlCopySecurityDescriptor
-    RtlCopySid
-    RtlCopySidAndAttributesArray
-    RtlCopyUnicodeString
-    RtlCreateAcl
-    RtlCreateAndSetSD
-    RtlCreateSecurityDescriptor
-    RtlCreateUnicodeString
-    RtlDeleteAce
-    RtlDeleteSecurityObject
-    RtlDispatchException
-    RtlDowncaseUnicodeChar
-    RtlEqualPrefixSid
-    RtlEqualSid
-    RtlEqualUnicodeString
-    RtlFindAceByType
-    RtlFirstFreeAce
-    RtlFreeAnsiString
-    RtlFreeSid
-    RtlFreeUnicodeString
-    RtlGetAce
-    RtlGetAcesBufferSize
-    RtlGetAppContainerParent
-    RtlGetAppContainerSidType
-    RtlGetControlSecurityDescriptor
-    RtlGetDaclSecurityDescriptor
-    RtlGetGroupSecurityDescriptor
-    RtlGetOwnerSecurityDescriptor
-    RtlGetSaclSecurityDescriptor
-    RtlGetSecurityDescriptorRMControl
-    RtlGetVersion
-    RtlHashUnicodeString
-    RtlIdentifierAuthoritySid
-    RtlImageNtHeader
-    RtlInitAnsiString
-    RtlInitString
-    RtlInitUnicodeString
-    RtlInitUnicodeStringEx
-    RtlInitializeSid
-    RtlInitializeSidEx
-    RtlIntegerToUnicodeString
-    RtlIsCapabilitySid
-    RtlIsPackageSid
-    RtlIsValidProcessTrustLabelSid
-    RtlLengthRequiredSid
-    RtlLengthSecurityDescriptor
-    RtlLengthSid
-    RtlLookupFunctionEntry
-    RtlMakeSelfRelativeSD
-    RtlMapGenericMask
-    RtlMapSecurityErrorToNtStatus
-    RtlMultiByteToUnicodeN
-    RtlNormalizeSecurityDescriptor
-    RtlOwnerAcesPresent
-    RtlPrefixUnicodeString
-    RtlQueryInformationAcl
-    RtlQuerySecurityObject
-    RtlRaiseException
-    RtlRaiseStatus
-    RtlRandomEx
-    RtlReplaceSidInSd
-    RtlRestoreContext
-    RtlSelfRelativeToAbsoluteSD
-    RtlSelfRelativeToAbsoluteSD2
-    RtlSetAttributesSecurityDescriptor
-    RtlSetControlSecurityDescriptor
-    RtlSetDaclSecurityDescriptor
-    RtlSetGroupSecurityDescriptor
-    RtlSetInformationAcl
-    RtlSetOwnerSecurityDescriptor
-    RtlSetSaclSecurityDescriptor
-    RtlSetSecurityDescriptorRMControl
-    RtlSetSecurityObject
-    RtlSetSecurityObjectEx
-    RtlSidDominates
-    RtlSidDominatesForTrust
-    RtlSidEqualLevel
-    RtlSidHashInitialize
-    RtlSidHashLookup
-    RtlSidIsHigherLevel
-    RtlSubAuthorityCountSid
-    RtlSubAuthoritySid
-    RtlTestProtectedAccess
-    RtlUTF8ToUnicodeN
-    RtlUnicodeStringToAnsiSize
-    RtlUnicodeStringToAnsiString
-    RtlUnicodeStringToInteger
-    RtlUnicodeToMultiByteN
-    RtlUnicodeToUTF8N
-    RtlUnwind
-    RtlUnwindEx
-    RtlUpcaseUnicodeChar
-    RtlUpcaseUnicodeString
-    RtlValidAcl
-    RtlValidRelativeSecurityDescriptor
-    RtlValidSecurityDescriptor
-    RtlValidSid
-    RtlVirtualUnwind
-    RtlWalkFrameChain
-    SeAccessCheckRequired
-    SeCheckAccess
-    SeSdAddInheritedLabel
-    SeSdAllocate
-    SeSdAppendAllowAce
-    SeSdAssign
-    SeSdAssignForToken
-    SeSdBootDefault
-    SeSdBuild
-    SeSdCapture
-    SeSdDefault
-    SeSdDereference
-    SeSdDerive
-    SeSdForToken
-    SeSdFromBytes
-    SeSdIntegrityLevel
-    SeSdQuery
-    SeSdReadRights
-    SeSdReference
-    SeSdSet
-    SeSdSubjectIsDefault
-    SeSdSystemDefault
-    SeSdWriteRights
-    SeSessionTokenStamp
-    SeThreadBypassesTraverse
-    SeThreadHasPrivilege
-    SeThreadIntegrityRid
-    SeTokenObjectType DATA
-    SeTraceDenial
-    SeTraceDescriptor
-    SharedUserData DATA
-    ZwAllocateVirtualMemory
-    ZwClose
-    ZwCreateEvent
-    ZwCreateFile
-    ZwCreateKey
-    ZwCreateSection
-    ZwDeleteKey
-    ZwDeleteValueKey
-    ZwDeviceIoControlFile
-    ZwEnumerateKey
-    ZwEnumerateValueKey
-    ZwFlushKey
-    ZwFreeVirtualMemory
-    ZwLoadDriver
-    ZwMapViewOfSection
-    ZwOpenDirectoryObject
-    ZwOpenFile
-    ZwOpenKey
-    ZwOpenKeyEx
-    ZwOpenSection
-    ZwOpenThread
-    ZwQueryDirectoryFile
-    ZwQueryDirectoryObject
-    ZwQueryInformationFile
-    ZwQueryInformationThread
-    ZwQueryKey
-    ZwQuerySecurityObject
-    ZwQuerySystemInformation
-    ZwQueryValueKey
-    ZwReadFile
-    ZwSetEvent
-    ZwSetSecurityObject
-    ZwSetValueKey
-    ZwTerminateProcess
-    ZwTraceControl
-    ZwUnloadDriver
-    ZwUnmapViewOfSection
-    ZwWaitForSingleObject
-    ZwWriteFile
-    __C_specific_handler
-    __chkstk
-    _snprintf
-    _snwprintf
-    _stricmp
-    _strnicmp
-    _vsnprintf
-    _vsnwprintf
-    _wcsicmp
-    _wcslwr
-    _wcsnicmp
-    memcmp
-    memcpy
-    memmove
-    memset
-    strcat
-    strchr
-    strcmp
-    strcpy
-    strlen
-    strncmp
-    strncpy
-    strnlen
-    strrchr
-    strstr
-    tolower
-    toupper
-    towlower
-    towupper
-    vDbgPrintEx
-    wcscat
-    wcschr
-    wcscmp
-    wcscpy
-    wcslen
-    wcsncat
-    wcsncmp
-    wcsnlen
-    wcsrchr
-    wcsstr
+    MmCreateSharedSection @261
+    MmDeleteAddressSpace @262
+    MmDiscardIdle @263
+    MmFastFault @264
+    MmFreeContiguous @265
+    MmFreeContiguousMemory @266
+    MmFreeContiguousPages @267
+    MmFreeKernelStack @268
+    MmFreePage @269
+    MmFreePages @270
+    MmFreePagesQuiet @271
+    MmFreeSystemVa @272
+    MmFreeZeroedPagesQuiet @273
+    MmGetCommitLimitPages @274
+    MmGetCommittedPages @275
+    MmGetFreePages @276
+    MmGetPeakCommittedPages @277
+    MmGetPhysicalAddress @278
+    MmGetSystemRoutineAddress @279
+    MmGetTotalPages @280
+    MmHighestUserAddress @281 DATA
+    MmInitialize @282
+    MmIsAddressValid @283
+    MmLoadSystemImage @284
+    MmMapIoSpace @285
+    MmMapIoSpaceEx @286
+    MmMapLockedPages @287
+    MmMapLockedPagesSpecifyCache @288
+    MmMapPagesInSystem @289
+    MmMapSharedSectionUser @290
+    MmMapViewInSystemSpace @291
+    MmMapWritableSection @292
+    MmProbeAndLockPages @293
+    MmProtectMdlSystemAddress @294
+    MmQueryVmCounters @295
+    MmSectionObjectType @296 DATA
+    MmSectionType @297 DATA
+    MmSetProcessCallbackTable @298
+    MmSizeOfMdl @299
+    MmSystemRangeStart @300 DATA
+    MmUnlockPages @301
+    MmUnmapIoSpace @302
+    MmUnmapLockedPages @303
+    MmUnmapViewInSystemSpace @304
+    MmUnmapViewOfSection @305
+    MmUserProbeAddress @306 DATA
+    MmWindowLostFault @307
+    MmWindowLostInitialize @308
+    MmWindowLostInterrupt @309
+    MmWindowSectionAttach @310
+    MmWindowSectionDetach @311
+    NtAccessCheck @312
+    NtAddAtom @313
+    NtAddAtomEx @314
+    NtAdjustGroupsToken @315
+    NtAdjustPrivilegesToken @316
+    NtAlertThread @317
+    NtAlertThreadByThreadId @318
+    NtAllocateLocallyUniqueId @319
+    NtAllocateVirtualMemory @320
+    NtAllocateVirtualMemoryEx @321
+    NtApphelpCacheControl @322
+    NtAssignProcessToJobObject @323
+    NtBuildNumber @324 DATA
+    NtCallbackReturn @325
+    NtCancelIoFile @326
+    NtCancelIoFileEx @327
+    NtCancelTimer @328
+    NtClearEvent @329
+    NtClose @330
+    NtContinue @331
+    NtCreateDirectoryObject @332
+    NtCreateEvent @333
+    NtCreateFile @334
+    NtCreateIoCompletion @335
+    NtCreateJobObject @336
+    NtCreateKey @337
+    NtCreateLowBoxToken @338
+    NtCreateMutant @339
+    NtCreateNamedPipeFile @340
+    NtCreateSection @341
+    NtCreateSemaphore @342
+    NtCreateSymbolicLinkObject @343
+    NtCreateThreadEx @344
+    NtCreateTimer @345
+    NtCreateToken @346
+    NtCreateUserProcess @347
+    NtCreateWnfStateName @348
+    NtDelayExecution @349
+    NtDeleteAtom @350
+    NtDeleteKey @351
+    NtDeleteValueKey @352
+    NtDeleteWnfStateData @353
+    NtDeleteWnfStateName @354
+    NtDeviceIoControlFile @355
+    NtDisplayString @356
+    NtDuplicateObject @357
+    NtDuplicateToken @358
+    NtEnumerateKey @359
+    NtEnumerateValueKey @360
+    NtFilterToken @361
+    NtFindAtom @362
+    NtFlushBuffersFile @363
+    NtFlushInstructionCache @364
+    NtFlushKey @365
+    NtFlushProcessWriteBuffers @366
+    NtFreeVirtualMemory @367
+    NtFsControlFile @368
+    NtGetCompleteWnfStateSubscription @369
+    NtGetContextThread @370
+    NtGetCurrentProcessorNumber @371
+    NtGetTickCount @372
+    NtGetWriteWatch @373
+    NtImpersonateAnonymousToken @374
+    NtInitiatePowerAction @375
+    NtIsProcessInJob @376
+    NtLoadKey @377
+    NtLoadKey2 @378
+    NtLoadKeyEx @379
+    NtMakeTemporaryObject @380
+    NtMapViewOfSection @381
+    NtMapViewOfSectionEx @382
+    NtNotifyChangeDirectoryFile @383
+    NtNotifyChangeDirectoryFileEx @384
+    NtNotifyChangeKey @385
+    NtNotifyChangeMultipleKeys @386
+    NtOpenDirectoryObject @387
+    NtOpenEvent @388
+    NtOpenFile @389
+    NtOpenIoCompletion @390
+    NtOpenJobObject @391
+    NtOpenKey @392
+    NtOpenKeyEx @393
+    NtOpenMutant @394
+    NtOpenProcess @395
+    NtOpenProcessToken @396
+    NtOpenProcessTokenEx @397
+    NtOpenSection @398
+    NtOpenSemaphore @399
+    NtOpenSymbolicLinkObject @400
+    NtOpenThread @401
+    NtOpenThreadToken @402
+    NtOpenThreadTokenEx @403
+    NtOpenTimer @404
+    NtPlugPlayControl @405
+    NtProtectVirtualMemory @406
+    NtPulseEvent @407
+    NtQueryAttributesFile @408
+    NtQueryDebugFilterState @409
+    NtQueryDefaultLocale @410
+    NtQueryDefaultUILanguage @411
+    NtQueryDirectoryFile @412
+    NtQueryDirectoryFileEx @413
+    NtQueryDirectoryObject @414
+    NtQueryFullAttributesFile @415
+    NtQueryInformationAtom @416
+    NtQueryInformationFile @417
+    NtQueryInformationJobObject @418
+    NtQueryInformationProcess @419
+    NtQueryInformationThread @420
+    NtQueryInformationToken @421
+    NtQueryInstallUILanguage @422
+    NtQueryIoCompletion @423
+    NtQueryKey @424
+    NtQueryLicenseValue @425
+    NtQueryObject @426
+    NtQueryPerformanceCounter @427
+    NtQuerySection @428
+    NtQuerySecurityObject @429
+    NtQuerySymbolicLinkObject @430
+    NtQuerySystemInformation @431
+    NtQuerySystemTime @432
+    NtQueryTimerResolution @433
+    NtQueryValueKey @434
+    NtQueryVirtualMemory @435
+    NtQueryVolumeInformationFile @436
+    NtQueryWnfStateData @437
+    NtQueryWnfStateNameInformation @438
+    NtQueueApcThread @439
+    NtRaiseException @440
+    NtReadFile @441
+    NtReadVirtualMemory @442
+    NtReleaseMutant @443
+    NtReleaseSemaphore @444
+    NtRemoveIoCompletion @445
+    NtRemoveIoCompletionEx @446
+    NtResetEvent @447
+    NtResetWriteWatch @448
+    NtResumeProcess @449
+    NtResumeThread @450
+    NtSetContextThread @451
+    NtSetEvent @452
+    NtSetInformationFile @453
+    NtSetInformationJobObject @454
+    NtSetInformationObject @455
+    NtSetInformationProcess @456
+    NtSetInformationThread @457
+    NtSetInformationToken @458
+    NtSetInformationVirtualMemory @459
+    NtSetIoCompletion @460
+    NtSetIoCompletionEx @461
+    NtSetSecurityObject @462
+    NtSetSystemInformation @463
+    NtSetTimer @464
+    NtSetTimerResolution @465
+    NtSetValueKey @466
+    NtSetWnfProcessNotificationEvent @467
+    NtShutdownSystem @468
+    NtSignalAndWaitForSingleObject @469
+    NtSubscribeWnfStateChange @470
+    NtSuspendProcess @471
+    NtSuspendThread @472
+    NtTerminateJobObject @473
+    NtTerminateProcess @474
+    NtTerminateThread @475
+    NtTestAlert @476
+    NtTraceControl @477
+    NtTraceEvent @478
+    NtUnloadKey @479
+    NtUnloadKey2 @480
+    NtUnloadKeyEx @481
+    NtUnmapViewOfSection @482
+    NtUnmapViewOfSectionEx @483
+    NtUnsubscribeWnfStateChange @484
+    NtUpdateWnfStateData @485
+    NtWaitForAlertByThreadId @486
+    NtWaitForMultipleObjects @487
+    NtWaitForSingleObject @488
+    NtWriteFile @489
+    NtWriteVirtualMemory @490
+    NtYieldExecution @491
+    ObAssignBootSecurity @492
+    ObAssignSecurity @493
+    ObAttachSecurity @494
+    ObCaptureObjectAttributes @495
+    ObCheckCreateAccess @496
+    ObCheckOpenAccess @497
+    ObCheckOpenAccessEx @498
+    ObCloseHandle @499
+    ObComputeSecurity @500
+    ObCreateDirectory @501
+    ObCreateHandle @502
+    ObCreateObject @503
+    ObCreateObjectType @504
+    ObCreateSymbolicLink @505
+    ObCreateSymbolicLinkObject @506
+    ObDereferenceObjectDeferDelete @507
+    ObDirectoryHasName @508
+    ObDirectoryType @509 DATA
+    ObDuplicateHandle @510
+    ObGetFilterVersion @511
+    ObGetObjectType @512
+    ObGetWaitObject @513
+    ObInheritHandleList @514
+    ObInheritHandles @515
+    ObInitialize @516
+    ObInitializeHandleTable @517
+    ObInsertIntoDirectory @518
+    ObInsertObject @519
+    ObInsertObjectNamed @520
+    ObKillProcessHandles @521
+    ObLookupObjectName @522
+    ObMakeTemporaryObject @523
+    ObMapGenericAccess @524
+    ObOpenObjectByName @525
+    ObOpenObjectByPointer @526
+    ObQueryAllTypesInformation @527
+    ObQueryNameString @528
+    ObReferenceHandle @529
+    ObReferenceObjectByHandle @530
+    ObReferenceObjectByName @531
+    ObReferenceObjectByPointer @532
+    ObReferenceSecurity @533
+    ObRegisterCallbacks @534
+    ObReplaceSecurity @535
+    ObSetInteractiveSecurity @536
+    ObStoreHandle @537
+    ObStoreSecurity @538
+    ObSymbolicLinkType @539 DATA
+    ObTypeType @540 DATA
+    ObUnRegisterCallbacks @541
+    ObfDereferenceObject @542
+    ObfReferenceObject @543
+    ProbeForRead @544
+    ProbeForWrite @545
+    PsAcquireProcessExitSynchronization @546
+    PsCreateIdleThread @547
+    PsCreateSystemThread @548
+    PsCreateUserProcess @549
+    PsDumpThreads @550
+    PsDynamicCodeBlocked @551
+    PsEstablishWin32Callouts @552
+    PsGetContextThread @553
+    PsGetCurrentProcess @554
+    PsGetCurrentProcessId @555
+    PsGetCurrentThread @556
+    PsGetCurrentThreadId @557
+    PsGetCurrentThreadTeb @558
+    PsGetCurrentThreadWin32Thread @559
+    PsGetProcessExitStatus @560
+    PsGetProcessId @561
+    PsGetProcessImageFileName @562
+    PsGetProcessInheritedFromUniqueProcessId @563
+    PsGetProcessPeb @564
+    PsGetProcessSessionId @565
+    PsGetProcessWin32Process @566
+    PsGetProcessWow64Process @567
+    PsGetThreadId @568
+    PsGetThreadProcess @569
+    PsGetThreadProcessId @570
+    PsGetThreadTeb @571
+    PsGetThreadWin32Thread @572
+    PsInitialSystemProcess @573 DATA
+    PsInitialize @574
+    PsInitializeIdleThread @575
+    PsIsThreadTerminating @576
+    PsJobType @577 DATA
+    PsLoadedModuleList @578 DATA
+    PsLoadedModuleResource @579 DATA
+    PsLookupProcessByProcessId @580
+    PsLookupThreadByThreadId @581
+    PsProcessType=PsProcessTypeObject @582 DATA
+    PsProcessTypeObject @583 DATA
+    PsReferenceProcessHandle @584
+    PsReferenceThreadHandle @585
+    PsReleaseProcessExitSynchronization @586
+    PsRemoveCreateThreadNotifyRoutine @587
+    PsRemoveLoadImageNotifyRoutine @588
+    PsResumeProcess @589
+    PsSetCreateProcessNotifyRoutine @590
+    PsSetCreateProcessNotifyRoutineEx @591
+    PsSetCreateThreadNotifyRoutine @592
+    PsSetLoadImageNotifyRoutine @593
+    PsSetLoadImageNotifyRoutineEx @594
+    PsSetProcessWin32Process @595
+    PsSetThreadWin32Thread @596
+    PsShutdownInitialize @597
+    PsShutdownSystem @598
+    PsStartServiceController @599
+    PsSuspendProcess @600
+    PsTerminateSystemThread @601
+    PsThreadType=PsThreadTypeObject @602 DATA
+    PsThreadTypeObject @603 DATA
+    PsWin32ProcessCallout @604
+    PsWin32ShutdownProcess @605
+    PsWin32ThreadCallout @606
+    PsWin32TimeChange @607
+    RtlAbsoluteToSelfRelativeSD @608
+    RtlAddAccessAllowedAce @609
+    RtlAddAccessAllowedAceEx @610
+    RtlAddAccessAllowedObjectAce @611
+    RtlAddAccessDeniedAce @612
+    RtlAddAccessDeniedAceEx @613
+    RtlAddAccessDeniedObjectAce @614
+    RtlAddAccessFilterAce @615
+    RtlAddAce @616
+    RtlAddAuditAccessAce @617
+    RtlAddAuditAccessAceEx @618
+    RtlAddAuditAccessObjectAce @619
+    RtlAddCompoundAce @620
+    RtlAddMandatoryAce @621
+    RtlAddProcessTrustLabelAce @622
+    RtlAddResourceAttributeAce @623
+    RtlAddScopedPolicyIDAce @624
+    RtlAllocateAndInitializeSid @625
+    RtlAllocateAndInitializeSidEx @626
+    RtlAnsiStringToUnicodeString @627
+    RtlAppendUnicodeStringToString @628
+    RtlAppendUnicodeToString @629
+    RtlAreAllAccessesGranted @630
+    RtlAreAnyAccessesGranted @631
+    RtlCaptureContext @632
+    RtlCompareUnicodeString @633
+    RtlCompareUnicodeStrings @634
+    RtlConvertToAutoInheritSecurityObject @635
+    RtlCopySecurityDescriptor @636
+    RtlCopySid @637
+    RtlCopySidAndAttributesArray @638
+    RtlCopyUnicodeString @639
+    RtlCreateAcl @640
+    RtlCreateAndSetSD @641
+    RtlCreateSecurityDescriptor @642
+    RtlCreateUnicodeString @643
+    RtlDeleteAce @644
+    RtlDeleteSecurityObject @645
+    RtlDispatchException @646
+    RtlDowncaseUnicodeChar @647
+    RtlEqualPrefixSid @648
+    RtlEqualSid @649
+    RtlEqualUnicodeString @650
+    RtlFindAceByType @651
+    RtlFirstFreeAce @652
+    RtlFreeAnsiString @653
+    RtlFreeSid @654
+    RtlFreeUnicodeString @655
+    RtlGetAce @656
+    RtlGetAcesBufferSize @657
+    RtlGetAppContainerParent @658
+    RtlGetAppContainerSidType @659
+    RtlGetControlSecurityDescriptor @660
+    RtlGetDaclSecurityDescriptor @661
+    RtlGetGroupSecurityDescriptor @662
+    RtlGetOwnerSecurityDescriptor @663
+    RtlGetSaclSecurityDescriptor @664
+    RtlGetSecurityDescriptorRMControl @665
+    RtlGetVersion @666
+    RtlHashUnicodeString @667
+    RtlIdentifierAuthoritySid @668
+    RtlImageNtHeader @669
+    RtlInitAnsiString @670
+    RtlInitString @671
+    RtlInitUnicodeString @672
+    RtlInitUnicodeStringEx @673
+    RtlInitializeSid @674
+    RtlInitializeSidEx @675
+    RtlIntegerToUnicodeString @676
+    RtlIsCapabilitySid @677
+    RtlIsPackageSid @678
+    RtlIsValidProcessTrustLabelSid @679
+    RtlLengthRequiredSid @680
+    RtlLengthSecurityDescriptor @681
+    RtlLengthSid @682
+    RtlLookupFunctionEntry @683
+    RtlMakeSelfRelativeSD @684
+    RtlMapGenericMask @685
+    RtlMapSecurityErrorToNtStatus @686
+    RtlMultiByteToUnicodeN @687
+    RtlNormalizeSecurityDescriptor @688
+    RtlOwnerAcesPresent @689
+    RtlPrefixUnicodeString @690
+    RtlQueryInformationAcl @691
+    RtlQuerySecurityObject @692
+    RtlRaiseException @693
+    RtlRaiseStatus @694
+    RtlRandomEx @695
+    RtlReplaceSidInSd @696
+    RtlRestoreContext @697
+    RtlSelfRelativeToAbsoluteSD @698
+    RtlSelfRelativeToAbsoluteSD2 @699
+    RtlSetAttributesSecurityDescriptor @700
+    RtlSetControlSecurityDescriptor @701
+    RtlSetDaclSecurityDescriptor @702
+    RtlSetGroupSecurityDescriptor @703
+    RtlSetInformationAcl @704
+    RtlSetOwnerSecurityDescriptor @705
+    RtlSetSaclSecurityDescriptor @706
+    RtlSetSecurityDescriptorRMControl @707
+    RtlSetSecurityObject @708
+    RtlSetSecurityObjectEx @709
+    RtlSidDominates @710
+    RtlSidDominatesForTrust @711
+    RtlSidEqualLevel @712
+    RtlSidHashInitialize @713
+    RtlSidHashLookup @714
+    RtlSidIsHigherLevel @715
+    RtlSubAuthorityCountSid @716
+    RtlSubAuthoritySid @717
+    RtlTestProtectedAccess @718
+    RtlUTF8ToUnicodeN @719
+    RtlUnicodeStringToAnsiSize @720
+    RtlUnicodeStringToAnsiString @721
+    RtlUnicodeStringToInteger @722
+    RtlUnicodeToMultiByteN @723
+    RtlUnicodeToUTF8N @724
+    RtlUnwind @725
+    RtlUnwindEx @726
+    RtlUpcaseUnicodeChar @727
+    RtlUpcaseUnicodeString @728
+    RtlValidAcl @729
+    RtlValidRelativeSecurityDescriptor @730
+    RtlValidSecurityDescriptor @731
+    RtlValidSid @732
+    RtlVirtualUnwind @733
+    RtlWalkFrameChain @734
+    SeAccessCheckRequired @735
+    SeCheckAccess @736
+    SeSdAddInheritedLabel @737
+    SeSdAllocate @738
+    SeSdAppendAllowAce @739
+    SeSdAssign @740
+    SeSdAssignForToken @741
+    SeSdBootDefault @742
+    SeSdBuild @743
+    SeSdCapture @744
+    SeSdDefault @745
+    SeSdDereference @746
+    SeSdDerive @747
+    SeSdForToken @748
+    SeSdFromBytes @749
+    SeSdIntegrityLevel @750
+    SeSdQuery @751
+    SeSdReadRights @752
+    SeSdReference @753
+    SeSdSet @754
+    SeSdSubjectIsDefault @755
+    SeSdSystemDefault @756
+    SeSdWriteRights @757
+    SeSessionTokenStamp @758
+    SeThreadBypassesTraverse @759
+    SeThreadHasPrivilege @760
+    SeThreadIntegrityRid @761
+    SeTokenObjectType @762 DATA
+    SeTraceDenial @763
+    SeTraceDescriptor @764
+    SharedUserData @765 DATA
+    ZwAllocateVirtualMemory @766
+    ZwClose @767
+    ZwCreateEvent @768
+    ZwCreateFile @769
+    ZwCreateKey @770
+    ZwCreateSection @771
+    ZwDeleteKey @772
+    ZwDeleteValueKey @773
+    ZwDeviceIoControlFile @774
+    ZwEnumerateKey @775
+    ZwEnumerateValueKey @776
+    ZwFlushKey @777
+    ZwFreeVirtualMemory @778
+    ZwLoadDriver @779
+    ZwMapViewOfSection @780
+    ZwOpenDirectoryObject @781
+    ZwOpenFile @782
+    ZwOpenKey @783
+    ZwOpenKeyEx @784
+    ZwOpenSection @785
+    ZwOpenThread @786
+    ZwQueryDirectoryFile @787
+    ZwQueryDirectoryObject @788
+    ZwQueryInformationFile @789
+    ZwQueryInformationThread @790
+    ZwQueryKey @791
+    ZwQuerySecurityObject @792
+    ZwQuerySystemInformation @793
+    ZwQueryValueKey @794
+    ZwReadFile @795
+    ZwSetEvent @796
+    ZwSetSecurityObject @797
+    ZwSetValueKey @798
+    ZwTerminateProcess @799
+    ZwTraceControl @800
+    ZwUnloadDriver @801
+    ZwUnmapViewOfSection @802
+    ZwWaitForSingleObject @803
+    ZwWriteFile @804
+    __C_specific_handler @805
+    __chkstk @806
+    _snprintf @807
+    _snwprintf @808
+    _stricmp @809
+    _strnicmp @810
+    _vsnprintf @811
+    _vsnwprintf @812
+    _wcsicmp @813
+    _wcslwr @814
+    _wcsnicmp @815
+    memcmp @816
+    memcpy @817
+    memmove @818
+    memset @819
+    strcat @820
+    strchr @821
+    strcmp @822
+    strcpy @823
+    strlen @824
+    strncmp @825
+    strncpy @826
+    strnlen @827
+    strrchr @828
+    strstr @829
+    tolower @830
+    toupper @831
+    towlower @832
+    towupper @833
+    vDbgPrintEx @834
+    wcscat @835
+    wcschr @836
+    wcscmp @837
+    wcscpy @838
+    wcslen @839
+    wcsncat @840
+    wcsncmp @841
+    wcsnlen @842
+    wcsrchr @843
+    wcsstr @844
+    RtlInitializeBitMap @1256
+    RtlSetBits @1299
+    RtlClearBits @1223
+    RtlFindClearBits @1245
+    RtlFindClearBitsAndSet @1246
+    RtlSetBit @1298
+    RtlClearBit @1222
+    RtlTestBit @1304
+    RtlNumberOfSetBits @1292
+    RtlFindNextForwardRunClear @1247
+    RtlAreBitsSet @1221
+    RtlAreBitsClear @1220
+    RtlNumberOfClearBits @1291
+    RtlNtStatusToDosErrorNoTeb @1288
+    RtlNtStatusToDosError @1287
+    ObReferenceObjectSafe @1193
+    SeCaptureSubjectContext @1315
+    SeCaptureSubjectContextEx @1316
+    SeReleaseSubjectContext @1334
+    SeLockSubjectContext @1330
+    SeUnlockSubjectContext @1341
+    SeAccessCheck @1310
+    SePrivilegeCheck @1331
+    SeSinglePrivilegeCheck @1340
+    SeFreePrivileges @1328
+    SeCreateAccessState @1324
+    SeCreateAccessStateEx @1325
+    SeDeleteAccessState @1327
+    SeAppendPrivileges @1311
+    PoCallDriver @1194
+    PoRequestPowerIrp @1201
+    IoGetAttachedDeviceReference @1061
+    RtlInitializeGenericTableAvl @1258
+    RtlInsertElementGenericTableFullAvl @1262
+    RtlInsertElementGenericTableAvl @1260
+    RtlLookupElementGenericTableFullAvl @1285
+    RtlLookupElementGenericTableAvl @1283
+    RtlDeleteElementGenericTableAvl @1234
+    RtlEnumerateGenericTableAvl @1242
+    RtlEnumerateGenericTableWithoutSplayingAvl @1243
+    RtlIsGenericTableEmptyAvl @1281
+    RtlNumberGenericTableElementsAvl @1290
+    RtlGetElementGenericTableAvl @1251
+    RtlIpv4StringToAddressW @1271
+    RtlIpv4StringToAddressA @1268
+    RtlIpv4StringToAddressExW @1270
+    RtlIpv4StringToAddressExA @1269
+    RtlIpv4AddressToStringW @1267
+    RtlIpv4AddressToStringA @1264
+    RtlIpv4AddressToStringExW @1266
+    RtlIpv4AddressToStringExA @1265
+    RtlIpv6StringToAddressW @1279
+    RtlIpv6StringToAddressA @1276
+    RtlIpv6StringToAddressExW @1278
+    RtlIpv6StringToAddressExA @1277
+    RtlIpv6AddressToStringW @1275
+    RtlIpv6AddressToStringA @1272
+    RtlIpv6AddressToStringExW @1274
+    RtlIpv6AddressToStringExA @1273
+    RtlGetCompressionWorkSpaceSize @1249
+    RtlCompressBuffer @1224
+    RtlDecompressBufferEx2 @1231
+    RtlDecompressBufferEx @1230
+    RtlDecompressBuffer @1229
+    SeGetCachedSigningLevel @1329
+    SeCiCheckSignedFile @1317
+    SeCiValidateFileObject @1318
+    SeCiVerifyHashInCatalog @1319
+    ZwFlushBuffersFile @1384
+    ZwSetInformationFile @1385
+    CcCopyRead @847
+    CcCopyWrite @848
+    CcFlushCache @849
+    CcGetFileObjectFromBcb @850
+    CcMapData @851
+    CcRepinBcb @852
+    CcUnpinData @853
+    CcUnpinRepinnedBcb @854
+    CcWaitForCurrentLazyWriterActivity @855
+    FsRtlAcknowledgeEcp @954
+    FsRtlAddBaseMcbEntry @955
+    FsRtlAddBaseMcbEntryEx @956
+    FsRtlAddLargeMcbEntry @957
+    FsRtlAddMcbEntry @958
+    FsRtlAddToTunnelCache @959
+    FsRtlAddToTunnelCacheEx @960
+    FsRtlAllocateExtraCreateParameter @961
+    FsRtlAllocateExtraCreateParameterFromLookasideList @962
+    FsRtlAllocateExtraCreateParameterList @963
+    FsRtlAreNamesEqual @964
+    FsRtlCopyRead @965
+    FsRtlCopyWrite @966
+    FsRtlDeleteKeyFromTunnelCache @967
+    FsRtlDeleteTunnelCache @968
+    FsRtlDissectName @969
+    FsRtlDoesNameContainWildCards @970
+    FsRtlFindExtraCreateParameter @971
+    FsRtlFindInTunnelCache @972
+    FsRtlFindInTunnelCacheEx @973
+    FsRtlFreeExtraCreateParameter @974
+    FsRtlFreeExtraCreateParameterList @975
+    FsRtlGetEcpListFromIrp @976
+    FsRtlGetNextBaseMcbEntry @977
+    FsRtlGetNextExtraCreateParameter @978
+    FsRtlGetNextLargeMcbEntry @979
+    FsRtlGetNextMcbEntry @980
+    FsRtlInitializeBaseMcb @981
+    FsRtlInitializeBaseMcbEx @982
+    FsRtlInitializeExtraCreateParameter @983
+    FsRtlInitializeExtraCreateParameterList @984
+    FsRtlInitializeLargeMcb @985
+    FsRtlInitializeMcb @986
+    FsRtlInitializeTunnelCache @987
+    FsRtlInsertExtraCreateParameter @988
+    FsRtlInsertPerFileContext @989
+    FsRtlInsertPerFileContextWithReserve @990
+    FsRtlInsertPerFileObjectContext @991
+    FsRtlInsertPerStreamContext @992
+    FsRtlIsEcpAcknowledged @993
+    FsRtlIsEcpFromUserMode @994
+    FsRtlIsNameInExpression @995
+    FsRtlIsNameInUnUpcasedExpression @996
+    FsRtlLegalAnsiCharacterArray @997 DATA
+    FsRtlLookupBaseMcbEntry @998
+    FsRtlLookupLargeMcbEntry @999
+    FsRtlLookupLastBaseMcbEntry @1000
+    FsRtlLookupLastBaseMcbEntryAndIndex @1001
+    FsRtlLookupLastLargeMcbEntry @1002
+    FsRtlLookupLastLargeMcbEntryAndIndex @1003
+    FsRtlLookupLastMcbEntry @1004
+    FsRtlLookupMcbEntry @1005
+    FsRtlLookupPerFileContext @1006
+    FsRtlLookupPerFileObjectContext @1007
+    FsRtlLookupPerStreamContextInternal @1008
+    FsRtlNumberOfRunsInBaseMcb @1009
+    FsRtlNumberOfRunsInLargeMcb @1010
+    FsRtlNumberOfRunsInMcb @1011
+    FsRtlPrepareToReuseEcp @1012
+    FsRtlRemoveBaseMcbEntry @1013
+    FsRtlRemoveDotsFromPath @1014
+    FsRtlRemoveExtraCreateParameter @1015
+    FsRtlRemoveLargeMcbEntry @1016
+    FsRtlRemoveMcbEntry @1017
+    FsRtlRemovePerFileContext @1018
+    FsRtlRemovePerFileContextWithReserve @1019
+    FsRtlRemovePerFileObjectContext @1020
+    FsRtlRemovePerStreamContext @1021
+    FsRtlResetBaseMcb @1022
+    FsRtlResetLargeMcb @1023
+    FsRtlSetEcpListIntoIrp @1024
+    FsRtlSplitBaseMcb @1025
+    FsRtlSplitLargeMcb @1026
+    FsRtlTeardownPerFileContexts @1027
+    FsRtlTeardownPerStreamContexts @1028
+    FsRtlTruncateBaseMcb @1029
+    FsRtlTruncateLargeMcb @1030
+    FsRtlTruncateMcb @1031
+    FsRtlUninitializeBaseMcb @1032
+    FsRtlUninitializeLargeMcb @1033
+    FsRtlUninitializeMcb @1034
+    IoAcquireCancelSpinLock @1048
+    IoAcquireRemoveLockEx @1049
+    IoCancelIrp @1052
+    IoCheckShareAccess @1053
+    IoCsqInitialize @1054
+    IoCsqInitializeEx @1055
+    IoCsqInsertIrp @1056
+    IoCsqInsertIrpEx @1057
+    IoCsqRemoveIrp @1058
+    IoCsqRemoveNextIrp @1059
+    IoGetDeviceInterfaces @1062
+    IoInitializeRemoveLockEx @1066
+    IoReleaseCancelSpinLock @1072
+    IoReleaseRemoveLockAndWaitEx @1073
+    IoReleaseRemoveLockEx @1074
+    IoRemoveShareAccess @1075
+    IoSetShareAccess @1076
+    IoUpdateShareAccess @1080
+    IoWMIDeviceObjectToProviderId @1081
+    IoWMIOpenBlock @1082
+    IoWMIQueryAllData @1083
+    IoWMIQuerySingleInstance @1084
+    IoWMIRegistrationControl @1085
+    PsGetHostSilo @1207
+    PsIsHostSilo @1214
+    PsAllocSiloContextSlot @1202
+    PsFreeSiloContextSlot @1206
+    PsCreateSiloContext @1204
+    PsReferenceSiloContext @1216
+    PsDereferenceSiloContext @1205
+    PsInsertSiloContext @1213
+    PsInsertPermanentSiloContext @1212
+    PsGetSiloContext @1211
+    PsGetPermanentSiloContext @1210
+    PsMakeSiloContextPermanent @1215
+    PsRemoveSiloContext @1217
+    PsReplaceSiloContext @1218
+    PsGetJobProperty @1208
+    PsSetJobProperty @1219
+    PsGetJobSessionId @1209
+    PsAssignProcessToJobObject @1203
+    ObCheckObjectAccess @1192
+    CLFS_LSN_INVALID @845 DATA
+    CLFS_LSN_NULL @846 DATA
+    ClfsAddLogContainer @856
+    ClfsCloseLogFileObject @857
+    ClfsCreateLogFile @858
+    ClfsCreateMarshallingArea @859
+    ClfsDeleteLogByPointer @860
+    ClfsDeleteMarshallingArea @861
+    ClfsFlushToLsn @865
+    ClfsGetLogFileInformation @866
+    ClfsLsnBlockOffset @867
+    ClfsLsnContainer @868
+    ClfsLsnCreate @869
+    ClfsLsnDifference @870
+    ClfsLsnEqual @871
+    ClfsLsnGreater @872
+    ClfsLsnInvalid @873
+    ClfsLsnLess @874
+    ClfsLsnNull @875
+    ClfsLsnRecordSequence @876
+    ClfsMgmtDeregisterManagedClient @877
+    ClfsMgmtInstallPolicy @878
+    ClfsMgmtRegisterManagedClient @879
+    ClfsReadLogRecord @880
+    ClfsReadNextLogRecord @881
+    ClfsReadRestartArea @882
+    ClfsReserveAndAppendLog @883
+    ClfsTerminateReadLog @885
+    ClfsWriteRestartArea @886
+    ClfsDllInitialize @862
+    ClfsDllUnload @863
+    ClfsReserveAndAppendLogAligned @884
+    ClfsDriverEntry @864
+    TmDllInitialize @1350
+    TmDllUnload @1351
+    NtCommitComplete @1152
+    NtCommitEnlistment @1153
+    NtCommitTransaction @1154
+    NtCreateEnlistment @1155
+    NtCreateResourceManager @1156
+    NtCreateTransaction @1157
+    NtCreateTransactionManager @1158
+    NtEnumerateTransactionObject @1159
+    NtFreezeTransactions @1160
+    NtGetNotificationResourceManager @1161
+    NtOpenEnlistment @1162
+    NtOpenResourceManager @1163
+    NtOpenTransaction @1164
+    NtOpenTransactionManager @1165
+    NtPrePrepareComplete @1166
+    NtPrePrepareEnlistment @1167
+    NtPrepareComplete @1168
+    NtPrepareEnlistment @1169
+    NtPropagationComplete @1170
+    NtPropagationFailed @1171
+    NtQueryInformationEnlistment @1172
+    NtQueryInformationResourceManager @1173
+    NtQueryInformationTransaction @1174
+    NtQueryInformationTransactionManager @1175
+    NtReadOnlyEnlistment @1176
+    NtRecoverEnlistment @1177
+    NtRecoverResourceManager @1178
+    NtRecoverTransactionManager @1179
+    NtRegisterProtocolAddressInformation @1180
+    NtRenameTransactionManager @1181
+    NtRollbackComplete @1182
+    NtRollbackEnlistment @1183
+    NtRollbackTransaction @1184
+    NtRollforwardTransactionManager @1185
+    NtSetInformationEnlistment @1186
+    NtSetInformationResourceManager @1187
+    NtSetInformationTransaction @1188
+    NtSetInformationTransactionManager @1189
+    NtSinglePhaseReject @1190
+    NtThawTransactions @1191
+    TmCancelPropagationRequest @1343
+    TmCommitComplete @1344
+    TmCommitEnlistment @1345
+    TmCommitTransaction @1346
+    TmCreateEnlistment @1347
+    TmCurrentTransaction @1348
+    TmDereferenceEnlistmentKey @1349
+    TmEnableCallbacks @1353
+    TmEndPropagationRequest @1354
+    TmFreezeTransactions @1355
+    TmGetTransactionId @1356
+    TmInitSystem @1357
+    TmInitSystemPhase2 @1358
+    TmInitializeTransactionManager @1359
+    TmIsKTMCommitCoordinator @1360
+    TmIsTransactionActive @1361
+    TmPrePrepareComplete @1362
+    TmPrePrepareEnlistment @1363
+    TmPrepareComplete @1364
+    TmPrepareEnlistment @1365
+    TmPropagationComplete @1366
+    TmPropagationFailed @1367
+    TmReadOnlyEnlistment @1368
+    TmRecoverEnlistment @1369
+    TmRecoverResourceManager @1370
+    TmRecoverTransactionManager @1371
+    TmReferenceEnlistmentKey @1372
+    TmRenameTransactionManager @1373
+    TmRequestOutcomeEnlistment @1374
+    TmRollbackComplete @1375
+    TmRollbackEnlistment @1376
+    TmRollbackTransaction @1377
+    TmSetCurrentTransaction @1378
+    TmShutdownSystem @1379
+    TmSinglePhaseReject @1380
+    TmThawTransactions @1381
+    TmDriverEntry @1352
+    PoFxRegisterDevice @1198
+    PoFxUnregisterDevice @1200
+    PoFxStartDevicePowerManagement @1199
+    PoFxActivateComponent @1195
+    PoFxIdleComponent @1197
+    PoFxCompleteIdleCondition @1196
+    RtlContractHashTable @1225
+    RtlCreateHashTable @1227
+    RtlCreateHashTableEx @1228
+    RtlDelete @1232
+    RtlDeleteElementGenericTable @1233
+    RtlDeleteHashTable @1235
+    RtlDeleteNoSplay @1236
+    RtlEndEnumerationHashTable @1237
+    RtlEndStrongEnumerationHashTable @1238
+    RtlEndWeakEnumerationHashTable @1239
+    RtlEnumerateEntryHashTable @1240
+    RtlEnumerateGenericTable @1241
+    RtlExpandHashTable @1244
+    RtlGetElementGenericTable @1250
+    RtlGetNextEntryHashTable @1252
+    RtlInitEnumerationHashTable @1253
+    RtlInitStrongEnumerationHashTable @1254
+    RtlInitWeakEnumerationHashTable @1255
+    RtlInitializeGenericTable @1257
+    RtlInsertElementGenericTable @1259
+    RtlInsertElementGenericTableFull @1261
+    RtlInsertEntryHashTable @1263
+    RtlIsGenericTableEmpty @1280
+    RtlLookupElementGenericTable @1282
+    RtlLookupElementGenericTableFull @1284
+    RtlLookupEntryHashTable @1286
+    RtlNumberGenericTableElements @1289
+    RtlRealPredecessor @1293
+    RtlRealSuccessor @1294
+    RtlRemoveEntryHashTable @1295
+    RtlSplay @1300
+    RtlStronglyEnumerateEntryHashTable @1301
+    RtlSubtreePredecessor @1302
+    RtlSubtreeSuccessor @1303
+    RtlWeaklyEnumerateEntryHashTable @1309
+    RtlConvertSidToUnicodeString @1226
+    RtlGUIDFromString @1248
+    SeAssignSecurity @1312
+    SeAssignSecurityEx @1313
+    SeCaptureSecurityDescriptor @1314
+    SeConvertSecurityDescriptorToStringSecurityDescriptor @1320
+    SeConvertSidToStringSid @1321
+    SeConvertStringSecurityDescriptorToSecurityDescriptor @1322
+    SeConvertStringSidToSid @1323
+    SeDeassignSecurity @1326
+    SeQuerySecurityDescriptorInfo @1332
+    SeReleaseSecurityDescriptor @1333
+    SeSetSecurityDescriptorInfo @1338
+    SeSetSecurityDescriptorInfoEx @1339
+    SeValidSecurityDescriptor @1342
+    IoBuildAsynchronousFsdRequest @1051
+    IoMakeAssociatedIrp @1069
+    RtlSecondsSince1970ToTime @1296
+    RtlSecondsSince1980ToTime @1297
+    RtlTimeFieldsToTime @1305
+    RtlTimeToSecondsSince1970 @1306
+    RtlTimeToSecondsSince1980 @1307
+    RtlTimeToTimeFields @1308
+    SeReportSecurityEvent @1335
+    SeReportSecurityEventWithSubCategory @1336
+    SeSetAuditParameter @1337
+    EtwRegister @1387
+    EtwUnregister @1388
+    EtwProviderEnabled @1389
+    EtwEventEnabled @1390
+    EtwWrite @1391
+    EtwWriteTransfer @1392

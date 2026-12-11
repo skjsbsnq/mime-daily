@@ -3,6 +3,11 @@
  * and ncacn_np both use pipes, under their own names, and ncalrpc endpoints stay out of the pipe namespace of programs.
  */
 #include "rpcrt4_private.h"
+#include <mime/local_rpc_pipe.h>
+
+_Static_assert(MIME_PIPE_RPC_CONNECT == RPC_C_AUTHN_LEVEL_CONNECT &&
+               MIME_PIPE_RPC_INTEGRITY == RPC_C_AUTHN_LEVEL_PKT_INTEGRITY &&
+               MIME_PIPE_RPC_PRIVACY == RPC_C_AUTHN_LEVEL_PKT_PRIVACY, "local protection levels");
 
 /*
  * an ncacn_np endpoint "\pipe\name" is the pipe "name". local rpc endpoints are plain names, put in pipes with a prefix
@@ -77,13 +82,29 @@ static RPC_STATUS map_io_error(RPC_STREAM *stream, DWORD error)
     }
 }
 
+BOOL RpcpSecurityAuthorityEndpoint(PCWSTR protseq, PCWSTR endpoint)
+{
+    return protseq && endpoint && !_wcsicmp(protseq, L"ncalrpc") &&
+           (!_wcsicmp(endpoint, MIME_SAM_RPC_ENDPOINT) || !_wcsicmp(endpoint, MIME_LSA_RPC_ENDPOINT) ||
+            !_wcsicmp(endpoint, MIME_SSP_RPC_ENDPOINT));
+}
+
 /* Authority endpoints use the connected pipe's kernel-owned process identity. */
 static BOOL authority_endpoint(const BINDING *b)
 {
-    return !_wcsicmp(b->Protseq, L"ncalrpc") &&
-           (!_wcsicmp(b->Endpoint, L"Vault") || !_wcsicmp(b->Endpoint, L"protected_storage") ||
-            !_wcsicmp(b->Endpoint, L"samss lpc") || !_wcsicmp(b->Endpoint, L"LSARPC_ENDPOINT") ||
-            !_wcsicmp(b->Endpoint, L"lsasspirpc"));
+    return RpcpSecurityAuthorityEndpoint(b->Protseq, b->Endpoint) ||
+           (!_wcsicmp(b->Protseq, L"ncalrpc") &&
+            (!_wcsicmp(b->Endpoint, L"Vault") || !_wcsicmp(b->Endpoint, L"protected_storage")));
+}
+
+BOOL RpcpLocalPacketProtection(const BINDING *b)
+{
+    if (b->Kind != BINDING_CLIENT || !b->Protseq || _wcsicmp(b->Protseq, L"ncalrpc") || !address_is_local(b->Address))
+        return FALSE;
+    /* These identity-bound services retain their existing connection policy. */
+    return !b->Endpoint || !*b->Endpoint ||
+           (!authority_endpoint(b) && _wcsicmp(b->Endpoint, L"keysvc")) ||
+           RpcpSecurityAuthorityEndpoint(b->Protseq, b->Endpoint);
 }
 
 static BOOL authority_server(HANDLE pipe, const BINDING *b)
@@ -96,19 +117,47 @@ static BOOL authority_server(HANDLE pipe, const BINDING *b)
     return status >= 0 && authority == (!_wcsicmp(b->Endpoint, L"Vault") ? 2u : 1u);
 }
 
+static BOOL set_local_protection(HANDLE pipe, const BINDING *binding)
+{
+    IO_STATUS_BLOCK io = {};
+    ULONG request = binding->AuthnLevel;
+    if (binding->LocalMutualAuth)
+        request |= MIME_PIPE_RPC_STATIC_IDENTITY;
+    return NtFsControlFile(pipe, nullptr, nullptr, nullptr, &io, MIME_PIPE_SET_RPC_PROTECTION,
+                           &request, sizeof(request), nullptr, 0) == STATUS_SUCCESS;
+}
+
+ULONG RpcpStreamLocalProtection(const RPC_STREAM *stream)
+{
+    IO_STATUS_BLOCK io = {};
+    ULONG level;
+    static const char attribute[] = MIME_PIPE_RPC_PROTECTION_NAME;
+    NTSTATUS status = NtFsControlFile(stream->Handle, nullptr, nullptr, nullptr, &io, MIME_PIPE_GET_RPC_PROTECTION,
+                                      (void *)attribute, sizeof(attribute), &level, sizeof(level));
+    return status == STATUS_SUCCESS && io.Information == sizeof(level) ? level : 0;
+}
+
 RPC_STATUS RpcpStreamConnect(const BINDING *b, RPC_STREAM *stream)
 {
     memset(stream, 0, sizeof(*stream));
     stream->Kind = TRANSPORT_PIPE;
     if (!address_is_local(b->Address))
         return RPC_S_SERVER_UNAVAILABLE;
+    BOOL local_authority = RpcpSecurityAuthorityEndpoint(b->Protseq, b->Endpoint);
+    BOOL packet_protection = b->HasAuth && b->AuthnLevel > RPC_C_AUTHN_LEVEL_CONNECT;
+    if (packet_protection && !RpcpLocalPacketProtection(b))
+        return RPC_S_UNSUPPORTED_AUTHN_LEVEL;
     WCHAR name[300];
     RPC_STATUS status = RpcpPipeName(b->Protseq, b->Endpoint, name, ARRAYSIZE(name));
     if (status)
         return status;
     HANDLE pipe = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 20; attempt++) {
-        pipe = CreateFileW(name, authority_endpoint(b) ? 0x12019b : GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        pipe = CreateFileW(name, (packet_protection || authority_endpoint(b) || b->OptionValue[MIME_RPC_OPT_SERVER_PID] ||
+                                  (!_wcsicmp(b->Protseq, L"ncalrpc") &&
+                                   (!_wcsicmp(b->Endpoint, L"BthServ") || !_wcsicmp(b->Endpoint, L"NgcKsp") ||
+                                    !_wcsicmp(b->Endpoint, L"keysvc") || !_wcsicmp(b->Endpoint, L"dhcpcsvc6"))))
+                                     ? 0x12019b : GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, nullptr);
         if (pipe != INVALID_HANDLE_VALUE)
             break;
@@ -128,12 +177,24 @@ RPC_STATUS RpcpStreamConnect(const BINDING *b, RPC_STREAM *stream)
     }
     if (pipe == INVALID_HANDLE_VALUE)
         return RPC_S_SERVER_TOO_BUSY;
+    if (b->OptionValue[MIME_RPC_OPT_SERVER_PID]) {
+        ULONG pid;
+        if (!GetNamedPipeServerProcessId(pipe, &pid) || pid != b->OptionValue[MIME_RPC_OPT_SERVER_PID]) {
+            CloseHandle(pipe);
+            return RPC_S_ACCESS_DENIED;
+        }
+    }
     if (authority_endpoint(b) && !authority_server(pipe, b)) {
         CloseHandle(pipe);
         return RPC_S_ACCESS_DENIED;
     }
     DWORD mode = PIPE_READMODE_MESSAGE;
-    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+    BOOL message_mode = SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+    if ((local_authority || packet_protection) &&
+        (!message_mode || (b->HasAuth && !set_local_protection(pipe, b)))) {
+        CloseHandle(pipe);
+        return RPC_S_ACCESS_DENIED;
+    }
     stream->Handle = pipe;
     stream->Event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!stream->Event) {
@@ -170,7 +231,7 @@ void RpcpStreamClose(RPC_STREAM *stream)
  */
 static RPC_STATUS wait_io(RPC_STREAM *stream, OVERLAPPED *ov, DWORD *bytes, BOOL alertable)
 {
-    RPC_THREAD *thread = alertable ? RpcpThread() : nullptr;
+    RPC_THREAD *thread = alertable && !stream->NonCancelable ? RpcpThread() : nullptr;
     HANDLE handles[2] = {stream->Event, thread ? thread->CancelEvent : nullptr};
     DWORD count = handles[1] ? 2 : 1;
     DWORD timeout = stream->Timeout ? stream->Timeout : INFINITE;
@@ -182,14 +243,16 @@ static RPC_STATUS wait_io(RPC_STREAM *stream, OVERLAPPED *ov, DWORD *bytes, BOOL
         return map_io_error(stream, GetLastError());
     }
     CancelIoEx(stream->Handle, ov);
-    GetOverlappedResult(stream->Handle, ov, bytes, TRUE);
-    stream->Broken = TRUE;
-    /* a thread cancel and the binding's call timeout both cancel the call. */
+    BOOL completed = GetOverlappedResult(stream->Handle, ov, bytes, TRUE);
+    /* An I/O completion can win the race with cancellation. Keep its result. */
     if (wait == WAIT_OBJECT_0 + 1) {
         InterlockedExchange(&thread->Cancelled, 0);
         ResetEvent(thread->CancelEvent);
     }
-    return RPC_S_CALL_CANCELLED;
+    if (completed)
+        return RPC_S_OK;
+    stream->Broken = TRUE;
+    return wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0 + 1 ? RPC_S_CALL_CANCELLED : RPC_S_COMM_FAILURE;
 }
 
 RPC_STATUS RpcpStreamSend(RPC_STREAM *stream, const void *data, ULONG length)

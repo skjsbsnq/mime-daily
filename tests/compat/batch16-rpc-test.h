@@ -33,8 +33,11 @@ static handle_t bind_endpoint(const WCHAR *endpoint)
     RpcStringFreeW(&text);
     if (!status && auth_level)
         status = RpcBindingSetAuthInfoW(binding, nullptr, auth_level, RPC_C_AUTHN_WINNT, nullptr, RPC_C_AUTHZ_NONE);
-    if (status)
+    if (status) {
+        if (binding)
+            RpcBindingFree(&binding);
         RpcRaiseException(status);
+    }
     return binding;
 }
 DECLSPEC_IMPORT BOOL WINAPI OpenProcessToken(HANDLE, DWORD, HANDLE *);

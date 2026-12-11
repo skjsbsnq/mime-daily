@@ -743,7 +743,7 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         break;
     case FAST_RESOLUTION: {
         ULONG current;
-        status = ExSetTimerResolution((ULONG)a0, (BOOLEAN)a1, &current);
+        status = ExpSetProcessTimerResolution((ULONG)a0, (BOOLEAN)a1, &current);
         if (NT_SUCCESS(status))
             outputs[output_count++] = (FAST_OUTPUT){(PVOID)a2, current, sizeof(ULONG)};
         break;
@@ -1102,8 +1102,10 @@ NTSTATUS NTAPI MimeCopyToUser(void *user_dst, const void *src, SIZE_T length)
     return status;
 }
 
-/* captures a caller supplied UNICODE_STRING into pool, honoring the previous mode. */
-NTSTATUS KiCaptureUnicodeString(PUNICODE_STRING copy, PCUNICODE_STRING src)
+static NTSTATUS capture_unicode_value(PUNICODE_STRING copy, UNICODE_STRING s, PWSTR storage, SIZE_T bytes);
+
+/* Capture a caller string into caller-owned storage or, for longer names, pool. */
+NTSTATUS KiCaptureUnicodeStringBuffered(PUNICODE_STRING copy, PCUNICODE_STRING src, PWSTR storage, SIZE_T bytes)
 {
     UNICODE_STRING s;
     copy->Buffer = nullptr;
@@ -1116,16 +1118,23 @@ NTSTATUS KiCaptureUnicodeString(PUNICODE_STRING copy, PCUNICODE_STRING src)
     } else {
         s = *src;
     }
-    return KiCaptureUnicodeStringValue(copy, s);
+    return capture_unicode_value(copy, s, storage, bytes);
 }
 
-NTSTATUS KiCaptureUnicodeStringValue(PUNICODE_STRING copy, UNICODE_STRING s)
+NTSTATUS KiCaptureUnicodeString(PUNICODE_STRING copy, PCUNICODE_STRING src)
+{
+    return KiCaptureUnicodeStringBuffered(copy, src, nullptr, 0);
+}
+
+static NTSTATUS capture_unicode_value(PUNICODE_STRING copy, UNICODE_STRING s, PWSTR storage, SIZE_T bytes)
 {
     copy->Buffer = nullptr;
     copy->Length = copy->MaximumLength = 0;
     if (s.Length & 1 || s.Length > 0xFFFC)
         return STATUS_OBJECT_NAME_INVALID;
-    copy->Buffer = ExAllocatePool2(POOL_FLAG_PAGED, s.Length + sizeof(WCHAR), KI_TAG('C', 'a', 'p', 'S'));
+    SIZE_T length = s.Length + sizeof(WCHAR);
+    copy->Buffer = storage && length <= bytes ? storage :
+        ExAllocatePool2(POOL_FLAG_PAGED, length, KI_TAG('C', 'a', 'p', 'S'));
     if (!copy->Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS status = STATUS_SUCCESS;
@@ -1134,14 +1143,20 @@ NTSTATUS KiCaptureUnicodeStringValue(PUNICODE_STRING copy, UNICODE_STRING s)
     else
         memcpy(copy->Buffer, s.Buffer, s.Length);
     if (!NT_SUCCESS(status)) {
-        ExFreePool(copy->Buffer);
+        if (copy->Buffer != storage)
+            ExFreePool(copy->Buffer);
         copy->Buffer = nullptr;
         return status;
     }
     copy->Buffer[s.Length / sizeof(WCHAR)] = 0;
     copy->Length = s.Length;
-    copy->MaximumLength = (USHORT)(s.Length + sizeof(WCHAR));
+    copy->MaximumLength = (USHORT)length;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS KiCaptureUnicodeStringValue(PUNICODE_STRING copy, UNICODE_STRING s)
+{
+    return capture_unicode_value(copy, s, nullptr, 0);
 }
 
 /*

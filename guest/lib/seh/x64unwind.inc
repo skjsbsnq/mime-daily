@@ -22,9 +22,11 @@ static ULONG code_slots(const UNWIND_CODE *code)
         return code->OpInfo ? 3 : 2;
     case UWOP_SAVE_NONVOL:
     case UWOP_SAVE_XMM128:
-    case UWOP_EPILOG:
         return 2;
+    case UWOP_EPILOG:
+        return 1; /* Each v2 epilogue descriptor occupies one UNWIND_CODE. */
     case UWOP_SAVE_NONVOL_FAR:
+    case UWOP_SPARE_CODE:
     case UWOP_SAVE_XMM128_FAR:
         return 3;
     default:
@@ -161,6 +163,32 @@ static void run_epilog(PCONTEXT c, const UNWIND_INFO *info, PKNONVOLATILE_CONTEX
     (void)info;
 }
 
+/* version 2 unwind info lists epilogues explicitly via leading UWOP_EPILOG descriptors instead of opcode sniffing. */
+static BOOLEAN in_v2_epilog(ULONG64 pc, ULONG64 base, PRUNTIME_FUNCTION f, const UNWIND_INFO *info)
+{
+    if (!info->CountOfCodes || info->UnwindCode[0].UnwindOp != UWOP_EPILOG)
+        return FALSE;
+    ULONG epilog_size = info->UnwindCode[0].CodeOffset;
+    ULONG pc_rva = (ULONG)(pc - base);
+    if (info->UnwindCode[0].OpInfo & 1) {
+        ULONG start = f->EndAddress - epilog_size;
+        if (pc_rva >= start && pc_rva - start < epilog_size)
+            return TRUE;
+    }
+    for (ULONG i = 1; i < info->CountOfCodes; i++) {
+        const UNWIND_CODE *c = &info->UnwindCode[i];
+        if (c->UnwindOp != UWOP_EPILOG)
+            break;
+        ULONG off = c->CodeOffset | ((ULONG)c->OpInfo << 8);
+        if (!off)
+            break;
+        ULONG start = f->EndAddress - off;
+        if (pc_rva >= start && pc_rva - start < epilog_size)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 SEH_EXPORT PEXCEPTION_ROUTINE NTAPI RtlVirtualUnwind(ULONG type, ULONG64 base, ULONG64 pc, PRUNTIME_FUNCTION function,
                                                        PCONTEXT c, PVOID *handler_data, PULONG64 establisher_frame,
                                                        PKNONVOLATILE_CONTEXT_POINTERS pointers)
@@ -172,11 +200,13 @@ SEH_EXPORT PEXCEPTION_ROUTINE NTAPI RtlVirtualUnwind(ULONG type, ULONG64 base, U
 
     /* the establisher frame is the stack pointer at entry, or the frame register. */
     if (info->FrameRegister) {
-        /* before the frame register is set, the stack pointer still holds it. */
+        /* before the frame register is set, the stack pointer still holds it; chained entries already set it. */
         BOOLEAN set = TRUE;
-        for (ULONG i = 0; i < info->CountOfCodes; i += code_slots(&info->UnwindCode[i]))
-            if (info->UnwindCode[i].UnwindOp == UWOP_SET_FPREG && offset < info->UnwindCode[i].CodeOffset)
-                set = FALSE;
+        if (!(info->Flags & UNW_FLAG_CHAININFO)) {
+            for (ULONG i = 0; i < info->CountOfCodes; i += code_slots(&info->UnwindCode[i]))
+                if (info->UnwindCode[i].UnwindOp == UWOP_SET_FPREG && offset < info->UnwindCode[i].CodeOffset)
+                    set = FALSE;
+        }
         if (set) {
             frame_base = *gpr(c, info->FrameRegister) - 16ull * info->FrameOffset;
             have_frame = TRUE;
@@ -191,7 +221,9 @@ SEH_EXPORT PEXCEPTION_ROUTINE NTAPI RtlVirtualUnwind(ULONG type, ULONG64 base, U
      */
     ULONG64 frame = *establisher_frame;
 
-    if (offset >= info->SizeOfProlog && in_epilog(pc, base, function, info)) {
+    BOOLEAN epilog = info->Version == 2 ? in_v2_epilog(pc, base, function, info)
+                                        : (offset >= info->SizeOfProlog && in_epilog(pc, base, function, info));
+    if (epilog) {
         run_epilog(c, info, pointers);
         if (handler_data)
             *handler_data = nullptr;

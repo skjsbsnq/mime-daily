@@ -193,9 +193,10 @@ NTSTATUS NTAPI NtGdiMimeVkKick(void)
 }
 
 /* wait for the host count of reached semaphore values to change. */
-static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms)
+static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms, PKEVENT interrupt)
 {
     PKEVENT event = HalMimeGetGpuEvent();
+    PVOID objects[] = {event, interrupt};
     ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
     for (;;) {
         if (__atomic_load_n(&h->events, __ATOMIC_ACQUIRE) != seen)
@@ -205,10 +206,16 @@ static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms)
         KeClearEvent(event);
         if (__atomic_load_n(&h->events, __ATOMIC_SEQ_CST) != seen)
             return STATUS_SUCCESS;
-        if (timeout_ms != 0xFFFFFFFF && KeQueryInterruptTime() >= deadline)
+        ULONGLONG now = KeQueryInterruptTime();
+        if (timeout_ms != 0xFFFFFFFF && now >= deadline)
             return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = -100000}; /* 10 ms. */
-        NTSTATUS s = KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
+        LARGE_INTEGER t = {.QuadPart = timeout_ms == 0xFFFFFFFF || deadline - now > 100000
+                                      ? -100000 : -(LONGLONG)(deadline - now)};
+        NTSTATUS s = interrupt ? KeWaitForMultipleObjects(2, objects, WaitAny, UserRequest, UserMode, FALSE,
+                                                           &t, nullptr)
+                               : KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
+        if (interrupt && s == STATUS_WAIT_0 + 1)
+            return STATUS_ALERTED;
         if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
             return s;
     }
@@ -224,8 +231,27 @@ NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms)
     if (!v)
         return STATUS_INVALID_DEVICE_STATE;
     MvkHeader *h = v->Header;
+    if ((serial & MVK_WAIT_WITH_EVENT) == MVK_WAIT_WITH_EVENT) {
+        ULONG64 address = serial & ~MVK_WAIT_WITH_EVENT;
+        if ((ULONG_PTR)address != address || !ExEventObjectType)
+            return STATUS_INVALID_PARAMETER;
+        MvkEventWait request;
+        NTSTATUS status = MimeCopyFromUser(&request, (PVOID)(ULONG_PTR)address, sizeof(request));
+        if (!NT_SUCCESS(status))
+            return status;
+        if ((ULONG_PTR)request.interrupt != request.interrupt)
+            return STATUS_INVALID_HANDLE;
+        PKEVENT interrupt;
+        status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)request.interrupt, SYNCHRONIZE, ExEventObjectType,
+                                           UserMode, (PVOID *)&interrupt, nullptr);
+        if (NT_SUCCESS(status)) {
+            status = wait_events(h, request.seen, timeout_ms, interrupt);
+            ObDereferenceObject(interrupt);
+        }
+        return status;
+    }
     if (serial & MVK_WAIT_EVENTS)
-        return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_ms);
+        return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_ms, nullptr);
     PKEVENT event = HalMimeGetGpuEvent();
     ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
     for (;;) {

@@ -659,6 +659,7 @@ static void tg_destroy(DcObject *object)
             break;
         }
     LeaveCriticalSection(&g_targets_lock);
+    DcTargetDropDirect(t);
     assign_visual(&t->root_pending, nullptr);
     assign_visual(&t->root_committed, nullptr);
     DcOutputRelease(&t->output);
@@ -732,4 +733,14 @@ HRESULT DcCreateTarget(DcDevice *device, HWND hwnd, BOOL topmost, IDCompositionT
     DcDeviceUnlock(device);
     *out = &t->iface;
     return S_OK;
+}
+
+BOOL DcTargetShared(const DcTarget *target)
+{
+    BOOL shared = FALSE;
+    EnterCriticalSection(&g_targets_lock);
+    for (DcTarget *other = g_targets; other && !shared; other = other->next_global)
+        shared = other != target && other->hwnd == target->hwnd;
+    LeaveCriticalSection(&g_targets_lock);
+    return shared;
 }

@@ -475,11 +475,13 @@ BINDING *RpcpBindingCopy(const BINDING *from)
         return nullptr;
     }
     b->HasAuth = from->HasAuth;
+    b->LocalMutualAuth = from->LocalMutualAuth;
     b->AuthnLevel = from->AuthnLevel;
     b->AuthnService = from->AuthnService;
     b->AuthzService = from->AuthzService;
     b->ImpersonationType = from->ImpersonationType;
     memcpy(b->OptionValue, from->OptionValue, sizeof(b->OptionValue));
+    b->AssociationId = from->AssociationId;
     b->ComTimeout = from->ComTimeout;
     b->CallTimeout = from->CallTimeout;
     return b;
@@ -686,6 +688,13 @@ RPCRTAPI RPC_STATUS RPC_ENTRY RpcBindingSetOption(RPC_BINDING_HANDLE handle, ULO
         return RPC_S_INVALID_BINDING;
     if (!option || option > 30)
         return ERROR_INVALID_PARAMETER;
+    static LONG next_association;
+    if (option == RPC_C_OPT_UNIQUE_BINDING) {
+        if (value && !b->AssociationId)
+            b->AssociationId = (ULONG)InterlockedIncrement(&next_association);
+        if (!value)
+            b->AssociationId = 0;
+    }
     b->OptionValue[option] = value;
     if (option == RPC_C_OPT_CALL_TIMEOUT)
         b->CallTimeout = (ULONG)value;
@@ -694,6 +703,10 @@ RPCRTAPI RPC_STATUS RPC_ENTRY RpcBindingSetOption(RPC_BINDING_HANDLE handle, ULO
 
 RPCRTAPI RPC_STATUS RPC_ENTRY RpcBindingInqOption(RPC_BINDING_HANDLE handle, ULONG option, ULONG_PTR *value)
 {
+    if (option == MIME_RPC_OPT_LOCAL_WRITER)
+        return value ? RpcpVerifiedLocalWriter(handle, value) : RPC_S_INVALID_ARG;
+    if (option == MIME_RPC_OPT_LOCAL_PROTECTION)
+        return value ? RpcpLocalProtection(handle, value) : RPC_S_INVALID_ARG;
     BINDING *b = RpcpBindingLookup(handle);
     if (!b)
         return RPC_S_INVALID_BINDING;
@@ -735,16 +748,38 @@ RPCRTAPI RPC_STATUS RPC_ENTRY RpcMgmtSetCancelTimeout(LONG timeout)
 
 /* ------------------------------------------------------------------ security */
 
+static BOOL local_system_qos(const BINDING *binding, PCWSTR principal, const RPC_SECURITY_QOS *qos)
+{
+    /* NPFS verifies the LocalSystem peer when it accepts this protection request. */
+    return principal && qos && qos->Version == RPC_C_SECURITY_QOS_VERSION_1 &&
+           qos->Capabilities == RPC_C_QOS_CAPABILITIES_MUTUAL_AUTH &&
+           qos->IdentityTracking == RPC_C_QOS_IDENTITY_STATIC &&
+           qos->ImpersonationType == RPC_C_IMP_LEVEL_IMPERSONATE &&
+           !RpcpSecurityAuthorityEndpoint(binding->Protseq, binding->Endpoint) &&
+           (!_wcsicmp(principal, L"NT AUTHORITY\\SYSTEM") || !_wcsicmp(principal, L"S-1-5-18"));
+}
+
 static RPC_STATUS set_auth(RPC_BINDING_HANDLE handle, PCWSTR principal, ULONG level, ULONG service, void *identity,
                            ULONG authz, const RPC_SECURITY_QOS *qos)
 {
     BINDING *b = RpcpBindingLookup(handle);
     if (!b)
         return RPC_S_INVALID_BINDING;
-    if (level > 6)
+    if (level > RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
         return RPC_S_UNKNOWN_AUTHN_LEVEL;
+    /* The kernel verifies and binds both peers when the local channel is opened. */
+    BOOL packet = level > RPC_C_AUTHN_LEVEL_CONNECT;
+    BOOL mutual = packet && local_system_qos(b, principal, qos);
+    /* WinNT ignores the authorization service for this local association. */
+    if (packet &&
+        (!RpcpLocalPacketProtection(b) ||
+         (level != RPC_C_AUTHN_LEVEL_PKT_INTEGRITY && level != RPC_C_AUTHN_LEVEL_PKT_PRIVACY) ||
+         service != RPC_C_AUTHN_WINNT || identity ||
+         (!mutual && (principal || authz != RPC_C_AUTHZ_NONE || qos))))
+        return RPC_S_UNSUPPORTED_AUTHN_LEVEL;
     if (level == 1 || !level || service == 0) {
         b->HasAuth = FALSE;
+        b->LocalMutualAuth = FALSE;
         return level > 1 && service == 0 ? RPC_S_UNKNOWN_AUTHN_SERVICE : RPC_S_OK;
     }
     /* none 0, negotiate 9, ntlm 10, schannel 14, kerberos 16, default 0xFFFFFFFF. */
@@ -756,6 +791,7 @@ static RPC_STATUS set_auth(RPC_BINDING_HANDLE handle, PCWSTR principal, ULONG le
     RpcpFreeString(b->Principal);
     b->Principal = copy;
     b->HasAuth = TRUE;
+    b->LocalMutualAuth = mutual;
     b->AuthnLevel = level;
     b->AuthnService = service;
     b->AuthzService = authz;
@@ -828,6 +864,8 @@ RPCRTAPI RPC_STATUS RPC_ENTRY RpcBindingInqAuthInfoExW(RPC_BINDING_HANDLE handle
         memset(qos, 0, sizeof(*qos));
         qos->Version = qos_version;
         qos->ImpersonationType = b->ImpersonationType;
+        if (b->LocalMutualAuth)
+            qos->Capabilities = RPC_C_QOS_CAPABILITIES_MUTUAL_AUTH;
     }
     return RPC_S_OK;
 }

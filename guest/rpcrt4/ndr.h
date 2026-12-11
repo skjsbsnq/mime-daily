@@ -30,6 +30,8 @@ typedef enum {
 #define NDRF_EMBEDDED 0x02
 /* an enclosing construct reserved the conformance counts. */
 #define NDRF_CONF_DONE 0x04
+/* the ordinary free walk does not own this pointee's storage. */
+#define NDRF_DONT_TRACK 0x08
 
 /* padding a format's sizes may not account for. */
 #define NDR_BUFFER_SLACK 8
@@ -42,12 +44,15 @@ typedef enum {
 
 #define NDR_MAX_DIMS 8
 
+typedef struct NDR_INPUT_CLEANUP NDR_INPUT_CLEANUP;
+
 typedef struct NDR_QITEM {
     struct NDR_QITEM *Next;
     uchar **Slot;
     uchar *Pointer;
     PFORMAT_STRING Format;
     ULONG RefId;
+    NDR_INPUT_CLEANUP *InputCleanup;
     /* the enclosing structure, since a count of the pointee may be one of its fields. */
     uchar *Memory;
 } NDR_QITEM;
@@ -80,6 +85,7 @@ struct NDR_POINTER_QUEUE_STATE {
     uchar *Old;
     /* freed with the walk. */
     struct NDR_SCRATCH *Scratch;
+    NDR_INPUT_CLEANUP *InputCleanup;
     /*
      * how many complex structures and arrays the walk is inside. embedded pointees wait, in order, for the end of the
      * outermost one. inside other constructs they follow their construct at once.
@@ -124,13 +130,53 @@ extern const uchar NdrSimpleAlign[0x100];
 extern const uchar NdrSimpleWire[0x100];
 extern const uchar NdrSimpleMem[0x100];
 
-void *NdrpAlloc(PMIDL_STUB_MESSAGE m, SIZE_T size);
+void *NdrpAlloc(PMIDL_STUB_MESSAGE m, SIZE_T size, NDR_INPUT_CLEANUP *cleanup);
 void NdrpFree(PMIDL_STUB_MESSAGE m, void *memory);
 BOOL NdrpInBuffer(PMIDL_STUB_MESSAGE m, const void *memory);
 
+/* ------------------------------------------------------------------ ndr_server.c */
+
+typedef struct {
+    uchar *Memory;
+    PFORMAT_STRING Format;
+} NDR_INPUT_FREE;
+
+typedef struct NDR_INPUT_CHUNK {
+    struct NDR_INPUT_CHUNK *Previous;
+    ULONG Count;
+    NDR_INPUT_FREE Entries[16];
+} NDR_INPUT_CHUNK;
+
+struct NDR_INPUT_CLEANUP {
+    void (RPC_ENTRY *Free)(void *);
+    NDR_INPUT_CHUNK *Last;
+    struct NDR_INPUT_SNAPSHOTS *Snapshots;
+    NDR_INPUT_CHUNK First;
+};
+
+static inline void NdrpInitInputs(NDR_INPUT_CLEANUP *cleanup, void (RPC_ENTRY *free_input)(void *))
+{
+    cleanup->Free = free_input;
+    cleanup->Last = &cleanup->First;
+    cleanup->Snapshots = nullptr;
+    cleanup->First.Count = 0;
+    cleanup->First.Previous = nullptr;
+}
+
+NDR_INPUT_FREE *NdrpReserveInput(NDR_INPUT_CLEANUP *cleanup, PFORMAT_STRING format);
+uchar *NdrpReserveSnapshot(NDR_INPUT_CLEANUP *cleanup, USHORT size);
+void NdrpReleaseInputs(NDR_INPUT_CLEANUP *cleanup, const MIDL_STUB_MESSAGE *message);
+
 /* ------------------------------------------------------------------ ndr_walk.c */
 
-void NdrpWalkTop(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_STRING format, ULONG flags);
+void NdrpWalkWithInput(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_STRING format, ULONG flags,
+                       NDR_INPUT_CLEANUP *cleanup);
+
+static inline void NdrpWalkTop(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_STRING format, ULONG flags)
+{
+    NdrpWalkWithInput(m, pass, memory, format, flags, nullptr);
+}
+
 void NdrpWalk(NDRC *c, uchar **memory, PFORMAT_STRING format, ULONG flags);
 uchar *NdrpAllocObject(NDRC *c, uchar **memory, SIZE_T size, ULONG flags);
 ULONG NdrpMemorySize(NDRC *c, uchar *memory, PFORMAT_STRING format);

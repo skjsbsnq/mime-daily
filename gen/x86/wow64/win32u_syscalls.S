@@ -2512,3 +2512,363 @@ _NtUserCreateLocalMemHandle@16:
     movl $_Wow64SystemServiceCall, %edx
     calll *%edx
     retl $16
+
+    .p2align 4, 0x90
+    .globl _NtUserGetDisplayConfigBufferSizes@8
+_NtUserGetDisplayConfigBufferSizes@8:
+    movl $0x143f, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $8
+
+    .p2align 4, 0x90
+    .globl _NtUserQueryDisplayConfig@20
+_NtUserQueryDisplayConfig@20:
+    movl $0x14f5, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $20
+
+    .p2align 4, 0x90
+    .globl _NtUserDisplayConfigGetDeviceInfo@4
+_NtUserDisplayConfigGetDeviceInfo@4:
+    movl $0x13f0, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIOpenAdapterFromLuid@4
+_NtGdiDdDDIOpenAdapterFromLuid@4:
+    movl $0x1217, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIOpenAdapterFromHdc@4
+_NtGdiDdDDIOpenAdapterFromHdc@4:
+    movl $0x1216, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDICloseAdapter@4
+_NtGdiDdDDICloseAdapter@4:
+    movl $0x11c3, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIGetDisplayModeList@4
+_NtGdiDdDDIGetDisplayModeList@4:
+    movl $0x11f4, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIQueryAdapterInfo@4
+_NtGdiDdDDIQueryAdapterInfo@4:
+    movl $0x1230, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDICreateDevice@4
+_NtGdiDdDDICreateDevice@4:
+    movl $0x11ca, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIDestroyDevice@4
+_NtGdiDdDDIDestroyDevice@4:
+    movl $0x11da, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDICreateContext@4
+_NtGdiDdDDICreateContext@4:
+    movl $0x11c7, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDICreateContextVirtual@4
+_NtGdiDdDDICreateContextVirtual@4:
+    movl $0x11c8, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIDestroyContext@4
+_NtGdiDdDDIDestroyContext@4:
+    movl $0x11d8, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDICreateAllocation@4
+_NtGdiDdDDICreateAllocation@4:
+    movl $0x11c5, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIDestroyAllocation@4
+_NtGdiDdDDIDestroyAllocation@4:
+    movl $0x11d6, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIDestroyAllocation2@4
+_NtGdiDdDDIDestroyAllocation2@4:
+    movl $0x11d7, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDICreateSynchronizationObject@4
+_NtGdiDdDDICreateSynchronizationObject@4:
+    movl $0x11d4, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIDestroySynchronizationObject@4
+_NtGdiDdDDIDestroySynchronizationObject@4:
+    movl $0x11e2, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIWaitForSynchronizationObjectFromGpu@4
+_NtGdiDdDDIWaitForSynchronizationObjectFromGpu@4:
+    movl $0x126f, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIWaitForSynchronizationObjectFromCpu@4
+_NtGdiDdDDIWaitForSynchronizationObjectFromCpu@4:
+    movl $0x126e, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIWaitForSynchronizationObject@4
+_NtGdiDdDDIWaitForSynchronizationObject@4:
+    movl $0x126d, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDISignalSynchronizationObject@4
+_NtGdiDdDDISignalSynchronizationObject@4:
+    movl $0x125d, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDISignalSynchronizationObjectFromCpu@4
+_NtGdiDdDDISignalSynchronizationObjectFromCpu@4:
+    movl $0x125e, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDISignalSynchronizationObjectFromGpu@4
+_NtGdiDdDDISignalSynchronizationObjectFromGpu@4:
+    movl $0x125f, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDISignalSynchronizationObjectFromGpu2@4
+_NtGdiDdDDISignalSynchronizationObjectFromGpu2@4:
+    movl $0x1260, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIQueryAllocationResidency@4
+_NtGdiDdDDIQueryAllocationResidency@4:
+    movl $0x1231, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIGetDeviceState@4
+_NtGdiDdDDIGetDeviceState@4:
+    movl $0x11f3, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIRender@4
+_NtGdiDdDDIRender@4:
+    movl $0x1244, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDISubmitCommand@4
+_NtGdiDdDDISubmitCommand@4:
+    movl $0x1261, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIPresent@4
+_NtGdiDdDDIPresent@4:
+    movl $0x122b, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDILock@4
+_NtGdiDdDDILock@4:
+    movl $0x120a, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDILock2@4
+_NtGdiDdDDILock2@4:
+    movl $0x120b, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIUnlock@4
+_NtGdiDdDDIUnlock@4:
+    movl $0x1267, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIUnlock2@4
+_NtGdiDdDDIUnlock2@4:
+    movl $0x1268, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIMakeResident@4
+_NtGdiDdDDIMakeResident@4:
+    movl $0x120c, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIEvict@4
+_NtGdiDdDDIEvict@4:
+    movl $0x11e9, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIOpenResource@4
+_NtGdiDdDDIOpenResource@4:
+    movl $0x121e, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIOpenResourceFromNtHandle@4
+_NtGdiDdDDIOpenResourceFromNtHandle@4:
+    movl $0x121f, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIQueryResourceInfo@4
+_NtGdiDdDDIQueryResourceInfo@4:
+    movl $0x1238, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIQueryResourceInfoFromNtHandle@4
+_NtGdiDdDDIQueryResourceInfoFromNtHandle@4:
+    movl $0x1239, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIEnumAdapters@4
+_NtGdiDdDDIEnumAdapters@4:
+    movl $0x11e6, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIEnumAdapters2@4
+_NtGdiDdDDIEnumAdapters2@4:
+    movl $0x11e7, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIGetSharedResourceAdapterLuid@4
+_NtGdiDdDDIGetSharedResourceAdapterLuid@4:
+    movl $0x1204, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtDxgkEnumAdapters3@4
+_NtDxgkEnumAdapters3@4:
+    movl $0x1158, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4
+
+    .p2align 4, 0x90
+    .globl _NtGdiDdDDIOpenAdapterFromDeviceName@4
+_NtGdiDdDDIOpenAdapterFromDeviceName@4:
+    movl $0x1215, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4

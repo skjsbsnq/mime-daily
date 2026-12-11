@@ -409,7 +409,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_get_shared_handle(IDXGIResource1 *iface, H
     if (!handle)
         return E_INVALIDARG;
     *handle = nullptr;
-    return D3dShareHandle(dxgi_impl(iface), FALSE, nullptr, nullptr, handle);
+    return D3dShareHandle(dxgi_impl(iface), FALSE, nullptr, 0, nullptr, handle);
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_get_usage(IDXGIResource1 *iface, DXGI_USAGE *usage)
@@ -453,7 +453,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_create_shared_handle(IDXGIResource1 *iface
     if (!handle)
         return DXGI_ERROR_INVALID_CALL;
     *handle = nullptr;
-    return D3dShareHandle(dxgi_impl(iface), TRUE, attributes, name, handle);
+    return D3dShareHandle(dxgi_impl(iface), TRUE, attributes, access, name, handle);
 }
 
 static const IDXGIResource1Vtbl dxgi_vtbl = {

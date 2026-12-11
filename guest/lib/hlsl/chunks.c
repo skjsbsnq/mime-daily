@@ -673,7 +673,8 @@ int hl_backend(Hlsl *h, HlProgram *prog, HlFunc *entry)
         s->prog = prog;
         s->profile = prog->profile;
         s->row_major_default = (h->options->flags & HLSL_PACK_MATRIX_ROW_MAJOR) != 0;
-        s->refactoring_allowed = !(h->options->flags & HLSL_IEEE_STRICTNESS);
+        /* Until the emitter can mark precise instructions, keep this shader out of relaxed arithmetic. */
+        s->refactoring_allowed = !prog->has_precise && !(h->options->flags & HLSL_IEEE_STRICTNESS);
         s->legacy = legacy;
         s->cbuffer_count = prog->buffer_count;
         s->cbuffers = hl_alloc(h, (prog->buffer_count + 1) * sizeof(IrCbuffer));

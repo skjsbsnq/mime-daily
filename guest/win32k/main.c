@@ -512,6 +512,7 @@ static NTSTATUS NTAPI process_callout(PEPROCESS process, BOOLEAN initialize)
     FontReleaseProcess(PsGetProcessId(process));
     DisplayProcessExited(PsGetProcessId(process));
     if (p) {
+        KmtFreeProcess(p);
         GpuFreeProcess(p);
         VkFreeProcess(p);
         CaptureFreeProcess(p);

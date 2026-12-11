@@ -550,6 +550,8 @@ typedef struct W32PROCESS {
     BOOLEAN Wow;        /* a 32-bit program, its structures are converted at its boundary. */
     UCHAR WheelRouting; /* NtUserSetProcessMousewheelRoutingMode: 0 for the system's, 1 the focus, 2 the pointer. */
     DWORD Layout;       /* NtUserSetProcessDefaultLayout: LAYOUT_RTL and the low bits. */
+    struct { UINT handle, refs; } Adapters[9]; /* physical adapters, then DXGI WARP at index 8. */
+    ULONG64 KmtOwner;      /* native KMT host objects. */
     struct W32GPU *Gpu; /* gpu.c. */
     struct W32VK *Vk;   /* vulkan.c. */
     struct W32AUDIO *Audio; /* audio.c. */
@@ -1094,6 +1096,7 @@ BOOLEAN FrameThemeColor(BOOLEAN menu, BOOLEAN dark, int part, int state, int pro
 BOOLEAN FrameBorderColor(BOOLEAN dark, BOOLEAN active, ULONG *argb);
 void FrameDrawText(SURFACE *s, const REGION *clip, FONT_INSTANCE *fi, LONG x, LONG baseline, PCWSTR text, ULONG count,
                    LONG max_right, ULONG pixel);
+void FrameBleedBounds(WND *w, RECT *dirty);
 void FrameBleed(WND *w, RECT *dirty);
 void FrameGetButtonRect(WND *w, int button, RECT *r); /* window relative. */
 BOOLEAN FrameClientOnly(const WND *w);
@@ -1276,7 +1279,9 @@ void PaintRetireSurface(SURFACE *s);
 void HostWindowCreate(WND *w);
 void HostWindowDestroy(WND *w);
 void HostConfigure(WND *w, BOOLEAN activate);
-void HostPresent(WND *w, const RECT *dirty);
+BOOLEAN HostPresent(WND *w, const RECT *dirty);
+BOOLEAN PaintPresentOpaque(WND *w, MIME_OPAQUE_PRESENT *user, BOOLEAN prepare);
+NTSTATUS PaintPresentOpaqueBits(HWND hwnd, const MIME_OPAQUE_BITS *user);
 void LayerWindowDestroyed(WND *w);
 SURFACE *LayerPrepare(WND *w, const RECT *dirty); /* surface to present, composed when needed. */
 void LayerStyleChanged(WND *w);
@@ -1421,6 +1426,9 @@ UINT MetricsWheelRouting(void);
 /* display.c. */
 void DisplayApplyMode(void);
 void DisplayProcessExited(HANDLE pid);
+ULONG DisplayAdapterLuid(void);
+ULONG KmtAdapterLuid(UINT handle);
+void KmtFreeProcess(W32PROCESS *p);
 void CursorInitialize(void);
 void CursorDrawIcon(DC *dc, LONG x, LONG y, HICON icon, LONG cx, LONG cy, UINT flags);
 void CursorSet(HCURSOR cursor);

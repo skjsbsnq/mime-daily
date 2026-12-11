@@ -101,7 +101,7 @@ typedef struct {
     uchar *End;
 } ALLOC_ALL;
 
-void *NdrpAlloc(PMIDL_STUB_MESSAGE m, SIZE_T size)
+void *NdrpAlloc(PMIDL_STUB_MESSAGE m, SIZE_T size, NDR_INPUT_CLEANUP *cleanup)
 {
     ALLOC_ALL *all = (ALLOC_ALL *)m->pAllocAllNodesContext;
     if (all) {
@@ -112,9 +112,12 @@ void *NdrpAlloc(PMIDL_STUB_MESSAGE m, SIZE_T size)
             return p;
         }
     }
+    NDR_INPUT_FREE *input = NdrpReserveInput(cleanup, nullptr);
     void *p = m->pfnAllocate ? m->pfnAllocate(size) : nullptr;
     if (!p)
         NDR_RAISE(RPC_S_OUT_OF_MEMORY);
+    if (input)
+        input->Memory = p;
     return p;
 }
 

@@ -1,0 +1,12 @@
+LIBRARY CI.dll
+EXPORTS
+    CiCheckSignedFile
+    CiFindPageHashesInCatalog
+    CiFindPageHashesInSignedFile
+    CiFreePolicyInfo
+    CiGetPKCS7DigestIdx
+    CiInitialize
+    CiValidateFileObject
+    CiVerifyHashInCatalog
+    DllInitialize PRIVATE
+    DllUnload PRIVATE

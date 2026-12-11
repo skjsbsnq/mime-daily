@@ -4,6 +4,7 @@
  * drawing hands the texture out and the compositor reads it in place.
  */
 #include "dcomp_private.h"
+#include <mime/d3d11_mime.h>
 
 static const GUID IID_ID3D11Texture2D_ = {0x6F15AAF2, 0xD208, 0x4E89, {0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C}};
 
@@ -619,6 +620,16 @@ HRESULT DcCreateTexture(DcDevice *device, IUnknown *texture, IDCompositionTextur
         d3d->lpVtbl->Release(d3d);
         return E_OUTOFMEMORY;
     }
+    ID3D11Device *owner;
+    d3d->lpVtbl->GetDevice(d3d, &owner);
+    if (owner) {
+        IMimeD3D11CompositionDevice *mime;
+        if (SUCCEEDED(owner->lpVtbl->QueryInterface(owner, &IID_IMimeD3D11CompositionDevice, (void **)&mime))) {
+            mime->lpVtbl->PinTexture(mime, (ID3D11Resource *)d3d);
+            mime->lpVtbl->Release(mime);
+        }
+        owner->lpVtbl->Release(owner);
+    }
     D3D11_TEXTURE2D_DESC desc;
     d3d->lpVtbl->GetDesc(d3d, &desc);
     t->iface.lpVtbl = &tex_vtbl;
@@ -792,42 +803,105 @@ DcContent *DcContentRef(DcContent *content)
     return content;
 }
 
+static void clear_cached_frame(DcContent *content)
+{
+    if (content->view)
+        content->view->lpVtbl->Release(content->view);
+    if (content->texture)
+        content->texture->lpVtbl->Release(content->texture);
+    content->view = nullptr;
+    content->texture = nullptr;
+}
+
 void DcContentUnref(DcContent *content)
 {
-    if (InterlockedDecrement(&content->refs))
-        return;
     DcDevice *device = content->device;
     DcDeviceLock(device);
+    if (InterlockedDecrement(&content->refs)) {
+        DcDeviceUnlock(device);
+        return;
+    }
     for (DcContent **p = &device->contents; *p; p = &(*p)->next)
         if (*p == content) {
             *p = content->next;
             break;
         }
-    DcDeviceUnlock(device);
-    if (content->source) {
+    if (content->ordinary)
+        device->ordinary_count--;
+    if (content->source)
         content->source->lpVtbl->RemoveListener(content->source, device);
+    DcDeviceUnlock(device);
+    if (content->source)
         content->source->lpVtbl->Release(content->source);
+    if (content->ordinary) {
+        content->ordinary->lpVtbl->Release(content->ordinary);
+        content->ordinary_device->lpVtbl->Release(content->ordinary_device);
     }
     if (content->object)
         DcObjectRelease(content->object);
-    if (content->view)
-        content->view->lpVtbl->Release(content->view);
-    if (content->texture)
-        content->texture->lpVtbl->Release(content->texture);
+    clear_cached_frame(content);
     HeapFree(GetProcessHeap(), 0, content);
 }
 
-/*
- * content is a surface, texture or dynamic texture of this device, or a swap
- * chain made for composition. other swap chains and handle surfaces are taken
- * but show nothing, which S_FALSE says. anything else is not content.
- */
+/* Buffer zero has a stable meaning across Present for a one-buffer
+ * sequential chain. Flip chains need producer-provided frame selection. */
+static HRESULT ordinary_desc(IDXGISwapChain1 *chain, DXGI_SWAP_CHAIN_DESC1 *desc)
+{
+    HRESULT hr = chain->lpVtbl->GetDesc1(chain, desc);
+    if (FAILED(hr))
+        return hr;
+    return desc->SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL &&
+           desc->BufferCount == 1 && desc->SampleDesc.Count == 1 && !desc->Stereo &&
+           !(desc->Flags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) &&
+           (desc->Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc->Format == DXGI_FORMAT_R8G8B8A8_UNORM) &&
+           (desc->AlphaMode == DXGI_ALPHA_MODE_IGNORE || desc->AlphaMode == DXGI_ALPHA_MODE_UNSPECIFIED) ? S_OK : S_FALSE;
+}
+
+static HRESULT ordinary_sdr(IDXGISwapChain1 *chain)
+{
+    IDXGISwapChain3 *color = nullptr;
+    HRESULT hr = chain->lpVtbl->QueryInterface(chain, &IID_IDXGISwapChain3, (void **)&color);
+    if (hr == E_NOINTERFACE)
+        return S_OK;
+    if (FAILED(hr))
+        return hr;
+    /* There is no getter for SetColorSpace1. Only sample chains for which
+     * the default SDR encoding is the sole presentable color space. */
+
+    for (UINT i = 0; i <= DXGI_COLOR_SPACE_YCBCR_STUDIO_G24_TOPLEFT_P2020 && hr == S_OK; i++) {
+        if (i == DXGI_COLOR_SPACE_RESERVED)
+            continue;
+        UINT support = 0;
+        hr = color->lpVtbl->CheckColorSpaceSupport(color, (DXGI_COLOR_SPACE_TYPE)i, &support);
+        if (SUCCEEDED(hr) && ((support & 1) != 0) != (i == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))
+            hr = S_FALSE;
+    }
+    color->lpVtbl->Release(color);
+    return hr;
+}
+
+static BOOL same_device(ID3D11Device *a, ID3D11Device *b)
+{
+    if (a == b)
+        return TRUE;
+    IUnknown *left = nullptr, *right = nullptr;
+    BOOL same = SUCCEEDED(a->lpVtbl->QueryInterface(a, &IID_IUnknown, (void **)&left)) &&
+                SUCCEEDED(b->lpVtbl->QueryInterface(b, &IID_IUnknown, (void **)&right)) && left == right;
+    if (left)
+        left->lpVtbl->Release(left);
+    if (right)
+        right->lpVtbl->Release(right);
+    return same;
+}
+
 HRESULT DcContentForObject(DcDevice *device, IUnknown *object, DcContent **out)
 {
     *out = nullptr;
     DcObject *own = DcObjectFrom(object);
     DcContentKind kind;
     IMimeDXGICompositionSource *source = nullptr;
+    IDXGISwapChain1 *ordinary = nullptr;
+    ID3D11Device *ordinary_device = nullptr;
     void *identity;
     if (own) {
         DcKind k = own->cls->kind;
@@ -847,14 +921,48 @@ HRESULT DcContentForObject(DcDevice *device, IUnknown *object, DcContent **out)
         if (FAILED(object->lpVtbl->QueryInterface(object, &IID_IDXGISwapChain1, (void **)&chain)))
             return E_INVALIDARG;
         HRESULT hr = chain->lpVtbl->QueryInterface(chain, &IID_IMimeDXGICompositionSource, (void **)&source);
-        chain->lpVtbl->Release(chain);
-        if (FAILED(hr))
-            return S_FALSE;
+        if (hr == E_NOINTERFACE) {
+            DXGI_SWAP_CHAIN_DESC1 desc;
+            hr = ordinary_desc(chain, &desc);
+            if (hr == S_OK)
+                hr = ordinary_sdr(chain);
+            if (hr == S_OK)
+                hr = chain->lpVtbl->GetDevice(chain, &IID_ID3D11Device, (void **)&ordinary_device);
+            if (hr != S_OK) {
+                chain->lpVtbl->Release(chain);
+                return hr == E_NOINTERFACE ? S_FALSE : hr;
+            }
+            if (device->d3d && !same_device(ordinary_device, device->d3d)) {
+                ordinary_device->lpVtbl->Release(ordinary_device);
+                chain->lpVtbl->Release(chain);
+                return DXGI_ERROR_UNSUPPORTED;
+            }
+            ordinary = chain;
+        } else if (FAILED(hr)) {
+            chain->lpVtbl->Release(chain);
+            return hr;
+        }
+        IUnknown *key = nullptr;
+        hr = chain->lpVtbl->QueryInterface(chain, &IID_IUnknown, (void **)&key);
+        if (!ordinary || FAILED(hr))
+            chain->lpVtbl->Release(chain);
+        if (FAILED(hr)) {
+            if (source)
+                source->lpVtbl->Release(source);
+            if (ordinary_device)
+                ordinary_device->lpVtbl->Release(ordinary_device);
+            return hr;
+        }
+        identity = key;
+        key->lpVtbl->Release(key); /* chain or source retains the object */
         kind = DCC_SWAPCHAIN;
-        identity = source;
     }
     for (DcContent *c = device->contents; c; c = c->next)
         if (c->identity == identity) {
+            if (ordinary) {
+                ordinary->lpVtbl->Release(ordinary);
+                ordinary_device->lpVtbl->Release(ordinary_device);
+            }
             if (own)
                 DcObjectRelease(own);
             if (source)
@@ -864,6 +972,10 @@ HRESULT DcContentForObject(DcDevice *device, IUnknown *object, DcContent **out)
         }
     DcContent *c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
     if (!c) {
+        if (ordinary) {
+            ordinary->lpVtbl->Release(ordinary);
+            ordinary_device->lpVtbl->Release(ordinary_device);
+        }
         if (own)
             DcObjectRelease(own);
         if (source)
@@ -875,11 +987,22 @@ HRESULT DcContentForObject(DcDevice *device, IUnknown *object, DcContent **out)
     c->kind = kind;
     c->identity = identity;
     c->source = source;
+    c->ordinary = ordinary;
+    c->ordinary_device = ordinary_device;
     c->object = own;
     c->next = device->contents;
     device->contents = c;
-    if (source)
-        source->lpVtbl->AddListener(source, DcSourceNotify, device);
+    if (ordinary)
+        device->ordinary_count++;
+    if (source) {
+        HRESULT hr = source->lpVtbl->AddListener(source, DcSourceNotify, device);
+        if (FAILED(hr)) {
+            c->source = nullptr;
+            source->lpVtbl->Release(source);
+            DcContentUnref(c);
+            return hr;
+        }
+    }
     *out = c;
     return S_OK;
 }
@@ -901,21 +1024,124 @@ static DXGI_FORMAT plain_format(DXGI_FORMAT format)
     }
 }
 
+/* The cached texture and SRV always refer to an independent copy, so they
+ * can survive ResizeBuffers. The source reference is scoped to this call. */
+static HRESULT copy_ordinary_frame(DcContent *c, ID3D11Device *d3d, ID3D11DeviceContext *imm,
+                                   DcFrame *f, ID3D11Texture2D **texture, DXGI_FORMAT *format)
+{
+    DXGI_SWAP_CHAIN_DESC1 chain;
+    HRESULT hr = ordinary_desc(c->ordinary, &chain);
+    if (hr == S_OK)
+        hr = ordinary_sdr(c->ordinary);
+    if (hr != S_OK)
+        return hr;
+    ID3D11Texture2D *buffer = nullptr, *copy = nullptr;
+    hr = c->ordinary->lpVtbl->GetBuffer(c->ordinary, 0, &IID_ID3D11Texture2D_, (void **)&buffer);
+    if (hr != S_OK)
+        return hr;
+    D3D11_TEXTURE2D_DESC td;
+    buffer->lpVtbl->GetDesc(buffer, &td);
+    ID3D11Device *owner;
+    buffer->lpVtbl->GetDevice(buffer, &owner);
+    BOOL compatible = owner && same_device(owner, d3d);
+    if (owner)
+        owner->lpVtbl->Release(owner);
+    if (!compatible || td.Format != chain.Format || td.MipLevels != 1 || td.ArraySize != 1 ||
+        td.SampleDesc.Count != 1 || td.SampleDesc.Quality || td.MiscFlags) {
+        hr = S_FALSE;
+        goto done;
+    }
+
+    D3D11_TEXTURE2D_DESC old = {};
+    if (c->texture)
+        ((ID3D11Texture2D *)c->texture)->lpVtbl->GetDesc((ID3D11Texture2D *)c->texture, &old);
+    if (old.Width == td.Width && old.Height == td.Height && old.Format == td.Format && c->texture) {
+        copy = (ID3D11Texture2D *)c->texture;
+        copy->lpVtbl->AddRef(copy);
+    } else {
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = td.CPUAccessFlags = 0;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        hr = d3d->lpVtbl->CreateTexture2D(d3d, &td, nullptr, &copy);
+        if (FAILED(hr))
+            goto done;
+    }
+    imm->lpVtbl->CopyResource(imm, (ID3D11Resource *)copy, (ID3D11Resource *)buffer);
+    hr = d3d->lpVtbl->GetDeviceRemovedReason(d3d);
+    if (FAILED(hr)) {
+        copy->lpVtbl->Release(copy);
+    } else {
+        hr = S_OK;
+        *texture = copy;
+        *format = td.Format;
+        f->width = td.Width;
+        f->height = td.Height;
+        f->source = (RECT){0, 0, (LONG)td.Width, (LONG)td.Height};
+        f->alpha = DXGI_ALPHA_MODE_IGNORE;
+    }
+done:
+    buffer->lpVtbl->Release(buffer);
+    return hr;
+}
+
+static HRESULT ordinary_frame(DcContent *c, ID3D11Device *d3d, DcFrame *f, ID3D11Texture2D **texture, DXGI_FORMAT *format)
+{
+    if (!same_device(d3d, c->ordinary_device))
+        return DXGI_ERROR_UNSUPPORTED;
+    ID3D11Multithread *lock;
+    HRESULT hr = d3d->lpVtbl->QueryInterface(d3d, &IID_ID3D11Multithread, (void **)&lock);
+    if (FAILED(hr))
+        return hr;
+    ID3D11DeviceContext *imm;
+    d3d->lpVtbl->GetImmediateContext(d3d, &imm);
+    if (imm) {
+        lock->lpVtbl->Enter(lock);
+        hr = copy_ordinary_frame(c, d3d, imm, f, texture, format);
+        lock->lpVtbl->Leave(lock);
+        imm->lpVtbl->Release(imm);
+    } else {
+        hr = E_FAIL;
+    }
+    lock->lpVtbl->Release(lock);
+    return hr;
+}
+
 /*
  * the content's current frame for the drawing device. the shader view stays
  * valid until the next call for the content. a texture of another device
  * cannot be read.
  */
-BOOL DcContentFrame(DcContent *c, ID3D11Device *d3d, DcFrame *f)
+HRESULT DcContentFrame(DcContent *c, ID3D11Device *d3d, UINT64 serial, DcFrame *f)
 {
     memset(f, 0, sizeof(*f));
     ID3D11Texture2D *texture = nullptr;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     switch (c->kind) {
     case DCC_SWAPCHAIN: {
+        if (c->ordinary) {
+            if (serial && c->sample_serial == serial && c->texture && c->view) {
+                D3D11_TEXTURE2D_DESC td;
+                ID3D11Texture2D *snap = (ID3D11Texture2D *)c->texture;
+                snap->lpVtbl->GetDesc(snap, &td);
+                f->width = td.Width;
+                f->height = td.Height;
+                f->source = (RECT){0, 0, (LONG)td.Width, (LONG)td.Height};
+                f->alpha = DXGI_ALPHA_MODE_IGNORE;
+                f->view = c->view;
+                return S_OK;
+            }
+            HRESULT hr = ordinary_frame(c, d3d, f, &texture, &format);
+            if (hr != S_OK) {
+                if (hr == S_FALSE || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                    hr == DXGI_ERROR_DEVICE_HUNG)
+                    clear_cached_frame(c);
+                return hr;
+            }
+            break;
+        }
         MIME_COMPOSITION_FRAME frame;
         if (c->source->lpVtbl->GetFrame(c->source, &frame) != S_OK)
-            return FALSE;
+            return S_FALSE;
         texture = (ID3D11Texture2D *)frame.Texture;
         format = frame.ViewFormat;
         f->width = frame.Width;
@@ -930,7 +1156,7 @@ BOOL DcContentFrame(DcContent *c, ID3D11Device *d3d, DcFrame *f)
     case DCC_SURFACE: {
         DcSurface *s = CONTAINING_RECORD(c->object, DcSurface, base);
         if (!s->texture)
-            return FALSE;
+            return S_FALSE;
         texture = s->texture;
         texture->lpVtbl->AddRef(texture);
         format = s->format;
@@ -946,7 +1172,7 @@ BOOL DcContentFrame(DcContent *c, ID3D11Device *d3d, DcFrame *f)
         if (c->kind == DCC_DYNAMIC) {
             object = CONTAINING_RECORD(object, DcDynamicTexture, base)->texture;
             if (!object)
-                return FALSE;
+                return S_FALSE;
         }
         DcTexture *t = CONTAINING_RECORD(object, DcTexture, base);
         texture = t->texture;
@@ -963,8 +1189,8 @@ BOOL DcContentFrame(DcContent *c, ID3D11Device *d3d, DcFrame *f)
     }
     ID3D11Device *owner;
     texture->lpVtbl->GetDevice(texture, &owner);
+    BOOL ok = c->ordinary ? same_device(owner, d3d) : owner == d3d;
     owner->lpVtbl->Release(owner);
-    BOOL ok = owner == d3d;
     if (ok && (c->texture != (IUnknown *)texture || !c->view || c->view_format != format)) {
         D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
         desc.Format = format;
@@ -985,7 +1211,11 @@ BOOL DcContentFrame(DcContent *c, ID3D11Device *d3d, DcFrame *f)
         }
     }
     texture->lpVtbl->Release(texture);
-    if (ok)
+    if (ok) {
         f->view = c->view;
-    return ok;
+        if (c->ordinary)
+            c->sample_serial = serial;
+        return S_OK;
+    }
+    return c->ordinary ? E_FAIL : S_FALSE;
 }

@@ -1350,3 +1350,122 @@
     case MIME_SVC_NtUserSetProcessDefaultLayout:
         v[0] = a[0];
         return MxCallService(number, v);
+    case MIME_SVC_NtUserGetDisplayConfigBufferSizes:
+        v[0] = a[0];
+        v[1] = a[1];
+        return MxCallService(number, v);
+    case MIME_SVC_NtUserQueryDisplayConfig:
+        v[0] = a[0];
+        v[1] = a[1];
+        v[2] = a[2];
+        v[3] = a[3];
+        v[4] = a[4];
+        return MxCallService(number, v);
+    case MIME_SVC_NtUserDisplayConfigGetDeviceInfo:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIOpenAdapterFromLuid:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDICloseAdapter:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDICreateDevice:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIDestroyDevice:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDICreateContext:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDICreateContextVirtual:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIDestroyContext:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDICreateAllocation:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIDestroyAllocation:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIDestroyAllocation2:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDICreateSynchronizationObject:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIDestroySynchronizationObject:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIWaitForSynchronizationObjectFromGpu:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIWaitForSynchronizationObjectFromCpu:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIWaitForSynchronizationObject:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDISignalSynchronizationObject:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDISignalSynchronizationObjectFromCpu:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDISignalSynchronizationObjectFromGpu:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDISignalSynchronizationObjectFromGpu2:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIQueryAllocationResidency:
+        v[0] = MIME_KMT_WOW_POINTER | a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIGetDeviceState:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIRender:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDISubmitCommand:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIPresent:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDILock:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDILock2:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIUnlock:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIUnlock2:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIMakeResident:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIEvict:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIOpenResource:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIOpenResourceFromNtHandle:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIQueryResourceInfo:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIQueryResourceInfoFromNtHandle:
+        v[0] = a[0];
+        return MxCallService(number, v);
+    case MIME_SVC_NtGdiDdDDIEnumAdapters:
+        v[0] = a[0];
+        return MxCallService(number, v);

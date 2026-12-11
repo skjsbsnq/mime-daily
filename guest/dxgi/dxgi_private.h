@@ -36,6 +36,7 @@ typedef struct DxgiGpu {
  * the gpus the machine still tells.
  */
 typedef struct DxgiVulkan {
+    HMODULE module;
     VkInstance instance;
     PFN_vkGetInstanceProcAddr get_instance_proc;
     PFN_vkGetPhysicalDeviceMemoryProperties2 get_memory2;

@@ -698,14 +698,14 @@ static NTSTATUS release_vad_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR sta
 
 /* each type may appear at most once, and only the types in the allowed bit mask. */
 NTSTATUS MiCaptureExtendedParameters(const MEM_EXTENDED_PARAMETER *parameters, ULONG count, ULONG allowed,
-                                     BOOLEAN user, MI_EXTENDED *out)
+                                     BOOLEAN user, BOOLEAN wow32, MI_EXTENDED *out)
 {
     memset(out, 0, sizeof(*out));
     if (!count)
         return parameters ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
-    if (!parameters)
+    if (!parameters || (wow32 && count > 16))
         return STATUS_INVALID_PARAMETER;
-    if (user && ((ULONG_PTR)parameters & 7))
+    if (user && !wow32 && ((ULONG_PTR)parameters & 7))
         return STATUS_DATATYPE_MISALIGNMENT;
     ULONG seen = 0;
     for (ULONG i = 0; i < count; i++) {
@@ -727,6 +727,17 @@ NTSTATUS MiCaptureExtendedParameters(const MEM_EXTENDED_PARAMETER *parameters, U
         seen |= bit;
         switch (type) {
         case MemExtendedParameterAddressRequirements: {
+            if (wow32) {
+                /* The outer parameter is still 16 bytes. Its pointer and the three fields it names are 32-bit. */
+                ULONG range[3];
+                NTSTATUS status = KiCopyFromUser(range, (PVOID)(ULONG_PTR)(ULONG)p.ULong64, sizeof(range));
+                if (!NT_SUCCESS(status))
+                    return status;
+                out->Lowest = range[0];
+                out->Highest = range[1];
+                out->Alignment = range[2];
+                break;
+            }
             MEM_ADDRESS_REQUIREMENTS r;
             if (user) {
                 if ((ULONG_PTR)p.Pointer & 7)
@@ -795,7 +806,8 @@ NTSTATUS MiZeroBitsHighest(ULONG_PTR zero_bits, ULONG_PTR *highest)
 /* ----------------------------------------------------------------- allocation */
 
 static NTSTATUS allocate_virtual(PEPROCESS process, PVOID *base_io, SIZE_T *size_io, ULONG type, ULONG protect,
-                                 ULONG_PTR zero_bits, const MI_EXTENDED *extended, BOOLEAN native_teb)
+                                 ULONG_PTR zero_bits, const MI_EXTENDED *extended, BOOLEAN native_teb,
+                                 ULONG64 section_view_id)
 {
     PMMADDRESS_SPACE as = &process->AddressSpace;
     MI_EXTENDED none = {};
@@ -958,7 +970,8 @@ static NTSTATUS allocate_virtual(PEPROCESS process, PVOID *base_io, SIZE_T *size
     } else {
         PMMVAD vad = MiFindVad(as, start);
         if (!vad || end > vad->EndVa || (vad->Flags & MM_VAD_PLACEHOLDER) || vad->Type == MiVadShared ||
-            vad->Type == MiVadImage)
+            vad->Type == MiVadImage ||
+            (section_view_id && (vad->Type != MiVadMapped || vad->SectionViewId != section_view_id)))
             status = STATUS_CONFLICTING_ADDRESSES;
         else if (reset && vad->Type == MiVadMapped && vad->Section && !vad->Section->File &&
                  !(vad->Section->Flags & (SEC_IMAGE | MI_SECTION_PHYSICAL))) {
@@ -978,7 +991,8 @@ static NTSTATUS allocate_virtual(PEPROCESS process, PVOID *base_io, SIZE_T *size
                     MiLockAddressSpace(as);
                     if (NT_SUCCESS(status)) {
                         vad = MiFindVad(as, start);
-                        if (!vad || end > vad->EndVa || vad->Section != sec || (vad->Flags & MM_VAD_PLACEHOLDER))
+                        if (!vad || end > vad->EndVa || vad->Section != sec || (vad->Flags & MM_VAD_PLACEHOLDER) ||
+                            (section_view_id && vad->SectionViewId != section_view_id))
                             status = STATUS_CONFLICTING_ADDRESSES;
                     }
                     ObDereferenceObject(sec);
@@ -999,12 +1013,17 @@ static NTSTATUS allocate_virtual(PEPROCESS process, PVOID *base_io, SIZE_T *size
 NTSTATUS MiAllocateVirtualEx(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG type, ULONG protect,
                              ULONG_PTR zero_bits, const MI_EXTENDED *extended)
 {
-    return allocate_virtual(process, base, size, type, protect, zero_bits, extended, FALSE);
+    return allocate_virtual(process, base, size, type, protect, zero_bits, extended, FALSE, 0);
 }
 
 NTSTATUS MiAllocateNativeTeb(PEPROCESS process, PVOID *base, SIZE_T *size)
 {
-    return allocate_virtual(process, base, size, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE, 0, nullptr, TRUE);
+    return allocate_virtual(process, base, size, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE, 0, nullptr, TRUE, 0);
+}
+
+NTSTATUS MiCommitSectionView(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG protect, ULONG64 view_id)
+{
+    return allocate_virtual(process, base, size, MEM_COMMIT, protect, 0, nullptr, FALSE, view_id);
 }
 
 NTSTATUS MiAllocateVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG type, ULONG protect)
@@ -1871,7 +1890,8 @@ NTSTATUS NTAPI NtAllocateVirtualMemoryEx(HANDLE process_handle, PVOID *base, PSI
     if (!NT_SUCCESS(KiCopyFromUser(&b, base, sizeof(b))) || !NT_SUCCESS(KiCopyFromUser(&s, size, sizeof(s))))
         return STATUS_ACCESS_VIOLATION;
     MI_EXTENDED ext;
-    NTSTATUS status = MiCaptureExtendedParameters(parameters, count, 0x7E, KeGetPreviousMode() == UserMode, &ext);
+    NTSTATUS status = MiCaptureExtendedParameters(parameters, count, 0x7E, KeGetPreviousMode() == UserMode,
+                                                  FALSE, &ext);
     if (!NT_SUCCESS(status))
         return status;
     PEPROCESS process;
@@ -2427,11 +2447,15 @@ NTSTATUS NTAPI NtSetInformationVirtualMemory(HANDLE process_handle, ULONG klass,
                 status = STATUS_INVALID_PARAMETER_5;
             break;
         case VmCfgCallTargetInformation:
-            /* every target counts as processed. */
-            if (cfg.Processed && user) {
-                ULONG done = cfg.Entries;
-                status = KiCopyToUser(cfg.Processed, &done, sizeof(done));
+            if (cfg.Processed) {
+                ULONG done = 0;
+                if (user)
+                    status = KiCopyToUser(cfg.Processed, &done, sizeof(done));
+                else
+                    *cfg.Processed = 0;
             }
+            if (NT_SUCCESS(status))
+                status = STATUS_NOT_SUPPORTED;
             break;
         case VmPageDirtyStateInformation:
             break;

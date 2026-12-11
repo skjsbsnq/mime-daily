@@ -198,8 +198,9 @@ FORCEINLINE BOOL CrIsCrl(const cr_cert *c)
 typedef struct cr_change cr_change;
 typedef struct cr_reg {
     HKEY key;
+    HKEY catalog;
     BOOL loading;
-    ULONGLONG stamp;
+    ULONGLONG stamp, catalog_stamp;
     cr_change *change;  /* the registry watch behind the events programs registered for changes. */
     HANDLE internal;    /* auto reset, set when the registry changed since the store was read. */
 } cr_reg;
@@ -269,6 +270,7 @@ BOOL CrSameCrl(PCCRL_CONTEXT a, PCCRL_CONTEXT b);
 /* ------------------------------------------------------------------ system stores, sysstore.c */
 
 /* the system, system registry and physical providers of CertOpenStore. */
+HCERTSTORE CrCapturePhysicalRoot(HKEY parent);
 HCERTSTORE CrOpenSystemStore(ULONG_PTR provider, DWORD flags, const void *para);
 /* the registry side of the changes made to a system registry store. */
 BOOL CrRegWriteCert(cr_store *store, PCCERT_CONTEXT cert);

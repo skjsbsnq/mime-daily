@@ -4,8 +4,27 @@ typedef struct HEADER {USHORT Data,Total,Type,Offset;ULONG_PTR Process,Thread;UL
 typedef struct MESSAGE {HEADER h;ULONG Payload;BYTE spare[16];} MESSAGE;
 typedef struct PA {ULONG Flags,Qos[3];SIZE_T Max,Bandwidth,Pool,Section,View,Total;ULONG Types;} PA;
 typedef struct ATTR {ULONG Allocated,Valid;ULONG Flags;HANDLE Handle;ULONG Type,Access;} ATTR;
-static HANDLE listener,go,done,source_event,read_event;static unsigned failures;static const WCHAR path[]=L"\\RPC Control\\MimeBatch9AlpcContract";
-static void check(BOOL ok,const char*s){HANDLE o=GetStdHandle(STD_OUTPUT_HANDLE);WriteFile(o,ok?"PASS ":"FAIL ",5,0,0);WriteFile(o,s,lstrlenA(s),0,0);WriteFile(o,"\r\n",2,0,0);failures+=!ok;}
+static HANDLE listener,go,done,source_event,read_event;
+static LONG failures;
+static const WCHAR path[]=L"\\RPC Control\\MimeBatch9AlpcContract";
+static void check(BOOL ok, const char *message)
+{
+    char line[256];
+    DWORD length = lstrlenA(message), written;
+    if (length > sizeof(line) - 7)
+        ExitProcess(2);
+    const char *prefix = ok ? "PASS " : "FAIL ";
+    for (DWORD i = 0; i < 5; i++)
+        line[i] = prefix[i];
+    for (DWORD i = 0; i < length; i++)
+        line[5 + i] = message[i];
+    line[5 + length] = '\r';
+    line[6 + length] = '\n';
+    if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, length + 7, &written, nullptr) || written != length + 7)
+        ExitProcess(2);
+    if (!ok)
+        InterlockedIncrement(&failures);
+}
 static LARGE_INTEGER deadline(void){return (LARGE_INTEGER){.QuadPart=-30000000};}
 static NTSTATUS recv(HANDLE p,MESSAGE*m,SIZE_T*n,ATTR*a){LARGE_INTEGER t=deadline();return NtAlpcSendWaitReceivePort(p,0,0,0,m,n,a,&t);}
 static DWORD WINAPI client(void*arg){
@@ -53,13 +72,19 @@ static DWORD WINAPI client(void*arg){
         s=NtAlpcSendWaitReceivePort(dp,0x20000,&ds,0,&dr,&dsz,&da,&t);
         check(s==0&&dr.Payload==0x77770002&&(da.Valid&0x10000000)&&!(da.Flags&0x40000)&&da.Handle&&da.Type==0x10,"direct-handle port delivers live handle inline");
         if(s==0&&da.Handle){check(WaitForSingleObject(da.Handle,0)==WAIT_OBJECT_0,"direct handle references signaled event");CloseHandle(da.Handle);}
-        CloseHandle(dp);
+        /* The listener also receives disconnect notifications. Keep the direct port
+         * alive until the server has finished its short-buffer datagram test. */
     }
     send.h.Id=0;send.h.Callback=0;send.h.Type=3;send.h.Total=sizeof(HEADER);send.h.Data=4;
     check(NtAlpcSendWaitReceivePort(p,0,&send,0,0,0,0,0)==(NTSTATUS)0xc000000d,"mismatched short message header rejected");
     send.h.Total=sizeof(HEADER)+4;send.Payload=0x99aa;
     check(NtAlpcSendWaitReceivePort(p,0,&send,0,0,0,0,0)==0,"queue datagram");
-    SetEvent(done);WaitForSingleObject(go,3000);CloseHandle(p);return failures!=0;
+    SetEvent(done);
+    check(WaitForSingleObject(go, 4000) == WAIT_OBJECT_0, "server consumed datagram before disconnect");
+    CloseHandle(p);
+    if (dp)
+        CloseHandle(dp);
+    return failures != 0;
 }
 void mainCRTStartup(void){
     if(wcsstr(GetCommandLineW(),L"--alpc-client")){ExitProcess(client((void*)1));}

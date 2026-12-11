@@ -9,6 +9,7 @@
 #include "dcomp_private.h"
 #include "dcomp_dxbc.h"
 #include <mime/ntuser.h>
+#include <mime/d3d11_mime.h>
 
 static const GUID IID_ID3D11Texture2D_ = {0x6F15AAF2, 0xD208, 0x4E89, {0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C}};
 static const GUID IID_ID3D11Multithread_ = {0x9B7E4E00, 0x342C, 0x4106, {0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0}};
@@ -80,7 +81,16 @@ static DcGpu *gpu_create(ID3D11Device *d3d)
     d3d->lpVtbl->AddRef(d3d);
     d3d->lpVtbl->GetImmediateContext(d3d, &gpu->immediate);
     d3d->lpVtbl->QueryInterface(d3d, &IID_ID3D11Multithread_, (void **)&gpu->multithread);
-    BOOL ok = SUCCEEDED(d3d->lpVtbl->CreateDeferredContext(d3d, 0, &gpu->deferred));
+    /* The compositor records only its own output and stable source snapshots. */
+    IMimeD3D11CompositionDevice *mime;
+    HRESULT context;
+    if (SUCCEEDED(d3d->lpVtbl->QueryInterface(d3d, &IID_IMimeD3D11CompositionDevice, (void **)&mime))) {
+        context = mime->lpVtbl->CreateContext(mime, &gpu->deferred);
+        mime->lpVtbl->Release(mime);
+    } else {
+        context = d3d->lpVtbl->CreateDeferredContext(d3d, 0, &gpu->deferred);
+    }
+    BOOL ok = SUCCEEDED(context);
     ok = ok && SUCCEEDED(d3d->lpVtbl->CreateVertexShader(d3d, vs_dcomp, sizeof(vs_dcomp), nullptr, &gpu->vs));
     ok = ok && SUCCEEDED(d3d->lpVtbl->CreatePixelShader(d3d, ps_dcomp, sizeof(ps_dcomp), nullptr, &gpu->ps));
     for (UINT i = 0; i < 2 && ok; i++) {
@@ -183,6 +193,7 @@ static DcGpu *gpu_for(DcDevice *device, ID3D11Device *d3d)
 void DcOutputRelease(DcOutput *output)
 {
     release((IUnknown *)output->rtv);
+    release((IUnknown *)output->staging);
     release((IUnknown *)output->back);
     release((IUnknown *)output->swapchain);
     release((IUnknown *)output->device);
@@ -196,23 +207,35 @@ void DcOutputRelease(DcOutput *output)
 }
 
 /* the swap chain matches the client area and is remade when the window resizes. */
-static BOOL ensure_output(DcTarget *t, DcGpu *gpu, UINT width, UINT height)
+static HRESULT ensure_output(DcTarget *t, DcGpu *gpu, UINT width, UINT height, BOOL retry_native)
 {
     DcOutput *o = &t->output;
+    HRESULT hr;
+    if (!o->swapchain && o->back && (o->width != width || o->height != height))
+        DcOutputRelease(o);
+    if (o->staging && (o->width != width || o->height != height)) {
+        release((IUnknown *)o->staging);
+        o->staging = nullptr;
+        o->staging_pending = FALSE;
+        o->opaque_active = FALSE;
+    }
+    if (!o->device) {
+        o->device = gpu->device;
+        gpu->device->lpVtbl->AddRef(gpu->device);
+    }
     if (o->swapchain && (o->width != width || o->height != height)) {
         release((IUnknown *)o->rtv);
         release((IUnknown *)o->back);
         o->rtv = nullptr;
         o->back = nullptr;
-        if (FAILED(o->swapchain->lpVtbl->ResizeBuffers((IDXGISwapChain1 *)o->swapchain, 0, width, height,
-                                                       DXGI_FORMAT_UNKNOWN, 0))) {
-            release((IUnknown *)o->swapchain);
-            o->swapchain = nullptr;
-        }
+        o->composed = FALSE;
+        hr = o->swapchain->lpVtbl->ResizeBuffers(o->swapchain, 0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(hr))
+            return hr;
         o->width = width;
         o->height = height;
     }
-    if (!o->swapchain) {
+    if (!o->swapchain && (!o->back || retry_native)) {
         DXGI_SWAP_CHAIN_DESC1 desc = {};
         desc.Width = width;
         desc.Height = height;
@@ -224,24 +247,132 @@ static BOOL ensure_output(DcTarget *t, DcGpu *gpu, UINT width, UINT height)
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         /* the tree has per-pixel alpha and the window shows what is behind it, so the host must too. */
         desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-        if (FAILED(gpu->factory->lpVtbl->CreateSwapChainForHwnd(gpu->factory, (IUnknown *)gpu->device, t->hwnd, &desc,
-                                                                nullptr, nullptr, &o->swapchain)))
-            return FALSE;
+        hr = gpu->factory->lpVtbl->CreateSwapChainForHwnd(gpu->factory, (IUnknown *)gpu->device, t->hwnd,
+                                                          &desc, nullptr, nullptr, &o->swapchain);
+        if (FAILED(hr))
+            return hr;
+        release((IUnknown *)o->rtv);
+        release((IUnknown *)o->back);
+        o->rtv = nullptr;
+        o->back = nullptr;
+        o->composed = FALSE;
         o->width = width;
         o->height = height;
     }
     if (!o->back) {
-        if (FAILED(o->swapchain->lpVtbl->GetBuffer(o->swapchain, 0, &IID_ID3D11Texture2D_, (void **)&o->back)))
-            return FALSE;
-        if (FAILED(gpu->device->lpVtbl->CreateRenderTargetView(gpu->device, (ID3D11Resource *)o->back, nullptr,
-                                                               &o->rtv)))
-            return FALSE;
+        hr = o->swapchain->lpVtbl->GetBuffer(o->swapchain, 0, &IID_ID3D11Texture2D_, (void **)&o->back);
+        if (FAILED(hr))
+            return hr;
     }
-    if (!o->device) {
-        o->device = gpu->device;
-        gpu->device->lpVtbl->AddRef(gpu->device);
+    if (!o->rtv) {
+        hr = gpu->device->lpVtbl->CreateRenderTargetView(gpu->device, (ID3D11Resource *)o->back, nullptr, &o->rtv);
+        if (FAILED(hr))
+            return hr;
     }
-    return TRUE;
+    return S_OK;
+}
+
+static HRESULT prepare_staging(DcTarget *t, DcGpu *gpu, UINT width, UINT height, MIME_OPAQUE_PRESENT *target)
+{
+    DcOutput *o = &t->output;
+    if ((UINT64)width * height > (256u * 1024 * 1024) / 4 ||
+        !NtUserCallHwndParam(t->hwnd, (ULONG_PTR)target, MIME_HWNDPARAM_PREPAREOPAQUE) ||
+        target->Width != width || target->Height != height)
+        return DXGI_ERROR_UNSUPPORTED;
+    if (o->staging)
+        return S_OK;
+
+    ID3D11Device *device = gpu->device;
+    HRESULT hr = device->lpVtbl->GetDeviceRemovedReason(device);
+    if (FAILED(hr))
+        return hr;
+    D3D11_TEXTURE2D_DESC desc = {.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_STAGING,
+        .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+    ID3D11Texture2D *staging;
+    hr = device->lpVtbl->CreateTexture2D(device, &desc, nullptr, &staging);
+    if (FAILED(hr))
+        return hr;
+    if (!o->back) {
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        hr = device->lpVtbl->CreateTexture2D(device, &desc, nullptr, &o->back);
+        if (FAILED(hr)) {
+            staging->lpVtbl->Release(staging);
+            return hr;
+        }
+    }
+    o->staging = staging;
+    o->width = width;
+    o->height = height;
+    return S_OK;
+}
+
+static HRESULT execute_composition(DcGpu *gpu, ID3D11CommandList *list)
+{
+    const BOOL checked = TRUE;
+    HRESULT hr = list->lpVtbl->SetPrivateData(list, &MIME_D3D11_COMPOSITOR_COMMANDS, sizeof(checked), &checked);
+    if (FAILED(hr))
+        return hr;
+    gpu->immediate->lpVtbl->ExecuteCommandList(gpu->immediate, list, TRUE);
+    return gpu->device->lpVtbl->GetDeviceRemovedReason(gpu->device);
+}
+
+/* Submit mapped rows directly. Win32k captures and checks alpha before
+ * entering the USER lock, then validates the target again at submission. */
+static HRESULT present_staging(DcTarget *t, DcGpu *gpu, const MIME_OPAQUE_PRESENT *target, BOOL submit)
+{
+    DcOutput *o = &t->output;
+    if (submit) {
+        ID3D11DeviceContext *ctx = gpu->deferred;
+        ctx->lpVtbl->CopyResource(ctx, (ID3D11Resource *)o->staging, (ID3D11Resource *)o->back);
+        ID3D11CommandList *list;
+        HRESULT hr = ctx->lpVtbl->FinishCommandList(ctx, FALSE, &list);
+        if (FAILED(hr))
+            return hr;
+        if (gpu->multithread)
+            gpu->multithread->lpVtbl->Enter(gpu->multithread);
+        hr = execute_composition(gpu, list);
+        if (gpu->multithread)
+            gpu->multithread->lpVtbl->Leave(gpu->multithread);
+        list->lpVtbl->Release(list);
+        if (FAILED(hr))
+            return hr;
+        o->staging_pending = TRUE;
+        o->staging_window_generation = target->WindowGeneration;
+        o->staging_monitor_generation = target->MonitorGeneration;
+    }
+    D3D11_MAPPED_SUBRESOURCE map;
+    ULONGLONG deadline = GetTickCount64() + 4;
+    HRESULT hr;
+    do {
+        hr = gpu->immediate->lpVtbl->Map(gpu->immediate, (ID3D11Resource *)o->staging, 0, D3D11_MAP_READ,
+                                        D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+        if (hr != DXGI_ERROR_WAS_STILL_DRAWING)
+            break;
+        Sleep(1);
+    } while (GetTickCount64() < deadline);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+        return S_FALSE;
+    o->staging_pending = FALSE;
+    if (FAILED(hr))
+        return hr;
+    MIME_OPAQUE_BITS frame = {*target, map.RowPitch, (ULONG64)(ULONG_PTR)map.pData};
+    NTSTATUS status = (NTSTATUS)NtUserCallHwndParam(t->hwnd, (ULONG_PTR)&frame, MIME_HWNDPARAM_PRESENTOPAQUEBITS);
+    gpu->immediate->lpVtbl->Unmap(gpu->immediate, (ID3D11Resource *)o->staging, 0);
+    if (status == STATUS_RETRY)
+        return S_FALSE;
+    if (status == STATUS_NOT_SUPPORTED)
+        return DXGI_ERROR_UNSUPPORTED;
+    if (status == STATUS_NO_MEMORY)
+        return E_OUTOFMEMORY;
+    if (status != STATUS_SUCCESS)
+        return HRESULT_FROM_NT(status);
+    o->opaque_active = TRUE;
+    o->opaque_window_generation = target->WindowGeneration;
+    o->opaque_monitor_generation = target->MonitorGeneration;
+    return S_OK;
 }
 
 /* ------------------------------------------------------------------ the draw list */
@@ -249,6 +380,7 @@ static BOOL ensure_output(DcTarget *t, DcGpu *gpu, UINT width, UINT height)
 typedef struct DcDraw {
     ID3D11ShaderResourceView *view;
     BOOL linear;
+    BOOL owned_view;
     int blend;
     float constants[CB_REGISTERS * 4];
 } DcDraw;
@@ -279,7 +411,8 @@ typedef struct DcBuild {
     BYTE *bits;
     DcDraw *draws;
     UINT draw_count, draw_capacity;
-    BOOL failed;
+    HRESULT error;
+    UINT64 sample_serial;
 } DcBuild;
 
 /* multiplies 3x2 affine matrices, a applies first. */
@@ -323,7 +456,7 @@ static DcDraw *add_draw(DcBuild *c)
         UINT capacity = c->draw_capacity ? c->draw_capacity * 2 : 16;
         DcDraw *grown = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*grown));
         if (!grown) {
-            c->failed = TRUE;
+            c->error = E_OUTOFMEMORY;
             return nullptr;
         }
         if (c->draw_count)
@@ -386,8 +519,13 @@ static void draw_content(DcBuild *c, const DcVisualState *s, const DcWalk *walk,
         frame.width = frame.height = 1;
         frame.source = (RECT){0, 0, 1, 1};
         frame.alpha = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    } else if (!content || !DcContentFrame(content, c->gpu->device, &frame)) {
-        return;
+    } else {
+        HRESULT hr = content ? DcContentFrame(content, c->gpu->device, c->sample_serial, &frame) : S_FALSE;
+        if (hr != S_OK) {
+            if (FAILED(hr))
+                c->error = hr;
+            return;
+        }
     }
     float width = (float)(frame.source.right - frame.source.left);
     float height = (float)(frame.source.bottom - frame.source.top);
@@ -479,6 +617,9 @@ static void draw_content(DcBuild *c, const DcVisualState *s, const DcWalk *walk,
     for (int j = 0; j < 4; j++)
         cb[124 + j] = color[16 + j];
     d->view = frame.view;
+    d->owned_view = !solid && content && content->ordinary;
+    if (d->owned_view)
+        d->view->lpVtbl->AddRef(d->view);
     d->linear = w->interpolation != DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
     if (layout->on && !solid)
         d->linear = layout->interpolation != DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
@@ -591,7 +732,7 @@ static void draw_software(DcBuild *c, const DcVisualState *s, const DcWalk *walk
         frame.Source = (RECT){0, 0, 1, 1};
         frame.Matrix._11 = frame.Matrix._22 = 1.0f;
     } else {
-        if (!content || content->kind != DCC_SWAPCHAIN ||
+        if (!content || !content->source || content->kind != DCC_SWAPCHAIN ||
             content->source->lpVtbl->GetFrame(content->source, &frame) != S_OK)
             return;
         HRESULT hr =
@@ -736,8 +877,10 @@ static HRESULT compose_software(DcTarget *t, UINT width, UINT height)
     HDC dc = GetDC(t->hwnd);
     if (!dc)
         return E_FAIL;
-    BitBlt(dc, 0, 0, (int)width, (int)height, o->dc, 0, 0, SRCCOPY);
+    BOOL blitted = BitBlt(dc, 0, 0, (int)width, (int)height, o->dc, 0, 0, SRCCOPY);
     ReleaseDC(t->hwnd, dc);
+    if (!blitted)
+        return E_FAIL;
     /* a window without a redirection bitmap shows its surface once it is known to hold the composition. */
     HWND root = GetAncestor(t->hwnd, GA_ROOT);
     if (root && !GetPropW(root, MAKEINTATOM(MIME_PROP_COMPOSITION)))
@@ -757,6 +900,8 @@ static ID3D11Device *tree_device(const DcVisual *visual, UINT depth)
     if (s->content) {
         DcContent *content = s->content;
         ID3D11Texture2D *texture = nullptr;
+        if (content->ordinary_device)
+            return content->ordinary_device;
         if (content->kind == DCC_SWAPCHAIN) {
             MIME_COMPOSITION_FRAME frame;
             if (content->source->lpVtbl->GetFrame(content->source, &frame) == S_OK)
@@ -809,16 +954,81 @@ static ID3D11Device *own_device(DcDevice *d)
     return d->own_d3d;
 }
 
-HRESULT DcCompose(DcTarget *t)
+void DcTargetDropDirect(DcTarget *t)
+{
+    if (t->direct) {
+        t->direct->lpVtbl->Detach(t->direct, t->hwnd);
+        t->direct->lpVtbl->Release(t->direct);
+        t->direct = nullptr;
+    }
+    t->direct_active = FALSE;
+}
+
+/* Accept only an unmodified path through the tree to its only content. */
+static IMimeDXGICompositionSource *direct_source(const DcVisual *visual)
+{
+    for (UINT depth = 0; visual && depth <= MAX_DEPTH; depth++) {
+        const DcVisualState *s = &visual->committed;
+        if (!s->visible || s->effect || s->clip_kind || s->layout.on || s->transform_parent ||
+            s->offset_x.animation || s->offset_y.animation || s->offset_z.animation || s->opacity.animation ||
+            s->offset_x.value != 0.0f || s->offset_y.value != 0.0f || s->offset_z.value != 0.0f ||
+            s->opacity.value != 1.0f || s->transform_kind == 1 ||
+            (s->composite_mode != DCOMPOSITION_COMPOSITE_MODE_INHERIT &&
+             s->composite_mode != DCOMPOSITION_COMPOSITE_MODE_SOURCE_OVER))
+            return nullptr;
+        if (s->transform_kind) {
+            for (UINT i = 0; i < 16; i++)
+                if (s->matrix[i] != (i % 5 ? 0.0f : 1.0f))
+                    return nullptr;
+        }
+        if (s->content)
+            return !s->child_count && s->content->kind == DCC_SWAPCHAIN ? s->content->source : nullptr;
+        visual = s->child_count == 1 ? s->children[0] : nullptr;
+    }
+    return nullptr;
+}
+
+static BOOL uses_source(const DcVisual *visual, IUnknown *source, UINT depth);
+
+static BOOL attach_direct(DcTarget *t)
+{
+    DcDevice *device = t->base.device;
+    IMimeDXGICompositionSource *source = direct_source(t->root_committed);
+    for (DcTarget *other = device->targets; other && source; other = other->next_in_device)
+        if (other != t && other->root_committed && uses_source(other->root_committed, (IUnknown *)source, 0))
+            source = nullptr;
+    IMimeDXGICompositionDirect *next = nullptr;
+    if (source && !DcTargetShared(t))
+        source->lpVtbl->QueryInterface(source, &IID_IMimeDXGICompositionDirect, (void **)&next);
+    if (t->direct != next)
+        DcTargetDropDirect(t);
+    if (!next)
+        return FALSE;
+    HRESULT hr = next->lpVtbl->Attach(next, t->hwnd, (IUnknown *)device->d3d);
+    if (SUCCEEDED(hr) && !t->direct)
+        t->direct = next;
+    else
+        next->lpVtbl->Release(next);
+    if (FAILED(hr))
+        DcTargetDropDirect(t);
+    t->direct_active = hr == S_OK;
+    if (t->direct_active)
+        DcOutputRelease(&t->output);
+    return t->direct_active;
+}
+
+static HRESULT compose(DcTarget *t, BOOL new_frame)
 {
     DcDevice *d = t->base.device;
     t->needs_compose = FALSE;
     RECT client;
-    if (!IsWindow(t->hwnd) || !GetClientRect(t->hwnd, &client))
+    if (!IsWindow(t->hwnd) || !GetClientRect(t->hwnd, &client) || IsRectEmpty(&client)) {
+        DcTargetDropDirect(t);
         return S_FALSE;
+    }
+    if (attach_direct(t))
+        return S_OK;
     UINT width = client.right - client.left, height = client.bottom - client.top;
-    if (!width || !height)
-        return S_FALSE;
     /* a device made without one draws with the device of its content, the last one when there is none. */
     ID3D11Device *d3d = d->d3d;
     if (!d3d && t->root_committed)
@@ -839,10 +1049,40 @@ HRESULT DcCompose(DcTarget *t)
         return compose_software(t, width, height);
     dxgi->lpVtbl->Release(dxgi);
     DcGpu *gpu = gpu_for(d, d3d);
-    if (!gpu || !ensure_output(t, gpu, width, height))
+    if (!gpu)
         return E_FAIL;
+    if (t->output.bits)
+        DcOutputRelease(&t->output);
+    MIME_OPAQUE_PRESENT target = {};
+    DcOutput *o = &t->output;
+    BOOL eligible = o->opaque_active || o->staging_pending;
+    if (eligible)
+        eligible = !!NtUserCallHwndParam(t->hwnd, (ULONG_PTR)&target, MIME_HWNDPARAM_PREPAREOPAQUE) &&
+                   target.Width == width && target.Height == height;
+    if (o->staging_pending && !new_frame && eligible && o->width == width && o->height == height &&
+        target.WindowGeneration == o->staging_window_generation &&
+        target.MonitorGeneration == o->staging_monitor_generation) {
+        HRESULT hr = present_staging(t, gpu, &target, FALSE);
+        o->composed = hr == S_OK;
+        o->retry_native = FAILED(hr);
+        return hr;
+    }
+    o->staging_pending = FALSE;
+    BOOL retry_native = o->retry_native || (o->opaque_active &&
+        (!eligible || o->opaque_window_generation != target.WindowGeneration ||
+         o->opaque_monitor_generation != target.MonitorGeneration));
+    HRESULT hr = ensure_output(t, gpu, width, height, retry_native);
+    if (hr == DXGI_ERROR_UNSUPPORTED && !o->swapchain) {
+        hr = prepare_staging(t, gpu, width, height, &target);
+        if (SUCCEEDED(hr))
+            hr = ensure_output(t, gpu, width, height, FALSE);
+    }
+    if (FAILED(hr))
+        return hr;
 
     DcBuild c = {t, gpu, DcNow(), width, height};
+    if (d->ordinary_count)
+        c.sample_serial = ++d->sample_serial;
     if (t->root_committed) {
         DcWalk w = {};
         DcMatrixIdentity(w.matrix);
@@ -852,10 +1092,9 @@ HRESULT DcCompose(DcTarget *t)
         w.backface = DCOMPOSITION_BACKFACE_VISIBILITY_VISIBLE;
         walk(&c, t->root_committed, &w, 0);
     }
-    if (c.failed) {
-        if (c.draws)
-            HeapFree(GetProcessHeap(), 0, c.draws);
-        return E_OUTOFMEMORY;
+    if (FAILED(c.error)) {
+        hr = c.error;
+        goto free_draws;
     }
 
     if (gpu->multithread)
@@ -875,8 +1114,9 @@ HRESULT DcCompose(DcTarget *t)
     for (UINT i = 0; i < c.draw_count; i++) {
         const DcDraw *draw = &c.draws[i];
         D3D11_MAPPED_SUBRESOURCE mapped;
-        if (FAILED(ctx->lpVtbl->Map(ctx, (ID3D11Resource *)gpu->constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-            continue;
+        hr = ctx->lpVtbl->Map(ctx, (ID3D11Resource *)gpu->constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (FAILED(hr))
+            break;
         memcpy(mapped.pData, draw->constants, sizeof(draw->constants));
         ctx->lpVtbl->Unmap(ctx, (ID3D11Resource *)gpu->constants, 0);
         ctx->lpVtbl->PSSetShaderResources(ctx, 0, 1, &draw->view);
@@ -888,26 +1128,79 @@ HRESULT DcCompose(DcTarget *t)
     ctx->lpVtbl->PSSetShaderResources(ctx, 0, 1, &none);
     ctx->lpVtbl->OMSetRenderTargets(ctx, 0, nullptr, nullptr);
     ID3D11CommandList *list;
-    HRESULT hr = ctx->lpVtbl->FinishCommandList(ctx, FALSE, &list);
-    if (SUCCEEDED(hr)) {
-        gpu->immediate->lpVtbl->ExecuteCommandList(gpu->immediate, list, TRUE);
+    HRESULT finished = ctx->lpVtbl->FinishCommandList(ctx, FALSE, &list);
+    if (FAILED(finished)) {
+        hr = finished;
+    } else {
+        if (SUCCEEDED(hr))
+            hr = execute_composition(gpu, list);
         list->lpVtbl->Release(list);
-        /* present without waiting for the display. */
-        t->output.swapchain->lpVtbl->Present(t->output.swapchain, 0, 0);
-        t->output.composed = TRUE;
     }
     if (gpu->multithread)
         gpu->multithread->lpVtbl->Leave(gpu->multithread);
+    if (SUCCEEDED(hr)) {
+        /* Recheck the route after any change in placement or monitor configuration. */
+        BOOL opaque = o->opaque_active && !retry_native && SUCCEEDED(prepare_staging(t, gpu, width, height, &target)) &&
+                      o->opaque_window_generation == target.WindowGeneration &&
+                      o->opaque_monitor_generation == target.MonitorGeneration;
+        if (o->swapchain && !opaque)
+            hr = o->swapchain->lpVtbl->Present(o->swapchain, 0, MIME_DXGI_PRESENT_COMPOSITOR);
+        else
+            hr = DXGI_ERROR_UNSUPPORTED;
+        if (hr == DXGI_ERROR_UNSUPPORTED) {
+            hr = prepare_staging(t, gpu, width, height, &target);
+            if (SUCCEEDED(hr))
+                hr = present_staging(t, gpu, &target, TRUE);
+            o->retry_native = FAILED(hr);
+        } else if (hr == S_OK) {
+            o->opaque_active = FALSE;
+            o->retry_native = FALSE;
+        }
+        o->composed = hr == S_OK;
+    }
+free_draws:
+    if (c.sample_serial)
+        for (UINT i = 0; i < c.draw_count; i++)
+            if (c.draws[i].owned_view)
+                c.draws[i].view->lpVtbl->Release(c.draws[i].view);
     if (c.draws)
         HeapFree(GetProcessHeap(), 0, c.draws);
     return hr;
 }
 
-void DcComposeAll(DcDevice *device, BOOL only_flagged)
+static BOOL uses_ordinary(const DcVisual *v, UINT depth)
 {
-    for (DcTarget *t = device->targets; t; t = t->next_in_device)
-        if (!only_flagged || t->needs_compose)
-            DcCompose(t);
+    const DcVisualState *s = &v->committed;
+    if (depth > MAX_DEPTH || !s->visible)
+        return FALSE;
+    if (s->content && s->content->ordinary)
+        return TRUE;
+    for (UINT i = 0; i < s->child_count; i++)
+        if (uses_ordinary(s->children[i], depth + 1))
+            return TRUE;
+    return FALSE;
+}
+
+HRESULT DcComposeAll(DcDevice *device, BOOL changed)
+{
+    HRESULT result = S_OK;
+    for (DcTarget *t = device->targets; t; t = t->next_in_device) {
+        MIME_OPAQUE_PRESENT placement;
+        BOOL opaque_changed = t->output.opaque_active &&
+            (!NtUserCallHwndParam(t->hwnd, (ULONG_PTR)&placement, MIME_HWNDPARAM_PREPAREOPAQUE) ||
+             t->output.opaque_window_generation != placement.WindowGeneration ||
+             t->output.opaque_monitor_generation != placement.MonitorGeneration);
+        BOOL new_frame = changed || (device->ordinary_count && t->root_committed && uses_ordinary(t->root_committed, 0));
+        if (new_frame || t->needs_compose || opaque_changed) {
+            HRESULT hr = compose(t, changed);
+            t->needs_compose = hr != S_OK;
+            if (SUCCEEDED(result) && FAILED(hr))
+                result = hr;
+            else if (result == S_OK && hr != S_OK)
+                result = S_FALSE;
+        }
+    }
+    return result;
 }
 
 static BOOL uses_source(const DcVisual *visual, IUnknown *source, UINT depth)
@@ -931,7 +1224,7 @@ void DcSourceFrame(DcDevice *device, IUnknown *chain)
         return;
     for (DcTarget *t = device->targets; t; t = t->next_in_device)
         if (t->root_committed && uses_source(t->root_committed, (IUnknown *)source, 0))
-            DcCompose(t);
+            t->needs_compose = compose(t, TRUE) != S_OK;
     source->lpVtbl->Release(source);
 }
 
@@ -948,51 +1241,99 @@ void WINAPI DcSourceNotify(void *context, IUnknown *source)
 
 /* ------------------------------------------------------------------ reading back */
 
-/* reads a rectangle of the last frame through a staging copy of the back buffer. */
+/* Read either the ordinary compositor output or a stable snapshot of a direct source. */
+static HRESULT read_texture(ID3D11Device *device, ID3D11Texture2D *texture, DXGI_FORMAT format, BOOL opaque,
+                            const RECT *r, void *pixels, UINT pitch)
+{
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = r->right - r->left;
+    desc.Height = r->bottom - r->top;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D *staging;
+    HRESULT hr = device->lpVtbl->CreateTexture2D(device, &desc, nullptr, &staging);
+    if (FAILED(hr))
+        return hr;
+    D3D11_BOX box = {(UINT)r->left, (UINT)r->top, 0, (UINT)r->right, (UINT)r->bottom, 1};
+    ID3D11Multithread *mt = nullptr;
+    device->lpVtbl->QueryInterface(device, &IID_ID3D11Multithread_, (void **)&mt);
+    if (mt)
+        mt->lpVtbl->Enter(mt);
+    ID3D11DeviceContext *immediate;
+    device->lpVtbl->GetImmediateContext(device, &immediate);
+    immediate->lpVtbl->CopySubresourceRegion(immediate, (ID3D11Resource *)staging, 0, 0, 0, 0,
+                                                  (ID3D11Resource *)texture, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    hr = immediate->lpVtbl->Map(immediate, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped);
+    if (SUCCEEDED(hr)) {
+        for (UINT y = 0; y < desc.Height; y++) {
+            const BYTE *from = (const BYTE *)mapped.pData + (SIZE_T)y * mapped.RowPitch;
+            BYTE *to = (BYTE *)pixels + (SIZE_T)y * pitch;
+            if (format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+                for (UINT x = 0; x < desc.Width; x++, from += 4, to += 4) {
+                    to[0] = from[2];
+                    to[1] = from[1];
+                    to[2] = from[0];
+                    to[3] = opaque ? 255 : from[3];
+                }
+            } else {
+                memcpy(to, from, (SIZE_T)desc.Width * 4);
+                if (opaque)
+                    for (UINT x = 0; x < desc.Width; x++)
+                        to[(SIZE_T)x * 4 + 3] = 255;
+            }
+        }
+        immediate->lpVtbl->Unmap(immediate, (ID3D11Resource *)staging, 0);
+    }
+    immediate->lpVtbl->Release(immediate);
+    if (mt) {
+        mt->lpVtbl->Leave(mt);
+        mt->lpVtbl->Release(mt);
+    }
+    staging->lpVtbl->Release(staging);
+    return hr;
+}
+
 HRESULT DcReadTarget(DcTarget *t, const RECT *rect, void *pixels, UINT pitch)
 {
     DcOutput *o = &t->output;
-    if (!o->composed || (!o->back && !o->bits))
+    MIME_COMPOSITION_FRAME frame = {};
+    if (t->direct_active) {
+        IMimeDXGICompositionSource *source;
+        HRESULT hr = t->direct->lpVtbl->QueryInterface(t->direct, &IID_IMimeDXGICompositionSource, (void **)&source);
+        if (FAILED(hr))
+            return hr;
+        hr = source->lpVtbl->GetFrame(source, &frame);
+        source->lpVtbl->Release(source);
+        if (hr != S_OK)
+            return hr;
+    } else if (!o->composed || (!o->back && !o->bits)) {
         return S_FALSE;
-    RECT whole = {0, 0, (LONG)o->width, (LONG)o->height}, r = rect ? *rect : whole, clipped;
-    if (!IntersectRect(&clipped, &r, &whole) || !EqualRect(&clipped, &r))
+    }
+    RECT whole = {0, 0, (LONG)(frame.Texture ? frame.Width : o->width), (LONG)(frame.Texture ? frame.Height : o->height)};
+    RECT r = rect ? *rect : whole, clipped;
+    if (!IntersectRect(&clipped, &r, &whole) || !EqualRect(&clipped, &r) || (SIZE_T)(r.right - r.left) * 4 > pitch) {
+        release(frame.Texture);
         return E_INVALIDARG;
+    }
+    if (frame.Texture) {
+        ID3D11Texture2D *texture = (ID3D11Texture2D *)frame.Texture;
+        ID3D11Device *device;
+        texture->lpVtbl->GetDevice(texture, &device);
+        HRESULT hr = read_texture(device, texture, frame.ViewFormat, frame.AlphaMode == DXGI_ALPHA_MODE_IGNORE,
+                                  &r, pixels, pitch);
+        device->lpVtbl->Release(device);
+        release(frame.Texture);
+        return hr;
+    }
     if (o->bits) {
         for (LONG y = r.top; y < r.bottom; y++)
             memcpy((BYTE *)pixels + (SIZE_T)(y - r.top) * pitch, o->bits + ((SIZE_T)y * o->width + (SIZE_T)r.left) * 4,
                    (SIZE_T)(r.right - r.left) * 4);
         return S_OK;
     }
-    DcGpu *gpu = gpu_for(t->base.device, o->device);
-    if (!gpu)
-        return E_FAIL;
-    D3D11_TEXTURE2D_DESC desc = {};
-    desc.Width = r.right - r.left;
-    desc.Height = r.bottom - r.top;
-    desc.MipLevels = desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    ID3D11Texture2D *staging;
-    HRESULT hr = gpu->device->lpVtbl->CreateTexture2D(gpu->device, &desc, nullptr, &staging);
-    if (FAILED(hr))
-        return hr;
-    D3D11_BOX box = {(UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1};
-    if (gpu->multithread)
-        gpu->multithread->lpVtbl->Enter(gpu->multithread);
-    gpu->immediate->lpVtbl->CopySubresourceRegion(gpu->immediate, (ID3D11Resource *)staging, 0, 0, 0, 0,
-                                                  (ID3D11Resource *)o->back, 0, &box);
-    D3D11_MAPPED_SUBRESOURCE mapped;
-    hr = gpu->immediate->lpVtbl->Map(gpu->immediate, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped);
-    if (SUCCEEDED(hr)) {
-        for (UINT y = 0; y < desc.Height; y++)
-            memcpy((BYTE *)pixels + (SIZE_T)y * pitch, (BYTE *)mapped.pData + (SIZE_T)y * mapped.RowPitch,
-                   (SIZE_T)desc.Width * 4);
-        gpu->immediate->lpVtbl->Unmap(gpu->immediate, (ID3D11Resource *)staging, 0);
-    }
-    if (gpu->multithread)
-        gpu->multithread->lpVtbl->Leave(gpu->multithread);
-    staging->lpVtbl->Release(staging);
-    return hr;
+    return read_texture(o->device, o->back, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, &r, pixels, pitch);
 }

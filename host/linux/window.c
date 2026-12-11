@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size);
+bool mime_kvm_prefault_vcpu(MimeVcpu *vcpu, uint64_t gpa, uint64_t size);
 uint32_t mime_kvm_alloc_slot(MimeVm *vm);
 bool mime_kvm_set_slot(MimeVm *vm, uint32_t slot, uint64_t ipa, uint64_t size, void *host, bool readonly);
 
@@ -444,6 +445,31 @@ void mime_window_warm(MimeVm *vm, uint64_t ipa)
         pthread_cond_signal(&g_warm_cond);
     }
     pthread_mutex_unlock(&g_warm_lock);
+}
+
+uint64_t mime_window_prefault_read(MimeVcpu *vcpu, uint64_t ipa, uint64_t size)
+{
+    const uint64_t limit = (512u << 10) + WINDOW_PAGE; /* maximum read plus alignment for an unaligned offset */
+    MimeVm *vm = vcpu->vm;
+    uint64_t begin = MIME_ALIGN_DOWN(ipa, WINDOW_PAGE);
+    uint64_t end = 0;
+    pthread_mutex_lock(WINDOW_LOCK_OF(vm));
+    MimeFileWindow *w = find_window_containing(vm, ipa, nullptr);
+    if (w) {
+        uint64_t available = w->ipa + w->size - ipa;
+        if (size > available)
+            size = available;
+        end = MIME_ALIGN_UP(ipa + size, WINDOW_PAGE);
+        /* Bound work on the caller's vCPU, including reads of very large files. */
+        if (end - begin > limit)
+            end = begin + limit;
+    }
+    pthread_mutex_unlock(WINDOW_LOCK_OF(vm));
+    if (!end)
+        return MIME_HC_STATUS_INVALID;
+    /* The guest holds a file-window reference. Ordinary faults handle any pages KVM could not map. */
+    (void)madvise(vm->window_host + (begin - MIME_WINDOW_BASE), end - begin, MADV_WILLNEED);
+    return mime_kvm_prefault_vcpu(vcpu, begin, end - begin) ? MIME_HC_STATUS_OK : MIME_HC_STATUS_UNSUPPORTED;
 }
 
 /* KVM maps windows at creation, so window faults need no lazy fill. */

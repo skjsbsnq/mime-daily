@@ -519,6 +519,8 @@ void PspExitThread(NTSTATUS status)
 
     thread->ExitStatus = status;
     thread->Tcb.Terminating = TRUE;
+    FsLocksCancelThread(thread, nullptr, FALSE);
+    IopCancelUserControls(nullptr, nullptr, thread, nullptr, FALSE, TRUE);
     PspNotifyThread(thread, FALSE);
     if (thread->Tcb.Win32Thread)
         PsWin32ThreadCallout(thread, FALSE);
@@ -566,6 +568,7 @@ void PspExitThread(NTSTATUS status)
     thread->Tcb.Header.SignalState = 1;
     KiSignalWaiters(&thread->Tcb.Header, 0);
     InsertTailList(&g_dead_threads, &thread->ThreadListEntry);
+    KiLeaveKernelQueue(thread);
     thread->Tcb.State = Terminated;
     KiSwapThread();
     KeBugCheckEx(0x00000001, (ULONG_PTR)thread, 0, 0, 0);

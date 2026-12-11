@@ -1,5 +1,6 @@
 /* windows.storage entry point and class factory. Windows registers the shell shortcut class here. */
 #include "windows_storage_private.h"
+#include "appuri.h"
 #include <mime/win32/shobjidl_ui.h>
 
 #ifndef CLASS_E_CLASSNOTAVAILABLE
@@ -53,6 +54,8 @@ static const IClassFactoryVtbl g_factory_vtbl = {
 };
 
 static CLASS_FACTORY g_factories[] = {
+    {{&g_factory_vtbl}, &CLSID_AppUriBroker, UriBrokerCreate},
+    {{&g_factory_vtbl}, &CLSID_MimeUriMarshal, UriMarshalCreate},
     {{&g_factory_vtbl}, &CLSID_ShellLink, LinkCreate},
     {{&g_factory_vtbl}, &CLSID_DestinationList, DestinationListCreate},
     {{&g_factory_vtbl}, &CLSID_EnumerableObjectCollection, ObjectCollectionCreate},

@@ -203,7 +203,7 @@ NTSTATUS NTAPI NtOpenThreadTokenEx(HANDLE thread_handle, ACCESS_MASK access, BOO
         return STATUS_ACCESS_DENIED;
     }
     PTOKEN dup = nullptr, t;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     t = thread->ImpersonationToken;
     if (!t) {
         status = STATUS_NO_TOKEN;
@@ -222,7 +222,7 @@ NTSTATUS NTAPI NtOpenThreadTokenEx(HANDLE thread_handle, ACCESS_MASK access, BOO
     }
     if (NT_SUCCESS(status))
         ObReferenceObject(t);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     ObDereferenceObject(thread);
     if (!NT_SUCCESS(status))
         return status;
@@ -271,13 +271,13 @@ NTSTATUS NTAPI NtCompareTokens(HANDLE first_handle, HANDLE second_handle, PBOOLE
         status = SepReferenceTokenByHandle(second_handle, TOKEN_QUERY, &second, nullptr);
     BOOLEAN same = FALSE;
     if (NT_SUCCESS(status)) {
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         same = first->GroupCount == second->GroupCount && first->RestrictedCount == second->RestrictedCount &&
                first->Present == second->Present && first->Enabled == second->Enabled &&
                (first->Flags & TOKEN_IS_RESTRICTED) == (second->Flags & TOKEN_IS_RESTRICTED) &&
                same_groups(first->Groups, second->Groups, first->GroupCount) &&
                same_groups(first->Restricted, second->Restricted, first->RestrictedCount);
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         status = write_caller(equal, &same, sizeof(same));
     }
     if (first)
@@ -319,7 +319,7 @@ NTSTATUS NTAPI NtDuplicateToken(HANDLE token_handle, ACCESS_MASK access, POBJECT
     if (!NT_SUCCESS(status))
         return status;
     PTOKEN dup = nullptr;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     ULONG level = qos_present ? qos.Level : source->ImpersonationLevel;
     if (source->Type == TokenImpersonation &&
         ((type == TokenImpersonation && level > source->ImpersonationLevel) ||
@@ -327,7 +327,7 @@ NTSTATUS NTAPI NtDuplicateToken(HANDLE token_handle, ACCESS_MASK access, POBJECT
         status = STATUS_BAD_IMPERSONATION_LEVEL;
     else
         dup = SepDuplicate(source, type, level, effective_only, &status);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     ObDereferenceObject(source);
     if (!dup)
         return status;
@@ -431,7 +431,7 @@ NTSTATUS NTAPI NtCreateLowBoxToken(PHANDLE new_token, HANDLE token_handle, ACCES
     }
     PTOKEN t = nullptr;
     if (NT_SUCCESS(status)) {
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         t = SepDuplicate(source, source->Type, source->ImpersonationLevel, FALSE, &status);
         if (t) {
             ULONG number = lowbox_number(package);
@@ -449,7 +449,7 @@ NTSTATUS NTAPI NtCreateLowBoxToken(PHANDLE new_token, HANDLE token_handle, ACCES
                 t->ParentTokenId = source->TokenId;
             }
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
     }
     if (caps)
         ExFreePool(caps);
@@ -495,13 +495,13 @@ NTSTATUS NTAPI NtFilterToken(HANDLE token_handle, ULONG flags, PVOID sids_to_dis
         }
     }
     if (NT_SUCCESS(status)) {
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         status = SepFilter(source, flags, disable_count, disable, delete_count, luids, restrict_count, restricting,
                            &filtered);
         PTOKEN process_token = PsCurrentProcess()->Token;
         if (NT_SUCCESS(status) && (flags & SANDBOX_INERT) && process_token && SepIsSystemToken(process_token))
             filtered->Flags |= TOKEN_SANDBOX_INERT;
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
     }
     if (source)
         ObDereferenceObject(source);
@@ -997,13 +997,13 @@ static NTSTATUS query_linked(PTOKEN token, ULONG length, PVOID info, PULONG retu
         return STATUS_INFO_LENGTH_MISMATCH;
     BOOLEAN trusted = SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, KeGetPreviousMode());
     PTOKEN dup = nullptr;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     if (!token->Linked)
         status = STATUS_NO_SUCH_LOGON_SESSION;
     else
         dup = SepDuplicate(token->Linked, trusted ? TokenPrimary : TokenImpersonation, SecurityIdentification, FALSE,
                            &status);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     if (!dup)
         return status;
     HANDLE h;
@@ -1038,13 +1038,13 @@ NTSTATUS NTAPI NtQueryInformationToken(HANDLE handle, ULONG klass, PVOID info, U
     for (;;) {
         /* measured and filled under one hold of the lock, so the buffer always fits. */
         OUTPUT measure = {nullptr, (ULONG_PTR)info, 0};
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         status = query_fill(token, klass, length, &measure);
         if (NT_SUCCESS(status) && measure.Size <= length && measure.Size <= capacity) {
             OUTPUT fill = {buffer, (ULONG_PTR)info, 0};
             query_fill(token, klass, length, &fill);
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         if (!NT_SUCCESS(status))
             break;
         status = write_length(returned, measure.Size);
@@ -1113,7 +1113,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             status = capture_sid(user, sid);
         if (!NT_SUCCESS(status))
             break;
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         ULONG i;
         for (i = 0; i < t->GroupCount; i++)
             if (SepSidEqual(sid, t->Groups[i].Sid))
@@ -1125,7 +1125,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
         } else {
             status = STATUS_INVALID_OWNER;
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         break;
     }
     case TokenPrimaryGroup: {
@@ -1140,7 +1140,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             status = capture_sid(user, sid);
         if (!NT_SUCCESS(status))
             break;
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         ULONG i;
         for (i = 0; i < t->GroupCount; i++)
             if (SepSidEqual(sid, t->Groups[i].Sid))
@@ -1154,7 +1154,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             memcpy(t->PrimaryGroup, sid, SepSidLength(sid));
             t->ModifiedId = SepAllocateLuid();
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         break;
     }
     case TokenDefaultDacl: {
@@ -1183,7 +1183,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
                 ExFreePool(acl);
             break;
         }
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (size + SepSidLength(t->PrimaryGroup) > t->DynamicCharged) {
             status = STATUS_ALLOTTED_SPACE_EXCEEDED;
         } else {
@@ -1193,7 +1193,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             acl = old;
             t->ModifiedId = SepAllocateLuid();
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         if (acl)
             ExFreePool(acl);
         break;
@@ -1211,12 +1211,12 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             status = STATUS_PRIVILEGE_NOT_HELD;
             break;
         }
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (t->InUse)
             status = STATUS_TOKEN_ALREADY_IN_USE;
         else
             t->SessionId = session;
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         break;
     }
     case TokenVirtualizationAllowed:
@@ -1236,7 +1236,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             status = STATUS_PRIVILEGE_NOT_HELD;
             break;
         }
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (klass == TokenVirtualizationAllowed) {
             t->Flags = value ? t->Flags | TOKEN_VIRTUALIZE_ALLOWED : t->Flags & ~TOKEN_VIRTUALIZE_ALLOWED;
         } else if (klass == TokenUIAccess) {
@@ -1247,7 +1247,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             t->Flags |= TOKEN_VIRTUALIZE_ENABLED;
         }
         t->ModifiedId = SepAllocateLuid();
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         break;
     }
     case TokenIntegrityLevel: {
@@ -1272,7 +1272,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
         ULONG rid = sid_rid_of(sid);
         /* checked before taking the lock, since the check takes it too. */
         BOOLEAN trusted = SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, mode);
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (t->IntegrityIndex < 0) {
             status = STATUS_INVALID_LABEL;
         } else {
@@ -1300,7 +1300,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
                 t->ModifiedId = SepAllocateLuid();
             }
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         break;
     }
     case TokenMandatoryPolicy: {
@@ -1316,7 +1316,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             status = STATUS_PRIVILEGE_NOT_HELD;
             break;
         }
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (t->InUse)
             status = STATUS_TOKEN_ALREADY_IN_USE;
         else if (policy & ~3u)
@@ -1325,7 +1325,7 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             t->MandatoryPolicy = policy;
             t->ModifiedId = SepAllocateLuid();
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         break;
     }
     case TokenOrigin: {
@@ -1341,11 +1341,11 @@ NTSTATUS NTAPI NtSetInformationToken(HANDLE handle, ULONG klass, PVOID info, ULO
             status = STATUS_PRIVILEGE_NOT_HELD;
             break;
         }
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (!t->Origin)
             t->Origin = origin;
         t->ModifiedId = SepAllocateLuid();
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         break;
     }
     case TokenSessionReference: {
@@ -1403,7 +1403,7 @@ NTSTATUS NTAPI NtAdjustPrivilegesToken(HANDLE handle, BOOLEAN disable_all, PVOID
     /* the privileges whose state changes, with the state they had. */
     ULONG changed_luid[SEP_PRIVILEGE_LAST + 1], changed_state[SEP_PRIVILEGE_LAST + 1], changes = 0;
     BOOLEAN missing = FALSE;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     ULONG64 enabled = t->Enabled, present = t->Present, default_enabled = t->EnabledByDefault;
     if (disable_all) {
         for (ULONG luid = SEP_PRIVILEGE_FIRST; luid <= SEP_PRIVILEGE_LAST; luid++) {
@@ -1456,7 +1456,7 @@ NTSTATUS NTAPI NtAdjustPrivilegesToken(HANDLE handle, BOOLEAN disable_all, PVOID
         if (changes)
             t->ModifiedId = SepAllocateLuid();
     }
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     ObDereferenceObject(t);
     if (luids)
         ExFreePool(luids);
@@ -1516,11 +1516,11 @@ NTSTATUS NTAPI NtAdjustGroupsToken(HANDLE handle, BOOLEAN reset_to_default, PVOI
             ExFreePool(wanted);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     /* the groups as they will be, kept apart until the whole request is known to work. */
     SEP_GROUP *next = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)t->GroupCount * sizeof(SEP_GROUP) * 2, KI_TAG('S', 'e', 'G', 'a'));
     if (!next) {
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         ObDereferenceObject(t);
         ExFreePool(found);
         if (wanted)
@@ -1568,7 +1568,7 @@ NTSTATUS NTAPI NtAdjustGroupsToken(HANDLE handle, BOOLEAN reset_to_default, PVOI
         if (changes)
             t->ModifiedId = SepAllocateLuid();
     }
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     ObDereferenceObject(t);
     ExFreePool(found);
     if (wanted)
@@ -1646,9 +1646,9 @@ NTSTATUS NTAPI NtImpersonateAnonymousToken(HANDLE thread_handle)
     PTOKEN process_token = SepReferencePrimaryToken(PsCurrentProcess());
     BOOLEAN restricted = FALSE;
     if (process_token) {
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         restricted = (process_token->Flags & TOKEN_IS_RESTRICTED) && !(process_token->Flags & TOKEN_WRITE_RESTRICTED);
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         ObDereferenceObject(process_token);
     }
     if (restricted)
@@ -1667,13 +1667,13 @@ static BOOLEAN token_assignable(PTOKEN token)
     PTOKEN pt = SepReferencePrimaryToken(PsCurrentProcess());
     BOOLEAN free = FALSE;
     if (pt) {
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         /* a child or a sibling of the caller's token, which is not more trusted than it. */
         if (SepIntegrityRid(pt) >= SepIntegrityRid(token) &&
             (token->ParentTokenId == pt->TokenId ||
              (token->ParentTokenId == pt->ParentTokenId && token->AuthenticationId == pt->AuthenticationId)))
             free = TRUE;
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         ObDereferenceObject(pt);
     }
     return free || SepSinglePrivilegeCheck(SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, KeGetPreviousMode());
@@ -1700,9 +1700,9 @@ NTSTATUS SepReferenceTokenForNewProcess(HANDLE handle, PTOKEN *out)
     }
     if (t->Type != TokenPrimary) {
         PTOKEN primary;
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         primary = SepDuplicate(t, TokenPrimary, 0, FALSE, &status);
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         ObDereferenceObject(t);
         t = primary;
         if (!t)
@@ -1744,7 +1744,7 @@ NTSTATUS SepSetProcessAccessToken(HANDLE process_handle, PVOID info, ULONG lengt
         status = STATUS_NOT_SUPPORTED;
     if (NT_SUCCESS(status)) {
         PTOKEN old = nullptr;
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (token->Type != TokenPrimary) {
             status = STATUS_BAD_TOKEN_TYPE;
         } else if (token->InUse) {
@@ -1758,7 +1758,7 @@ NTSTATUS SepSetProcessAccessToken(HANDLE process_handle, PVOID info, ULONG lengt
             if (old)
                 old->InUse = FALSE;
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         if (old)
             ObDereferenceObject(old);
     }

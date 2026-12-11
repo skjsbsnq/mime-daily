@@ -2,6 +2,7 @@
 #include "audio/audio.h"
 #include "camera/camera.h"
 #include "instance.h"
+#include "vmm/boot_record.h"
 #include "ipc.h"
 #include "mime_cli.h"
 #include "ui/ui.h"
@@ -219,6 +220,23 @@ void mime_daemon_guest_event(MimeVm *vm, const MimeCtrlHeader *msg)
     }
 }
 
+/* The caller holds g_runs_lock. */
+static void complete_stop_requests(uint32_t reply)
+{
+    for (int i = 0; i < g_stop_count; i++) {
+        mime_ipc_send(g_stop_fds[i], reply, nullptr, 0);
+        close(g_stop_fds[i]);
+    }
+    g_stop_count = 0;
+}
+
+void mime_daemon_shutdown_failed(void)
+{
+    pthread_mutex_lock(&g_runs_lock);
+    complete_stop_requests(MIME_IPC_STOP_FAILED);
+    pthread_mutex_unlock(&g_runs_lock);
+}
+
 void mime_daemon_guest_halted(MimeVm *vm, int exit_code)
 {
     pthread_mutex_lock(&g_runs_lock);
@@ -232,11 +250,7 @@ void mime_daemon_guest_halted(MimeVm *vm, int exit_code)
         }
     }
     pthread_cond_broadcast(&g_credit);
-    for (int i = 0; i < g_stop_count; i++) {
-        mime_ipc_send(g_stop_fds[i], MIME_IPC_OK, nullptr, 0);
-        close(g_stop_fds[i]);
-    }
-    g_stop_count = 0;
+    complete_stop_requests(exit_code ? MIME_IPC_STOP_FAILED : MIME_IPC_OK);
     pthread_mutex_unlock(&g_runs_lock);
     vm->halted = true;
     cleanup_files();
@@ -497,6 +511,38 @@ static void handle_config(int fd, const char *payload, uint32_t size)
     mime_ipc_send(fd, MIME_IPC_CONFIG_REPLY, reply, (uint32_t)length);
 }
 
+static uint32_t collect_stop_snapshots(void)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint32_t reply;
+    pthread_mutex_lock(&lock);
+    if (!reply) {
+        for (uint32_t i = 0; i < g_vm.vcpu_count; i++) {
+            __atomic_store_n(&g_vm.vcpus[i].stop_snapshot, MIME_SNAPSHOT_REQUESTED, __ATOMIC_RELEASE);
+            mime_vcpu_kick(&g_vm.vcpus[i]);
+        }
+        uint64_t deadline = mime_now_ns() + 500000000ull;
+        uint32_t complete;
+        for (;;) {
+            uint32_t pending = 0;
+            complete = 0;
+            for (uint32_t i = 0; i < g_vm.vcpu_count; i++) {
+                enum MimeStopSnapshot state = __atomic_load_n(&g_vm.vcpus[i].stop_snapshot, __ATOMIC_ACQUIRE);
+                complete += state == MIME_SNAPSHOT_COMPLETE;
+                pending += state == MIME_SNAPSHOT_REQUESTED;
+            }
+            if (!pending || mime_now_ns() >= deadline)
+                break;
+            usleep(1000);
+        }
+        if (complete < g_vm.vcpu_count)
+            mime_warn("forced shutdown: captured %u of %u vCPU snapshots", complete, g_vm.vcpu_count);
+        reply = complete == g_vm.vcpu_count ? MIME_IPC_STOP_SNAPSHOT_COMPLETE : MIME_IPC_STOP_SNAPSHOT_INCOMPLETE;
+    }
+    pthread_mutex_unlock(&lock);
+    return reply;
+}
+
 static void *client_thread(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -538,6 +584,12 @@ static void *client_thread(void *arg)
         break;
     case MIME_IPC_STOP: {
         mime_info("shutdown requested");
+        if (payload && h.size >= sizeof(MimeIpcStop) && (((const MimeIpcStop *)payload)->flags & MIME_SHUTDOWN_FORCE)) {
+            uint32_t snapshot = collect_stop_snapshots();
+            if (!mime_ipc_send(fd, snapshot, nullptr, 0))
+                mime_warn("forced shutdown: could not acknowledge snapshot collection");
+            mime_boot_note(MIME_BOOT_FORCE_SNAPSHOT, snapshot == MIME_IPC_STOP_SNAPSHOT_COMPLETE ? 1 : 2);
+        }
         pthread_mutex_lock(&g_runs_lock);
         if (g_stop_count < (int)MIME_ARRAY_COUNT(g_stop_fds))
             g_stop_fds[g_stop_count++] = fd;
@@ -553,6 +605,7 @@ static void *client_thread(void *arg)
             }
             mime_vm_queue_ctrl(&g_vm, &msg, sizeof(msg));
         } else {
+            mime_boot_note(MIME_BOOT_HOST_STOP, 0);
             mime_daemon_guest_halted(&g_vm, 0);
             mime_vm_request_stop(&g_vm, 0);
         }
@@ -875,22 +928,23 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
     mime_instance_publish(lock_fd, paths);
     atexit(cleanup_files);
 
+    mime_boot_begin(paths->state);
     mime_audio_prepare();
     if (!mime_vm_create(&g_vm, paths, mime_vm_default_ram()))
-        return 1;
+        goto startup_failed;
     uint64_t created_ns = mime_now_ns();
 
     /* no program runs without microsoft's copies of the system files, which mime setup gets, see host/genuine.c. */
     if (!mime_genuine_open_all(&g_vm))
-        return 1;
+        goto startup_failed;
     mime_fs_drives_start(&g_vm);
 
     if (!mime_vm_load_kernel(&g_vm))
-        return 1;
+        goto startup_failed;
     /* scans cameras concurrently with guest boot. */
     mime_camera_init(on_camera);
     if (!mime_vm_start(&g_vm))
-        return 1;
+        goto startup_failed;
     mime_memory_monitor_start(&g_vm);
     uint64_t started_ns = mime_now_ns();
 
@@ -930,4 +984,8 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
             mime_error("the machine did not start again");
     }
     return g_vm.exit_code;
+
+startup_failed:
+    mime_boot_note(MIME_BOOT_FAILED, 0);
+    return 1;
 }

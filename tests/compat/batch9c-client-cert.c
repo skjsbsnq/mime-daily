@@ -4,6 +4,9 @@
 #include <mime/win32/winbase.h>
 #include <mime/win32/wincrypt.h>
 #include <mime/win32/winhttp.h>
+#include "batch9c-test-root.h"
+
+static const WCHAR *const fixture_roots[] = {L"client-root.der"};
 static NCRYPT_PROV_HANDLE provider;
 DECLSPEC_IMPORT SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE,
                                                        NCRYPT_KEY_HANDLE,
@@ -112,14 +115,10 @@ static BOOL get(HINTERNET session, USHORT port, BOOL set, PCCERT_CONTEXT cert,
   return ok;
 }
 void mainCRTStartup(void) {
-  BYTE der[8192];
-  DWORD n = load(L"client-root.der", der, sizeof(der));
-  HCERTSTORE roots = CertOpenSystemStoreW(0, L"ROOT");
-  PCCERT_CONTEXT root = 0, a = 0, b = 0;
-  check(n && roots &&
-            CertAddEncodedCertificateToStore(roots, X509_ASN_ENCODING, der, n,
-                                             CERT_STORE_ADD_ALWAYS, &root),
-        "controlled root installed");
+  run_root_helper(ARRAYSIZE(fixture_roots));
+  BOOL root = fixture_root(0, TRUE);
+  PCCERT_CONTEXT a = 0, b = 0;
+  check(root, "controlled root installed");
   check(!NCryptOpenStorageProvider(&provider, MS_KEY_STORAGE_PROVIDER, 0),
         "key provider");
   NCRYPT_KEY_HANDLE sa = identity(L"client-a", &a),
@@ -157,10 +156,8 @@ void mainCRTStartup(void) {
     NCryptFreeObject(sb);
   if (provider)
     NCryptFreeObject(provider);
-  if (root)
-    CertDeleteCertificateFromStore(root);
-  if (roots)
-    CertCloseStore(roots, 0);
+  if (root && !fixture_root(0, FALSE))
+    failures++;
   check(!failures, "BATCH9C CLIENT CERT REGRESSION PASS");
   ExitProcess(failures ? 1 : 0);
 }

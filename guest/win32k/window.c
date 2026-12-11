@@ -4153,6 +4153,8 @@ ULONG_PTR NTAPI NtUserQueryWindow(HWND hwnd, ULONG klass)
 
 ULONG_PTR NTAPI NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, ULONG routine)
 {
+    if (routine == MIME_HWNDPARAM_PRESENTOPAQUEBITS)
+        return (ULONG)PaintPresentOpaqueBits(hwnd, (const MIME_OPAQUE_BITS *)param);
     UserEnter();
     WND *w = WndLookup(hwnd);
     ULONG_PTR r = 0;
@@ -4424,11 +4426,20 @@ ULONG_PTR NTAPI NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, ULONG routine)
         r = ok && NT_SUCCESS(MimeCopyToUser((PVOID)param, &dc, sizeof(dc)));
         break;
     }
+    case MIME_HWNDPARAM_PREPAREOPAQUE:
+    case MIME_HWNDPARAM_PRESENTOPAQUE:
+        r = PaintPresentOpaque(w, (MIME_OPAQUE_PRESENT *)param, routine == MIME_HWNDPARAM_PREPAREOPAQUE);
+        break;
+    case MIME_HWNDPARAM_QUERY_PRESENTLAYER:
+        if (!w->Thread || w->Thread->Process != W32GetProcess())
+            break;
+        [[fallthrough]];
     case MIME_HWNDPARAM_PRESENTLAYER: {
         MIME_PRESENT_LAYER layer;
-        w->Flags |= WNDF_PRESENTS;
         ScreenLayer(w, &layer);
         r = NT_SUCCESS(MimeCopyToUser((PVOID)param, &layer, sizeof(layer)));
+        if (r && routine == MIME_HWNDPARAM_PRESENTLAYER)
+            w->Flags |= WNDF_PRESENTS;
         break;
     }
     case MIME_HWNDPARAM_ENABLENCDPI:

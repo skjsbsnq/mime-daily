@@ -23,6 +23,9 @@ enum {
     MIME_IPC_CONSOLE_MODE = 107, /* uint32 console input mode the terminal follows. */
     MIME_IPC_DEBUG = 108,        /* debug output of the program, UTF-8. */
     MIME_IPC_CONFIG_REPLY = 109, /* name\0value\0 of each setting asked. */
+    MIME_IPC_STOP_SNAPSHOT_COMPLETE = 110, /* zero-length forced-stop diagnostic acknowledgement. */
+    MIME_IPC_STOP_SNAPSHOT_INCOMPLETE = 111,
+    MIME_IPC_STOP_FAILED = 112, /* zero-length report of a failed guest shutdown. */
 };
 
 /* MIME_IPC_STOP payload; older clients omit it. */
@@ -63,5 +66,6 @@ bool mime_ipc_send(int fd, uint32_t type, const void *payload, uint32_t size);
 /* returns a malloc-owned, NUL-terminated payload or NULL on EOF or error. */
 bool mime_ipc_recv(int fd, MimeIpcHeader *header, void **payload);
 int mime_ipc_connect(const char *socket_path);
+int mime_ipc_connect_nowait(const char *socket_path);
 
 #endif

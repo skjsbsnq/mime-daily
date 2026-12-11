@@ -1,7 +1,6 @@
 #include "../ntos.h"
 #include "../se/se.h"
 
-#define SE_LOAD_DRIVER_PRIVILEGE 10
 #define SERVICE_FILE_SYSTEM_DRIVER 0x2
 #define SERVICE_RECOGNIZER_DRIVER 0x8
 
@@ -137,6 +136,25 @@ static BOOLEAN not_native_driver(NTSTATUS status, PUNICODE_STRING image)
     return FALSE;
 }
 
+ULONG64 IopBeginBootDriverAttempt(PCUNICODE_STRING name)
+{
+    if (CmBootAccepted())
+        return 0;
+    ULONG64 identity = 14695981039346656037ull;
+    for (USHORT i = 0; i < name->Length / sizeof(WCHAR); i++)
+        identity = (identity ^ name->Buffer[i]) * 1099511628211ull;
+    ULONG64 attempt = 0;
+    HalHypercallUnlocked(MIME_HC_BOOT_DRIVER, 0, identity ? identity : 1, 0, 0, 0, 0, &attempt);
+    return attempt;
+}
+
+void IopEndBootDriverAttempt(ULONG64 attempt, NTSTATUS status)
+{
+    if (attempt)
+        HalHypercallUnlocked(MIME_HC_BOOT_DRIVER, NT_SUCCESS(status) || status == STATUS_IMAGE_ALREADY_LOADED ? 1 : 2,
+                             attempt, 0, 0, 0, 0, nullptr);
+}
+
 static NTSTATUS load_driver(PUNICODE_STRING key_name)
 {
     PCWSTR key = key_name->Buffer;
@@ -154,6 +172,7 @@ static NTSTATUS load_driver(PUNICODE_STRING key_name)
         ObDereferenceObject(existing);
         status = STATUS_IMAGE_ALREADY_LOADED;
     }
+    ULONG64 attempt = NT_SUCCESS(status) ? IopBeginBootDriverAttempt(&service) : 0;
     PKLDR_DATA_TABLE_ENTRY module = nullptr;
     if (NT_SUCCESS(status))
         status = MmLoadSystemImage(&image, &module);
@@ -173,6 +192,7 @@ static NTSTATUS load_driver(PUNICODE_STRING key_name)
             status = STATUS_DRIVER_BLOCKED_CRITICAL;
         KiLogPrintf("cannot load the driver of %wZ from %wZ: %08x", key_name, &image, status);
     }
+    IopEndBootDriverAttempt(attempt, status);
     if (image.Buffer)
         ExFreePool(image.Buffer);
     if (name.Buffer)
@@ -203,6 +223,20 @@ static NTSTATUS unload_driver(PUNICODE_STRING key_name)
         ExFreePool(name.Buffer);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
+    if (__atomic_fetch_or(&driver->Flags, 1, __ATOMIC_ACQ_REL) & 1) {
+        ObDereferenceObject(driver);
+        ExFreePool(name.Buffer);
+        return STATUS_DELETE_PENDING;
+    }
+    if (IopDriverStackBusy(driver) || PopPowerIrpsActive(driver) || !PopCanUnloadDriver(driver)) {
+        __atomic_fetch_and(&driver->Flags, ~1u, __ATOMIC_RELEASE);
+        ObDereferenceObject(driver);
+        ExFreePool(name.Buffer);
+        return STATUS_DEVICE_BUSY;
+    }
+    MiDisableDriverCallbacks(driver->DriverSection);
+    PopDrainFxDriver(driver);
+    IopDrainWmiDriver(driver);
     driver->DriverUnload(driver);
     driver->DriverUnload = nullptr;
     KiLogPrintf("driver %wZ stopped", &name);
@@ -314,11 +348,15 @@ NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry,
     ObReferenceObject(driver);
     status = ObInsertObjectNamed(driver, &oa, 0, KernelMode, nullptr);
     if (!NT_SUCCESS(status)) {
+        driver->DriverSection = nullptr;
         ObDereferenceObject(driver);
         return status;
     }
     status = driver->DriverInit(driver, &registry_path);
     if (!NT_SUCCESS(status)) {
+        __atomic_fetch_or(&driver->Flags, 1, __ATOMIC_ACQ_REL);
+        PopDrainFxDriver(driver);
+        IopDrainWmiDriver(driver);
         /* what DriverEntry left is torn down without its unload routine, as windows does. */
         while (driver->DeviceObject)
             IoDeleteDevice(driver->DeviceObject);

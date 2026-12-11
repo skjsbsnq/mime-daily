@@ -168,6 +168,7 @@ NTSTATUS CmpReferenceKeyByName(POBJECT_ATTRIBUTES attributes, KPROCESSOR_MODE mo
 
 void CmpNotifyInitialize(void);
 /* lock held: a key's names, values, attributes or security changed. */
+BOOLEAN CmpRootWatchPending(CM_KEY_BODY *body);
 void CmpNotifyChange(CM_NODE *node, ULONG filter);
 /* lock held. */
 void CmpNotifyKeyDeleted(CM_NODE *node);

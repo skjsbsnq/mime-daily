@@ -6,8 +6,11 @@
  * X-Mime-Managed are changed or removed.
  */
 #include "ui_internal.h"
+#include "desktop_file.h"
 
 #include "../icon.h"
+#include "../instance.h"
+#include "../mime_cli.h"
 #include "../identity.h"
 #include "../lnk.h"
 #include "../rom.h"
@@ -47,6 +50,7 @@ typedef struct TaskList {
 typedef struct Entry {
     struct Entry *next;
     char id[200];
+    bool published;
     char desktop_file[MIME_PATH_MAX];
     char icon_file[MIME_PATH_MAX];
     char sources[MAX_SOURCES][MIME_PATH_MAX];
@@ -293,21 +297,6 @@ static uint32_t fnv(const char *text)
     return h;
 }
 
-/* escapes backslashes and line breaks in desktop entry values. */
-static void escape_value(FILE *f, const char *text)
-{
-    for (; *text; text++) {
-        if (*text == '\\')
-            fputs("\\\\", f);
-        else if (*text == '\n')
-            fputs("\\n", f);
-        else if (*text == '\r')
-            fputs("\\r", f);
-        else
-            fputc(*text, f);
-    }
-}
-
 /* quotes and escapes Exec arguments according to the desktop entry specification. */
 void mime_desktop_argument(char *out, size_t size, const char *arg)
 {
@@ -425,35 +414,33 @@ static void applications_directory(char *out, size_t size)
     snprintf(out, size, "%s/applications", g_data);
 }
 
-static void write_entry(Entry *e)
+/* Compatibility IDs use the same executable, actions and icon as the visible entry.
+ * Only the canonical ID participates in menu enumeration and scheme registration. */
+static int publish_entry(int dir, Entry *e, bool alias)
 {
-    char dir[MIME_PATH_MAX];
-    applications_directory(dir, sizeof(dir));
-    if (!mime_mkdir_p(dir, 0755))
-        return;
-    char temp[MIME_PATH_MAX + 16];
-    snprintf(temp, sizeof(temp), "%s.tmp%d", e->desktop_file, (int)getpid());
-    FILE *f = fopen(temp, "w");
+    char *text = nullptr;
+    size_t length = 0;
+    FILE *f = open_memstream(&text, &length);
     if (!f)
-        return;
+        return -1;
     fputs("[Desktop Entry]\nType=Application\nVersion=1.1\nName=", f);
-    escape_value(f, e->name);
+    desktop_escape_value(f, e->name);
     if (e->comment[0]) {
         fputs("\nComment=", f);
-        escape_value(f, e->comment);
+        desktop_escape_value(f, e->comment);
     }
     fputs("\nExec=", f);
-    escape_value(f, e->exec);
+    desktop_escape_value(f, e->exec);
     if (e->path[0]) {
         fputs("\nPath=", f);
-        escape_value(f, e->path);
+        desktop_escape_value(f, e->path);
     }
     if (e->icon_file[0]) {
         fputs("\nIcon=", f);
-        escape_value(f, e->icon_file);
+        desktop_escape_value(f, e->icon_file);
     }
     fputs("\nTerminal=false\nCategories=Utility;\n", f);
-    if (e->schemes[0]) {
+    if (!alias && e->schemes[0]) {
         fputs("MimeType=", f);
         for (const char *p = e->schemes; *p;) {
             const char *end = strchrnul(p, ',');
@@ -462,16 +449,26 @@ static void write_entry(Entry *e)
         }
         fprintf(f, "\nX-Mime-Protocols=%s\n", e->schemes);
     }
-    if (e->window_class[0]) {
+    if (!alias && e->window_class[0]) {
         fputs("StartupWMClass=", f);
-        escape_value(f, e->window_class);
+        desktop_escape_value(f, e->window_class);
         fputc('\n', f);
     }
-    fprintf(f, "X-Mime-Managed=true\nX-Mime-Shortcut=");
-    escape_value(f, e->sources[0]);
+    char marker[256], name[256];
+    if (alias) {
+        snprintf(name, sizeof(name), MIME_DESKTOP_NAMESPACE "%s.desktop", e->id);
+        snprintf(marker, sizeof(marker), "\nX-Mime-AliasFor=%s.desktop\n", e->id);
+        fprintf(f, "NoDisplay=true%s", marker);
+    } else {
+        snprintf(name, sizeof(name), "%s.desktop", e->id);
+        mime_strlcpy(marker, MIME_MANAGED_MARK, sizeof(marker));
+        fputs("X-Mime-Managed=true\n", f);
+    }
+    fputs("X-Mime-Shortcut=", f);
+    desktop_escape_value(f, e->sources[0]);
     if (e->aumid[0]) {
         fputs("\nX-Mime-AppUserModelId=", f);
-        escape_value(f, e->aumid);
+        desktop_escape_value(f, e->aumid);
     }
     fputc('\n', f);
     TaskList *tasks = e->aumid[0] ? find_tasks(e->aumid) : nullptr;
@@ -482,23 +479,51 @@ static void write_entry(Entry *e)
         fputc('\n', f);
         for (uint32_t i = 0; i < tasks->count; i++) {
             fprintf(f, "\n[Desktop Action task%u]\nName=", i);
-            escape_value(f, tasks->tasks[i].title);
+            desktop_escape_value(f, tasks->tasks[i].title);
             fputs("\nExec=", f);
-            escape_value(f, tasks->tasks[i].exec);
+            desktop_escape_value(f, tasks->tasks[i].exec);
             fputc('\n', f);
         }
     }
-    fclose(f);
-    rename(temp, e->desktop_file);
+    bool ok = !ferror(f);
+    if (fclose(f) != 0)
+        ok = false;
+    int result = ok && text ? desktop_publish(dir, name, marker, text) : -1;
+    free(text);
+    return result;
+}
+
+static int write_entry(Entry *e)
+{
+    char path[MIME_PATH_MAX];
+    applications_directory(path, sizeof(path));
+    e->published = false;
+    if (!mime_mkdir_p(path, 0755))
+        return -1;
+    int dir = desktop_directory(path);
+    if (dir < 0)
+        return -1;
+    int result = publish_entry(dir, e, false);
+    e->published = result >= 0;
+    if (result >= 0 && publish_entry(dir, e, true) < 0)
+        mime_warn("desktop: cannot publish compatibility ID for %s", e->id);
+    close(dir);
+    return result;
 }
 
 /* the protocols the entry had before the machine started: the guest names them again only when it opens a link. */
 static void read_schemes(Entry *e)
 {
-    size_t length;
-    char *text = mime_read_file(e->desktop_file, &length);
+    char path[MIME_PATH_MAX], name[256], *text = nullptr;
+    applications_directory(path, sizeof(path));
+    int dir = desktop_directory(path);
+    if (dir < 0)
+        return;
+    snprintf(name, sizeof(name), "%s.desktop", e->id);
+    desktop_existing(dir, name, MIME_MANAGED_MARK, &text);
+    close(dir);
     char *line = text ? strstr(text, "\nX-Mime-Protocols=") : nullptr;
-    if (line && strstr(text, "\nX-Mime-Managed=true\n")) {
+    if (line) {
         line += sizeof("\nX-Mime-Protocols=") - 1;
         size_t n = strcspn(line, "\n");
         bool plain = n > 0 && n < sizeof(e->schemes);
@@ -514,9 +539,20 @@ static void read_schemes(Entry *e)
 
 static void drop_entry(Entry *e)
 {
-    unlink(e->desktop_file);
-    if (e->icon_file[0])
-        unlink(e->icon_file);
+    char path[MIME_PATH_MAX], name[256], marker[256];
+    applications_directory(path, sizeof(path));
+    int dir = desktop_directory(path);
+    if (dir >= 0) {
+        snprintf(name, sizeof(name), MIME_DESKTOP_NAMESPACE "%s.desktop", e->id);
+        snprintf(marker, sizeof(marker), "\nX-Mime-AliasFor=%s.desktop\n", e->id);
+        if (desktop_alias_owned(dir, name, name) && desktop_remove_alias(dir, name, marker) < 0)
+            mime_warn("desktop: could not remove %s", name);
+        snprintf(name, sizeof(name), "%s.desktop", e->id);
+        if (desktop_existing(dir, name, MIME_MANAGED_MARK, nullptr) == 1 &&
+            unlinkat(dir, name, 0) == 0 && e->icon_file[0])
+            unlink(e->icon_file);
+        close(dir);
+    }
     for (Entry **link = &g_entries; *link; link = &(*link)->next)
         if (*link == e) {
             *link = e->next;
@@ -551,6 +587,22 @@ static uint32_t theme_size(uint32_t side)
         if (side >= sizes[i])
             best = sizes[i];
     return best;
+}
+
+/* A generated icon belongs to a launcher only when that launcher names the exact path. */
+static bool names_icon(const char *entry, const char *path)
+{
+    if (!entry)
+        return false;
+    char marker[MIME_PATH_MAX * 4 + 16];
+    FILE *f = fmemopen(marker, sizeof(marker), "w");
+    if (!f)
+        return false;
+    fputs("\nIcon=", f);
+    desktop_escape_value(f, path);
+    fputc('\n', f);
+    bool ok = !ferror(f);
+    return fclose(f) == 0 && ok && desktop_marker(entry, marker);
 }
 
 /* writes the shortcut's themed icon and returns its path, or nothing. */
@@ -595,13 +647,32 @@ static bool make_icon(const MimeLink *link, const char *program_host, const char
     if (!ok)
         return false;
     uint32_t dir_size = theme_size(side);
-    char dir[MIME_PATH_MAX];
+    char dir[MIME_PATH_MAX + 64], name[256], appdir[MIME_PATH_MAX + 16], *entry = nullptr;
     snprintf(dir, sizeof(dir), "%s/icons/hicolor/%ux%u/apps", g_data, dir_size, dir_size);
-    ok = mime_mkdir_p(dir, 0755);
+    applications_directory(appdir, sizeof(appdir));
+    int apps = mime_mkdir_p(appdir, 0755) ? desktop_directory(appdir) : -1;
+    snprintf(name, sizeof(name), "%s.desktop", id);
+    ok = apps >= 0 && desktop_existing(apps, name, MIME_MANAGED_MARK, &entry) >= 0;
+    if (apps >= 0)
+        close(apps);
+    int fd = ok && mime_mkdir_p(dir, 0755) ? desktop_directory(dir) : -1;
+    snprintf(name, sizeof(name), "%s.png", id);
+    int length = snprintf(out, size, "%s/%s", dir, name);
+    ok = fd >= 0 && length >= 0 && (size_t)length < size;
     if (ok) {
-        snprintf(out, size, "%s/%s.png", dir, id);
-        ok = mime_write_file(out, png, png_size);
+        struct stat st;
+        bool exists = fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+        ok = exists ? S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022) &&
+                          names_icon(entry, out)
+                    : errno == ENOENT;
+        if (ok)
+            ok = desktop_store(fd, name, png, png_size, exists ? &st : nullptr) >= 0;
     }
+    if (!ok)
+        out[0] = 0;
+    if (fd >= 0)
+        close(fd);
+    free(entry);
     free(png);
     return ok;
 }
@@ -701,8 +772,7 @@ static void process_link(const char *lnk_host)
         e->window_class[0] = 0;
     e->icon_file[0] = 0;
     make_icon(&link, program_host, id, e->icon_file, sizeof(e->icon_file));
-    write_entry(e);
-    if (created)
+    if (write_entry(e) >= 0 && created)
         mime_info("desktop: %s for %s", e->desktop_file, lnk_host);
 }
 
@@ -730,7 +800,7 @@ static bool is_lnk(const char *name)
     return n > 4 && !strcasecmp(name + n - 4, ".lnk");
 }
 
-static void watch_tree(const char *path, int depth, bool scan)
+static void watch_tree(const char *path, int depth, bool initial)
 {
     if (g_watch_count < MAX_WATCHES) {
         int wd = inotify_add_watch(g_inotify, path,
@@ -764,9 +834,13 @@ static void watch_tree(const char *path, int depth, bool scan)
         if (stat(child, &st) != 0)
             continue;
         if (S_ISDIR(st.st_mode) && depth > 0)
-            watch_tree(child, depth - 1, scan);
-        else if (S_ISREG(st.st_mode) && scan && is_lnk(e->d_name))
-            add_pending(child);
+            watch_tree(child, depth - 1, initial);
+        else if (S_ISREG(st.st_mode) && is_lnk(e->d_name)) {
+            if (initial)
+                process_link(child);
+            else
+                add_pending(child);
+        }
     }
     closedir(dir);
 }
@@ -807,7 +881,7 @@ static void handle_event(const struct inotify_event *ev)
         return;
     if (ev->mask & IN_ISDIR) {
         if ((ev->mask & (IN_CREATE | IN_MOVED_TO)) && depth > 0)
-            watch_tree(path, depth - 1, true);
+            watch_tree(path, depth - 1, false);
         return;
     }
     if (!is_lnk(ev->name))
@@ -840,36 +914,204 @@ static void reconcile(void)
 {
     char dir[MIME_PATH_MAX];
     applications_directory(dir, sizeof(dir));
-    DIR *d = opendir(dir);
-    if (!d)
+    int fd = desktop_directory(dir);
+    if (fd < 0)
         return;
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return;
+    }
     for (struct dirent *e; (e = readdir(d));) {
-        size_t n = strlen(e->d_name);
-        if (n < 9 || strcmp(e->d_name + n - 8, ".desktop"))
+        bool alias = !strncmp(e->d_name, MIME_DESKTOP_NAMESPACE, sizeof(MIME_DESKTOP_NAMESPACE) - 1);
+        const char *base = alias ? e->d_name + sizeof(MIME_DESKTOP_NAMESPACE) - 1 : e->d_name;
+        size_t n = strlen(base);
+        char id[200], marker[256];
+        if ((strncmp(base, "mime.", 5) && strncmp(base, "mime-", 5)) ||
+            n <= 8 || n - 8 >= sizeof(id) || strcmp(base + n - 8, ".desktop"))
             continue;
-        char path[MIME_PATH_MAX * 2];
-        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        size_t length;
-        char *text = mime_read_file(path, &length);
-        bool managed = text && strstr(text, "\nX-Mime-Managed=true\n") != nullptr;
-        free(text);
-        if (!managed)
+        memcpy(id, base, n - 8);
+        id[n - 8] = 0;
+        if (find_entry(id))
             continue;
-        char id[200];
-        mime_strlcpy(id, e->d_name, sizeof(id));
-        id[strlen(id) - 8] = 0;
-        if (!find_entry(id)) {
+        if (alias)
+            snprintf(marker, sizeof(marker), "\nX-Mime-AliasFor=%s.desktop\n", id);
+        else
+            mime_strlcpy(marker, MIME_MANAGED_MARK, sizeof(marker));
+        if (alias) {
+            if (desktop_alias_owned(fd, e->d_name, e->d_name) && desktop_remove_alias(fd, e->d_name, marker) < 0)
+                mime_warn("desktop: could not remove %s", e->d_name);
+            continue;
+        }
+        char *entry = nullptr;
+        if (desktop_existing(fd, e->d_name, marker, &entry) == 1 && unlinkat(fd, e->d_name, 0) == 0) {
             char icon[MIME_PATH_MAX * 2];
-            unlink(path);
             static const uint32_t sizes[] = {16, 22, 24, 32, 36, 48, 64, 72, 96, 128, 192, 256, 512};
             for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
                 snprintf(icon, sizeof(icon), "%s/icons/hicolor/%ux%u/apps/%s.png", g_data, sizes[i], sizes[i], id);
-                unlink(icon);
+                if (names_icon(entry, icon))
+                    unlink(icon);
             }
-            mime_info("desktop: removed %s, its shortcut is gone", path);
+            mime_info("desktop: removed %s, its shortcut is gone", e->d_name);
         }
+        free(entry);
     }
     closedir(d);
+}
+
+static bool alias_in_file(const char *path, const char *id)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return errno != ENOENT && errno != ENOTDIR;
+    struct stat st;
+    bool match = fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size > 16 * 1024 * 1024;
+    char buf[8192];
+    size_t carry = 0, length = strlen(id), scanned = 0;
+    while (!match && scanned <= 16 * 1024 * 1024) {
+        ssize_t n = read(fd, buf + carry, sizeof(buf) - carry);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            match = n < 0;
+            break;
+        }
+        size_t bytes = carry + n;
+        scanned += n;
+        match = memmem(buf, bytes, id, length) != nullptr;
+        carry = bytes < length - 1 ? bytes : length - 1;
+        memmove(buf, buf + bytes - carry, carry);
+    }
+    match |= scanned > 16 * 1024 * 1024;
+    close(fd);
+    if (match)
+        mime_warn("desktop: keeping %s, referenced by or unable to check %s", id, path);
+    return match;
+}
+
+static bool alias_in_defaults(const char *path, const char *id)
+{
+    DIR *dir = opendir(path);
+    if (!dir)
+        return errno != ENOENT && errno != ENOTDIR;
+    bool found = false;
+    for (struct dirent *e; !found && (e = readdir(dir));) {
+        size_t n = strlen(e->d_name);
+        if (strcmp(e->d_name, "defaults.list") && strcmp(e->d_name, "mimeapps.list") &&
+            (n <= 14 || strcmp(e->d_name + n - 14, "-mimeapps.list")))
+            continue;
+        char file[MIME_PATH_MAX + 256];
+        snprintf(file, sizeof(file), "%s/%s", path, e->d_name);
+        found = alias_in_file(file, id);
+    }
+    closedir(dir);
+    return found;
+}
+
+static bool alias_referenced(const char *applications, const char *id)
+{
+    const char *home = getenv("HOME");
+    const char *config = getenv("XDG_CONFIG_HOME");
+    char path[MIME_PATH_MAX];
+    if (!config || config[0] != '/') {
+        snprintf(path, sizeof(path), "%s/.config", home ? home : "");
+        config = path;
+    }
+    if (alias_in_defaults(applications, id) || alias_in_defaults(config, id))
+        return true;
+    const char *launchers[] = {"plasmashellrc", "plasma-org.kde.plasma.desktop-appletsrc", "dconf/user"};
+    for (size_t i = 0; i < sizeof(launchers) / sizeof(launchers[0]); i++) {
+        char file[MIME_PATH_MAX + 64];
+        snprintf(file, sizeof(file), "%s/%s", config, launchers[i]);
+        if (alias_in_file(file, id))
+            return true;
+    }
+    for (size_t data = 0; data < 2; data++) {
+        const char *dirs = getenv(data ? "XDG_DATA_DIRS" : "XDG_CONFIG_DIRS");
+        if (!dirs || !*dirs)
+            dirs = data ? "/usr/local/share:/usr/share" : "/etc/xdg";
+        for (const char *part = dirs; *part;) {
+            const char *end = strchrnul(part, ':');
+            if (*part == '/' && end - part < MIME_PATH_MAX - 16) {
+                char directory[MIME_PATH_MAX];
+                snprintf(directory, sizeof(directory), "%.*s%s", (int)(end - part), part, data ? "/applications" : "");
+                if (alias_in_defaults(directory, id))
+                    return true;
+            }
+            part = *end ? end + 1 : end;
+        }
+    }
+    return false;
+}
+
+/* Run with the machine stopped before rolling back the exporter. The marker
+ * identifies the canonical entry, and the recorded inode proves ownership. */
+int mime_cmd_remove_desktop_aliases(const MimePaths *paths, int argc, char **argv)
+{
+    if (argc != 0)
+        return 2;
+    int lock = mime_instance_lock(paths, nullptr);
+    if (lock < 0) {
+        mime_error("desktop alias removal requires the machine to be stopped");
+        return 1;
+    }
+    char data[MIME_PATH_MAX], path[MIME_PATH_MAX + 16];
+    mime_desktop_data(data, sizeof(data));
+    snprintf(path, sizeof(path), "%s/applications", data);
+    int fd = desktop_directory(path);
+    bool ok = fd >= 0 || errno == ENOENT;
+    if (fd >= 0) {
+        DIR *d = fdopendir(fd);
+        if (!d) {
+            close(fd);
+            ok = false;
+        } else {
+            for (;;) {
+                errno = 0;
+                struct dirent *entry = readdir(d);
+                if (!entry) {
+                    ok &= errno == 0;
+                    break;
+                }
+                const char *name = entry->d_name;
+                if (strncmp(name, MIME_DESKTOP_NAMESPACE, sizeof(MIME_DESKTOP_NAMESPACE) - 1))
+                    continue;
+                const char *base = name + sizeof(MIME_DESKTOP_NAMESPACE) - 1;
+                size_t n = strlen(base);
+                if (n <= 8 || strcmp(base + n - 8, ".desktop") ||
+                    (strncmp(base, "mime-", 5) && strncmp(base, "mime.", 5)))
+                    continue;
+                char marker[320];
+                struct stat identity;
+                snprintf(marker, sizeof(marker), "\nX-Mime-AliasFor=%s\n", base);
+                if (desktop_inspect(fd, name, marker, nullptr, &identity) != 1) {
+                    snprintf(marker, sizeof(marker), "\nX-Mime-ProtocolAliasFor=%s\n", base);
+                    if (desktop_inspect(fd, name, marker, nullptr, &identity) != 1)
+                        continue;
+                }
+                if (!desktop_alias_owned(fd, name, name)) {
+                    mime_warn("desktop: keeping %s, ownership was not recorded", name);
+                    ok = false;
+                    continue;
+                }
+                if (alias_referenced(path, name)) {
+                    mime_warn("desktop: keeping %s, check desktop references before removing it", name);
+                    ok = false;
+                    continue;
+                }
+                mime_info("desktop: removing compatibility ID %s (canonical ID %s)", name, base);
+                if (desktop_retire_alias(fd, name, marker, &identity, nullptr) < 0) {
+                    mime_warn("desktop: could not remove %s: %s", name, strerror(errno));
+                    ok = false;
+                }
+            }
+            if (fsync(fd) < 0)
+                ok = false;
+            closedir(d);
+        }
+    }
+    close(lock);
+    return ok ? 0 : 1;
 }
 
 static void *watch_main(void *arg)
@@ -886,12 +1128,6 @@ static void *watch_main(void *arg)
         if (resolve_guest_path(user_profile, host, sizeof(host)))
             watch_tree(host, MAX_DEPTH, true);
     }
-    pthread_mutex_unlock(&g_lock);
-    /* the first pass reads every shortcut at once. */
-    for (int i = 0; i < g_pending_count; i++)
-        g_pending[i].due = 0;
-    pthread_mutex_lock(&g_lock);
-    run_pending();
     reconcile();
     pthread_mutex_unlock(&g_lock);
     mime_info("desktop: shortcuts of the guest are entries of %s/applications", g_data);
@@ -927,14 +1163,14 @@ static void *watch_main(void *arg)
 /* ------------------------------------------------------------------ the jump lists */
 
 /* maps jump-list tasks to actions on the program's desktop entry. */
-void mime_desktop_jump_list(const MimeShellJumpList *list)
+uint64_t mime_desktop_jump_list(const MimeShellJumpList *list)
 {
-    if (!g_running)
-        return;
+    if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
+        return MIME_HC_STATUS_UNSUPPORTED;
     char aumid[160];
     mime_utf16_to_utf8(aumid, sizeof(aumid), list->aumid, 128);
     if (!aumid[0])
-        return;
+        return MIME_HC_STATUS_INVALID;
     pthread_mutex_lock(&g_lock);
     TaskList *t = find_tasks(aumid);
     if (!t) {
@@ -958,10 +1194,12 @@ void mime_desktop_jump_list(const MimeShellJumpList *list)
         mime_strlcpy(out->title, title, sizeof(out->title));
         make_exec(out->exec, sizeof(out->exec), host, arguments, nullptr);
     }
+    uint64_t status = MIME_HC_STATUS_OK;
     for (Entry *e = g_entries; e; e = e->next)
-        if (!strcmp(e->aumid, aumid))
-            write_entry(e);
+        if (!strcmp(e->aumid, aumid) && write_entry(e) < 0)
+            status = MIME_HC_STATUS_IO_ERROR;
     pthread_mutex_unlock(&g_lock);
+    return status;
 }
 
 /* ------------------------------------------------------------------ the protocols */
@@ -971,12 +1209,13 @@ void mime_desktop_jump_list(const MimeShellJumpList *list)
  * the desktop names the program and shows its icon when the browser asks to open such an address. taken is set for
  * the schemes that found an entry. true when an entry changed.
  */
-bool mime_desktop_protocols(uint32_t count, const char (*scheme)[40], const char (*program)[MIME_PATH_MAX], bool *taken)
+bool mime_desktop_protocols(uint32_t count, const char (*scheme)[40], const char (*program)[MIME_PATH_MAX],
+                            const char (*partial)[40], uint32_t seen_count, bool *taken)
 {
     memset(taken, 0, count * sizeof(*taken));
-    if (!g_running || !count)
+    if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
         return false;
-    Entry **owner = mime_xcalloc(count, sizeof(*owner));
+    Entry *owner[MIME_PROTOCOLS] = {};
     bool changed = false;
     pthread_mutex_lock(&g_lock);
     for (uint32_t i = 0; i < count; i++) {
@@ -989,21 +1228,36 @@ bool mime_desktop_protocols(uint32_t count, const char (*scheme)[40], const char
     }
     for (Entry *e = g_entries; e; e = e->next) {
         char schemes[sizeof(e->schemes)] = "";
+        if (partial) {
+            char previous[sizeof(e->schemes)], *save = nullptr;
+            mime_strlcpy(previous, e->schemes, sizeof(previous));
+            for (char *p = strtok_r(previous, ",", &save); p; p = strtok_r(nullptr, ",", &save)) {
+                bool observed = false;
+                for (uint32_t j = 0; j < seen_count && !observed; j++)
+                    observed = !strcmp(p, partial[j]);
+                if (!observed) {
+                    size_t used = strlen(schemes);
+                    snprintf(schemes + used, sizeof(schemes) - used, "%s%s", used ? "," : "", p);
+                }
+            }
+        }
         for (uint32_t i = 0; i < count; i++)
             if (owner[i] == e && strlen(schemes) + strlen(scheme[i]) + 2 < sizeof(schemes)) {
                 size_t n = strlen(schemes);
                 snprintf(schemes + n, sizeof(schemes) - n, "%s%s", n ? "," : "", scheme[i]);
                 taken[i] = true;
             }
-        if (strcmp(schemes, e->schemes)) {
+        if (!e->published || strcmp(schemes, e->schemes)) {
             mime_strlcpy(e->schemes, schemes, sizeof(e->schemes));
             make_exec(e->exec, sizeof(e->exec), e->program, e->arguments, e->schemes);
-            write_entry(e);
-            changed = true;
+            changed |= write_entry(e) > 0;
+            if (!e->published)
+                for (uint32_t i = 0; i < count; i++)
+                    if (owner[i] == e)
+                        taken[i] = false;
         }
     }
     pthread_mutex_unlock(&g_lock);
-    free(owner);
     return changed;
 }
 
@@ -1055,5 +1309,5 @@ void mime_ui_desktop_start(const MimePaths *paths)
     if (pthread_create(&thread, nullptr, watch_main, nullptr) != 0)
         return;
     pthread_detach(thread);
-    g_running = true;
+    __atomic_store_n(&g_running, true, __ATOMIC_RELEASE);
 }

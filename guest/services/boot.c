@@ -69,6 +69,22 @@ void TimerInit(void)
 /* ------------------------------------------------------------------ boot start */
 
 static HANDLE g_autostart_event;
+static volatile LONG boot_accepted;
+NTSYSAPI NTSTATUS NTAPI NtInitializeRegistry(USHORT flag);
+
+DWORD BootAcceptConfiguration(void)
+{
+    if (InterlockedCompareExchange(&boot_accepted, 0, 0))
+        return ERROR_SUCCESS;
+    PVOID privilege = AccessAcquirePrivilege(L"SeTcbPrivilege");
+    if (!privilege)
+        return GetLastError();
+    NTSTATUS status = NtInitializeRegistry(0x1001);
+    AccessReleasePrivilege(privilege);
+    if (NT_SUCCESS(status))
+        InterlockedExchange(&boot_accepted, 1);
+    return NT_SUCCESS(status) ? ERROR_SUCCESS : RtlNtStatusToDosError(status);
+}
 
 static BOOL autostart_candidate(SERVICE *s)
 {
@@ -118,7 +134,7 @@ static DWORD WINAPI delayed_start(LPVOID context)
     /* records deleted since the list was made are not started. */
     SERVICE **live = SvcAlloc((d->Count + 1) * sizeof(*live));
     DWORD n = 0;
-    for (DWORD i = 0; i < d->Count; i++) {
+    for (DWORD i = 0; live && i < d->Count; i++) {
         for (SERVICE *s = g_services; s; s = s->Next)
             if (s == d->List[i]) {
                 live[n++] = s;
@@ -166,15 +182,16 @@ static DWORD WINAPI auto_worker(LPVOID context)
     if (s->OpenHandles)
         s->OpenHandles--;
     LeaveCriticalSection(&g_lock);
-    return 0;
+    return error == ERROR_SERVICE_ALREADY_RUNNING ? ERROR_SUCCESS : error;
 }
 
 /*
  * the second phase: the automatic services by group, up to 64 of a group at once. The next batch waits until every
  * service of this one has started, not until it runs.
  */
-static void start_second_phase(SERVICE **list, DWORD n)
+static BOOL start_second_phase(SERVICE **list, DWORD n)
 {
+    BOOL complete = TRUE;
     RunStartTimeoutInit();
     for (DWORD i = 0; i < n && !g_shutdown;) {
         DWORD group = DbGroupIndex(list[i]->Group);
@@ -200,18 +217,31 @@ static void start_second_phase(SERVICE **list, DWORD n)
             threads[started] = CreateThread(nullptr, 0, auto_worker, s, 0, nullptr);
             if (threads[started])
                 started++;
-            else
+            else {
                 s->OpenHandles--;
+                complete = FALSE;
+            }
         }
         if (started) {
             LeaveCriticalSection(&g_lock);
-            if (WaitForMultipleObjects(started, threads, TRUE, g_start_timeout) == WAIT_TIMEOUT)
-                SvcLog("a batch of services did not finish starting in time");
-            for (DWORD j = 0; j < started; j++)
+            DWORD wait = WaitForMultipleObjects(started, threads, TRUE, g_start_timeout);
+            if (wait != WAIT_OBJECT_0) {
+                SvcLog("a batch of services did not finish starting (wait result %lu)", wait);
+                complete = FALSE;
+            }
+            for (DWORD j = 0; j < started; j++) {
+                DWORD error;
+                if (wait == WAIT_OBJECT_0 &&
+                    (!GetExitCodeThread(threads[j], &error) || error == ERROR_NOT_ENOUGH_MEMORY ||
+                     error == ERROR_OUTOFMEMORY || error == ERROR_SERVICE_REQUEST_TIMEOUT ||
+                     error == ERROR_SERVICE_START_HANG))
+                    complete = FALSE;
                 CloseHandle(threads[j]);
+            }
             EnterCriticalSection(&g_lock);
         }
     }
+    return complete && !g_shutdown;
 }
 
 /* the services Control\EarlyStartServices names, which start first with what they depend on. */
@@ -236,11 +266,13 @@ static DWORD collect_early(SERVICE **list, DWORD n, SERVICE **roots)
 }
 
 /* the services the manager starts first by name, when the machine has them. */
-static void start_by_name(const WCHAR *name)
+static BOOL start_by_name(const WCHAR *name)
 {
     SERVICE *s = DbFind(name);
-    if (s && DbLoadRecord(s) && RunImageExists(s) && s->Status.dwCurrentState == SERVICE_STOPPED)
-        RunStart(s, 0, nullptr, START_WAIT);
+    if (!s || !DbLoadRecord(s) || !RunImageExists(s) || s->Status.dwCurrentState != SERVICE_STOPPED)
+        return TRUE;
+    DWORD error = RunStart(s, 0, nullptr, START_WAIT);
+    return error == ERROR_SUCCESS || error == ERROR_SERVICE_ALREADY_RUNNING;
 }
 
 static DWORD WINAPI autostart_thread(LPVOID unused)
@@ -251,6 +283,7 @@ static DWORD WINAPI autostart_thread(LPVOID unused)
     DWORD capacity = 64, normal_count = 0, delayed_count = 0;
     SERVICE **normal = SvcAlloc(capacity * sizeof(*normal));
     SERVICE **delayed = SvcAlloc(capacity * sizeof(*delayed));
+    BOOL complete = normal && delayed;
     for (SERVICE *s = g_services; s && normal && delayed; s = s->Next) {
         if (!autostart_candidate(s))
             continue;
@@ -263,6 +296,7 @@ static DWORD WINAPI autostart_thread(LPVOID unused)
             if (!a || !b) {
                 SvcFree(a);
                 SvcFree(b);
+                complete = FALSE;
                 break;
             }
             memcpy(a, normal, normal_count * sizeof(*a));
@@ -276,25 +310,34 @@ static DWORD WINAPI autostart_thread(LPVOID unused)
     }
     if (normal) {
         pin_all(normal, normal_count);
-        start_by_name(L"PlugPlay");
-        start_by_name(L"Power");
+        complete = start_by_name(L"PlugPlay") && complete;
+        complete = start_by_name(L"Power") && complete;
         /* the first phase: the early services and what they need, one group after the other, each waited for. */
         SERVICE **roots = SvcAlloc((normal_count + 1) * sizeof(*roots));
         if (roots) {
             g_phase1_running = TRUE;
             DWORD n = collect_early(normal, normal_count, roots);
-            if (n)
-                RunStartMany(roots, n, START_AUTO);
+            if (n && RunStartMany(roots, n, START_AUTO) != ERROR_SUCCESS)
+                complete = FALSE;
             g_phase1_running = FALSE;
             SvcFree(roots);
+        } else {
+            complete = FALSE;
         }
         sort_services(normal, normal_count);
-        start_second_phase(normal, normal_count);
+        complete = start_second_phase(normal, normal_count) && complete;
         unpin_all(normal, normal_count);
     }
     g_autostart_running = FALSE;
     g_database_ready = TRUE;
     LeaveCriticalSection(&g_lock);
+    if (complete) {
+        DWORD error = BootAcceptConfiguration();
+        if (error)
+            SvcLog("could not publish boot acceptance: %lu", error);
+    } else {
+        SvcLog("automatic startup did not complete");
+    }
     SvcFree(normal);
     if (g_autostart_event)
         SetEvent(g_autostart_event);
@@ -325,6 +368,8 @@ void BootStart(void)
     HANDLE t = CreateThread(nullptr, 0, autostart_thread, nullptr, 0, nullptr);
     if (t)
         CloseHandle(t);
+    else
+        SvcLog("could not create the automatic startup thread: %lu", GetLastError());
 }
 
 /* ------------------------------------------------------------------ shutdown */

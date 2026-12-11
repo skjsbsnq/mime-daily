@@ -81,6 +81,12 @@ typedef struct JOB_COMPLETION_PORT {
     HANDLE CompletionPort;
 } JOB_COMPLETION_PORT;
 
+typedef struct JOB_PROPERTY {
+    struct JOB_PROPERTY *Next;
+    ULONG_PTR Key;
+    PVOID Value;
+} JOB_PROPERTY;
+
 typedef struct EJOB {
     KEVENT Event; /* only end of job time would signal it, and that never comes. */
     LIST_ENTRY Processes;   /* processes directly in this job, not in the jobs below. */
@@ -95,6 +101,8 @@ typedef struct EJOB {
     LONG64 CommitPages;        /* commit of every process in it and below, for the job memory limit. */
     LONG64 PeakCommitPages;
     SIZE_T PeakProcessCommit;  /* in bytes. */
+    ULONG SessionId;
+    JOB_PROPERTY *Properties;
     PVOID Atoms;               /* private global atom table, made on first use. */
 } EJOB;
 
@@ -289,6 +297,12 @@ static void job_close(PEPROCESS process, PVOID object, ULONG handle_count)
 static void job_delete(PVOID object)
 {
     EJOB *job = object;
+    while (job->Properties) {
+        JOB_PROPERTY *item = job->Properties;
+        job->Properties = item->Next;
+        ObDereferenceObject(item->Value);
+        ExFreePool(item);
+    }
     if (job->Parent) {
         KIRQL irql;
         KeAcquireSpinLock(&g_lock, &irql);
@@ -490,6 +504,7 @@ NTSTATUS NTAPI NtCreateJobObject(PHANDLE handle, ACCESS_MASK access, POBJECT_ATT
     status = ObCreateObject(PsJobType, attributes ? &oa : nullptr, KeGetPreviousMode(), sizeof(*job), (PVOID *)&job);
     if (NT_SUCCESS(status)) {
         init_job(job);
+        job->SessionId = PsCurrentProcess()->SessionId;
         HANDLE h;
         status = ObInsertObjectNamed(job, attributes ? &oa : nullptr, access, KeGetPreviousMode(), &h);
         if (NT_SUCCESS(status)) {
@@ -517,6 +532,20 @@ NTSTATUS NTAPI NtOpenJobObject(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRI
     return status;
 }
 
+NTSTATUS NTAPI PsAssignProcessToJobObject(PVOID object, PEPROCESS process, ULONG flags)
+{
+    if (flags || !object || !process || OBJECT_TO_HEADER(object)->Type != PsJobType)
+        return STATUS_INVALID_PARAMETER;
+    if (process->SystemProcess)
+        return STATUS_ACCESS_DENIED;
+    NTSTATUS status = PsAcquireProcessExitSynchronization(process);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = process->Terminating ? STATUS_PROCESS_IS_TERMINATING : join(object, process);
+    PsReleaseProcessExitSynchronization(process);
+    return status;
+}
+
 NTSTATUS NTAPI NtAssignProcessToJobObject(HANDLE job_handle, HANDLE process_handle)
 {
     EJOB *job;
@@ -529,7 +558,7 @@ NTSTATUS NTAPI NtAssignProcessToJobObject(HANDLE job_handle, HANDLE process_hand
         if (process->Terminating || process->SystemProcess)
             status = STATUS_PROCESS_IS_TERMINATING;
         else
-            status = join(job, process);
+            status = PsAssignProcessToJobObject(job, process, 0);
         ObDereferenceObject(process);
     }
     ObDereferenceObject(job);
@@ -754,5 +783,68 @@ NTSTATUS NTAPI NtQueryInformationJobObject(HANDLE job_handle, ULONG klass, PVOID
     status = KiCopyToUser(info, &out, size);
     if (NT_SUCCESS(status) && returned)
         status = KiCopyToUser(returned, &size, sizeof(size));
+    return status;
+}
+
+ULONG NTAPI PsGetJobSessionId(PVOID object)
+{
+    EJOB *job = object;
+    return job->SessionId <= 0xfffffffdu ? job->SessionId : ~0u;
+}
+
+PVOID NTAPI PsGetJobProperty(PVOID object, ULONG_PTR key)
+{
+    if (!object || OBJECT_TO_HEADER(object)->Type != PsJobType)
+        return nullptr;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
+    PVOID value = nullptr;
+    for (EJOB *job = object; job && !value; job = job->Parent)
+        for (JOB_PROPERTY *p = job->Properties; p; p = p->Next)
+            if (p->Key == key) {
+                value = p->Value;
+                ObReferenceObject(value);
+                break;
+            }
+    KeReleaseSpinLock(&g_lock, irql);
+    return value;
+}
+
+NTSTATUS NTAPI PsSetJobProperty(PVOID object, ULONG_PTR key, PVOID value)
+{
+    if (!object || OBJECT_TO_HEADER(object)->Type != PsJobType)
+        return STATUS_INVALID_PARAMETER;
+    EJOB *job = object;
+    JOB_PROPERTY *new_item = nullptr;
+    if (value) {
+        new_item = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*new_item), KI_TAG('J', 'b', 'P', 'r'));
+        if (!new_item)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        new_item->Key = key;
+        new_item->Value = value;
+    }
+    NTSTATUS status = STATUS_SUCCESS;
+    JOB_PROPERTY *removed = nullptr;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
+    JOB_PROPERTY **link = &job->Properties;
+    while (*link && (*link)->Key != key)
+        link = &(*link)->Next;
+    if (!value) {
+        removed = *link;
+        if (removed)
+            *link = removed->Next;
+    } else if (*link) {
+        status = STATUS_OBJECT_NAME_COLLISION;
+    } else {
+        ObReferenceObject(value);
+        *link = new_item;
+        new_item = nullptr;
+    }
+    KeReleaseSpinLock(&g_lock, irql);
+    if (removed) {
+        ObDereferenceObject(removed->Value);
+        ExFreePool(removed);
+    }
+    if (new_item)
+        ExFreePool(new_item);
     return status;
 }

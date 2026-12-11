@@ -41,10 +41,10 @@ static long credential_enter(const WCHAR *server)
 {
     if (!SecurityRpcLocalName(server))
         return (long)0xC00000DF;
-    ULONG level = 0, service = 0;
-    if (RpcBindingInqAuthClientW(nullptr, nullptr, nullptr, &level, &service, nullptr) ||
-        level < RPC_C_AUTHN_LEVEL_PKT_PRIVACY || !service || SecurityRpcCaller(nullptr, nullptr) ||
-        RpcImpersonateClient(nullptr))
+    /* Require the private local channel as well as the credential blob's logon-key protection. */
+    ULONG_PTR level;
+    if (RpcBindingInqOption(I_RpcGetCurrentCallHandle(), MIME_RPC_OPT_LOCAL_PROTECTION, &level) ||
+        level != RPC_C_AUTHN_LEVEL_PKT_PRIVACY || SecurityRpcCaller(nullptr, nullptr) || RpcImpersonateClient(nullptr))
         return CRED_DENIED;
     return 0;
 }

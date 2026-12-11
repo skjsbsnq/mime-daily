@@ -21,6 +21,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -59,17 +63,6 @@ static bool same_build(const MimeIpcStatus *status)
     if (!length)
         return true;
     return status->build_id_size == length && !memcmp(status->build_id, id, length);
-}
-
-static pid_t read_pid(const MimePaths *paths)
-{
-    size_t size;
-    char *text = mime_read_file(paths->pidfile, &size);
-    if (!text)
-        return 0;
-    pid_t pid = (pid_t)atoi(text);
-    free(text);
-    return pid;
 }
 
 static void print_log_tail(const MimePaths *paths)
@@ -438,48 +431,133 @@ int mime_cmd_down(const MimePaths *paths, int argc, char **argv)
     return machine_down(paths, &stop, false);
 }
 
+/* Only a descriptor referring to the connected daemon may be used to signal it.
+ * The per-instance lock supplies the portable exit check on hosts without pidfds. */
 static int machine_down(const MimePaths *paths, const MimeIpcStop *stop, bool quiet)
 {
-    int fd = mime_ipc_connect(paths->socket);
-    pid_t pid = read_pid(paths);
+    int fd = mime_ipc_connect_nowait(paths->socket);
     if (fd < 0) {
-        if (pid > 0 && kill(pid, 0) == 0) {
-            kill(pid, SIGTERM);
-            if (!quiet)
-                printf("Mime machine stopped.\n");
-            return 0;
+        int lock = mime_instance_lock(paths, nullptr);
+        if (lock < 0) {
+            mime_error("cannot reach the machine to confirm shutdown");
+            return 1;
         }
+        close(lock);
         if (!quiet)
             printf("Mime machine is not running.\n");
         return 0;
     }
-    mime_ipc_send(fd, MIME_IPC_STOP, stop, sizeof(*stop));
-    MimeIpcHeader h;
-    void *payload;
-    /* the daemon closes the connection once the guest has powered off. */
-    uint64_t guest_ms = MIME_SHUTDOWN_DEFAULT_MS;
-    uint64_t give_up = mime_now_ns() + (guest_ms + 20000) * 1000000ull;
+    int peer = -1;
+#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+    struct ucred cred;
+    socklen_t length = sizeof(cred);
+    MimeInstanceHolder holder = {};
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) || length != sizeof(cred) ||
+        cred.uid != geteuid() || !mime_instance_running(paths, &holder) || holder.pid != cred.pid ||
+        strcmp(paths->socket, holder.socket)) {
+        mime_error("cannot verify the shutdown peer");
+        close(fd);
+        return 1;
+    }
+#ifdef SO_PEERPIDFD
+    length = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &peer, &length))
+        peer = -1;
+#endif
+#endif
+    struct {
+        MimeIpcHeader header;
+        MimeIpcStop payload;
+    } request = {{MIME_IPC_STOP, sizeof(*stop)}, *stop};
+    int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+    send_flags = MSG_NOSIGNAL;
+#endif
+    ssize_t sent = send(fd, &request, sizeof(request), send_flags);
+    if (sent != sizeof(request)) {
+        mime_error("could not submit the complete shutdown request");
+        if (peer >= 0)
+            close(peer);
+        close(fd);
+        return 1;
+    }
+    bool force = (stop->flags & MIME_SHUTDOWN_FORCE) != 0;
+    uint64_t deadline = mime_now_ns() + (force ? 11000ull : MIME_SHUTDOWN_DEFAULT_MS + 30000ull) * 1000000ull;
+    bool stopped = false, killed = false, snapshot_acknowledged = false;
+    bool guest_failed = false;
+    MimeIpcHeader reply;
+    size_t received = 0;
     for (;;) {
-        struct pollfd p = {.fd = fd, .events = POLLIN};
-        int64_t left = (int64_t)(give_up - mime_now_ns()) / 1000000;
-        if (left <= 0 || poll(&p, 1, (int)left) == 0)
+        if (peer < 0) {
+            int lock = mime_instance_lock(paths, nullptr);
+            if (lock >= 0) {
+                close(lock);
+                stopped = true;
+                break;
+            }
+            if (lock != -1)
+                break;
+        }
+        uint64_t now = mime_now_ns();
+        if (now >= deadline) {
+#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+            if (force && peer >= 0 && !syscall(SYS_pidfd_send_signal, peer, SIGKILL, nullptr, 0)) {
+                if (!snapshot_acknowledged)
+                    mime_warn("forced shutdown: snapshot collection was not acknowledged");
+                killed = true;
+                force = false;
+                deadline = now + 2000000000ull;
+                continue;
+            }
+#endif
             break;
-        if (!mime_ipc_recv(fd, &h, &payload))
+        }
+        struct pollfd p[] = {{.fd = peer, .events = POLLIN}, {.fd = fd, .events = POLLIN}};
+        int wait_ms = (int)((deadline - now + 999999) / 1000000);
+        int rc = poll(p, MIME_ARRAY_COUNT(p), peer < 0 && wait_ms > 50 ? 50 : wait_ms);
+        if (rc < 0 && errno != EINTR)
             break;
-        free(payload);
+        if (rc > 0 && p[1].revents) {
+            ssize_t bytes = recv(fd, (uint8_t *)&reply + received, sizeof(reply) - received, MSG_DONTWAIT);
+            if (bytes == 0 || (bytes < 0 && errno != EAGAIN && errno != EINTR)) {
+                close(fd);
+                fd = -1;
+            } else if (bytes > 0 && (received += (size_t)bytes) == sizeof(reply)) {
+                if (!reply.size && (reply.type == MIME_IPC_STOP_SNAPSHOT_COMPLETE ||
+                                    reply.type == MIME_IPC_STOP_SNAPSHOT_INCOMPLETE)) {
+                    snapshot_acknowledged = true;
+                    if (reply.type == MIME_IPC_STOP_SNAPSHOT_INCOMPLETE)
+                        mime_warn("forced shutdown: snapshot collection was incomplete");
+                } else {
+                    guest_failed = !reply.size && reply.type == MIME_IPC_STOP_FAILED;
+                    close(fd);
+                    fd = -1;
+                    if (guest_failed && !force)
+                        break;
+                }
+                received = 0;
+            }
+        }
+        if (rc > 0 && p[0].revents) {
+            stopped = (p[0].revents & POLLIN) != 0;
+            break;
+        }
     }
-    close(fd);
-    uint64_t deadline = mime_now_ns() + 10ull * 1000000000ull;
-    while (pid > 0 && kill(pid, 0) == 0 && mime_now_ns() < deadline)
-        usleep(2000);
-    if (pid > 0 && kill(pid, 0) == 0) {
-        kill(pid, SIGKILL);
-        /* the lock goes with the process, which a machine starting next waits for. */
-        deadline = mime_now_ns() + 2ull * 1000000000ull;
-        while (kill(pid, 0) == 0 && mime_now_ns() < deadline)
-            usleep(2000);
+    if (fd >= 0)
+        close(fd);
+    if (peer >= 0)
+        close(peer);
+    if (guest_failed) {
+        mime_error("guest shutdown failed%s", killed ? " before the daemon was terminated" : "");
+        return 1;
     }
-    if (!quiet)
+    if (!stopped) {
+        mime_error("machine exit could not be confirmed before the shutdown deadline");
+        return 1;
+    }
+    if (killed)
+        mime_warn("Mime daemon was terminated after the forced shutdown deadline");
+    else if (!quiet)
         printf("Mime machine stopped.\n");
     return 0;
 }

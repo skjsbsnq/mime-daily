@@ -256,6 +256,18 @@ static void *profile_main(void *arg)
 }
 
 /* async-signal context: only sets a flag and forces the vCPUs out of the guest. */
+static void capture_stop_snapshot(MimeVcpu *vcpu)
+{
+    uint64_t pc = 0;
+    bool ok = hv_vcpu_get_reg((hv_vcpu_t)vcpu->handle, HV_REG_PC, &pc) == HV_SUCCESS;
+    if (ok)
+        mime_info("force-stop vcpu=%u pc=%#llx exits=%llu", vcpu->index,
+                  (unsigned long long)pc, (unsigned long long)vcpu->exits_total);
+    else
+        mime_warn("force-stop vcpu=%u registers unavailable", vcpu->index);
+    __atomic_store_n(&vcpu->stop_snapshot, ok ? MIME_SNAPSHOT_COMPLETE : MIME_SNAPSHOT_FAILED, __ATOMIC_RELEASE);
+}
+
 void mime_vcpu_request_dump(MimeVm *vm)
 {
     g_dump_requested = true;
@@ -446,7 +458,11 @@ static void *vcpu_main(void *arg)
         set_reg(vcpu, HV_REG_X0, vcpu->start_x0);
     }
 
-    while (!vm->stopping) {
+    for (;;) {
+        if (__atomic_load_n(&vcpu->stop_snapshot, __ATOMIC_ACQUIRE) == MIME_SNAPSHOT_REQUESTED)
+            capture_stop_snapshot(vcpu);
+        if (vm->stopping)
+            break;
         hv_return_t r = hv_vcpu_run(handle);
         if (r != HV_SUCCESS) {
             mime_error("hv_vcpu_run failed: %#x", r);

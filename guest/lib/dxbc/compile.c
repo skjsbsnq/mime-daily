@@ -149,6 +149,8 @@ typedef struct Compiler {
     uint32_t flow_depth;
 
     uint32_t global_flags;
+    /* an instruction took fast math float controls, which need SPV_KHR_float_controls2. */
+    int fast_math;
     uint32_t thread_group[3];
 
     /* geometry shaders: vertices per input primitive, output topology and vertex count, instances, streams. */
@@ -1041,10 +1043,37 @@ static uint32_t pick(Compiler *c, uint32_t vec4, Kind k, uint8_t mask, const uin
     return spv_op(&c->b, SpvOpVectorShuffle, vec_type(c, k, n), w, 2 + n);
 }
 
+/*
+ * direct3d keeps the ieee rules for a precise instruction. without it, and when the shader allows refactoring, a
+ * direct3d driver may assume that the arithmetic sees no nans or infinities and ignore the sign of zero, so x * 0 is
+ * 0 and the fraction of a whole number is 0. those rules hold here for the plain arithmetic, which may still fuse a
+ * multiply and an add as before.
+ */
 static void decorate_precise(Compiler *c, const DxbcInstruction *ins, uint32_t id)
 {
-    if (ins->precise)
+    if (ins->precise) {
         spv_decorate(&c->b, id, SpvDecorationNoContraction, nullptr, 0);
+        return;
+    }
+    if (!c->options || !c->options->fast_math || !(c->global_flags & 1))
+        return;
+    switch (ins->opcode) {
+    case OP_ADD:
+    case OP_MUL:
+    case OP_MAD:
+    case OP_FRC:
+    case OP_DP2:
+    case OP_DP3:
+    case OP_DP4:
+        break;
+    default:
+        return;
+    }
+    uint32_t flags = SpvFPFastMathModeNotNaNMask | SpvFPFastMathModeNotInfMask | SpvFPFastMathModeNSZMask |
+                     SpvFPFastMathModeAllowContractMask;
+    spv_capability(&c->b, SpvCapabilityFloatControls2);
+    c->fast_math = 1;
+    spv_decorate(&c->b, id, SpvDecorationFPFastMathMode, &flags, 1);
 }
 
 /* ------------------------------------------------------------------ built-ins and the interface */
@@ -4377,8 +4406,11 @@ int dxbc_compile(const void *bytecode, size_t length, const DxbcCompileOptions *
     c->code_count = code[1] - 2;
     spv_init(&c->b, alloc);
     int result = build(c);
-    if (!result)
+    if (!result) {
+        if (c->fast_math)
+            spv_extension(&c->b, "SPV_KHR_float_controls2");
         info->spirv = spv_finish(&c->b, &info->spirv_words);
+    }
     if (result || !info->spirv) {
         const char *error = c->error ? c->error : "out of memory";
         size_t n = __builtin_strlen(error);

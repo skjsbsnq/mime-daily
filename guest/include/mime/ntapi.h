@@ -27,8 +27,12 @@ NTSYSCALLAPI NTSTATUS NTAPI NtCancelTimer(HANDLE handle, PBOOLEAN current);
 NTSYSCALLAPI NTSTATUS NTAPI NtClearEvent(HANDLE handle);
 NTSYSCALLAPI NTSTATUS NTAPI NtClose(HANDLE handle);
 NTSYSCALLAPI NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert);
+NTSYSCALLAPI NTSTATUS NTAPI NtGetCachedSigningLevel(HANDLE file, PULONG flags, PUCHAR level, PUCHAR thumbprint,
+                                                    PULONG thumbprint_size, PULONG algorithm);
+NTSYSCALLAPI NTSTATUS NTAPI NtSetCachedSigningLevel(ULONG flags, UCHAR requested, PHANDLE sources, ULONG count, HANDLE target);
 NTSYSCALLAPI NTSTATUS NTAPI NtGetContextThread(HANDLE thread, PCONTEXT context);
 NTSYSCALLAPI NTSTATUS NTAPI NtCancelIoFileEx(HANDLE handle, PIO_STATUS_BLOCK request, PIO_STATUS_BLOCK iosb);
+NTSYSCALLAPI NTSTATUS NTAPI NtCancelSynchronousIoFile(HANDLE thread, PIO_STATUS_BLOCK request, PIO_STATUS_BLOCK iosb);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateNamedPipeFile(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK iosb, ULONG share, ULONG disposition, ULONG options, ULONG type, ULONG read_mode, ULONG completion_mode, ULONG max_instances, ULONG in_quota, ULONG out_quota, PLARGE_INTEGER timeout);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateIoCompletion(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, ULONG concurrency);
 NTSYSCALLAPI NTSTATUS NTAPI NtSetIoCompletion(HANDLE handle, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information);
@@ -44,6 +48,10 @@ NTSYSCALLAPI NTSTATUS NTAPI NtSetContextThread(HANDLE thread, PCONTEXT context);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateDirectoryObject(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateSymbolicLinkObject(PHANDLE handle, ACCESS_MASK access,
                                                         POBJECT_ATTRIBUTES attributes, PUNICODE_STRING target);
+NTSYSCALLAPI NTSTATUS NTAPI NtCreateKeyedEvent(PHANDLE result, ACCESS_MASK access, POBJECT_ATTRIBUTES attrs, ULONG flags);
+NTSYSCALLAPI NTSTATUS NTAPI NtOpenKeyedEvent(PHANDLE result, ACCESS_MASK access, POBJECT_ATTRIBUTES attrs);
+NTSYSCALLAPI NTSTATUS NTAPI NtReleaseKeyedEvent(HANDLE handle, PVOID key, BOOLEAN alertable, PLARGE_INTEGER timeout);
+NTSYSCALLAPI NTSTATUS NTAPI NtWaitForKeyedEvent(HANDLE handle, PVOID key, BOOLEAN alertable, PLARGE_INTEGER timeout);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateEvent(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, EVENT_TYPE type, BOOLEAN state);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateFile(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK iosb, PLARGE_INTEGER allocation, ULONG file_attributes, ULONG share, ULONG disposition, ULONG options, PVOID ea, ULONG ea_length);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateKey(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, ULONG index, PUNICODE_STRING klass, ULONG options, PULONG disposition);
@@ -135,6 +143,8 @@ NTSYSCALLAPI NTSTATUS NTAPI NtQuerySystemEnvironmentValue(PUNICODE_STRING name, 
                                                           PUSHORT returned);
 NTSYSCALLAPI NTSTATUS NTAPI NtSetSystemEnvironmentValue(PUNICODE_STRING name, PUNICODE_STRING value);
 NTSYSCALLAPI NTSTATUS NTAPI NtSetSystemInformation(SYSTEM_INFORMATION_CLASS klass, PVOID info, ULONG length);
+NTSYSCALLAPI NTSTATUS NTAPI NtSystemDebugControl(ULONG command, PVOID input, ULONG input_length, PVOID output,
+                                               ULONG output_length, PULONG returned);
 NTSYSCALLAPI NTSTATUS NTAPI NtShutdownSystem(SHUTDOWN_ACTION action);
 NTSYSCALLAPI NTSTATUS NTAPI NtInitiatePowerAction(ULONG action, ULONG lightest_state, ULONG flags, BOOLEAN asynchronous);
 NTSYSCALLAPI NTSTATUS NTAPI NtQuerySystemTime(PLARGE_INTEGER time);

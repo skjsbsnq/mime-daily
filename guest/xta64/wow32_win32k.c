@@ -1,7 +1,10 @@
 #define MIME_NTDLL
 #define NTSYSCALLAPI
 #include <mime/ntrtl.h>
+#include <mime/ntapi.h>
 #include <mime/ntuser.h>
+#include <mime/display_config.h>
+#include <mime/kmt_syscalls.h>
 #include <mime/wow32.h>
 #include <mime/win32/d3dkmthk.h>
 #include "mime_svc_win32k.h"
@@ -383,11 +386,138 @@ static ULONG raw_devices32(const ULONG *a)
     return result;
 }
 
+/* The 32-bit KMT packets contain 32-bit pointers even when the service
+ * routine runs on a 64-bit stack. Only publish handles after capturing the
+ * request. Drop all new opens if either result buffer is inaccessible. */
+static NTSTATUS kmt_call(ULONG number, void *packet)
+{
+    ULONG64 args[] = {(ULONG_PTR)packet};
+    return (NTSTATUS)MxCallService(number, args);
+}
+
+static NTSTATUS kmt_read32(ULONG address, void *packet, SIZE_T size)
+{
+    return NtReadVirtualMemory(NtCurrentProcess(), ptr32(address), packet, size, nullptr);
+}
+
+static NTSTATUS kmt_write32(PVOID address, void *data, SIZE_T size)
+{
+    return NtWriteVirtualMemory(NtCurrentProcess(), address, data, size, nullptr);
+}
+
+static NTSTATUS kmt_enum32(ULONG number, ULONG address)
+{
+    struct { ULONG64 filter; UINT count, list; } input = {};
+    BOOLEAN third = number == MIME_SVC_NtDxgkEnumAdapters3;
+    void *header = third ? (void *)&input : (void *)&input.count;
+    NTSTATUS status = kmt_read32(address, header, third ? sizeof(input) : 2 * sizeof(UINT));
+    if (!NT_SUCCESS(status))
+        return status;
+    MIME_KMT_ADAPTER_INFO list[16];
+    UINT capacity = input.count < RTL_NUMBER_OF(list) ? input.count : RTL_NUMBER_OF(list);
+    MIME_KMT_ADAPTER_INFO *out = input.list ? list : nullptr;
+    UINT count;
+    if (third) {
+        MIME_KMT_ENUM3 req = {input.filter, capacity, out};
+        status = kmt_call(number, &req);
+        count = req.Count;
+    } else {
+        MIME_KMT_ENUM2 req = {capacity, out};
+        status = kmt_call(number, &req);
+        count = req.Count;
+    }
+    if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL)
+        return status;
+    BOOLEAN opened = NT_SUCCESS(status) && out;
+    NTSTATUS copied = STATUS_SUCCESS;
+    if (opened)
+        copied = kmt_write32(ptr32(input.list), list, count * sizeof(*list));
+    if (NT_SUCCESS(copied))
+        copied = kmt_write32((PUCHAR)ptr32(address) + (third ? sizeof(ULONG64) : 0), &count, sizeof(count));
+    if (!NT_SUCCESS(copied) && opened)
+        for (UINT i = 0; i < count; i++)
+            kmt_call(MIME_SVC_NtGdiDdDDICloseAdapter, &list[i].Handle);
+    return NT_SUCCESS(copied) ? status : copied;
+}
+
+static NTSTATUS kmt_open32(ULONG number, ULONG address)
+{
+    ULONG object;
+    NTSTATUS status = kmt_read32(address, &object, sizeof(object));
+    if (!NT_SUCCESS(status))
+        return status;
+    struct { UINT adapter; LUID luid; UINT source; } result;
+    SIZE_T size;
+    if (number == MIME_SVC_NtGdiDdDDIOpenAdapterFromHdc) {
+        MIME_KMT_OPEN_DC req = {.Dc = ptr32(object)};
+        status = kmt_call(number, &req);
+        if (!NT_SUCCESS(status))
+            return status;
+        result.adapter = req.Adapter;
+        result.luid = req.Luid;
+        result.source = req.Source;
+        size = sizeof(result);
+    } else {
+        MIME_KMT_OPEN_NAME req = {.Name = ptr32(object)};
+        status = kmt_call(number, &req);
+        if (!NT_SUCCESS(status))
+            return status;
+        result.adapter = req.Adapter;
+        result.luid = req.Luid;
+        size = offsetof(typeof(result), source);
+    }
+    status = kmt_write32((PUCHAR)ptr32(address) + sizeof(object), &result, size);
+    if (!NT_SUCCESS(status))
+        kmt_call(MIME_SVC_NtGdiDdDDICloseAdapter, &result.adapter);
+    return status;
+}
+
 ULONG Mx32Win32kCall(ULONG number, const ULONG *a)
 {
     ULONG64 v[16] = {};
     switch (number) {
 #include "x86/win32k_calls.h"
+#define KMT_UNAVAILABLE(name) case MIME_SVC_##name:
+#include "kmt_unavailable.inc"
+#undef KMT_UNAVAILABLE
+        return STATUS_NOT_SUPPORTED;
+    case MIME_SVC_NtGdiDdDDIGetSharedResourceAdapterLuid: {
+        ULONG handle;
+        NTSTATUS status = kmt_read32(a[0], &handle, sizeof(handle));
+        if (!NT_SUCCESS(status))
+            return status;
+        MIME_KMT_SHARED_LUID req = {.Resource = ptr32(handle)};
+        status = kmt_call(number, &req);
+        return NT_SUCCESS(status) ? kmt_write32((PUCHAR)ptr32(a[0]) + sizeof(handle), &req.Luid, sizeof(req.Luid)) : status;
+    }
+    case MIME_SVC_NtDxgkEnumAdapters3:
+    case MIME_SVC_NtGdiDdDDIEnumAdapters2:
+        return kmt_enum32(number, a[0]);
+    case MIME_SVC_NtGdiDdDDIOpenAdapterFromDeviceName:
+    case MIME_SVC_NtGdiDdDDIOpenAdapterFromHdc:
+        return kmt_open32(number, a[0]);
+    case MIME_SVC_NtGdiDdDDIGetDisplayModeList: {
+        struct { UINT adapter, source, modes, count; } in;
+        NTSTATUS status = kmt_read32(a[0], &in, sizeof(in));
+        if (!NT_SUCCESS(status))
+            return status;
+        MIME_KMT_MODE_LIST req = {in.adapter, in.source, ptr32(in.modes), in.count};
+        status = kmt_call(number, &req);
+        if (NT_SUCCESS(status) || status == STATUS_BUFFER_TOO_SMALL) {
+            NTSTATUS copied = kmt_write32((PUCHAR)ptr32(a[0]) + offsetof(typeof(in), count), &req.Count, sizeof(req.Count));
+            if (!NT_SUCCESS(copied))
+                return copied;
+        }
+        return status;
+    }
+    case MIME_SVC_NtGdiDdDDIQueryAdapterInfo: {
+        struct { UINT adapter, type, data, size; } in;
+        NTSTATUS status = kmt_read32(a[0], &in, sizeof(in));
+        if (!NT_SUCCESS(status))
+            return status;
+        MIME_KMT_QUERY req = {in.adapter, in.type, ptr32(in.data), in.size};
+        return kmt_call(number, &req);
+    }
     case MIME_SVC_NtUserInitializeClientPfnArrays: {
         const ULONG *p = ptr32(a[0]);
         if (!p || p[0] != 12 + 4 * (MIME_FNID_COUNT + 1))

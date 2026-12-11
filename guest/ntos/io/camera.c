@@ -5,7 +5,7 @@
  * gave when it opened the stream.
  */
 #define MIME_KERNEL_PNP
-#include "../ntos.h"
+#include "wmi.h"
 #include <mime/abi.h>
 #include <mime/camera.h>
 #include <mime/pnp.h>
@@ -22,6 +22,7 @@ static const GUID KSCATEGORY_VIDEO_CAMERA = {0xE5323777, 0xF976, 0x4F5B, {0x9B, 
 
 typedef struct CAMERA {
     BOOLEAN Used;
+    BOOLEAN WmiRegistered;
     MimeCameraInfo Info;
     MimeCameraFormat *Formats;
     ULONG FormatCount;
@@ -85,6 +86,7 @@ static NTSTATUS from_host(ULONG64 status)
     case MIME_HC_STATUS_ACCESS_DENIED:
         return STATUS_ACCESS_DENIED;
     case MIME_HC_STATUS_EXISTS:
+    case MIME_HC_STATUS_BUSY:
         return STATUS_DEVICE_BUSY;
     case MIME_HC_STATUS_NO_MEMORY:
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -191,7 +193,7 @@ static void add_camera(CAMERA *c, const MimeCameraInfo *info)
         .FriendlyName = name,
     };
     MimePnpAddDevice(c->Parent, nullptr, &usb);
-    MimePnpAddDevice(c->Instance, c->Parent, &video);
+    IopPnpAddEndpoint(c->Instance, c->Parent, &video, g_devices[c - g_cameras]);
     WCHAR device[40];
     _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\Camera%u", (ULONG)(c - g_cameras));
     /* the categories usbvideo registers its interface in, each with the reference string "global". */
@@ -199,6 +201,7 @@ static void add_camera(CAMERA *c, const MimeCameraInfo *info)
                                              &KSCATEGORY_RENDER_EXT, &KSCATEGORY_VIDEO_CAMERA};
     for (ULONG i = 0; i < RTL_NUMBER_OF(categories); i++)
         MimePnpAddInterfaceRef(c->Instance, categories[i], device, L"global");
+    c->WmiRegistered = NT_SUCCESS(IoWMIRegistrationControl(g_devices[c - g_cameras], WMIREG_ACTION_REGISTER));
 }
 
 static void signal_file(CAMERA_FILE *f)
@@ -209,6 +212,10 @@ static void signal_file(CAMERA_FILE *f)
 
 static void remove_camera(CAMERA *c)
 {
+    if (c->WmiRegistered) {
+        IoWMIRegistrationControl(g_devices[c - g_cameras], WMIREG_ACTION_DEREGISTER);
+        c->WmiRegistered = FALSE;
+    }
     MimePnpRemoveDevice(c->Instance);
     MimePnpRemoveDevice(c->Parent);
     /* wake the programs using it so they see the stream is lost. */
@@ -427,7 +434,7 @@ static NTSTATUS NTAPI camera_create(PDEVICE_OBJECT device, PIRP irp)
     NTSTATUS status = STATUS_SUCCESS;
     lock();
     CAMERA *c = &g_cameras[d->Slot];
-    if (!c->Used) {
+    if (!c->Used || !IopPnpEndpointStarted(c->Instance, device)) {
         status = STATUS_DEVICE_NOT_CONNECTED;
     } else {
         f->Slot = d->Slot;
@@ -484,6 +491,10 @@ static NTSTATUS NTAPI camera_control(PDEVICE_OBJECT device, PIRP irp)
     if (!c->Used || !f->HostId || c->Info.id != f->HostId || c->Info.generation != f->Generation) {
         unlock();
         return complete_irp(irp, STATUS_DEVICE_NOT_CONNECTED, 0);
+    }
+    if (code != MIME_CAMERA_IOCTL(MIME_CAMERA_IOCTL_CLOSE) && !IopPnpEndpointStarted(c->Instance, device)) {
+        unlock();
+        return complete_irp(irp, STATUS_DEVICE_NOT_READY, 0);
     }
     switch (code) {
     case MIME_CAMERA_IOCTL(MIME_CAMERA_IOCTL_INFO):
@@ -558,8 +569,161 @@ static NTSTATUS NTAPI camera_control(PDEVICE_OBJECT device, PIRP irp)
     return complete_irp(irp, status, information);
 }
 
+static NTSTATUS NTAPI camera_pnp(PDEVICE_OBJECT device, PIRP irp)
+{
+    UCHAR minor = IoGetCurrentIrpStackLocation(irp)->MinorFunction;
+    CAMERA_DEVICE *d = device->DeviceExtension;
+    lock();
+    CAMERA *c = &g_cameras[d->Slot];
+    BOOLEAN busy = FALSE;
+    for (PLIST_ENTRY e = c->Files.Flink; e != &c->Files; e = e->Flink) {
+        CAMERA_FILE *f = CONTAINING_RECORD(e, CAMERA_FILE, Links);
+        busy |= f->HostId && f->HasStream;
+    }
+    NTSTATUS status = STATUS_NO_SUCH_DEVICE;
+    if (c->Used) {
+        if (minor == 2) { /* REMOVE_DEVICE */
+            remove_camera(c);
+            status = STATUS_SUCCESS;
+        } else {
+            status = IopPnpEndpointTransition(c->Instance, device, minor, busy);
+            if (NT_SUCCESS(status) && minor == 0x17) {
+                for (PLIST_ENTRY e = c->Files.Flink; e != &c->Files; e = e->Flink) {
+                    CAMERA_FILE *f = CONTAINING_RECORD(e, CAMERA_FILE, Links);
+                    f->HostId = 0;
+                    signal_file(f);
+                }
+            }
+        }
+    }
+    unlock();
+    return complete_irp(irp, status, 0);
+}
+
+/* Info and Instance are immutable from registration until deregistration drains all queries. */
+static NTSTATUS NTAPI camera_wmi(PDEVICE_OBJECT device, PIRP irp)
+{
+    static const GUID guid = MIME_CAMERA_INFO_GUID;
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    ULONG room = (ULONG)(ULONG_PTR)stack->Parameters.Others.Argument3;
+    PUCHAR buffer = stack->Parameters.Others.Argument4;
+    UCHAR minor = stack->MinorFunction;
+    if (irp->RequestorMode != KernelMode || stack->Parameters.Others.Argument1 != device || !buffer)
+        return complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    if (minor == IRP_MN_REGINFO || minor == IRP_MN_REGINFO_EX) {
+        ULONG need = FIELD_OFFSET(WMIREGINFOW, WmiRegGuid) + sizeof(WMIREGGUIDW);
+        if (room < need) {
+            if (room < sizeof(ULONG))
+                return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0);
+            *(PULONG)buffer = need;
+            return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, sizeof(ULONG));
+        }
+        WMIREGINFOW *reg = (WMIREGINFOW *)buffer;
+        memset(reg, 0, need);
+        reg->BufferSize = need;
+        reg->GuidCount = 1;
+        reg->WmiRegGuid[0].Guid = guid;
+        reg->WmiRegGuid[0].InstanceCount = 1;
+        return complete_irp(irp, STATUS_SUCCESS, need);
+    }
+    if (minor != IRP_MN_QUERY_ALL_DATA && minor != IRP_MN_QUERY_SINGLE_INSTANCE)
+        return complete_irp(irp, STATUS_NOT_SUPPORTED, 0);
+    if (room < 0x40 || !stack->Parameters.Others.Argument2 ||
+        memcmp(stack->Parameters.Others.Argument2, &guid, sizeof(guid)))
+        return complete_irp(irp, STATUS_INVALID_PARAMETER, 0);
+    CAMERA *c = &g_cameras[((CAMERA_DEVICE *)device->DeviceExtension)->Slot];
+    WNODE_HEADER *w = (WNODE_HEADER *)buffer;
+    PULONG fields = (PULONG)(w + 1);
+    USHORT name_length = (USHORT)(wcslen(c->Instance) * sizeof(WCHAR));
+    BOOLEAN single = minor == IRP_MN_QUERY_SINGLE_INSTANCE;
+    if (single) {
+        ULONG at = fields[0];
+        if ((at & 1) || at > room - sizeof(USHORT) || *(PUSHORT)(buffer + at) != name_length ||
+            room - at - sizeof(USHORT) < name_length ||
+            _wcsnicmp((PWSTR)(buffer + at + sizeof(USHORT)), c->Instance, name_length / sizeof(WCHAR)))
+            return complete_irp(irp, STATUS_WMI_INSTANCE_NOT_FOUND_, 0);
+    }
+    ULONG name_at = single ? 0x40 : 0x44;
+    ULONG data_at = (name_at + sizeof(USHORT) + name_length + 7) & ~7u;
+    ULONG need = data_at + sizeof(c->Info);
+    if (room < need) {
+        WNODE_TOO_SMALL *short_node = (WNODE_TOO_SMALL *)w;
+        short_node->WnodeHeader.BufferSize = sizeof(*short_node);
+        short_node->WnodeHeader.Flags = WNODE_FLAG_TOO_SMALL;
+        short_node->SizeNeeded = need;
+        return complete_irp(irp, STATUS_SUCCESS, sizeof(*short_node));
+    }
+    memset(buffer + sizeof(*w), 0, need - sizeof(*w));
+    w->BufferSize = need;
+    w->Guid = guid;
+    w->Flags = single ? WNODE_FLAG_SINGLE_INSTANCE : WNODE_FLAG_ALL_DATA | 0x10; /* fixed instance size */
+    KeQuerySystemTime(&w->TimeStamp);
+    fields[0] = single ? name_at : data_at;
+    fields[1] = single ? 0 : 1;
+    fields[2] = single ? data_at : 0x40;
+    fields[3] = sizeof(c->Info);
+    if (!single)
+        *(PULONG)(buffer + 0x40) = name_at;
+    *(PUSHORT)(buffer + name_at) = name_length;
+    memcpy(buffer + name_at + sizeof(USHORT), c->Instance, name_length);
+    memcpy(buffer + data_at, &c->Info, sizeof(c->Info));
+    return complete_irp(irp, STATUS_SUCCESS, need);
+}
+
+static NTSTATUS camera_power_operation(PDEVICE_OBJECT device, ULONG operation, PULONG64 value)
+{
+    if (KeGetCurrentIrql() > APC_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    CAMERA_DEVICE *d = device->DeviceExtension;
+    lock();
+    CAMERA *c = &g_cameras[d->Slot];
+    NTSTATUS status = STATUS_NO_SUCH_DEVICE;
+    if (c->Used && IopPnpEndpointStarted(c->Instance, device))
+        status = from_host(HalMimeHypercall(MIME_HC_CAMERA_POWER, c->Info.id, operation, 0, 0, 0, 0, value));
+    unlock();
+    return status;
+}
+
+static NTSTATUS camera_read_power(PDEVICE_OBJECT device, DEVICE_POWER_STATE *state)
+{
+    ULONG64 observed;
+    NTSTATUS status = camera_power_operation(device, MIME_CAMERA_POWER_READ, &observed);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (observed == MIME_CAMERA_POWER_ON)
+        *state = PowerDeviceD0;
+    else if (observed == MIME_CAMERA_POWER_OFF)
+        *state = PowerDeviceD3;
+    else
+        return STATUS_IO_DEVICE_ERROR;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI camera_power(PDEVICE_OBJECT device, PIRP irp)
+{
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    UCHAR minor = stack->MinorFunction;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    if ((minor == IRP_MN_SET_POWER || minor == IRP_MN_QUERY_POWER) &&
+        stack->Parameters.Power.Type == DevicePowerState) {
+        DEVICE_POWER_STATE requested = stack->Parameters.Power.State.DeviceState;
+        if (requested == PowerDeviceD0 || requested == PowerDeviceD3) {
+            ULONG operation = MIME_CAMERA_POWER_READ;
+            if (requested == PowerDeviceD3)
+                operation = minor == IRP_MN_SET_POWER ? MIME_CAMERA_POWER_OFF : MIME_CAMERA_POWER_QUERY_OFF;
+            else if (minor == IRP_MN_SET_POWER)
+                operation = MIME_CAMERA_POWER_ON;
+            status = camera_power_operation(device, operation, nullptr);
+        }
+    }
+    return complete_irp(irp, status, 0);
+}
+
 static NTSTATUS NTAPI CameraDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
+    driver->MajorFunction[IRP_MJ_PNP] = camera_pnp;
+    driver->MajorFunction[IRP_MJ_POWER] = camera_power;
+    driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = camera_wmi;
     driver->MajorFunction[IRP_MJ_CREATE] = camera_create;
     driver->MajorFunction[IRP_MJ_CLEANUP] = camera_cleanup;
     driver->MajorFunction[IRP_MJ_CLOSE] = camera_close;
@@ -574,6 +738,7 @@ static NTSTATUS NTAPI CameraDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING r
         if (!NT_SUCCESS(status))
             return status;
         ((CAMERA_DEVICE *)g_devices[i]->DeviceExtension)->Slot = i;
+        IopSetDevicePowerReadback(g_devices[i], camera_read_power);
     }
     return STATUS_SUCCESS;
 }

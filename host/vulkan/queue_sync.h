@@ -23,7 +23,9 @@ typedef struct MvkQueueSync {
     bool per_queue;
     bool fifo_enabled;
     bool overlap_enabled;
+    bool present_lock_ready;
     VkQueue present_queue;
+    VkQueue d12_present_queue;
     pthread_mutex_t present_lock;
     VkQueue fifo_queue;
     pthread_mutex_t fifo_lock;
@@ -80,8 +82,9 @@ static inline bool MvkQueueSyncInit(MvkConnection *c)
     s->fifo_enabled = (!fifo || !strcmp(fifo, "1")) && !pthread_mutex_init(&s->fifo_lock, nullptr);
     const char *early = getenv("MIME_VK_D3D11_EARLY_ACQUIRE");
     const char *overlap = getenv("MIME_VK_D3D11_FIFO_OVERLAP");
+    s->present_lock_ready = !pthread_mutex_init(&s->present_lock, nullptr);
     s->overlap_enabled = s->fifo_enabled && (!early || !strcmp(early, "1")) &&
-                         (!overlap || !strcmp(overlap, "1")) && !pthread_mutex_init(&s->present_lock, nullptr);
+                         (!overlap || !strcmp(overlap, "1")) && s->present_lock_ready;
 #endif
     c->queue_sync = s;
     return true;
@@ -94,7 +97,7 @@ static inline void MvkQueueSyncDestroy(MvkConnection *c)
         return;
     MvkQueueSync *s = c->queue_sync;
     if (s) {
-        if (s->overlap_enabled)
+        if (s->present_lock_ready)
             pthread_mutex_destroy(&s->present_lock);
         if (s->fifo_enabled)
             pthread_mutex_destroy(&s->fifo_lock);
@@ -116,7 +119,7 @@ static inline VkQueue MvkFifoQueue(const MvkConnection *c)
 static inline pthread_mutex_t *MvkQueueMutex(MvkConnection *c, VkQueue queue)
 {
     MvkQueueSync *s = c->queue_sync;
-    if (s && queue && queue == s->present_queue)
+    if (s && queue && (queue == s->present_queue || queue == s->d12_present_queue))
         return &s->present_lock;
     if (s && queue && queue == s->fifo_queue)
         return &s->fifo_lock;

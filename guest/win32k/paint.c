@@ -320,18 +320,17 @@ BOOLEAN HostMoveSize(WND *w, ULONG edge)
     return TRUE;
 }
 
-void HostPresent(WND *w, const RECT *dirty)
+static BOOLEAN host_present(WND *w, const RECT *dirty)
 {
-    ScreenSerial++;
     /*
      * windows without a redirection bitmap show application-composed contents, never their GDI surface, unless
      * dcomp.dll composes them on the cpu into that surface for want of a gpu.
      */
     if ((w->ExStyle & WS_EX_NOREDIRECTIONBITMAP) && !PropGetData(w, MIME_PROP_COMPOSITION))
-        return;
+        return FALSE;
     SURFACE *s = LayerPrepare(w, dirty);
     if (!s || !host_buffers())
-        return;
+        return FALSE;
     MimeWinPresent *p = g_present;
     p->window_id = window_id(w);
     p->width = (uint32_t)s->Width;
@@ -339,7 +338,175 @@ void HostPresent(WND *w, const RECT *dirty)
     p->stride = (uint32_t)s->Stride;
     p->surface_phys = (uint64_t)MmGetPhysicalAddress(s->Bits).QuadPart;
     p->dirty = mime_rect(dirty);
-    hypercall(MIME_HC_WIN_PRESENT, (ULONG64)MmGetPhysicalAddress(p).QuadPart);
+    return hypercall(MIME_HC_WIN_PRESENT, (ULONG64)MmGetPhysicalAddress(p).QuadPart) == MIME_HC_STATUS_OK;
+}
+
+BOOLEAN HostPresent(WND *w, const RECT *dirty)
+{
+    ScreenSerial++;
+    return host_present(w, dirty);
+}
+
+static BOOLEAN opaque_pixels(const UCHAR *pixels, LONG_PTR pitch, ULONG width, ULONG height)
+{
+    for (ULONG y = 0; y < height; y++) {
+        const ULONG *row = (const ULONG *)(pixels + (LONG_PTR)y * pitch);
+        for (ULONG x = 0; x < width; x++)
+            if ((row[x] >> 24) != 255)
+                return FALSE;
+    }
+    return TRUE;
+}
+
+/* Take the snapshot under the USER lock. */
+static BOOLEAN opaque_target(WND *w, MIME_OPAQUE_PRESENT *snapshot, RECT *client)
+{
+    if (!w || !w->Thread || w->Thread->Process != W32GetProcess() || !(w->Flags & WNDF_HOST_WINDOW) ||
+        (w->Flags & (WNDF_DESTROYING | WNDF_PRESENTS)) || !WndIsVisible(w) || w->FirstChild ||
+        (w->Style & (WS_CHILD | WS_MINIMIZE)) || (w->ExStyle & (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP |
+        WS_EX_TRANSPARENT | WS_EX_LAYOUTRTL)) || w->Shape || w->LayerFlags)
+        return FALSE;
+    SURFACE *dst = w->Surface;
+    if (!dst || !dst->Bits || dst->Bpp != 32)
+        return FALSE;
+    RECT physical = w->ClientRect;
+    DpiRectConvert(&physical, w->Awareness, DPI_PHYSICAL);
+    LONG index = MonitorFromRectIndex(&physical, FALSE);
+    MIME_MONITOR_INFO monitor;
+    if (index < 0 || !MonitorGet(index, &monitor) || (monitor.Flags & MIME_MONITORINFOF_HDR) ||
+        physical.left < monitor.Rect.left || physical.top < monitor.Rect.top ||
+        physical.right > monitor.Rect.right || physical.bottom > monitor.Rect.bottom)
+        return FALSE;
+    RECT r = w->ClientRect;
+    RectOffset(&r, -w->WindowRect.left, -w->WindowRect.top);
+    if (r.left < 0 || r.top < 0 || r.right > dst->Width || r.bottom > dst->Height || RectEmpty(&r))
+        return FALSE;
+    FrameSurfaceAlpha(w);
+    if (!(dst->Flags & SURF_DEVICE))
+        return FALSE;
+    *snapshot = (MIME_OPAQUE_PRESENT){WndVisSerial, MonitorGeneration(), (ULONG)(r.right - r.left),
+                                      (ULONG)(r.bottom - r.top), 0};
+    *client = r;
+    return TRUE;
+}
+
+static BOOLEAN opaque_current(const MIME_OPAQUE_PRESENT *req, const MIME_OPAQUE_PRESENT *current)
+{
+    return req->WindowGeneration == current->WindowGeneration && req->MonitorGeneration == current->MonitorGeneration &&
+           req->Width == current->Width && req->Height == current->Height;
+}
+
+/* Placement and submission share the USER lock. The captured staging source
+ * stays stable if the client changes its memory while this call runs. */
+static NTSTATUS present_opaque(WND *w, MIME_OPAQUE_PRESENT *prepare, const MIME_OPAQUE_PRESENT *req,
+                              const UCHAR *pixels, LONG_PTR pitch)
+{
+    MIME_OPAQUE_PRESENT current;
+    RECT r;
+    if (!opaque_target(w, &current, &r))
+        return STATUS_NOT_SUPPORTED;
+    if (prepare)
+        return MimeCopyToUser(prepare, &current, sizeof(current));
+    if (!opaque_current(req, &current))
+        return STATUS_RETRY;
+    SURFACE *dst = w->Surface;
+    if (!pixels) {
+        SURFACE *src = SurfaceLookup((HBITMAP)(ULONG_PTR)req->Bitmap);
+        if (!src || !src->Bits || src->Bpp != 32 || src->Header.OwnerPid != PsGetCurrentProcessId() ||
+            !(src->Flags & SURF_OWNS_BITS) || (src->Flags & (SURF_USER_BITS | SURF_FOREIGN)) || src->Window ||
+            src == dst || (ULONG)src->Width != current.Width || (ULONG)src->Height != current.Height ||
+            !opaque_pixels(src->Bits, src->Stride, current.Width, current.Height))
+            return STATUS_NOT_SUPPORTED;
+        pixels = src->Bits;
+        pitch = src->Stride;
+    }
+    /* Save every pixel that the client copy or frame bleed can change. */
+    RECT saved = r;
+    FrameBleedBounds(w, &saved);
+    RECT bounds = {0, 0, dst->Width, dst->Height};
+    if (!RectIntersect(&saved, &saved, &bounds))
+        return STATUS_NOT_SUPPORTED;
+    SIZE_T row_bytes = (SIZE_T)(saved.right - saved.left) * 4;
+    PUCHAR backup = ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED,
+                                   row_bytes * (saved.bottom - saved.top), W32_TAG('P','r','B','k'));
+    if (!backup)
+        return STATUS_NO_MEMORY;
+    PUCHAR origin = dst->Bits + (LONG_PTR)saved.top * dst->Stride + (SIZE_T)saved.left * 4;
+    for (LONG y = 0; y < saved.bottom - saved.top; y++)
+        memcpy(backup + y * row_bytes, origin + (LONG_PTR)y * dst->Stride, row_bytes);
+    for (ULONG y = 0; y < current.Height; y++)
+        memcpy(dst->Bits + (LONG_PTR)(y + r.top) * dst->Stride + r.left * 4,
+               pixels + (LONG_PTR)y * pitch, (SIZE_T)current.Width * 4);
+    FrameBleed(w, &r);
+    BOOLEAN accepted = host_present(w, &r);
+    if (!accepted)
+        for (LONG y = 0; y < saved.bottom - saved.top; y++)
+            memcpy(origin + (LONG_PTR)y * dst->Stride, backup + y * row_bytes, row_bytes);
+    ExFreePool(backup);
+    if (!accepted)
+        return STATUS_IO_DEVICE_ERROR;
+    ScreenSerial++;
+    if (!(w->Flags & WNDF_PRESENTED)) {
+        w->Flags |= WNDF_PRESENTED;
+        HostConfigure(w, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN PaintPresentOpaque(WND *w, MIME_OPAQUE_PRESENT *user, BOOLEAN prepare)
+{
+    MIME_OPAQUE_PRESENT req;
+    if (!user || (!prepare && !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req)))))
+        return FALSE;
+    return NT_SUCCESS(present_opaque(w, prepare ? user : nullptr, &req, nullptr, 0));
+}
+
+NTSTATUS PaintPresentOpaqueBits(HWND hwnd, const MIME_OPAQUE_BITS *user)
+{
+    MIME_OPAQUE_BITS req;
+    NTSTATUS status = MimeCopyFromUser(&req, user, sizeof(req));
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!req.Target.Width || !req.Target.Height || req.Target.Width > 16384 || req.Target.Height > 16384)
+        return STATUS_INVALID_PARAMETER;
+    SIZE_T row = (SIZE_T)req.Target.Width * 4;
+    SIZE_T bytes = row * req.Target.Height;
+    ULONG64 span = (ULONG64)req.Pitch * (req.Target.Height - 1) + row;
+    if (bytes > 256u * 1024 * 1024 || req.Pitch < row || !req.Pixels || req.Pixels > ~0ull - span)
+        return STATUS_INVALID_PARAMETER;
+    MIME_OPAQUE_PRESENT current;
+    RECT client;
+    UserEnter();
+    BOOLEAN eligible = opaque_target(WndLookup(hwnd), &current, &client);
+    UserLeave();
+    if (!eligible)
+        return STATUS_NOT_SUPPORTED;
+    if (!opaque_current(&req.Target, &current))
+        return STATUS_RETRY;
+    PUCHAR pixels = ExAllocatePool2(POOL_FLAG_PAGED, bytes, W32_TAG('P','r','B','i'));
+    if (!pixels)
+        return STATUS_NO_MEMORY;
+    if (req.Pitch == row) {
+        status = MimeCopyFromUser(pixels, (const void *)(ULONG_PTR)req.Pixels, bytes);
+    } else {
+        for (ULONG y = 0; y < req.Target.Height; y++) {
+            ULONG64 at = req.Pixels + (ULONG64)y * req.Pitch;
+            status = MimeCopyFromUser(pixels + y * row, (const void *)(ULONG_PTR)at, row);
+            if (!NT_SUCCESS(status))
+                break;
+        }
+    }
+    if (NT_SUCCESS(status)) {
+        if (opaque_pixels(pixels, row, req.Target.Width, req.Target.Height)) {
+            UserEnter();
+            status = present_opaque(WndLookup(hwnd), nullptr, &req.Target, pixels, row);
+            UserLeave();
+        } else {
+            status = STATUS_NOT_SUPPORTED;
+        }
+    }
+    ExFreePool(pixels);
+    return status;
 }
 
 BOOLEAN InputCursorHidden;

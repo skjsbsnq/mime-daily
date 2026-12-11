@@ -26,6 +26,12 @@ static void run(void)
 {
     LSAPR_OBJECT_ATTRIBUTES attributes = {};
     LSAR_HANDLE policy = nullptr, lookup = nullptr;
+    auth_level = RPC_C_AUTHN_LEVEL_CONNECT;
+    check(!lsarpc_LsarOpenPolicy2(nullptr, &attributes, 1, &policy) && policy,
+          "connect-level local binding can open LSA policy");
+    if (policy)
+        lsarpc_LsarClose(&policy);
+    auth_level = RPC_C_AUTHN_LEVEL_PKT_PRIVACY;
     check(!lsarpc_LsarOpenPolicy2(nullptr, &attributes, 1, &policy), "open policy with view-local-information right");
     LSAPR_POLICY_INFORMATION *info = nullptr;
     check(!lsarpc_LsarQueryInformationPolicy2(policy, PolicyAccountDomainInformation, &info) && info &&
@@ -61,6 +67,12 @@ static void run(void)
     credential.Type = 1; credential.TargetName = L"Batch16.WireCredential"; credential.UserName = L"Batch16User";
     credential.Persist = 2; credential.CredentialBlobSize = sizeof(sealed); credential.CredentialBlob = sealed;
     credential.ClearCredentialBlobSize = sizeof(plain);
+    auth_level = RPC_C_AUTHN_LEVEL_CONNECT;
+    BOOL connect_denied = FALSE;
+    __try { connect_denied = (ULONG)lsarpc_CredrWrite(nullptr, &credential, 0) == 0xC0000022; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { connect_denied = __exception_code() == RPC_S_ACCESS_DENIED; }
+    check(connect_denied, "connect-level local binding cannot write credential secrets");
+    auth_level = RPC_C_AUTHN_LEVEL_PKT_PRIVACY;
     check(!lsarpc_CredrWrite(nullptr, &credential, 0), "credential RPC writes encrypted wire data to the existing store");
     LSAPR_ENCRYPTED_CREDENTIAL *public_result = nullptr;
     check(CredReadW(credential.TargetName, 1, 0, (PVOID *)&public_result) && public_result &&
@@ -88,6 +100,13 @@ static void run(void)
     __try { rejected = (ULONG)lsarpc_CredrWrite(nullptr, &credential, 0) == 0xC0000022; }
     __except (EXCEPTION_EXECUTE_HANDLER) { rejected = __exception_code() == RPC_S_ACCESS_DENIED; }
     check(rejected, "credential RPC rejects integrity-only bindings without privacy");
+    public_result = nullptr;
+    check(!CredReadW(credential.TargetName, 1, 0, (PVOID *)&public_result) && GetLastError() == 1168,
+          "denied credential write leaves the store unchanged");
+    if (public_result) {
+        CredFree(public_result);
+        CredDeleteW(credential.TargetName, 1, 0);
+    }
     no_impersonation();
 }
 void mainCRTStartup(void)

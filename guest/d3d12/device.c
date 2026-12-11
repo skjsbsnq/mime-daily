@@ -3,11 +3,57 @@
  * reports and ID3D12Device14, whose methods mostly hand over to the other files.
  */
 #include "d3d12_private.h"
+#include <mime/mvk_wire.h>
 
 BOOL D12DeviceUnlist(D12Device *device);
 
 D12Device *D12DeviceFrom(ID3D12Device *iface) { return CONTAINING_RECORD(iface, D12Device, iface); }
 static D12Device *impl(ID3D12Device14 *iface) { return CONTAINING_RECORD(iface, D12Device, iface); }
+
+HRESULT D12VkError(VkResult result)
+{
+    if (result == VK_SUCCESS)
+        return S_OK;
+    if (result == VK_ERROR_DEVICE_LOST)
+        return DXGI_ERROR_DEVICE_REMOVED;
+    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        return E_OUTOFMEMORY;
+    return E_FAIL;
+}
+
+HRESULT D12DeviceFail(D12Device *device, HRESULT error)
+{
+    HRESULT previous = S_OK;
+    if (!__atomic_compare_exchange_n(&device->removed, &previous, error, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return previous;
+    WakeAllConditionVariable(&device->released);
+    return error;
+}
+
+HRESULT D12DeviceStatus(D12Device *device, BOOL drain)
+{
+    HRESULT hr = __atomic_load_n(&device->removed, __ATOMIC_ACQUIRE);
+    if (SUCCEEDED(hr) && device->submit_slot != MVK_D12_NO_SLOT) {
+        VkResult result = device->vk.submit_status(device->submit_slot, drain);
+        if (result != VK_SUCCESS)
+            hr = D12DeviceFail(device, D12VkError(result));
+    }
+    return hr;
+}
+
+HRESULT D12WaitTimeline(D12Device *device, VkSemaphore semaphore, UINT64 value)
+{
+    VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore, &value};
+    HRESULT hr;
+    while (SUCCEEDED(hr = D12DeviceStatus(device, FALSE)) && value) {
+        VkResult result = device->vk.vkWaitSemaphores(device->vk.device, &wait, 100000000ull);
+        if (result == VK_SUCCESS)
+            break;
+        if (result != VK_TIMEOUT)
+            return D12DeviceFail(device, D12VkError(result));
+    }
+    return hr;
+}
 
 void D12ChildInit(D12Child *child, D12Device *device)
 {
@@ -151,7 +197,8 @@ VkCommandBuffer D12InitCommands(D12Device *device)
 
 void D12InitDone(D12Device *device) { LeaveCriticalSection(&device->init_lock); }
 
-/* ends the recorded commands and returns them with the init timeline serial they signal, NULL when none. */
+/* A recorded batch keeps the init lock until its submission has a result.
+ * No caller can reuse its command buffer before the serial is published. */
 VkCommandBuffer D12TakeInitCommands(D12Device *device, UINT64 *serial)
 {
     EnterCriticalSection(&device->init_lock);
@@ -166,10 +213,10 @@ VkCommandBuffer D12TakeInitCommands(D12Device *device, UINT64 *serial)
         device->vk.vkEndCommandBuffer(device->init_cmd);
         device->init_recording = FALSE;
         cmd = device->init_cmd;
-        device->init_serial++;
     }
-    *serial = device->init_serial;
-    LeaveCriticalSection(&device->init_lock);
+    *serial = device->init_serial + !!cmd;
+    if (!cmd)
+        LeaveCriticalSection(&device->init_lock);
     return cmd;
 }
 
@@ -195,7 +242,7 @@ void D12Barrier(D12Device *device, VkCommandBuffer cmd)
 static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v)
 {
     MimeVkShared shared;
-    HRESULT hr = MimeVkAcquire(adapter, v, &shared);
+    HRESULT hr = MimeVkAcquire(adapter, v, FALSE, &shared);
     if (FAILED(hr))
         return hr;
     const MimeVkProfile *p = shared.profile;
@@ -203,13 +250,33 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
         MimeVkRelease(&shared);
         return DXGI_ERROR_UNSUPPORTED;
     }
+    PFN_vkGetDeviceProcAddr resolve = (PFN_vkGetDeviceProcAddr)shared.vk->GetDeviceProcAddr;
+    PFN_vkQueueSubmit2 checked = resolve ?
+        (PFN_vkQueueSubmit2)resolve((VkDevice)shared.vk->Device, MVK_CHECKED_SUBMIT2) : nullptr;
+    PFN_vkQueueBindSparse bind_sparse = resolve ?
+        (PFN_vkQueueBindSparse)resolve((VkDevice)shared.vk->Device, MVK_CHECKED_BIND_SPARSE) : nullptr;
     D12Vk *vk = &device->vk;
+    if (resolve)
+        vk->wait_semaphores = (void *)resolve((VkDevice)shared.vk->Device, MVK_D12_WAIT_SEMAPHORES);
+    if (!checked || !bind_sparse || !vk->wait_semaphores) {
+        MimeVkRelease(&shared);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     device->shared = shared;
     vk->device = (VkDevice)shared.vk->Device;
-    vk->vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)shared.vk->GetDeviceProcAddr;
+    vk->vkGetDeviceProcAddr = resolve;
 #define X(name) vk->name = (PFN_##name)vk->vkGetDeviceProcAddr(vk->device, #name);
     D12_VK_DEVICE_FUNCS(X)
 #undef X
+    vk->vkQueueSubmit2 = checked;
+    vk->vkQueueBindSparse = bind_sparse;
+    uint32_t (VKAPI_PTR *reserve)(void) = (void *)resolve(vk->device, MVK_D12_RESERVE_SLOT);
+    vk->release_submit_slot = (void *)resolve(vk->device, MVK_D12_RELEASE_SLOT);
+    vk->submit_status = (void *)resolve(vk->device, MVK_D12_SUBMIT_STATUS);
+    vk->submit2 = (void *)resolve(vk->device, MVK_D12_SUBMIT2);
+    vk->present = (void *)resolve(vk->device, MVK_D12_PRESENT);
+    if (reserve && vk->release_submit_slot && vk->submit_status && vk->submit2 && vk->present)
+        device->submit_slot = reserve();
     vk->vkMxShareExportMemory = (PFN_vkMxShareExportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportMemory");
     vk->vkMxShareImportMemory = (PFN_vkMxShareImportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareImportMemory");
     vk->vkMxShareExportSemaphore =
@@ -331,10 +398,8 @@ static HRESULT init_device(D12Device *device, IDXGIAdapter *adapter)
         return E_FAIL;
     if (device->has_rt_pipeline && FAILED(D12RaysInit(device)))
         device->has_rt_pipeline = FALSE;
-    VkSemaphoreTypeCreateInfo timeline = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
-                                          VK_SEMAPHORE_TYPE_TIMELINE, 0};
-    VkSemaphoreCreateInfo wake = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline};
-    return vk->vkCreateSemaphore(vk->device, &wake, nullptr, &device->waiter_wake) == VK_SUCCESS ? S_OK : E_FAIL;
+    device->waiter_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return device->waiter_wake ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
 void D12FenceWaiterStop(D12Device *device);
@@ -343,6 +408,8 @@ static void destroy_device(D12Device *device)
 {
     D12Vk *vk = &device->vk;
     D12FenceWaiterStop(device);
+    if (device->waiter_wake)
+        CloseHandle(device->waiter_wake);
     if (vk->device) {
         vk->vkDeviceWaitIdle(vk->device);
         destroy_garbage(device, device->retired, device->retired_count);
@@ -354,7 +421,8 @@ static void destroy_device(D12Device *device)
         vk->vkDestroyPipelineCache(vk->device, device->pipeline_cache, nullptr);
         vk->vkDestroyCommandPool(vk->device, device->init_pool, nullptr);
         vk->vkDestroySemaphore(vk->device, device->init_timeline, nullptr);
-        vk->vkDestroySemaphore(vk->device, device->waiter_wake, nullptr);
+        if (device->submit_slot != MVK_D12_NO_SLOT)
+            vk->release_submit_slot(device->submit_slot);
         MimeVkRelease(&device->shared);
     }
     if (device->adapter)
@@ -1402,12 +1470,14 @@ static HRESULT STDMETHODCALLTYPE device_set_event_on_multiple_fence_completion(I
 
 static HRESULT STDMETHODCALLTYPE device_get_device_removed_reason(ID3D12Device14 *iface)
 {
-    return impl(iface)->removed;
+    return D12DeviceStatus(impl(iface), TRUE);
 }
 
 static void STDMETHODCALLTYPE device_remove_device(ID3D12Device14 *iface)
 {
-    impl(iface)->removed = DXGI_ERROR_DEVICE_REMOVED;
+    D12Device *device = impl(iface);
+    D12DeviceFail(device, DXGI_ERROR_DEVICE_REMOVED);
+    D12FenceWake(device);
 }
 
 static void STDMETHODCALLTYPE device_get_copyable_footprints(ID3D12Device14 *iface, const D3D12_RESOURCE_DESC *desc,
@@ -1717,6 +1787,7 @@ HRESULT D12CreateDevice(IDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, D12Devic
         return E_OUTOFMEMORY;
     device->iface.lpVtbl = &g_device_vtbl;
     device->refs = 1;
+    device->submit_slot = MVK_D12_NO_SLOT;
     device->feature_level = MAX_FEATURE_LEVEL;
     device->adapter = adapter;
     adapter->lpVtbl->AddRef(adapter);

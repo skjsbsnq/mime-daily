@@ -86,11 +86,20 @@ EXPORTS
     NtCallbackReturn@12
     NtCancelIoFile@8
     NtCancelIoFileEx@12
+    NtCancelSynchronousIoFile@12
     NtCancelTimer@8
     NtClearEvent@4
     NtClose@4
     NtContinue@8
     NtCreateDirectoryObject@12
+    NtCreateKeyedEvent@16
+    ZwCreateKeyedEvent@16
+    NtOpenKeyedEvent@12
+    ZwOpenKeyedEvent@12
+    NtReleaseKeyedEvent@16
+    ZwReleaseKeyedEvent@16
+    NtWaitForKeyedEvent@16
+    ZwWaitForKeyedEvent@16
     NtCreateEvent@20
     NtCreateFile@44
     NtCreateIoCompletion@16
@@ -234,6 +243,7 @@ EXPORTS
     NtSetIoCompletionEx@24
     NtSetSecurityObject@12
     NtSetSystemInformation@12
+    NtSystemDebugControl@24
     NtSetTimer@28
     NtSetTimerResolution@12
     NtSetValueKey@24
@@ -753,3 +763,85 @@ EXPORTS
     NtWorkerFactoryWorkerReady@4
     NtWaitForWorkViaWorkerFactory@20
     NtSetInformationKey@16
+
+; KTM name exports. Preserve the existing explicit ordinal assignments.
+    NtCommitComplete@8
+    ZwCommitComplete@8
+    NtCommitEnlistment@8
+    ZwCommitEnlistment@8
+    NtCommitTransaction@8
+    ZwCommitTransaction@8
+    NtCreateEnlistment@32
+    ZwCreateEnlistment@32
+    NtCreateResourceManager@28
+    ZwCreateResourceManager@28
+    NtCreateTransaction@40
+    ZwCreateTransaction@40
+    NtCreateTransactionManager@24
+    ZwCreateTransactionManager@24
+    NtEnumerateTransactionObject@20
+    ZwEnumerateTransactionObject@20
+    NtFreezeTransactions@8
+    ZwFreezeTransactions@8
+    NtGetNotificationResourceManager@28
+    ZwGetNotificationResourceManager@28
+    NtOpenEnlistment@20
+    ZwOpenEnlistment@20
+    NtOpenResourceManager@20
+    ZwOpenResourceManager@20
+    NtOpenTransaction@20
+    ZwOpenTransaction@20
+    NtOpenTransactionManager@24
+    ZwOpenTransactionManager@24
+    NtPrePrepareComplete@8
+    ZwPrePrepareComplete@8
+    NtPrePrepareEnlistment@8
+    ZwPrePrepareEnlistment@8
+    NtPrepareComplete@8
+    ZwPrepareComplete@8
+    NtPrepareEnlistment@8
+    ZwPrepareEnlistment@8
+    NtPropagationComplete@16
+    ZwPropagationComplete@16
+    NtPropagationFailed@12
+    ZwPropagationFailed@12
+    NtQueryInformationEnlistment@20
+    ZwQueryInformationEnlistment@20
+    NtQueryInformationResourceManager@20
+    ZwQueryInformationResourceManager@20
+    NtQueryInformationTransaction@20
+    ZwQueryInformationTransaction@20
+    NtQueryInformationTransactionManager@20
+    ZwQueryInformationTransactionManager@20
+    NtReadOnlyEnlistment@8
+    ZwReadOnlyEnlistment@8
+    NtRecoverEnlistment@8
+    ZwRecoverEnlistment@8
+    NtRecoverResourceManager@4
+    ZwRecoverResourceManager@4
+    NtRecoverTransactionManager@4
+    ZwRecoverTransactionManager@4
+    NtRegisterProtocolAddressInformation@20
+    ZwRegisterProtocolAddressInformation@20
+    NtRenameTransactionManager@8
+    ZwRenameTransactionManager@8
+    NtRollbackComplete@8
+    ZwRollbackComplete@8
+    NtRollbackEnlistment@8
+    ZwRollbackEnlistment@8
+    NtRollbackTransaction@8
+    ZwRollbackTransaction@8
+    NtRollforwardTransactionManager@8
+    ZwRollforwardTransactionManager@8
+    NtSetInformationEnlistment@16
+    ZwSetInformationEnlistment@16
+    NtSetInformationResourceManager@16
+    ZwSetInformationResourceManager@16
+    NtSetInformationTransaction@16
+    ZwSetInformationTransaction@16
+    NtSetInformationTransactionManager@16
+    ZwSetInformationTransactionManager@16
+    NtSinglePhaseReject@8
+    ZwSinglePhaseReject@8
+    NtThawTransactions@0
+    ZwThawTransactions@0

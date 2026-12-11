@@ -8,6 +8,7 @@
 
 #define OWNER_MAX 1024
 #define EVENT_MAX 256
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
 
 typedef struct SHELL_OWNER {
     ULONG Id;
@@ -54,12 +55,18 @@ static NTSTATUS from_host(ULONG64 status)
         return STATUS_SUCCESS;
     case MIME_HC_STATUS_INVALID:
         return STATUS_INVALID_PARAMETER;
+    case MIME_HC_STATUS_ACCESS_DENIED:
+        return STATUS_ACCESS_DENIED;
     case MIME_HC_STATUS_NOT_FOUND:
         return STATUS_NOT_FOUND;
     case MIME_HC_STATUS_NO_MEMORY:
         return STATUS_INSUFFICIENT_RESOURCES;
     case MIME_HC_STATUS_UNSUPPORTED:
         return STATUS_NOT_SUPPORTED;
+    case MIME_HC_STATUS_BUSY:
+        return STATUS_DEVICE_BUSY;
+    case MIME_HC_STATUS_TIMEOUT:
+        return STATUS_IO_TIMEOUT;
     default:
         return STATUS_IO_DEVICE_ERROR;
     }
@@ -218,6 +225,68 @@ static void zero_end(USHORT *text, ULONG chars)
     text[chars - 1] = 0;
 }
 
+static LONG web_command(ULONG op, PUCHAR request, ULONG size)
+{
+    PHYSICAL_ADDRESS highest = {.QuadPart = -1};
+    SHELL_COMMAND *command = MmAllocateContiguousMemory(size, highest);
+    if (!command)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (!NT_SUCCESS(MimeCopyFromUser(command, request, size)) || command->Op != op) {
+        MmFreeContiguousMemory(command);
+        return STATUS_INVALID_PARAMETER;
+    }
+    UserEnter();
+    ULONG pid = current_pid();
+    UserLeave();
+    if (op == MIME_SHELL_URL) {
+        MimeShellUrl *u = &command->Url;
+        if (wcsnlen((WCHAR *)u->url, RTL_NUMBER_OF(u->url)) == RTL_NUMBER_OF(u->url)) {
+            MmFreeContiguousMemory(command);
+            return STATUS_INVALID_PARAMETER;
+        }
+        u->process_id = pid;
+    } else {
+        MimeShellProtocols *p = &command->Protocols;
+        if (p->count > MIME_PROTOCOLS)
+            p->count = MIME_PROTOCOLS;
+        for (ULONG i = 0; i < p->count; i++) {
+            zero_end(p->scheme[i], RTL_NUMBER_OF(p->scheme[i]));
+            zero_end(p->program[i], RTL_NUMBER_OF(p->program[i]));
+            zero_end(p->name[i], RTL_NUMBER_OF(p->name[i]));
+        }
+        p->process_id = pid;
+    }
+    ULONG64 pa = MmGetPhysicalAddress(command).QuadPart, receipt = 0;
+    ULONG64 status = HalMimeHypercallUnlocked(MIME_HC_SHELL, pa, size, 0, 0, 0, 0, &receipt);
+    if (status == MIME_HC_STATUS_OK && receipt) {
+        MimeShellResult *result = (MimeShellResult *)command;
+        *result = (MimeShellResult){.op = MIME_SHELL_RESULT, .process_id = pid, .id = receipt};
+        ULONG64 deadline = KeQueryInterruptTime() + 300000000; /* 30 seconds */
+        for (;;) {
+            ULONG64 value = 0;
+            status = HalMimeHypercallUnlocked(MIME_HC_SHELL, pa, sizeof(*result), 0, 0, 0, 0, &value);
+            if (status == MIME_HC_STATUS_OK) {
+                status = value;
+                break;
+            }
+            if (status != MIME_HC_STATUS_BUSY)
+                break;
+            if (KeQueryInterruptTime() >= deadline) {
+                status = MIME_HC_STATUS_TIMEOUT;
+                break;
+            }
+            LARGE_INTEGER interval = {.QuadPart = -250000};
+            NTSTATUS wait = KeDelayExecutionThread(UserMode, FALSE, &interval);
+            if (wait != STATUS_SUCCESS) {
+                MmFreeContiguousMemory(command);
+                return wait;
+            }
+        }
+    }
+    MmFreeContiguousMemory(command);
+    return from_host(status);
+}
+
 /* validate the command, add kernel-owned data and forward it to the host. */
 static LONG run_command(PUCHAR request, ULONG size)
 {
@@ -257,15 +326,19 @@ static LONG run_command(PUCHAR request, ULONG size)
     }
     if (size != want)
         return STATUS_INVALID_PARAMETER;
+    if (op == MIME_SHELL_URL || op == MIME_SHELL_PROTOCOLS)
+        return web_command(op, request, size);
+    UserEnter();
     if (!g_command) {
         PHYSICAL_ADDRESS highest;
         highest.QuadPart = -1;
         g_command = MmAllocateContiguousMemory(sizeof(*g_command), highest);
-        if (!g_command)
+        if (!g_command) {
+            UserLeave();
             return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
     LONG result = STATUS_SUCCESS;
-    UserEnter();
     memset(g_command, 0, sizeof(*g_command));
     if (!NT_SUCCESS(MimeCopyFromUser(g_command, request, size))) {
         UserLeave();
@@ -329,20 +402,6 @@ static LONG run_command(PUCHAR request, ULONG size)
         MimeShellFolder *f = &g_command->Folder;
         zero_end(f->path, RTL_NUMBER_OF(f->path));
         f->process_id = pid;
-    } else if (op == MIME_SHELL_URL) {
-        MimeShellUrl *u = &g_command->Url;
-        zero_end(u->url, RTL_NUMBER_OF(u->url));
-        u->process_id = pid;
-    } else if (op == MIME_SHELL_PROTOCOLS) {
-        MimeShellProtocols *p = &g_command->Protocols;
-        if (p->count > MIME_PROTOCOLS)
-            p->count = MIME_PROTOCOLS;
-        for (ULONG i = 0; i < MIME_PROTOCOLS; i++) {
-            zero_end(p->scheme[i], RTL_NUMBER_OF(p->scheme[i]));
-            zero_end(p->program[i], RTL_NUMBER_OF(p->program[i]));
-            zero_end(p->name[i], RTL_NUMBER_OF(p->name[i]));
-        }
-        p->process_id = pid;
     } else if (want == sizeof(MimeShellJumpList)) {
         MimeShellJumpList *j = &g_command->Jump;
         zero_end(j->aumid, RTL_NUMBER_OF(j->aumid));

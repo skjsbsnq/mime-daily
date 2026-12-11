@@ -46,6 +46,8 @@ static void NTAPI client_exited(PVOID context, BOOLEAN timed_out)
     (void)timed_out;
     CLIENT *cl = context;
     EnterCriticalSection(&g_lock);
+    UnregisterWaitEx(cl->Wait, nullptr);
+    cl->Wait = nullptr;
     if (cl->Refs)
         cl->Dead = TRUE;
     else
@@ -1359,9 +1361,18 @@ static DWORD handle_request(CONN *c, DWORD op, SCM_READER *r, SCM_WRITER *w, KEE
         case SCM_OP_GET_KEY_NAME:
             error = op_names(cl, r, w, FALSE);
             break;
-        case SCM_OP_BOOT_CONFIG_STATUS:
-            error = ERROR_SUCCESS;
+        case SCM_OP_BOOT_CONFIG_STATUS: {
+            DWORD acceptable = ScmGetU32(r), granted = 0;
+            if (r->Failed || acceptable > 1 || r->Position != r->Size)
+                error = ERROR_INVALID_PARAMETER;
+            else {
+                error = AccessCheckClient(c->Pipe, g_manager_sd, SC_MANAGER_MODIFY_BOOT_CONFIG,
+                                         &g_manager_mapping, &granted, L"Service Control Manager");
+                if (!error)
+                    error = acceptable ? BootAcceptConfiguration() : ERROR_NOT_SUPPORTED;
+            }
             break;
+        }
         case SCM_OP_OPEN_CHANNEL:
             error = RunOpenChannel(c->Pipe, c->Pid);
             if (!error)

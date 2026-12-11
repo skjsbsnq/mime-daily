@@ -1,12 +1,8 @@
-/*
- * tpm base services with a software tpm 2.0 behind them. the reference machine ships a firmware tpm, so the
- * device answers as one: callers check their arguments like windows, contexts are real, and the commands a
- * probe or the boot of the system sends, startup, self test, the capabilities, the pcr read and random bytes,
- * are answered by the tpm below. commands of the key hierarchy it does not carry fail with the code of an
- * unknown command.
- */
+/* TBS uses the configured fixed-property hardware transport or the independent software TPM. */
 #define TBSAPI
 #include <mime/win32/tbs.h>
+#include <mime/ntapi.h>
+#include <mime/tpm.h>
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) { return TRUE; }
 
@@ -31,45 +27,43 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) { return TRU
 #define TPM_CAP_PCRS 0x00000005
 #define TPM_CAP_TPM_PROPERTIES 0x00000006
 
-#define TPM_PT_FAMILY_INDICATOR 0x00000100
-#define TPM_PT_MANUFACTURER 0x00000105
-#define TPM_PT_VENDOR_STRING_1 0x00000106
-#define TPM_PT_MAX_COMMAND_SIZE 0x0000010B
-#define TPM_PT_MAX_RESPONSE_SIZE 0x0000010C
-#define TPM_PT_NUMBER_OF_PCRS 0x00000112
-#define TPM_PT_NUMBER_OF_PCR_BANKS 0x00000113
-#define TPM_PT_SELECTION_MIN 0x00000114
-#define TPM_PT_SELECTION_MAX 0x00000115
-#define TPM_PT_MAX_NV_INDEX_SIZE 0x00000116
-#define TPM_PT_MAX_NV_BUFFER_SIZE 0x00000117
-#define TPM_PT_LOCKOUT_COUNTER 0x0000011F
-#define TPM_PT_MAX_AUTH_FAIL 0x00000120
-#define TPM_PT_LOCKOUT_INTERVAL 0x00000121
-#define TPM_PT_LOCKOUT_RECOVERY 0x00000122
-#define TPM_PT_NV_WRITE_RECOVERY 0x00000123
-#define TPM_PT_AUDIT_COUNTER_0 0x00000124
-#define TPM_PT_AUDIT_COUNTER_1 0x00000125
-
-#define TPM_ALG_SHA1 0x0004
-#define TPM_ALG_SHA256 0x000B
-#define TPM_ALG_NULL 0x0010
-
-#define TPM_RS_PW 0x40000009
+#define TPM_PT_FAMILY_INDICATOR 0x100
+#define TPM_PT_MANUFACTURER 0x105
+#define TPM_PT_VENDOR_STRING_1 0x106
+#define TPM_PT_PCR_COUNT 0x112
+#define TPM_PT_PCR_SELECT_MIN 0x113
+#define TPM_PT_MAX_COMMAND_SIZE 0x11e
+#define TPM_PT_MAX_RESPONSE_SIZE 0x11f
+#define TPM_PT_MAX_DIGEST 0x120
+#define TPM_PT_TOTAL_COMMANDS 0x129
+#define TPM_PT_LIBRARY_COMMANDS 0x12a
+#define TPM_PT_VENDOR_COMMANDS 0x12b
+#define TPM_ALG_SHA256 0x000b
 
 #define PCR_COUNT 24
 #define PCR_DIGEST 32
 
 typedef struct TBS_CONTEXT_STATE {
-    ULONG Magic;
-    ULONG Locality;
+    struct TBS_CONTEXT_STATE *Next;
+    ULONG_PTR Id;
+    BOOL Hardware;
 } TBS_CONTEXT_STATE, *PTBS_CONTEXT_STATE;
 
-#define CONTEXT_MAGIC 0x54504d43
+typedef struct TBS_REQUEST {
+    struct TBS_REQUEST *Next;
+    TBS_HCONTEXT Context;
+    ULONG64 Id;
+    BOOL Hardware, Cancelled;
+} TBS_REQUEST;
 
+static TBS_REQUEST *g_requests;
+static ULONG64 g_last_request;
+static SRWLOCK g_context_lock = SRWLOCK_INIT;
+static SRWLOCK g_software_lock = SRWLOCK_INIT;
+static PTBS_CONTEXT_STATE g_contexts;
+static ULONG_PTR g_last_id;
 static BOOLEAN g_started;
 static BYTE g_pcr[PCR_COUNT][PCR_DIGEST];
-static ULONG g_pcr_read_count;
-static ULONG g_random_state;
 
 typedef struct TBS_WRITER {
     PBYTE Buffer;
@@ -81,9 +75,10 @@ typedef struct TBS_WRITER {
 static void put8(TBS_WRITER *w, BYTE v)
 {
     if (w->Size < w->Capacity)
-        w->Buffer[w->Size++] = v;
+        w->Buffer[w->Size] = v;
     else
         w->Overflow = TRUE;
+    w->Size++;
 }
 
 static void put16(TBS_WRITER *w, USHORT v)
@@ -114,42 +109,86 @@ static USHORT get16(const BYTE *b)
     return (USHORT)(b[0] << 8 | b[1]);
 }
 
-static ULONG random32(void)
+static TBS_RESULT device_control(ULONG code, void *input, ULONG input_size, void *output, ULONG bytes)
 {
-    ULONG v = g_random_state ? g_random_state : 0x9e3779b9u;
-    v ^= (ULONG)(ULONG_PTR)&v ^ (ULONG)GetTickCount() ^ (ULONG)GetCurrentThreadId();
-    v ^= v << 13;
-    v ^= v >> 17;
-    v ^= v << 5;
-    g_random_state = v;
-    return v;
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Device\\MimeTpm");
+    OBJECT_ATTRIBUTES attrs;
+    InitializeObjectAttributes(&attrs, &path, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+    IO_STATUS_BLOCK io = {};
+    HANDLE file;
+    NTSTATUS status = NtOpenFile(&file, FILE_READ_DATA | SYNCHRONIZE, &attrs, &io,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+    if (NT_SUCCESS(status)) {
+        status = NtDeviceIoControlFile(file, nullptr, nullptr, nullptr, &io, code, input,
+                                       input_size, output, bytes);
+        NtClose(file);
+        if (NT_SUCCESS(status) && io.Information != bytes)
+            return TBS_E_INTERNAL_ERROR;
+    }
+    if (status == STATUS_CANCELLED)
+        return TBS_E_COMMAND_CANCELED;
+    if (status == STATUS_NO_SUCH_DEVICE)
+        return TBS_E_TPM_NOT_FOUND;
+    if (status == STATUS_ACCESS_DENIED)
+        return 0x80284012u; /* TBS_E_ACCESS_DENIED */
+    return NT_SUCCESS(status) ? TBS_SUCCESS : HRESULT_FROM_WIN32(RtlNtStatusToDosError(status));
 }
 
-/* a context is the memory of a state, a handle that is not readable or marked is not one. */
+static BOOL lookup_context(TBS_HCONTEXT context, BOOL *hardware)
+{
+    AcquireSRWLockShared(&g_context_lock);
+    PTBS_CONTEXT_STATE state = g_contexts;
+    while (state && state->Id != (ULONG_PTR)context)
+        state = state->Next;
+    BOOL found = state != nullptr;
+    if (found && hardware)
+        *hardware = state->Hardware;
+    ReleaseSRWLockShared(&g_context_lock);
+    return found;
+}
+
 BOOL tbs_context_valid(TBS_HCONTEXT context)
 {
-    MEMORY_BASIC_INFORMATION info;
-    if (!context || !VirtualQuery(context, &info, sizeof(info)) || info.State != MEM_COMMIT ||
-        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !info.Protect)
-        return FALSE;
-    return ((const TBS_CONTEXT_STATE *)context)->Magic == CONTEXT_MAGIC;
+    return lookup_context(context, nullptr);
+}
+
+static TBS_RESULT device_info(TPM_DEVICE_INFO *info, BOOL *hardware)
+{
+    ULONG query = 0;
+    ULONG64 value;
+    TBS_RESULT status = device_control(IOCTL_MIME_TPM_PROPERTY, &query, sizeof(query), &value, sizeof(value));
+    if (status)
+        return status;
+    *hardware = value != 0;
+    ULONG revision = 0;
+    if (*hardware) {
+        query = 0x102; /* TPM_PT_REVISION */
+        status = device_control(IOCTL_MIME_TPM_PROPERTY, &query, sizeof(query), &value, sizeof(value));
+        if (status)
+            return status;
+        if (value & MIME_TPM_REJECTED)
+            return TBS_E_INTERNAL_ERROR;
+        if ((value & MIME_TPM_EMPTY) || MIME_TPM_PROPERTY_ID(value) != query)
+            return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        revision = (ULONG)value;
+    }
+    *info = (TPM_DEVICE_INFO){1, 2, *hardware ? 0 : 4, revision};
+    return TBS_SUCCESS;
 }
 
 TBS_RESULT WINAPI Tbsi_GetDeviceInfo(UINT32 size, PVOID info)
 {
+    BOOL hardware;
     if (!info || size < sizeof(TPM_DEVICE_INFO))
         return TBS_E_BAD_PARAMETER;
-    TPM_DEVICE_INFO *device = info;
-    device->structVersion = 1;
-    device->tpmVersion = 2; /* TPM_VERSION_20 */
-    device->tpmInterfaceType = 2; /* a firmware tpm of the soc */
-    device->tpmImpRevision = 0;
-    return TBS_SUCCESS;
+    return device_info(info, &hardware);
 }
 
 BOOL WINAPI Tbsi_Is_Tpm_Present(void)
 {
-    return TRUE;
+    BOOL hardware;
+    TPM_DEVICE_INFO info;
+    return device_info(&info, &hardware) == TBS_SUCCESS;
 }
 
 /* the context asks for the kind of tpm there is: version one is for a 1.2 chip and version two names the families. */
@@ -159,8 +198,10 @@ static TBS_RESULT context_create(PCTBS_CONTEXT_PARAMS params, PTBS_HCONTEXT cont
         return TBS_E_BAD_PARAMETER;
     if (!context)
         return TBS_E_INVALID_OUTPUT_POINTER;
+    *context = nullptr;
     TPM_DEVICE_INFO info;
-    TBS_RESULT result = Tbsi_GetDeviceInfo(sizeof(info), &info);
+    BOOL hardware;
+    TBS_RESULT result = device_info(&info, &hardware);
     if (result)
         return result;
     if (params->version == TBS_CONTEXT_VERSION_ONE) {
@@ -176,8 +217,18 @@ static TBS_RESULT context_create(PCTBS_CONTEXT_PARAMS params, PTBS_HCONTEXT cont
     PTBS_CONTEXT_STATE state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state)
         return TBS_E_INTERNAL_ERROR;
-    state->Magic = CONTEXT_MAGIC;
-    *context = state;
+    state->Hardware = hardware;
+    AcquireSRWLockExclusive(&g_context_lock);
+    if (g_last_id == ~(ULONG_PTR)0) {
+        ReleaseSRWLockExclusive(&g_context_lock);
+        HeapFree(GetProcessHeap(), 0, state);
+        return TBS_E_INTERNAL_ERROR;
+    }
+    state->Id = ++g_last_id;
+    state->Next = g_contexts;
+    g_contexts = state;
+    *context = (TBS_HCONTEXT)state->Id;
+    ReleaseSRWLockExclusive(&g_context_lock);
     return TBS_SUCCESS;
 }
 
@@ -186,25 +237,96 @@ TBS_RESULT WINAPI Tbsi_Context_Create(PCTBS_CONTEXT_PARAMS params, PTBS_HCONTEXT
     return context_create(params, context);
 }
 
-/* the vendor maintenance context is made the same way. */
 TBS_RESULT WINAPI Tbsi_Tpm_Vendor_Maintenance_Mode(PCTBS_CONTEXT_PARAMS params, PTBS_HCONTEXT context)
 {
-    return context_create(params, context);
+    if (!params || !context)
+        return TBS_E_BAD_PARAMETER;
+    *context = nullptr;
+    return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 }
 
 TBS_RESULT WINAPI Tbsip_Context_Close(TBS_HCONTEXT context)
 {
-    PTBS_CONTEXT_STATE state = context;
-    if (!tbs_context_valid(context))
+    AcquireSRWLockExclusive(&g_context_lock);
+    PTBS_CONTEXT_STATE *link = &g_contexts;
+    while (*link && (*link)->Id != (ULONG_PTR)context)
+        link = &(*link)->Next;
+    PTBS_CONTEXT_STATE state = *link;
+    if (state)
+        *link = state->Next;
+    ReleaseSRWLockExclusive(&g_context_lock);
+    if (!state)
         return TBS_E_INVALID_CONTEXT;
-    state->Magic = 0;
     HeapFree(GetProcessHeap(), 0, state);
     return TBS_SUCCESS;
 }
 
 TBS_RESULT WINAPI Tbsip_Cancel_Commands(TBS_HCONTEXT context)
 {
-    return tbs_context_valid(context) ? TBS_SUCCESS : TBS_E_INVALID_CONTEXT;
+    AcquireSRWLockExclusive(&g_context_lock);
+    TBS_CONTEXT_STATE *state = g_contexts;
+    while (state && state->Id != (ULONG_PTR)context)
+        state = state->Next;
+    TBS_RESULT status = state ? TBS_SUCCESS : TBS_E_INVALID_CONTEXT;
+    if (state) {
+        for (TBS_REQUEST *request = g_requests; request; request = request->Next) {
+            if (request->Context != context || request->Cancelled)
+                continue;
+            if (request->Hardware) {
+                TBS_RESULT cancel = device_control(IOCTL_MIME_TPM_CANCEL, &request->Id,
+                                                   sizeof(request->Id), nullptr, 0);
+                /* A request can still be entering the transport or already have
+                 * a reply. In either case discard its result before copying out. */
+                if (cancel && cancel != (TBS_RESULT)HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+                    status = cancel;
+                    continue;
+                }
+            }
+            request->Cancelled = TRUE;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_context_lock);
+    return status;
+}
+
+static TBS_RESULT begin_request(TBS_HCONTEXT context, TBS_REQUEST *request)
+{
+    AcquireSRWLockExclusive(&g_context_lock);
+    TBS_CONTEXT_STATE *state = g_contexts;
+    while (state && state->Id != (ULONG_PTR)context)
+        state = state->Next;
+    TBS_RESULT status = TBS_E_INVALID_CONTEXT;
+    if (state) {
+        status = TBS_E_INTERNAL_ERROR;
+        if (g_last_request != ~(ULONG64)0) {
+            *request = (TBS_REQUEST){.Next = g_requests, .Context = context, .Id = ++g_last_request,
+                                     .Hardware = state->Hardware};
+            g_requests = request;
+            status = TBS_SUCCESS;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_context_lock);
+    return status;
+}
+
+static BOOL end_request(TBS_REQUEST *request)
+{
+    if (!request->Id)
+        return FALSE;
+    AcquireSRWLockExclusive(&g_context_lock);
+    TBS_REQUEST **link = &g_requests;
+    while (*link != request)
+        link = &(*link)->Next;
+    *link = request->Next;
+    request->Id = 0;
+    BOOL cancelled = request->Cancelled;
+    ReleaseSRWLockExclusive(&g_context_lock);
+    return cancelled;
+}
+
+static void cleanup_request(TBS_REQUEST *request)
+{
+    end_request(request);
 }
 
 /* the properties of the fixed group, the ones a probe of the device asks about. */
@@ -212,47 +334,21 @@ static const struct {
     ULONG Property;
     ULONG Value;
 } g_properties[] = {
-    {TPM_PT_FAMILY_INDICATOR, 0x322E3000}, /* "2.0" */
-    {0x00000101, 0},                       /* level */
-    {0x00000102, 138},                     /* revision 1.38 */
-    {0x00000103, 1},                       /* day of year */
-    {0x00000104, 2022},                    /* year */
-    {TPM_PT_MANUFACTURER, 0x4D534654},     /* "MSFT" */
-    {TPM_PT_VENDOR_STRING_1, 0x4D534654},  /* "MSFT" */
-    {0x00000107, 0x6654504D},              /* "fTPM" */
-    {0x00000108, 0},
-    {0x00000109, 0},
-    {0x0000010A, 0},
-    {TPM_PT_MAX_COMMAND_SIZE, 0x500},
-    {TPM_PT_MAX_RESPONSE_SIZE, 0x500},
-    {0x0000010D, 0}, /* manufacturer tpm type */
-    {0x0000010E, 0}, /* manufacturer tpm revision */
-    {0x0000010F, 0},
-    {0x00000110, 0},
-    {0x00000111, 0}, /* firmware version 1 */
-    {TPM_PT_NUMBER_OF_PCRS, PCR_COUNT},
-    {TPM_PT_NUMBER_OF_PCR_BANKS, 1},
-    {TPM_PT_SELECTION_MIN, 2},
-    {TPM_PT_SELECTION_MAX, 4},
-    {TPM_PT_MAX_NV_INDEX_SIZE, 2048},
-    {TPM_PT_MAX_NV_BUFFER_SIZE, 1024},
-    {0x00000118, 0x400}, /* max context size */
-    {0x00000119, 0},     /* max transform */
-    {0x0000011A, 0},     /* max symmetric data */
-    {0x0000011B, 0},     /* algorithm set */
-    {0x0000011C, 0},     /* loaded curves */
-    {0x0000011D, 0},     /* auth fail report */
-    {0x0000011E, 0},
-    {TPM_PT_LOCKOUT_COUNTER, 1},
-    {TPM_PT_MAX_AUTH_FAIL, 32},
-    {TPM_PT_LOCKOUT_INTERVAL, 7200},
-    {TPM_PT_LOCKOUT_RECOVERY, 86400},
-    {TPM_PT_NV_WRITE_RECOVERY, 0},
-    {TPM_PT_AUDIT_COUNTER_0, 0},
-    {TPM_PT_AUDIT_COUNTER_1, 0},
+    {TPM_PT_FAMILY_INDICATOR, 0x322e3000}, /* "2.0" */
+    {0x102, 138}, /* specification revision used by the software model */
+    {TPM_PT_MANUFACTURER, 0x4d494d45}, /* "MIME" */
+    {TPM_PT_VENDOR_STRING_1, 0x4d696d65}, /* "Mime" */
+    {TPM_PT_PCR_COUNT, PCR_COUNT},
+    {TPM_PT_PCR_SELECT_MIN, 3},
+    {TPM_PT_MAX_COMMAND_SIZE, 22},
+    {TPM_PT_MAX_RESPONSE_SIZE, 30 + PCR_COUNT * (2 + PCR_DIGEST)},
+    {TPM_PT_MAX_DIGEST, PCR_DIGEST},
+    {TPM_PT_TOTAL_COMMANDS, 5},
+    {TPM_PT_LIBRARY_COMMANDS, 5},
+    {TPM_PT_VENDOR_COMMANDS, 0},
 };
 
-/* command attributes, as pid two thirds of the capability of the commands returns. */
+/* TPMA_CC values for the commands handled by the software model, in ascending order. */
 static const struct {
     ULONG Command;
     ULONG Attributes;
@@ -269,70 +365,62 @@ static ULONG tpm_capability(TBS_WRITER *w, ULONG capability, ULONG property, ULO
     switch (capability) {
     case TPM_CAP_TPM_PROPERTIES: {
         ULONG first = 0;
-        while (first + 1 < RTL_NUMBER_OF(g_properties) && g_properties[first].Property < property)
+        while (first < RTL_NUMBER_OF(g_properties) && g_properties[first].Property < property)
             first++;
         ULONG available = (ULONG)RTL_NUMBER_OF(g_properties) - first;
         ULONG wanted = count < available ? count : available;
+        put8(w, wanted < available);
+        put32(w, capability);
         put32(w, wanted);
         for (ULONG i = 0; i < wanted; i++) {
             put32(w, g_properties[first + i].Property);
             put32(w, g_properties[first + i].Value);
         }
-        return wanted;
+        return TPM_RC_SUCCESS;
     }
     case TPM_CAP_ALGS: {
-        static const ULONG algorithms[] = {TPM_ALG_SHA1, TPM_ALG_SHA256, TPM_ALG_NULL};
-        ULONG available = RTL_NUMBER_OF(algorithms);
-        ULONG wanted = count < available ? count : available;
-        put32(w, wanted);
-        for (ULONG i = 0; i < wanted; i++) {
-            ULONG algorithm = algorithms[i];
-            put16(w, (USHORT)algorithm);
-            put16(w, algorithm == TPM_ALG_NULL ? 0 : 1); /* keyed hash */
-            put16(w, algorithm == TPM_ALG_NULL ? 0 : (USHORT)algorithm); /* hash */
-            put16(w, algorithm == TPM_ALG_NULL ? 0 : 0x0014); /* sign, rsassa */
+        BOOL present = property <= TPM_ALG_SHA256;
+        put8(w, present && !count);
+        put32(w, capability);
+        put32(w, present && count);
+        if (present && count) {
+            put16(w, TPM_ALG_SHA256);
+            put32(w, 4); /* TPMA_ALGORITHM_HASH */
         }
-        return wanted;
+        return TPM_RC_SUCCESS;
     }
     case TPM_CAP_COMMANDS: {
         ULONG first = 0;
-        while (first + 1 < RTL_NUMBER_OF(g_commands) && g_commands[first].Command < property)
+        while (first < RTL_NUMBER_OF(g_commands) && g_commands[first].Command < property)
             first++;
         ULONG available = (ULONG)RTL_NUMBER_OF(g_commands) - first;
         ULONG wanted = count < available ? count : available;
+        put8(w, wanted < available);
+        put32(w, capability);
         put32(w, wanted);
         for (ULONG i = 0; i < wanted; i++) {
-            put32(w, g_commands[first + i].Command);
-            put32(w, g_commands[first + i].Attributes);
+            put32(w, g_commands[first + i].Command | g_commands[first + i].Attributes);
         }
-        return wanted;
+        return TPM_RC_SUCCESS;
     }
     case TPM_CAP_PCRS: {
-        /* one bank, sha256, all the pcrs selected. */
+        put8(w, 0);
+        put32(w, capability);
         put32(w, 1);
         put16(w, TPM_ALG_SHA256);
-        put8(w, PCR_DIGEST);
+        put8(w, 3);
         put8(w, 0xFF);
         put8(w, 0xFF);
         put8(w, 0xFF);
-        return 1;
+        return TPM_RC_SUCCESS;
     }
-    case TPM_CAP_HANDLES: {
-        /* the two permanent handles windows makes. */
-        static const ULONG handles[] = {0x81000001, 0x81010001};
-        ULONG first = 0, available = 0, wanted;
-        while (first < RTL_NUMBER_OF(handles) && handles[first] < property)
-            first++;
-        available = (ULONG)RTL_NUMBER_OF(handles) - first;
-        wanted = count < available ? count : available;
-        put32(w, wanted);
-        for (ULONG i = 0; i < wanted; i++)
-            put32(w, handles[first + i]);
-        return wanted;
-    }
+    case TPM_CAP_HANDLES:
+        put8(w, 0);
+        put32(w, capability);
+        put32(w, 0); /* This software model has no persistent keys. */
+        return TPM_RC_SUCCESS;
     default:
-        put32(w, 0);
-        return 0;
+        return TPM_RC_VALUE;
     }
 }
 
@@ -344,14 +432,14 @@ static ULONG tpm_execute(const BYTE *command, UINT32 size, TBS_WRITER *w)
     USHORT tag = get16(command);
     ULONG length = get32(command + 2);
     ULONG code = get32(command + 6);
-    if (tag != TPM_ST_NO_SESSIONS && tag != TPM_ST_SESSIONS)
+    if (tag != TPM_ST_NO_SESSIONS)
         return TPM_RC_BAD_TAG;
     if (length != size)
         return TPM_RC_COMMAND_CODE;
 
     switch (code) {
     case TPM_CC_STARTUP: {
-        if (size < 12)
+        if (size != 12)
             return TPM_RC_COMMAND_CODE;
         USHORT type = get16(command + 10);
         if (type > 1)
@@ -362,30 +450,41 @@ static ULONG tpm_execute(const BYTE *command, UINT32 size, TBS_WRITER *w)
         g_started = TRUE;
         return TPM_RC_SUCCESS;
     }
-    case TPM_CC_SELFTEST:
-        return TPM_RC_SUCCESS;
+    case TPM_CC_SELFTEST: {
+        if (size != 11 || command[10] > 1)
+            return TPM_RC_VALUE;
+        static const BYTE expected[] = {
+            0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+            0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+        };
+        BYTE input[] = {'a', 'b', 'c'}, digest[sizeof(expected)];
+        ULONG got = 0;
+        ULONG status = Tbsi_ShaHash(L"SHA256", nullptr, 0, input, sizeof(input), digest, sizeof(digest), &got);
+        return !status && got == sizeof(expected) && !memcmp(digest, expected, sizeof(expected)) ?
+               TPM_RC_SUCCESS : 0x101; /* TPM_RC_FAILURE */
+    }
     case TPM_CC_GET_CAPABILITY: {
-        if (size < 22)
+        if (size != 22)
             return TPM_RC_COMMAND_CODE;
-        ULONG more = tpm_capability(w, get32(command + 10), get32(command + 14), get32(command + 18));
-        (void)more;
-        return TPM_RC_SUCCESS;
+        return tpm_capability(w, get32(command + 10), get32(command + 14), get32(command + 18));
     }
     case TPM_CC_GET_RANDOM: {
-        if (size < 12)
+        if (size != 12)
             return TPM_RC_COMMAND_CODE;
         UINT32 wanted = get16(command + 10);
         if (wanted > 64)
             wanted = 64;
+        BYTE bytes[64];
+        if (wanted && device_control(IOCTL_MIME_TPM_RANDOM, nullptr, 0, bytes, wanted))
+            return 0x101; /* TPM_RC_FAILURE */
         put16(w, (USHORT)wanted);
-        for (UINT32 i = 0; i < wanted; i++)
-            put8(w, (BYTE)(random32() >> ((i % 4) * 8)));
+        put_bytes(w, bytes, wanted);
         return TPM_RC_SUCCESS;
     }
     case TPM_CC_PCR_READ: {
         if (!g_started)
             return TPM_RC_INITIALIZE;
-        if (size < 14)
+        if (size != 20)
             return TPM_RC_COMMAND_CODE;
         ULONG selections = get32(command + 10);
         if (!selections || selections > 1)
@@ -394,19 +493,25 @@ static ULONG tpm_execute(const BYTE *command, UINT32 size, TBS_WRITER *w)
         USHORT algorithm = get16(command + at);
         at += 2;
         UINT32 digest = command[at++];
-        if (digest != PCR_DIGEST || at + 3 > size)
+        if (algorithm != TPM_ALG_SHA256 || digest != 3)
             return TPM_RC_VALUE;
         BYTE bitmap[3] = {command[at], command[at + 1], command[at + 2]};
-        put32(w, ++g_pcr_read_count);
+        put32(w, 0); /* No PCR extend command is implemented. */
         put32(w, 1);
         put16(w, algorithm);
-        put8(w, PCR_DIGEST);
+        put8(w, 3);
         put8(w, bitmap[0]);
         put8(w, bitmap[1]);
         put8(w, bitmap[2]);
+        ULONG selected = 0;
+        for (ULONG pcr = 0; pcr < PCR_COUNT; pcr++)
+            if (bitmap[pcr / 8] & (1 << (pcr % 8)))
+                selected++;
+        put32(w, selected);
         for (ULONG pcr = 0; pcr < PCR_COUNT; pcr++) {
             if (!(bitmap[pcr / 8] & (1 << (pcr % 8))))
                 continue;
+            put16(w, PCR_DIGEST);
             put_bytes(w, g_pcr[pcr], PCR_DIGEST);
         }
         return TPM_RC_SUCCESS;
@@ -424,17 +529,67 @@ static TBS_RESULT submit(TBS_HCONTEXT context, TBS_COMMAND_LOCALITY locality, TB
         return TBS_E_BAD_PARAMETER;
     if (!result || !result_size)
         return TBS_E_INVALID_OUTPUT_POINTER;
-    if (*result_size < 10)
+    if (*result_size < 10) {
+        *result_size = 10;
         return TBS_E_INSUFFICIENT_BUFFER;
+    }
     if (!command || !size)
         return TBS_E_BAD_PARAMETER;
-    if (!tbs_context_valid(context))
-        return TBS_E_INVALID_CONTEXT;
+    TBS_REQUEST request __attribute__((cleanup(cleanup_request))) = {};
+    TBS_RESULT status = begin_request(context, &request);
+    if (status)
+        return status;
+    if (request.Hardware) {
+        if (size != 22 || get16(command) != TPM_ST_NO_SESSIONS || get32(command + 2) != size ||
+            get32(command + 6) != TPM_CC_GET_CAPABILITY || get32(command + 10) != TPM_CAP_TPM_PROPERTIES ||
+            get32(command + 18) != 1)
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        ULONG property = get32(command + 14);
+        if (property < 0x100 || property >= 0x200)
+            return TBS_E_BAD_PARAMETER;
+        MimeTpmQuery query = {.request = request.Id, .property = property};
+        ULONG64 data;
+        status = device_control(IOCTL_MIME_TPM_PROPERTY, &query, sizeof(query), &data, sizeof(data));
+        if (end_request(&request))
+            return TBS_E_COMMAND_CANCELED;
+        if (status)
+            return status;
+        ULONG rc = data & MIME_TPM_REJECTED ? (ULONG)data : 0;
+        BOOL empty = (data & MIME_TPM_EMPTY) != 0;
+        ULONG needed = rc ? 10 : empty ? 19 : 27;
+        if (*result_size < needed) {
+            *result_size = needed;
+            return TBS_E_INSUFFICIENT_BUFFER;
+        }
+        TBS_WRITER w = {result, *result_size, 0, FALSE};
+        put16(&w, TPM_ST_NO_SESSIONS);
+        put32(&w, needed);
+        put32(&w, rc);
+        if (!rc) {
+            put8(&w, (data & MIME_TPM_MORE) != 0);
+            put32(&w, TPM_CAP_TPM_PROPERTIES);
+            put32(&w, empty ? 0 : 1);
+            if (!empty) {
+                put32(&w, MIME_TPM_PROPERTY_ID(data));
+                put32(&w, (ULONG)data);
+            }
+        }
+        *result_size = needed;
+        return TBS_SUCCESS;
+    }
 
-    /* the header is answered in place: tag, the length of the whole answer, then the code. */
-    TBS_WRITER w = {result + 10, *result_size - 10, 0, FALSE};
+    BYTE payload[32 + PCR_COUNT * (2 + PCR_DIGEST)];
+    TBS_WRITER w = {payload, sizeof(payload), 0, FALSE};
+    AcquireSRWLockExclusive(&g_software_lock);
+    if (end_request(&request)) {
+        ReleaseSRWLockExclusive(&g_software_lock);
+        return TBS_E_COMMAND_CANCELED;
+    }
     ULONG code = tpm_execute(command, size, &w);
-    USHORT tag = size >= 2 && get16(command) == TPM_ST_SESSIONS ? TPM_ST_SESSIONS : TPM_ST_NO_SESSIONS;
+    ReleaseSRWLockExclusive(&g_software_lock);
+    if (code)
+        w.Size = 0;
+    USHORT tag = TPM_ST_NO_SESSIONS;
     UINT32 total = 10 + w.Size;
     if (w.Overflow || total > *result_size) {
         *result_size = total;
@@ -444,6 +599,7 @@ static TBS_RESULT submit(TBS_HCONTEXT context, TBS_COMMAND_LOCALITY locality, TB
     put16(&header, tag);
     put32(&header, total);
     put32(&header, code);
+    memcpy(result + 10, payload, w.Size);
     *result_size = total;
     return TBS_SUCCESS;
 }
@@ -459,7 +615,7 @@ TBS_RESULT WINAPI Tbsip_Submit_Command_NonBlocking(TBS_HCONTEXT context, TBS_COM
                                                    TBS_COMMAND_PRIORITY priority, const BYTE *command, UINT32 size,
                                                    PBYTE result, PUINT32 result_size)
 {
-    return submit(context, locality, priority, command, size, result, result_size);
+    return tbs_context_valid(context) ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : TBS_E_INVALID_CONTEXT;
 }
 
 TBS_RESULT WINAPI Tbsi_Physical_Presence_Command(TBS_HCONTEXT context, const BYTE *input, UINT32 input_size,
@@ -471,7 +627,7 @@ TBS_RESULT WINAPI Tbsi_Physical_Presence_Command(TBS_HCONTEXT context, const BYT
         return TBS_E_INVALID_OUTPUT_POINTER;
     if (input_size > 0x40000 || *output_size > 0x40000)
         return TBS_E_BUFFER_TOO_LARGE;
-    return tbs_context_valid(context) ? TBS_SUCCESS : TBS_E_INVALID_CONTEXT;
+    return tbs_context_valid(context) ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : TBS_E_INVALID_CONTEXT;
 }
 
 /* windows keeps the measured boot log in the registry. */
@@ -515,7 +671,7 @@ TBS_RESULT WINAPI Tbsi_Get_TCG_Log_Ex(UINT32 type, PBYTE log, PUINT32 size)
 
 TBS_RESULT WINAPI Tbsi_Revoke_Attestation(void)
 {
-    return TBS_SUCCESS;
+    return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 }
 
 /* the two keys windows keeps in the tpm. */
@@ -523,5 +679,5 @@ TBS_RESULT WINAPI Tbsi_Create_Windows_Key(UINT32 key)
 {
     if (key != 0x81000001u && key != 0x81010001u)
         return TBS_E_BAD_PARAMETER;
-    return TBS_SUCCESS;
+    return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 }

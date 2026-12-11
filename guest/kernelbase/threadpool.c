@@ -75,6 +75,7 @@ struct TP_POOL {
     LONG Queued;
     CONDITION_VARIABLE Work;
     LONG Threads, Idle, Min, Max;
+    LONG LongItems;
     BOOL Closed;
     KB_TP_STACK Stack;
     TS_ENTRY Monitor;
@@ -322,6 +323,8 @@ static void monitor_fire(TS_ENTRY *entry)
 /* lock held. wakes or starts a worker, or lets the monitor start some later. */
 static void ensure_worker(TP_POOL *pool)
 {
+    if (!pool->Queued)
+        return;
     if (pool->Queued <= pool->Idle) {
         WakeConditionVariable(&pool->Work);
         return;
@@ -329,7 +332,7 @@ static void ensure_worker(TP_POOL *pool)
     if (pool->Threads >= pool->Max)
         return;
     ULONG cpus = USER_SHARED_DATA->ActiveProcessorCount ? USER_SHARED_DATA->ActiveProcessorCount : 1;
-    if ((ULONG)pool->Threads < cpus || pool->Threads < pool->Min) {
+    if ((ULONG)(pool->Threads - pool->LongItems) < cpus || pool->Threads < pool->Min) {
         start_worker(pool);
         return;
     }
@@ -341,21 +344,26 @@ static void ensure_worker(TP_POOL *pool)
 }
 
 /* lock held. */
-static void enqueue(TP_OBJECT *object, ULONG_PTR a0, ULONG_PTR a1, ULONG_PTR a2)
+static BOOL enqueue(TP_OBJECT *object, ULONG_PTR a0, ULONG_PTR a1, ULONG_PTR a2)
 {
     TP_JOB *job = KbAlloc(sizeof(*job));
     if (!job)
-        return;
+        return FALSE;
+    TP_POOL *pool = object->Pool;
+    if (!pool->Threads && !start_worker(pool)) {
+        KbFree(job);
+        return FALSE;
+    }
     job->Object = object;
     job->Arg[0] = a0;
     job->Arg[1] = a1;
     job->Arg[2] = a2;
     object->Refs++;
     object->Pending++;
-    TP_POOL *pool = object->Pool;
     InsertTailList(&pool->Queue, &job->Link);
     pool->Queued++;
     ensure_worker(pool);
+    return TRUE;
 }
 
 /* lock held, takes over the caller's reference to the object. */
@@ -458,7 +466,14 @@ static DWORD WINAPI worker_main(void *parameter)
         ULONG_PTR a0 = job->Arg[0], a1 = job->Arg[1], a2 = job->Arg[2];
         KbFree(job);
         object->Pending--;
+        BOOL long_item = object->Kind == TPK_ITEM && (object->Flags & WT_EXECUTELONGFUNCTION);
+        if (long_item) {
+            pool->LongItems++;
+            ensure_worker(pool);
+        }
         run_callback(object, a0, a1, a2);
+        if (long_item)
+            pool->LongItems--;
         settle(object);
     }
 done:
@@ -766,10 +781,12 @@ DECLSPEC_EXPORT BOOL WINAPI TrySubmitThreadpoolCallback(TP_SIMPLE callback, void
         return FALSE;
     enter();
     /* the object lives for this one callback. */
-    enqueue(object, 0, 0, 0);
+    BOOL queued = enqueue(object, 0, 0, 0);
     close_object(object);
     leave();
-    return TRUE;
+    if (!queued)
+        KbSetError(ERROR_NOT_ENOUGH_MEMORY);
+    return queued;
 }
 
 /* ------------------------------------------------------------------ timers */
@@ -1216,10 +1233,13 @@ WINBASEAPI BOOL WINAPI QueueUserWorkItem(LPTHREAD_START_ROUTINE function, PVOID 
     if (!item)
         return FALSE;
     enter();
-    enqueue(item, 0, 0, 0);
+    item->Flags |= flags & WT_EXECUTELONGFUNCTION;
+    BOOL queued = enqueue(item, 0, 0, 0);
     close_object(item);
     leave();
-    return TRUE;
+    if (!queued)
+        KbSetError(ERROR_NOT_ENOUGH_MEMORY);
+    return queued;
 }
 
 /* ------------------------------------------------------------------ registered waits */

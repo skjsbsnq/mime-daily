@@ -71,4 +71,46 @@ retry:
     return c->fn.vkCreateDevice(physical, info, nullptr, &c->device);
 }
 
+static inline VkResult MvkCreateDeviceWithD12Present(MvkConnection *c, VkPhysicalDevice physical,
+                                                     const VkDeviceCreateInfo *info)
+{
+    const VkDeviceQueueCreateInfo *app = info->pQueueCreateInfos;
+    uint32_t count = app[0].queueCount, family = app[0].queueFamilyIndex;
+    float priorities[1 + MIME_ARRAY_COUNT(c->queues)];
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)c->gipa(c->instance, "vkGetDeviceProcAddr");
+    PFN_vkDestroyDevice destroy = (PFN_vkDestroyDevice)c->gipa(c->instance, "vkDestroyDevice");
+    if (!gdpa || !destroy || count >= MIME_ARRAY_COUNT(priorities) ||
+        info->queueCreateInfoCount > 2 || MvkFifoFamily(c, physical, family) <= count)
+        return c->fn.vkCreateDevice(physical, info, nullptr, &c->device);
+
+    VkDeviceQueueCreateInfo queues[2];
+    memcpy(queues, app, info->queueCreateInfoCount * sizeof(*queues));
+    memcpy(priorities, app[0].pQueuePriorities, count * sizeof(*priorities));
+    priorities[count] = priorities[0];
+    queues[0].queueCount = count + 1;
+    queues[0].pQueuePriorities = priorities;
+    VkDeviceCreateInfo expanded = *info;
+    expanded.pQueueCreateInfos = queues;
+    VkDevice device = VK_NULL_HANDLE;
+    if (c->fn.vkCreateDevice(physical, &expanded, nullptr, &device) == VK_SUCCESS) {
+        PFN_vkGetDeviceQueue get = (PFN_vkGetDeviceQueue)gdpa(device, "vkGetDeviceQueue");
+        VkQueue present = VK_NULL_HANDLE;
+        if (get)
+            get(device, family, count, &present);
+        bool separate = present != VK_NULL_HANDLE;
+        for (uint32_t i = 0; i < count && separate; i++) {
+            VkQueue queue = VK_NULL_HANDLE;
+            get(device, family, i, &queue);
+            separate = queue && queue != present;
+        }
+        if (separate) {
+            c->queue_sync->d12_present_queue = present;
+            c->device = device;
+            return VK_SUCCESS;
+        }
+        destroy(device, nullptr);
+    }
+    return c->fn.vkCreateDevice(physical, info, nullptr, &c->device);
+}
+
 #endif

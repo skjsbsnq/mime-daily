@@ -50,4 +50,56 @@ typedef struct _D3DKMT_DESTROYDCFROMMEMORY {
 D3DKMTAPI NTSTATUS APIENTRY D3DKMTCreateDCFromMemory(D3DKMT_CREATEDCFROMMEMORY *desc);
 D3DKMTAPI NTSTATUS APIENTRY D3DKMTDestroyDCFromMemory(const D3DKMT_DESTROYDCFROMMEMORY *desc);
 
+#define KMT_TYPE(name) name
+#define KMT_PTR(type) type *
+#include <mime/kmt_layout.inc>
+#undef KMT_PTR
+#undef KMT_TYPE
+
+typedef struct {
+    UINT hDevice;
+    struct {
+        UINT Type, Flags;
+        union {
+            struct { ULONG64 FenceValue; } Fence;
+            ULONG64 Reserved[8];
+        };
+        UINT SharedHandle;
+    } Info;
+    UINT hSyncObject;
+} D3DKMT_CREATESYNCHRONIZATIONOBJECT2;
+
+typedef struct { UINT hDevice; } D3DKMT_DESTROYDEVICE;
+typedef struct { UINT hContext; } D3DKMT_DESTROYCONTEXT;
+typedef struct { UINT hSyncObject; } D3DKMT_DESTROYSYNCHRONIZATIONOBJECT;
+typedef struct {
+    UINT hDevice, StateType;
+    union {
+        UINT ExecutionState;
+        ULONG64 Reserved[6];
+    };
+} D3DKMT_GETDEVICESTATE;
+
+/* Private driver descriptor for a stand-alone transfer buffer in pinned shared memory.
+ * Supply this via D3DDDI_ALLOCATIONINFO2::pPrivateDriverData with allocation flags clear. */
+#define MIME_KMT_BUFFER_VERSION 1u
+typedef struct {
+    UINT Version, Reserved;
+    ULONG64 Size;
+} MIME_KMT_BUFFER;
+
+MIME_STATIC_ASSERT(sizeof(D3DKMT_CREATEDEVICE) == (sizeof(void *) == 8 ? 64 : 36), "create device");
+MIME_STATIC_ASSERT(sizeof(D3DKMT_CREATECONTEXTVIRTUAL) == (sizeof(void *) == 8 ? 40 : 32), "create context");
+MIME_STATIC_ASSERT(sizeof(D3DKMT_CREATEALLOCATION) == (sizeof(void *) == 8 ? 72 : 44), "create allocation");
+MIME_STATIC_ASSERT(sizeof(D3DDDI_ALLOCATIONINFO2) == (sizeof(void *) == 8 ? 96 : 56), "allocation info");
+MIME_STATIC_ASSERT(sizeof(D3DKMT_QUERYALLOCATIONRESIDENCY) == (sizeof(void *) == 8 ? 32 : 20), "residency");
+MIME_STATIC_ASSERT(sizeof(D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU) == 80, "gpu wait");
+MIME_STATIC_ASSERT(sizeof(D3DKMT_CREATESYNCHRONIZATIONOBJECT2) == 96, "create synchronization object");
+MIME_STATIC_ASSERT(sizeof(D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2) == (sizeof(void *) == 8 ? 96 : 88), "gpu signal");
+MIME_STATIC_ASSERT(sizeof(D3DKMT_GETDEVICESTATE) == 56, "device state");
+
+#define KMT_API(name, type) D3DKMTAPI NTSTATUS APIENTRY D3DKMT##name(type *desc);
+#include <mime/kmt_api.inc>
+#undef KMT_API
+
 #endif

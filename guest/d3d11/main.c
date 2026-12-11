@@ -46,10 +46,9 @@ static BOOL software_adapter(IDXGIAdapter *adapter)
            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
 }
 
-D3D11API HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
-                                          const D3D_FEATURE_LEVEL *levels, UINT count, UINT sdk,
-                                          ID3D11Device **device, D3D_FEATURE_LEVEL *level,
-                                          ID3D11DeviceContext **context)
+static HRESULT create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
+                             const D3D_FEATURE_LEVEL *levels, UINT count, BOOL windowed,
+                             ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context)
 {
     if (device)
         *device = nullptr;
@@ -94,7 +93,7 @@ D3D11API HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_TYPE
     }
     D3dDevice *object;
     ULONGLONG began = GetTickCount64();
-    hr = D3dCreateDevice(adapter, flags, levels, count, &object);
+    hr = D3dCreateDevice(adapter, flags, levels, count, windowed, &object);
     adapter->lpVtbl->Release(adapter);
     /* each device is a host driver connection, and browsers make several before their first frame. */
     if (GetTickCount64() - began >= 20)
@@ -116,6 +115,14 @@ D3D11API HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_TYPE
     return device ? S_OK : S_FALSE;
 }
 
+D3D11API HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
+                                          const D3D_FEATURE_LEVEL *levels, UINT count, UINT sdk,
+                                          ID3D11Device **device, D3D_FEATURE_LEVEL *level,
+                                          ID3D11DeviceContext **context)
+{
+    return create_device(adapter, type, software, flags, levels, count, FALSE, device, level, context);
+}
+
 D3D11API HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type, HMODULE software,
                                                       UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count,
                                                       UINT sdk, const DXGI_SWAP_CHAIN_DESC *desc,
@@ -128,7 +135,8 @@ D3D11API HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *adapter, D3D
             return E_INVALIDARG;
     }
     ID3D11Device *d = nullptr;
-    HRESULT hr = D3D11CreateDevice(adapter, type, software, flags, levels, count, sdk, &d, level, context);
+    HRESULT hr = create_device(adapter, type, software, flags, levels, count,
+                               swapchain && desc->Windowed && desc->OutputWindow, &d, level, context);
     if (FAILED(hr))
         return hr;
     if (swapchain) {

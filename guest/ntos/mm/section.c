@@ -15,6 +15,7 @@ POBJECT_TYPE MmSectionType;
 POBJECT_TYPE *MmSectionObjectType = &MmSectionType;
 
 static void forget_file_image(PSECTION s);
+static void write_back_finish_delete(PSECTION s);
 static void write_back_detach(PSECTION s);
 
 #define MI_GROW_CHUNK_SHIFT 9
@@ -22,6 +23,14 @@ static void write_back_detach(PSECTION s);
 #define MI_GROW_DIR_SLOTS 2048
 
 static FAST_MUTEX g_section_grow_lock;
+/* Serialize initial snapshots and growth with sparse zeroing of the same file. */
+static FAST_MUTEX g_section_copy_locks[32];
+
+static PFAST_MUTEX section_copy_lock(ULONG volume, ULONG64 file_id)
+{
+    ULONG index = (ULONG)((file_id * 0x9E3779B97F4A7C15ull) >> 59) ^ volume;
+    return &g_section_copy_locks[index % RTL_NUMBER_OF(g_section_copy_locks)];
+}
 
 static ULONG64 *section_page_slot(PSECTION s, ULONG index)
 {
@@ -65,10 +74,10 @@ static void section_delete(PVOID object)
 {
     PSECTION s = object;
     forget_file_image(s);
-    /* off the list first, so that no read of the file finds a section that is going. */
-    write_back_detach(s);
-    /* what a view wrote and no unmap sent to the file, as when a process ends with its views. */
-    MiSectionWriteBack(s, 0, s->Size);
+    if (s->WriteBackReserve)
+        write_back_finish_delete(s);
+    else
+        write_back_detach(s);
     if (s->PageHash)
         ExFreePool(s->PageHash);
     if (s->GrowHashes) {
@@ -295,14 +304,16 @@ ULONG64 MiSectionPteAttrs(PSECTION s, ULONG protect, ULONG64 pa, BOOLEAN shared)
 #define RELOC_STRADDLED 0x80000000u /* a fixup of the previous page reaches into this one. */
 
 /* reads image bytes as the file has them, from the prototype pages. */
-static BOOLEAN read_prototype(PSECTION s, ULONG64 rva, void *out, ULONG length)
+static NTSTATUS read_prototype(PSECTION s, ULONG64 rva, void *out, ULONG length)
 {
+    if (rva > s->Size || length > s->Size - rva)
+        return STATUS_INVALID_IMAGE_FORMAT;
     PUCHAR bytes = out;
     while (length) {
         ULONG64 index = rva >> PAGE_SHIFT;
-        ULONG64 pa = index < s->PageCount ? MiSectionPage(s, (ULONG)index) : 0;
+        ULONG64 pa = MiSectionPage(s, (ULONG)index);
         if (!pa)
-            return FALSE;
+            return STATUS_INSUFFICIENT_RESOURCES;
         ULONG in = (ULONG)(rva & (PAGE_SIZE - 1));
         ULONG n = PAGE_SIZE - in < length ? PAGE_SIZE - in : length;
         memcpy(bytes, (PUCHAR)HalPhysmap(pa) + in, n);
@@ -310,7 +321,7 @@ static BOOLEAN read_prototype(PSECTION s, ULONG64 rva, void *out, ULONG length)
         rva += n;
         length -= n;
     }
-    return TRUE;
+    return STATUS_SUCCESS;
 }
 
 static ULONG fixup_width(USHORT entry)
@@ -322,18 +333,20 @@ static ULONG fixup_width(USHORT entry)
 /* the largest relocation block accepted: a page's worth of 16-bit entries. */
 #define RELOC_BLOCK_ENTRIES 2048
 
-/* false when the block is larger than a page's worth or runs past the table. */
-static BOOLEAN read_reloc_block(PSECTION s, ULONG offset, IMAGE_BASE_RELOCATION *block, USHORT *entries, ULONG *count)
+static NTSTATUS read_reloc_block(PSECTION s, ULONG offset, IMAGE_BASE_RELOCATION *block, USHORT *entries, ULONG *count)
 {
-    if (offset + sizeof(*block) > s->RelocSize || !read_prototype(s, (ULONG64)s->RelocRva + offset, block, sizeof(*block)))
-        return FALSE;
-    if (block->SizeOfBlock < sizeof(*block) || offset + block->SizeOfBlock > s->RelocSize)
-        return FALSE;
+    if (offset + sizeof(*block) > s->RelocSize)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    NTSTATUS status = read_prototype(s, (ULONG64)s->RelocRva + offset, block, sizeof(*block));
+    if (!NT_SUCCESS(status))
+        return status;
+    if (block->SizeOfBlock < sizeof(*block) || block->SizeOfBlock > s->RelocSize - offset)
+        return STATUS_INVALID_IMAGE_FORMAT;
     ULONG n = (block->SizeOfBlock - sizeof(*block)) / 2;
     if (n > RELOC_BLOCK_ENTRIES)
-        return FALSE;
+        return STATUS_INVALID_IMAGE_FORMAT;
     *count = n;
-    return !n || read_prototype(s, (ULONG64)s->RelocRva + offset + sizeof(*block), entries, n * 2);
+    return read_prototype(s, (ULONG64)s->RelocRva + offset + sizeof(*block), entries, n * 2);
 }
 
 /* maps each page to its relocation block. null when the table has a layout the index cannot describe. */
@@ -351,19 +364,22 @@ static ULONG *reloc_index(PSECTION s)
     for (ULONG i = 0; i <= s->PageCount; i++)
         index[i] = RELOC_NO_BLOCK;
     USHORT entries[RELOC_BLOCK_ENTRIES];
-    BOOLEAN ok = TRUE;
+    NTSTATUS status = STATUS_SUCCESS;
     ULONG offset = 0;
-    while (ok && offset + sizeof(IMAGE_BASE_RELOCATION) <= s->RelocSize) {
+    while (offset + sizeof(IMAGE_BASE_RELOCATION) <= s->RelocSize) {
         IMAGE_BASE_RELOCATION block;
         ULONG count;
-        if (!read_reloc_block(s, offset, &block, entries, &count) || (block.VirtualAddress & (PAGE_SIZE - 1))) {
-            ok = FALSE;
+        status = read_reloc_block(s, offset, &block, entries, &count);
+        if (!NT_SUCCESS(status))
+            break;
+        if (block.VirtualAddress & (PAGE_SIZE - 1)) {
+            status = STATUS_INVALID_IMAGE_FORMAT;
             break;
         }
         ULONG page = block.VirtualAddress >> PAGE_SHIFT;
         if (page < s->PageCount) {
             if ((index[page] & RELOC_BLOCK_MASK) != RELOC_NO_BLOCK) {
-                ok = FALSE; /* two blocks for one page. */
+                status = STATUS_INVALID_IMAGE_FORMAT; /* two blocks for one page. */
                 break;
             }
             index[page] = (index[page] & RELOC_STRADDLED) | offset;
@@ -375,14 +391,43 @@ static ULONG *reloc_index(PSECTION s)
         }
         offset += block.SizeOfBlock;
     }
-    if (!ok) {
-        ExFreePool(index);
+    /* Build outside the lock. Once published, the index is stable for fault readers. */
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&s->RelocLock);
+    state = __atomic_load_n(&s->RelocIndexState, __ATOMIC_RELAXED);
+    if (!state && NT_SUCCESS(status)) {
+        s->RelocIndex = index;
+        index = nullptr;
+        __atomic_store_n(&s->RelocIndexState, 1, __ATOMIC_RELEASE);
+    } else if (!state && status == STATUS_INVALID_IMAGE_FORMAT) {
         __atomic_store_n(&s->RelocIndexState, 2, __ATOMIC_RELEASE);
-        return nullptr;
     }
-    s->RelocIndex = index;
-    __atomic_store_n(&s->RelocIndexState, 1, __ATOMIC_RELEASE);
-    return index;
+    ULONG *published = s->RelocIndex;
+    KeReleaseSpinLock(&s->RelocLock, irql);
+    if (index)
+        ExFreePool(index);
+    return published;
+}
+
+static BOOLEAN share_relocated_pages(PSECTION s, ULONG_PTR base)
+{
+    ULONG_PTR cached = __c11_atomic_load(&s->RelocBase, __ATOMIC_ACQUIRE);
+    if (cached)
+        return cached == base;
+
+    ULONG64 *pages = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)s->PageCount * sizeof(*pages),
+                                     KI_TAG('M', 'm', 'R', 's'));
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&s->RelocLock);
+    cached = __c11_atomic_load(&s->RelocBase, __ATOMIC_RELAXED);
+    if (!cached && pages) {
+        s->RelocPages = pages;
+        pages = nullptr;
+        cached = base;
+        __c11_atomic_store(&s->RelocBase, base, __ATOMIC_RELEASE);
+    }
+    KeReleaseSpinLock(&s->RelocLock, irql);
+    if (pages)
+        ExFreePool(pages);
+    return cached == base;
 }
 
 static BOOLEAN page_needs_relocation(PSECTION s, ULONG64 index)
@@ -400,7 +445,7 @@ static BOOLEAN relocate_block(PSECTION s, ULONG offset, ULONG block_page, ULONG 
     USHORT entries[RELOC_BLOCK_ENTRIES];
     IMAGE_BASE_RELOCATION block;
     ULONG count;
-    if (!read_reloc_block(s, offset, &block, entries, &count))
+    if (!NT_SUCCESS(read_reloc_block(s, offset, &block, entries, &count)))
         return FALSE;
     for (ULONG i = 0; i < count; i++) {
         ULONG width = fixup_width(entries[i]);
@@ -416,7 +461,7 @@ static BOOLEAN relocate_block(PSECTION s, ULONG offset, ULONG block_page, ULONG 
         UCHAR bytes[8];
         if (!straddles) {
             memcpy(bytes, out + in, width);
-        } else if (!read_prototype(s, rva, bytes, width)) {
+        } else if (!NT_SUCCESS(read_prototype(s, rva, bytes, width))) {
             return FALSE;
         }
         ULONG64 v = 0;
@@ -781,11 +826,31 @@ static void load_image_page(const UCHAR *file, ULONG64 file_size, const IMAGE_NT
     }
 }
 
-static NTSTATUS create_copied_image(PFILE_OBJECT file, PSECTION *out);
+static NTSTATUS validate_image_sections(const IMAGE_NT_HEADERS64 *nt, ULONG image_size, ULONG64 source_size)
+{
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        if ((ULONG64)sec[i].VirtualAddress + vsize > image_size ||
+            (ULONG64)sec[i].PointerToRawData + sec[i].SizeOfRawData > source_size)
+            return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS create_copied_image(PFILE_OBJECT file, BOOLEAN deny_disk_image, PSECTION *out);
 
 /* built lazily from file data the guest can read in place. takes ownership of ref. */
-static NTSTATUS create_source_image(PFILE_OBJECT file, ULONG64 pa, ULONG64 size, PVOID ref, PSECTION *out)
+static NTSTATUS create_source_image(PFILE_OBJECT file, ULONG64 pa, ULONG64 size, PVOID ref,
+                                    const MimeRomEntry *rom, BOOLEAN deny_disk_image, PSECTION *out)
 {
+    /* The file object identifies the ROM entry. Verify that the image window
+     * actually contains those bytes before recording any ROM provenance. */
+    if (rom && (ref || pa != HalRomPhysical(rom) || !size || size != rom->size ||
+                rom->offset > HalBootInfo->rom_size || size > HalBootInfo->rom_size - rom->offset)) {
+        IoReleaseFileWindow(ref);
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
     const UCHAR *data = HalPhysmap(pa);
     MI_IMAGE_INFO info;
     NTSTATUS status = MiParseImageHeaders(data, size, &info);
@@ -794,10 +859,9 @@ static NTSTATUS create_source_image(PFILE_OBJECT file, ULONG64 pa, ULONG64 size,
         return status;
     }
     const IMAGE_NT_HEADERS64 *nt = (const void *)(data + ((const IMAGE_DOS_HEADER *)data)->e_lfanew);
-    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-    for (USHORT i = 0; NT_SUCCESS(status) && i < nt->FileHeader.NumberOfSections; i++)
-        if ((ULONG64)sec[i].PointerToRawData + sec[i].SizeOfRawData > size)
-            status = STATUS_INVALID_IMAGE_FORMAT;
+    status = validate_image_sections(nt, info.SizeOfImage, size);
+    if (NT_SUCCESS(status) && deny_disk_image)
+        status = STATUS_INVALID_IMAGE_HASH;
     PSECTION s = nullptr;
     if (NT_SUCCESS(status))
         status = alloc_section(info.SizeOfImage, &s);
@@ -813,6 +877,8 @@ static NTSTATUS create_source_image(PFILE_OBJECT file, ULONG64 pa, ULONG64 size,
     s->SourcePa = pa;
     s->SourceSize = size;
     s->SourceRef = ref;
+    s->RomUserImage = rom && (info.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) &&
+                      (info.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI || info.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI);
     MmWindowSectionAttach(s);
     status = image_protections(s, nt);
     if (NT_SUCCESS(status))
@@ -864,7 +930,7 @@ static BOOLEAN try_reference_section(PSECTION s)
     return FALSE;
 }
 
-static PSECTION find_file_image(ULONG64 pa, ULONG64 size)
+static PSECTION find_file_image(ULONG64 pa, ULONG64 size, const MimeRomEntry *rom)
 {
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_file_image_lock);
     PSECTION found = nullptr;
@@ -872,7 +938,8 @@ static PSECTION find_file_image(ULONG64 pa, ULONG64 size)
         PLIST_ENTRY head = &g_file_image_buckets[file_image_bucket(pa, size)];
         for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
             PSECTION s = CONTAINING_RECORD(e, SECTION, ImageLinks);
-            if (s->SourcePa == pa && s->SourceSize == size && try_reference_section(s)) {
+            if (s->SourcePa == pa && s->SourceSize == size && IoGetRomFile(s->File) == rom &&
+                try_reference_section(s)) {
                 found = s;
                 break;
             }
@@ -901,7 +968,7 @@ static void forget_file_image(PSECTION s)
     KeReleaseSpinLock(&g_file_image_lock, irql);
 }
 
-NTSTATUS MiCreateImageSection(PFILE_OBJECT file, PSECTION *out)
+static NTSTATUS create_image_section(PFILE_OBJECT file, BOOLEAN deny_disk_image, PSECTION *out)
 {
     ULONG64 pa, size;
     PVOID ref;
@@ -915,15 +982,19 @@ NTSTATUS MiCreateImageSection(PFILE_OBJECT file, PSECTION *out)
             return STATUS_SUCCESS;
         }
     }
-    if (IoGetImageFileWindow(file, &pa, &size, &ref)) {
+    if (IoGetImageFileWindow(file, !deny_disk_image, &pa, &size, &ref)) {
         /* processes running the same image share its section, and so its built and relocated pages. */
-        PSECTION shared = index >= RTL_NUMBER_OF(g_rom_images) ? find_file_image(pa, size) : nullptr;
+        PSECTION shared = index >= RTL_NUMBER_OF(g_rom_images) ? find_file_image(pa, size, rom) : nullptr;
         if (shared) {
             IoReleaseFileWindow(ref);
+            if (deny_disk_image) {
+                ObDereferenceObject(shared);
+                return STATUS_INVALID_IMAGE_HASH;
+            }
             *out = shared;
             return STATUS_SUCCESS;
         }
-        NTSTATUS status = create_source_image(file, pa, size, ref, out);
+        NTSTATUS status = create_source_image(file, pa, size, ref, rom, deny_disk_image, out);
         if (NT_SUCCESS(status) && index < RTL_NUMBER_OF(g_rom_images)) {
             PSECTION expected = nullptr;
             ObReferenceObject(*out);
@@ -935,11 +1006,16 @@ NTSTATUS MiCreateImageSection(PFILE_OBJECT file, PSECTION *out)
         }
         return status;
     }
-    return create_copied_image(file, out);
+    return create_copied_image(file, deny_disk_image, out);
+}
+
+NTSTATUS MiCreateImageSection(PFILE_OBJECT file, PSECTION *out)
+{
+    return create_image_section(file, FALSE, out);
 }
 
 /* for files no window covers, such as files opened for writing: the image is read into memory. */
-static NTSTATUS create_copied_image(PFILE_OBJECT file, PSECTION *out)
+static NTSTATUS create_copied_image(PFILE_OBJECT file, BOOLEAN deny_disk_image, PSECTION *out)
 {
     PUCHAR headers = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, KI_TAG('M', 'm', 'H', 'd'));
     if (!headers)
@@ -947,14 +1023,21 @@ static NTSTATUS create_copied_image(PFILE_OBJECT file, PSECTION *out)
     ULONG got = 0;
     NTSTATUS status = IoReadFileObject(file, headers, PAGE_SIZE, 0, &got);
     MI_IMAGE_INFO info;
+    const IMAGE_NT_HEADERS64 *nt = nullptr;
     if (NT_SUCCESS(status))
         status = MiParseImageHeaders(headers, got, &info);
+    if (NT_SUCCESS(status)) {
+        nt = (const void *)(headers + ((PIMAGE_DOS_HEADER)headers)->e_lfanew);
+        /* The copied path has always accepted a short raw read and zero-filled the rest. */
+        status = validate_image_sections(nt, info.SizeOfImage, ~(ULONG64)0);
+    }
+    if (NT_SUCCESS(status) && deny_disk_image)
+        status = STATUS_INVALID_IMAGE_HASH;
     if (!NT_SUCCESS(status)) {
         ExFreePool(headers);
         /* like windows, an empty file is refused as a file no section can be made of. */
         return status == STATUS_END_OF_FILE ? STATUS_INVALID_FILE_FOR_SECTION : status;
     }
-    const IMAGE_NT_HEADERS64 *nt = (const void *)(headers + ((PIMAGE_DOS_HEADER)headers)->e_lfanew);
     PSECTION s;
     status = alloc_section(info.SizeOfImage, &s);
     if (!NT_SUCCESS(status)) {
@@ -983,10 +1066,6 @@ static NTSTATUS create_copied_image(PFILE_OBJECT file, PSECTION *out)
     for (USHORT i = 0; i < nt->FileHeader.NumberOfSections && NT_SUCCESS(status); i++) {
         ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
         ULONG raw = MiImageRawSize(nt, &sec[i]);
-        if ((ULONG64)sec[i].VirtualAddress + vsize > info.SizeOfImage) {
-            status = STATUS_INVALID_IMAGE_FORMAT;
-            break;
-        }
         if (raw && sec[i].PointerToRawData)
             status = copy_file_into(s, file, sec[i].PointerToRawData, sec[i].VirtualAddress, raw);
         UCHAR p = protect_of(sec[i].Characteristics);
@@ -1019,21 +1098,25 @@ static ULONG64 hash_page(const void *page)
         hash = (hash ^ words[i]) * 0xFF51AFD7ED558CCDull;
         hash ^= hash >> 29;
     }
+    return hash ? hash : 1; /* zero means a failed write needs retry */
+}
+
+static ULONG64 zero_page_hash(void)
+{
+    static ULONG64 empty;
+    ULONG64 hash = __atomic_load_n(&empty, __ATOMIC_RELAXED);
+    if (!hash) {
+        static const UCHAR zeros[PAGE_SIZE];
+        hash = hash_page(zeros);
+        __atomic_store_n(&empty, hash, __ATOMIC_RELAXED);
+    }
     return hash;
 }
 
 static ULONG64 hash_section_page(PSECTION s, ULONG index)
 {
-    static ULONG64 empty;
     ULONG64 pa = section_page_read(s, index);
-    if (pa && MiGetPfn(pa))
-        return hash_page(HalPhysmap(pa));
-    /* a page nothing touched yet is zeros. */
-    if (!empty) {
-        static const UCHAR zeros[PAGE_SIZE];
-        empty = hash_page(zeros);
-    }
-    return empty;
+    return pa && MiGetPfn(pa) ? hash_page(HalPhysmap(pa)) : zero_page_hash();
 }
 
 /* the sections that copy a file views write, which reads and writes of the file look through. */
@@ -1042,15 +1125,19 @@ volatile LONG MmWriteBackSections;
 /* one write back at a time, and the thread doing it, whose own writes of the file are not looked at again. */
 static FAST_MUTEX g_write_back_lock;
 static PVOID g_write_back_thread;
+/* Protected by g_write_back_lock, including while the host releases the kernel lock. */
+static ULONG64 g_write_snapshot[PAGE_SIZE / sizeof(ULONG64)];
 
-static void write_back_attach(PSECTION s)
+static NTSTATUS write_back_attach(PSECTION s)
 {
+    /* Keep later writes out of the small-write buffer before publishing the section. */
+    if (s->FileId && !FsWbPinMapping(s->FileVolume, s->FileId, FALSE))
+        return STATUS_INSUFFICIENT_RESOURCES;
     ULONG64 state = KiAcquireDispatcherLock();
     InsertTailList(&g_write_back, &s->WriteBackLinks);
+    __atomic_fetch_add(&MmWriteBackSections, 1, __ATOMIC_RELEASE);
     KiReleaseDispatcherLock(state);
-    __atomic_fetch_add(&MmWriteBackSections, 1, __ATOMIC_ACQ_REL);
-    /* the file is a mapped one for as long: its size stays and what is written to it is not kept back. */
-    FsWbMapped(s->FileVolume, s->FileId, 1);
+    return STATUS_SUCCESS;
 }
 
 static void write_back_detach(PSECTION s)
@@ -1062,7 +1149,8 @@ static void write_back_detach(PSECTION s)
     s->WriteBackLinks.Flink = nullptr;
     KiReleaseDispatcherLock(state);
     __atomic_fetch_sub(&MmWriteBackSections, 1, __ATOMIC_ACQ_REL);
-    FsWbMapped(s->FileVolume, s->FileId, -1);
+    if (s->FileId)
+        FsWbUnpinMapping(s->FileVolume, s->FileId, FALSE);
 }
 
 /*
@@ -1071,19 +1159,17 @@ static void write_back_detach(PSECTION s)
  * section goes. a page is written when it is not what the file had, known by its hash, so a write to the file itself
  * is not undone by a page nothing changed.
  */
-void MiSectionWriteBack(PSECTION s, ULONG64 offset, ULONG64 length)
+static NTSTATUS write_back_locked(PSECTION s, ULONG64 offset, ULONG64 length, PULONG_PTR transferred)
 {
-    if (s->Flags & MI_SECTION_WRITABLE_WINDOW)
-        s = section_backing(s);
     ULONG64 size = __atomic_load_n(&s->Size, __ATOMIC_ACQUIRE);
     ULONG page_count = __atomic_load_n(&s->PageCount, __ATOMIC_ACQUIRE);
-    if (!(s->Flags & MI_SECTION_WRITE_BACK) || !s->PageHash || !s->File || offset >= size)
-        return;
+    if (!(s->Flags & MI_SECTION_WRITE_BACK) || !s->PageHash || !s->File || !length || offset >= size)
+        return STATUS_SUCCESS;
     if (length > size - offset)
         length = size - offset;
     ULONG first = (ULONG)(offset >> PAGE_SHIFT), last = (ULONG)((offset + length + PAGE_SIZE - 1) >> PAGE_SHIFT);
-    ExAcquireFastMutex(&g_write_back_lock);
-    g_write_back_thread = PsCurrentThread();
+    __atomic_store_n(&g_write_back_thread, PsCurrentThread(), __ATOMIC_RELEASE);
+    NTSTATUS status = STATUS_SUCCESS;
     for (ULONG i = first; i < last && i < page_count; i++) {
         ULONG64 pa = section_page_read(s, i);
         ULONG64 *hslot = section_hash_slot(s, i);
@@ -1094,30 +1180,127 @@ void MiSectionWriteBack(PSECTION s, ULONG64 offset, ULONG64 length)
             continue;
         ULONG64 at = (ULONG64)i << PAGE_SHIFT;
         ULONG bytes = size - at < PAGE_SIZE ? (ULONG)(size - at) : PAGE_SIZE, written = 0;
-        if (NT_SUCCESS(IoWriteFileObject(s->File, HalPhysmap(pa), bytes, at, &written)) && written == bytes)
-            *hslot = hash;
+        memcpy(g_write_snapshot, HalPhysmap(pa), PAGE_SIZE);
+        hash = hash_page(g_write_snapshot);
+        status = IoWriteFileObject(s->File, g_write_snapshot, bytes, at, &written);
+        if (transferred)
+            *transferred += written;
+        if (NT_SUCCESS(status) && written != bytes)
+            status = STATUS_DISK_FULL;
+        if (!NT_SUCCESS(status)) {
+            *hslot = 0;
+            break;
+        }
+        *hslot = hash;
     }
-    g_write_back_thread = nullptr;
+    __atomic_store_n(&g_write_back_thread, nullptr, __ATOMIC_RELEASE);
+    return status;
+}
+
+static NTSTATUS section_write_back(PSECTION s, ULONG64 offset, ULONG64 length, PULONG_PTR transferred)
+{
+    if (s->Flags & MI_SECTION_WRITABLE_WINDOW)
+        s = section_backing(s);
+    if (!(s->Flags & MI_SECTION_WRITE_BACK))
+        return STATUS_SUCCESS;
+    ExAcquireFastMutex(&g_write_back_lock);
+    BOOLEAN retired = s->WriteBackRetired && s->WriteBackLinks.Flink;
+    NTSTATUS status = retired ? write_back_locked(s, 0, s->Size, transferred) :
+                               write_back_locked(s, offset, length, transferred);
+    if (retired && NT_SUCCESS(status))
+        write_back_detach(s);
     ExReleaseFastMutex(&g_write_back_lock);
+    if (retired && NT_SUCCESS(status))
+        ObDereferenceObject(s); /* release the list's reference */
+    return status;
+}
+
+/* Allocate the successor before publishing a writable copy. Final release can
+ * then move the dirty pages and file reference even under memory pressure. */
+static void write_back_finish_delete(PSECTION s)
+{
+    PSECTION reserve = s->WriteBackReserve;
+    ExAcquireFastMutex(&g_write_back_lock);
+    NTSTATUS status = write_back_locked(s, 0, s->Size, nullptr);
+    if (NT_SUCCESS(status) || !s->WriteBackLinks.Flink) {
+        write_back_detach(s);
+        ExReleaseFastMutex(&g_write_back_lock);
+        ObDereferenceObject(reserve);
+        return;
+    }
+
+    reserve->Flags = MI_SECTION_WRITE_BACK;
+    reserve->WriteBackRetired = TRUE;
+    reserve->FileVolume = s->FileVolume;
+    reserve->FileId = s->FileId;
+    reserve->Size = s->Size;
+    reserve->PageCount = s->PageCount;
+    reserve->InitialPageCount = s->InitialPageCount;
+    reserve->Pages = s->Pages;
+    reserve->PageHash = s->PageHash;
+    reserve->GrowPages = s->GrowPages;
+    reserve->GrowHashes = s->GrowHashes;
+    reserve->File = s->File;
+    s->Pages = nullptr;
+    s->PageHash = nullptr;
+    s->GrowPages = nullptr;
+    s->GrowHashes = nullptr;
+    s->File = nullptr;
+    /* The existing mapped-file pin and list reference transfer together. */
+    ULONG64 state = KiAcquireDispatcherLock();
+    InsertTailList(&s->WriteBackLinks, &reserve->WriteBackLinks);
+    RemoveEntryList(&s->WriteBackLinks);
+    s->WriteBackLinks.Flink = nullptr;
+    KiReleaseDispatcherLock(state);
+    ExReleaseFastMutex(&g_write_back_lock);
+    KiLogPrintf("mm: retained dirty section of file %llu after writeback failure %08x", s->FileId, status);
+}
+
+NTSTATUS MiSectionWriteBack(PSECTION s, ULONG64 offset, ULONG64 length)
+{
+    return section_write_back(s, offset, length, nullptr);
 }
 
 /* the sections of the file, each referenced. a file has few. */
 #define WRITE_BACK_BATCH 8
-static ULONG sections_of_file(ULONG volume, ULONG64 file_id, PSECTION *found)
+static NTSTATUS mapped_sections(ULONG volume, const ULONG64 *file_id, PSECTION local[WRITE_BACK_BATCH], PSECTION **out,
+                                PULONG count)
 {
-    ULONG count = 0;
-    if (g_write_back_thread == PsCurrentThread())
-        return 0;
-    ULONG64 state = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = g_write_back.Flink; e != &g_write_back && count < WRITE_BACK_BATCH; e = e->Flink) {
-        PSECTION s = CONTAINING_RECORD(e, SECTION, WriteBackLinks);
-        if (s->FileVolume != volume || s->FileId != file_id)
-            continue;
-        ObReferenceObject(s);
-        found[count++] = s;
+    *out = local;
+    *count = 0;
+    if (__atomic_load_n(&g_write_back_thread, __ATOMIC_ACQUIRE) == PsCurrentThread())
+        return STATUS_SUCCESS;
+    ULONG room = WRITE_BACK_BATCH;
+    for (;;) {
+        ULONG needed = 0;
+        ULONG64 state = KiAcquireDispatcherLock();
+        for (PLIST_ENTRY e = g_write_back.Flink; e != &g_write_back; e = e->Flink) {
+            PSECTION s = CONTAINING_RECORD(e, SECTION, WriteBackLinks);
+            if ((volume == ~0u || s->FileVolume == volume) && (!file_id || s->FileId == *file_id))
+                needed++;
+        }
+        if (needed <= room) {
+            for (PLIST_ENTRY e = g_write_back.Flink; e != &g_write_back; e = e->Flink) {
+                PSECTION s = CONTAINING_RECORD(e, SECTION, WriteBackLinks);
+                if ((volume == ~0u || s->FileVolume == volume) && (!file_id || s->FileId == *file_id)) {
+                    if (!ObReferenceObjectSafe(s)) {
+                        KiReleaseDispatcherLock(state);
+                        return STATUS_RETRY;
+                    }
+                    (*out)[(*count)++] = s;
+                }
+            }
+            KiReleaseDispatcherLock(state);
+            return STATUS_SUCCESS;
+        }
+        KiReleaseDispatcherLock(state);
+        if (*out != local)
+            ExFreePool(*out);
+        *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)needed * sizeof(PSECTION), KI_TAG('M','m','W','s'));
+        if (!*out)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        room = needed;
     }
-    KiReleaseDispatcherLock(state);
-    return count;
 }
 
 /* the section that copies the file and can stand for a new one of this size, referenced. */
@@ -1132,8 +1315,8 @@ static PSECTION file_copy_section(PFILE_OBJECT file, ULONG64 size, ULONG allocat
     ULONG64 state = KiAcquireDispatcherLock();
     for (PLIST_ENTRY e = g_write_back.Flink; e != &g_write_back && !found; e = e->Flink) {
         PSECTION s = CONTAINING_RECORD(e, SECTION, WriteBackLinks);
-        if (s->FileVolume == volume && s->FileId == file_id && size <= s->Size) {
-            ObReferenceObject(s);
+        if ((s->Flags & MI_SECTION_WRITE_BACK) && !s->WriteBackRetired && s->FileVolume == volume && s->FileId == file_id && size <= s->Size &&
+            ObReferenceObjectSafe(s)) {
             found = s;
         }
     }
@@ -1141,47 +1324,149 @@ static PSECTION file_copy_section(PFILE_OBJECT file, ULONG64 size, ULONG allocat
     return found;
 }
 
-void MmSyncMappedFile(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length)
+static void release_mapped_sections(PSECTION *found, PSECTION *local, ULONG count)
 {
-    PSECTION found[WRITE_BACK_BATCH];
-    ULONG count = sections_of_file(volume, file_id, found);
-    for (ULONG i = 0; i < count; i++) {
-        MiSectionWriteBack(found[i], offset, length);
+    for (ULONG i = 0; i < count; i++)
         ObDereferenceObject(found[i]);
+    if (found != local && found)
+        ExFreePool(found);
+}
+
+static NTSTATUS flush_mapped_sections(ULONG volume, const ULONG64 *file_id, ULONG64 offset, ULONG64 length,
+                                     PULONG_PTR written)
+{
+    PSECTION local[WRITE_BACK_BATCH], *found;
+    ULONG count;
+    NTSTATUS status = mapped_sections(volume, file_id, local, &found, &count);
+    if (NT_SUCCESS(status)) {
+        for (ULONG i = 0; i < count; i++) {
+            NTSTATUS one = section_write_back(found[i], offset, length, written);
+            if (NT_SUCCESS(status))
+                status = one;
+            if (file_id && !NT_SUCCESS(status))
+                break;
+        }
+    }
+    release_mapped_sections(found, local, count);
+    return status;
+}
+
+NTSTATUS MmFlushMappedFile(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length, PULONG_PTR written)
+{
+    return flush_mapped_sections(volume, &file_id, offset, length, written);
+}
+
+NTSTATUS MmSyncMappedFile(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length)
+{
+    return MmFlushMappedFile(volume, file_id, offset, length, nullptr);
+}
+
+NTSTATUS MmFlushMappedVolume(ULONG volume)
+{
+    return flush_mapped_sections(volume, nullptr, 0, ~0ull, nullptr);
+}
+
+NTSTATUS MmFlushAllMappedFiles(void)
+{
+    return flush_mapped_sections(~0u, nullptr, 0, ~0ull, nullptr);
+}
+
+/* Update the copied backing while excluding page writeback. A dirty page
+ * remains dirty so that writes outside the changed range still reach disk. */
+static void update_mapped_section(PSECTION s, ULONG64 offset, const void *data, ULONG64 length)
+{
+    ULONG64 size = __atomic_load_n(&s->Size, __ATOMIC_ACQUIRE);
+    ULONG page_count = __atomic_load_n(&s->PageCount, __ATOMIC_ACQUIRE);
+    ULONG64 at = offset, left = offset < size ? size - offset : 0;
+    if (left > length)
+        left = length;
+    while (left) {
+        ULONG index = (ULONG)(at >> PAGE_SHIFT), in = (ULONG)(at & (PAGE_SIZE - 1));
+        ULONG n = PAGE_SIZE - in < left ? PAGE_SIZE - in : (ULONG)left;
+        ULONG64 pa = index < page_count ? section_page_read(s, index) : 0;
+        ULONG64 *hslot = section_hash_slot(s, index);
+        if (pa && MiGetPfn(pa)) {
+            PUCHAR page = HalPhysmap(pa);
+            BOOLEAN clean = FALSE;
+            if (!data && n == PAGE_SIZE) {
+                memset(page, 0, PAGE_SIZE);
+                /* A punched page has no old edits left to flush back into the hole. */
+                if (hslot)
+                    *hslot = zero_page_hash();
+            } else {
+                if (hslot) {
+                    memcpy(g_write_snapshot, page, PAGE_SIZE);
+                    clean = hash_page(g_write_snapshot) == *hslot;
+                }
+                if (data)
+                    memcpy(page + in, (const UCHAR *)data + (at - offset), n);
+                else
+                    memset(page + in, 0, n);
+                if (clean) {
+                    if (data)
+                        memcpy((PUCHAR)g_write_snapshot + in, (const UCHAR *)data + (at - offset), n);
+                    else
+                        memset((PUCHAR)g_write_snapshot + in, 0, n);
+                    *hslot = hash_page(g_write_snapshot);
+                }
+            }
+        }
+        at += n;
+        left -= n;
     }
 }
 
-void MmMappedFileWritten(ULONG volume, ULONG64 file_id, ULONG64 offset, const void *data, ULONG64 length)
+NTSTATUS MmWriteMappedFile(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, PULONG64 written)
 {
-    PSECTION found[WRITE_BACK_BATCH];
-    ULONG count = sections_of_file(volume, file_id, found);
-    for (ULONG k = 0; k < count; k++) {
-        PSECTION s = found[k];
-        ULONG64 size = __atomic_load_n(&s->Size, __ATOMIC_ACQUIRE);
-        ULONG page_count = __atomic_load_n(&s->PageCount, __ATOMIC_ACQUIRE);
-        const UCHAR *source = data;
-        ULONG64 at = offset, left = offset < size ? length : 0;
-        if (left > size - at)
-            left = size - at;
-        while (left) {
-            ULONG index = (ULONG)(at >> PAGE_SHIFT), in = (ULONG)(at & (PAGE_SIZE - 1));
-            ULONG n = PAGE_SIZE - in < left ? PAGE_SIZE - in : (ULONG)left;
-            ULONG64 pa = index < page_count ? MiSectionPage(s, index) : 0;
-            ULONG64 *hslot = section_hash_slot(s, index);
-            if (pa && MiGetPfn(pa) && hslot) {
-                PUCHAR page = HalPhysmap(pa);
-                /* a page a view changed since it was last written stays one to write, whole. */
-                BOOLEAN clean = hash_page(page) == *hslot;
-                memcpy(page + in, source, n);
-                if (clean)
-                    *hslot = hash_page(page);
-            }
-            source += n;
-            at += n;
-            left -= n;
-        }
-        ObDereferenceObject(s);
+    /* Page writeback already owns the mutex. If there are no copied
+       sections, bypass the snapshot and mutex on the regular I/O path. */
+    if (__atomic_load_n(&g_write_back_thread, __ATOMIC_ACQUIRE) == PsCurrentThread() ||
+        !__atomic_load_n(&MmWriteBackSections, __ATOMIC_ACQUIRE))
+        return MimeFsHostStatus(HalHypercallUnlocked(MIME_HC_FS_WRITE, wb->Host, offset, HalPhysicalOf(data),
+                                                       length, 0, 0, written), FALSE);
+
+    PSECTION local[WRITE_BACK_BATCH], *found;
+    ULONG count;
+    ExAcquireFastMutex(&g_write_back_lock);
+    NTSTATUS status = mapped_sections(wb->Volume, &wb->FileId, local, &found, &count);
+    if (NT_SUCCESS(status)) {
+        status = MimeFsHostStatus(HalHypercallUnlocked(MIME_HC_FS_WRITE, wb->Host, offset, HalPhysicalOf(data),
+                                                       length, 0, 0, written), FALSE);
+        if (NT_SUCCESS(status) && *written <= length)
+            for (ULONG i = 0; *written && i < count; i++)
+                update_mapped_section(found[i], offset, data, *written);
     }
+    ExReleaseFastMutex(&g_write_back_lock);
+    release_mapped_sections(found, local, count);
+    return status;
+}
+
+NTSTATUS MmZeroMappedFile(FS_WB *wb, ULONG64 op, ULONG64 start, ULONG64 end)
+{
+    if (start == end)
+        return STATUS_SUCCESS;
+    /* A copied section either takes its initial snapshot after zeroing or
+       is already visible for the same update as every existing alias. */
+    PFAST_MUTEX copy_lock = section_copy_lock(wb->Volume, wb->FileId);
+    ExAcquireFastMutex(copy_lock);
+    ExAcquireFastMutex(&g_write_back_lock);
+    PSECTION local[WRITE_BACK_BATCH], *found;
+    ULONG count;
+    NTSTATUS status = mapped_sections(wb->Volume, &wb->FileId, local, &found, &count);
+    if (NT_SUCCESS(status)) {
+        ULONG64 zeroed = 0;
+        status = FsWbZeroRange(wb, op, start, end, &zeroed);
+        if (zeroed <= end - start) {
+            for (ULONG i = 0; zeroed && i < count; i++)
+                update_mapped_section(found[i], start, nullptr, zeroed);
+        } else {
+            status = STATUS_DATA_ERROR;
+        }
+    }
+    ExReleaseFastMutex(&g_write_back_lock);
+    ExReleaseFastMutex(copy_lock);
+    release_mapped_sections(found, local, count);
+    return status;
 }
 
 /*
@@ -1224,15 +1509,16 @@ NTSTATUS NTAPI NtFlushVirtualMemory(HANDLE process_handle, PVOID *base, PSIZE_T 
     ObDereferenceObject(process);
     if (!section)
         return status;
-    MiSectionWriteBack(section, offset, n);
+    status = MiSectionWriteBack(section, offset, n);
     ObDereferenceObject(section);
     b = (PVOID)start;
-    IO_STATUS_BLOCK done = {};
-    KiCopyToUser(base, &b, sizeof(b));
-    KiCopyToUser(size, &n, sizeof(n));
-    if (iosb)
-        KiCopyToUser(iosb, &done, sizeof(done));
-    return STATUS_SUCCESS;
+    IO_STATUS_BLOCK done = {.Status = status};
+    NTSTATUS copied = KiCopyToUser(base, &b, sizeof(b));
+    if (NT_SUCCESS(copied))
+        copied = KiCopyToUser(size, &n, sizeof(n));
+    if (NT_SUCCESS(copied) && iosb)
+        copied = KiCopyToUser(iosb, &done, sizeof(done));
+    return NT_SUCCESS(status) ? copied : status;
 }
 
 static NTSTATUS create_data_section(PFILE_OBJECT file, ULONG64 size, ULONG protect, ULONG flags,
@@ -1274,17 +1560,26 @@ static NTSTATUS create_data_section(PFILE_OBJECT file, ULONG64 size, ULONG prote
             s->Flags |= MI_SECTION_SHARE_SOURCE;
             MmWindowSectionAttach(s);
         } else {
+            PFAST_MUTEX copy_lock = s->FileId ? section_copy_lock(s->FileVolume, s->FileId) : nullptr;
+            if (copy_lock)
+                ExAcquireFastMutex(copy_lock);
             status = copy_file_into(s, file, 0, 0, size);
             if (NT_SUCCESS(status) && writable && file->WriteAccess) {
                 s->PageHash = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)s->PageCount * sizeof(ULONG64),
                                               KI_TAG('M', 'm', 'P', 'h'));
-                if (!s->PageHash)
-                    status = STATUS_INSUFFICIENT_RESOURCES;
-                for (ULONG i = 0; s->PageHash && i < s->PageCount; i++)
-                    s->PageHash[i] = hash_section_page(s, i);
-                if (s->PageHash)
+                status = s->PageHash ? ObCreateObject(MmSectionType, nullptr, KernelMode, sizeof(SECTION),
+                                                       (PVOID *)&s->WriteBackReserve) : STATUS_INSUFFICIENT_RESOURCES;
+                if (NT_SUCCESS(status)) {
+                    memset(s->WriteBackReserve, 0, sizeof(SECTION));
+                    for (ULONG i = 0; i < s->PageCount; i++)
+                        s->PageHash[i] = hash_section_page(s, i);
                     s->Flags |= MI_SECTION_WRITE_BACK;
+                }
             }
+            if (NT_SUCCESS(status) && (s->FileId || s->WriteBackReserve))
+                status = write_back_attach(s);
+            if (copy_lock)
+                ExReleaseFastMutex(copy_lock);
         }
         if (NT_SUCCESS(status))
             status = set_file_name(s, file);
@@ -1292,10 +1587,8 @@ static NTSTATUS create_data_section(PFILE_OBJECT file, ULONG64 size, ULONG prote
             ObDereferenceObject(s);
             return status;
         }
-        if ((s->Flags & MI_SECTION_WRITE_BACK) && s->FileId) {
-            write_back_attach(s);
+        if (s->WriteBackReserve && s->FileId)
             MmWindowRedirect(s->FileVolume, s->FileId, s);
-        }
     }
     *out = s;
     return STATUS_SUCCESS;
@@ -1387,6 +1680,9 @@ NTSTATUS MiExtendSectionForView(PSECTION s, ULONG64 needed_size)
         }
     }
 
+    PFAST_MUTEX copy_lock = s->File && s->FileId ? section_copy_lock(s->FileVolume, s->FileId) : nullptr;
+    if (copy_lock)
+        ExAcquireFastMutex(copy_lock);
     if (s->File) {
         ULONG64 file_size = 0;
         if (NT_SUCCESS(IoQueryFileSize(s->File, &file_size)) && file_size > old_size) {
@@ -1401,6 +1697,8 @@ NTSTATUS MiExtendSectionForView(PSECTION s, ULONG64 needed_size)
                 }
                 NTSTATUS st = copy_file_into(s, s->File, old_size, old_size, end_read - old_size);
                 if (!NT_SUCCESS(st)) {
+                    if (copy_lock)
+                        ExReleaseFastMutex(copy_lock);
                     ExReleaseFastMutex(&g_section_grow_lock);
                     return st;
                 }
@@ -1422,6 +1720,8 @@ NTSTATUS MiExtendSectionForView(PSECTION s, ULONG64 needed_size)
 
     __atomic_store_n(&s->PageCount, new_pages, __ATOMIC_RELEASE);
     __atomic_store_n(&s->Size, needed_size, __ATOMIC_RELEASE);
+    if (copy_lock)
+        ExReleaseFastMutex(copy_lock);
     ExReleaseFastMutex(&g_section_grow_lock);
     return STATUS_SUCCESS;
 }
@@ -1440,40 +1740,49 @@ static void apply_relocations(PSECTION s, ULONG64 *pages, ULONG_PTR base)
     ULONG off = 0;
     while (off + sizeof(IMAGE_BASE_RELOCATION) <= s->RelocSize) {
         IMAGE_BASE_RELOCATION block;
-        ULONG64 rva = s->RelocRva + off;
+        ULONG64 rva = (ULONG64)s->RelocRva + off;
         if (rva + sizeof(block) > s->Size)
             return;
         read_private(pages, rva, &block, sizeof(block));
-        if (block.SizeOfBlock < sizeof(block) || off + block.SizeOfBlock > s->RelocSize)
+        if (block.SizeOfBlock < sizeof(block) || block.SizeOfBlock > s->RelocSize - off ||
+            block.SizeOfBlock > s->Size - rva)
             return;
         for (ULONG i = sizeof(block); i + 2 <= block.SizeOfBlock; i += 2) {
-            ULONG64 erva = s->RelocRva + off + i;
             USHORT entry;
-            read_private(pages, erva, &entry, sizeof(entry));
-            ULONG type = entry >> 12;
-            int width = type == IMAGE_REL_BASED_DIR64 ? 8 : type == IMAGE_REL_BASED_HIGHLOW ? 4 : 0;
+            read_private(pages, rva + i, &entry, sizeof(entry));
+            ULONG width = fixup_width(entry);
             if (!width)
                 continue;
-            ULONG64 target = block.VirtualAddress + (entry & 0xFFF);
+            ULONG64 target = (ULONG64)block.VirtualAddress + (entry & 0xFFF);
             if (target + width > s->Size)
                 continue;
             /* a fixup may straddle two pages. */
             UCHAR bytes[8];
-            for (int b = 0; b < width; b++)
+            for (ULONG b = 0; b < width; b++)
                 bytes[b] = *((PUCHAR)HalPhysmap(pages[(target + b) >> PAGE_SHIFT]) + ((target + b) & (PAGE_SIZE - 1)));
             ULONG64 v = 0;
             memcpy(&v, bytes, width);
             v += (ULONG64)delta;
             memcpy(bytes, &v, width);
-            for (int b = 0; b < width; b++)
+            for (ULONG b = 0; b < width; b++)
                 *((PUCHAR)HalPhysmap(pages[(target + b) >> PAGE_SHIFT]) + ((target + b) & (PAGE_SIZE - 1))) = bytes[b];
         }
         off += block.SizeOfBlock;
     }
 }
 
-NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 offset, SIZE_T *view_size,
-                              ULONG protect, ULONG allocation_type, ULONG_PTR zero_bits, const MI_EXTENDED *ext)
+/* Runtime MicrosoftSignedOnly admits exact immutable ROM user images.
+ * Disk-backed images, including Microsoft-signed DLLs in SysX64, have no
+ * user-mode signer decision bound to the bytes mapped. */
+static BOOLEAN microsoft_only(PEPROCESS process)
+{
+    return (__atomic_load_n(&process->MitigationPolicy[MIME_POLICY_SIGNATURE], __ATOMIC_ACQUIRE) &
+            MIME_SIGNATURE_MICROSOFT_ONLY) != 0;
+}
+
+static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 offset, SIZE_T *view_size,
+                         ULONG protect, ULONG allocation_type, ULONG_PTR zero_bits, const MI_EXTENDED *ext,
+                         ULONG_PTR caller_limit, BOOLEAN current_process_handle, ULONG64 *view_id)
 {
     PMMADDRESS_SPACE as = &process->AddressSpace;
     MI_EXTENDED none = {};
@@ -1520,6 +1829,11 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
         MiUnlockAddressSpace(as);
         return STATUS_PROCESS_IS_TERMINATING;
     }
+    /* Runtime activation takes the same address space lock as view publication. */
+    if (image && !s->RomUserImage && microsoft_only(process)) {
+        MiUnlockAddressSpace(as);
+        return STATUS_INVALID_IMAGE_HASH;
+    }
     ULONG_PTR va = (ULONG_PTR)*base;
     BOOLEAN relocated = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
@@ -1538,7 +1852,7 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
                 return STATUS_CONFLICTING_ADDRESSES;
             }
             /* Reuse relocated pages only if the cached view fits this process's address range. */
-            ULONG_PTR cached = s->RelocBase;
+            ULONG_PTR cached = __c11_atomic_load(&s->RelocBase, __ATOMIC_ACQUIRE);
             if (cached && (!highest || (cached <= highest && bytes - 1 <= highest - cached)) &&
                 MiRangeIsFree(as, cached, cached + bytes)) {
                 va = cached;
@@ -1581,6 +1895,14 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
         MiUnlockAddressSpace(as);
         return status;
     }
+    /* WoW64 used to discard a successful native placement outside the caller's range.
+     * Check that placement before publishing a view or writing the x86 outputs. */
+    if (caller_limit && (va >= caller_limit || bytes > caller_limit - va)) {
+        MiUnlockAddressSpace(as);
+        /* Use validated image metadata for the local PE32+ loader status. */
+        return current_process_handle && image && s->Image.Machine != IMAGE_FILE_MACHINE_I386
+                   ? STATUS_INVALID_IMAGE_FORMAT : STATUS_NO_MEMORY;
+    }
 
     PMMVAD vad = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MMVAD), KI_TAG('M', 'm', 'V', 'd'));
     ULONG64 *private_pages = nullptr;
@@ -1604,19 +1926,12 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
     if (lazy) {
         vad->Flags |= MM_VAD_RELOCATED;
         vad->RelocDelta = (LONG64)(va - s->Image.ImageBase);
-        if (!s->RelocBase) {
-            s->RelocPages = ExAllocatePool2(POOL_FLAG_NON_PAGED, ((SIZE_T)s->PageCount + 1) * sizeof(ULONG64),
-                                            KI_TAG('M', 'm', 'R', 's'));
-            if (s->RelocPages)
-                s->RelocBase = va;
-        }
-        if (s->RelocBase == va)
+        if (share_relocated_pages(s, va))
             vad->Flags |= MM_VAD_RELOCATED_SHARED;
     }
     ObReferenceObject(s);
     if (placeholder) {
         MiSwapVad(as, placeholder, vad);
-        ExFreePool(placeholder);
     } else {
         status = MiInsertVad(as, vad);
         if (!NT_SUCCESS(status)) {
@@ -1644,6 +1959,7 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
     }
 
     /* pages the section already holds are mapped now. the rest, and writable image pages that need a private copy, on first touch. */
+    SIZE_T mapped_private = 0;
     BOOLEAN section_reserved = !image && !s->File && (s->Flags & SEC_RESERVE);
     for (SIZE_T i = 0; i < pages && NT_SUCCESS(status); i++) {
         ULONG_PTR pva = va + (i << PAGE_SHIFT);
@@ -1683,28 +1999,53 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
         ULONG64 attrs = MiSectionPteAttrs(s, prot, pa, !relocated);
         if (!MiMapPage(as->Root, pva, pa, attrs))
             status = STATUS_INSUFFICIENT_RESOURCES;
+        else if (private_pages)
+            mapped_private++;
     }
-    if (relocated && !lazy) {
-        as->CommittedPages += pages;
-        MiAddResident((LONG64)pages);
-    }
-    if (private_pages)
+    if (private_pages) {
+        as->CommittedPages += mapped_private;
+        MiAddResident((LONG64)mapped_private);
+        for (SIZE_T i = mapped_private; i < pages && private_pages[i]; i++)
+            MmFreePage(private_pages[i]);
         ExFreePool(private_pages);
+    }
     if (!NT_SUCCESS(status)) {
+        /* Remove the incomplete view while the address space is still locked. */
+        MiReleasePages(as, va, va + bytes);
+        if (placeholder)
+            MiSwapVad(as, vad, placeholder);
+        else
+            MiRemoveVad(as, vad);
         MiUnlockAddressSpace(as);
-        MiUnmapViewOfSection(process, (PVOID)va);
+        ObDereferenceObject(s);
+        ExFreePool(vad);
         return status;
     }
+    if (view_id) {
+        if (++as->NextSectionViewId == 0)
+            ++as->NextSectionViewId;
+        vad->SectionViewId = *view_id = as->NextSectionViewId;
+    }
     MiUnlockAddressSpace(as);
+    if (placeholder)
+        ExFreePool(placeholder);
     *base = (PVOID)va;
     *view_size = bytes;
-    if (image && PspImageNotifyRegistered())
-        PspNotifyImage(&s->FileName, process, (PVOID)va, bytes, s->File);
     if (image && MIME_NATIVE_MACHINE == IMAGE_FILE_MACHINE_AMD64 && s->Image.ContainsCode &&
         s->Image.Machine != process->Machine &&
         !(PspIsWow64Process(process) && s->Image.Machine == IMAGE_FILE_MACHINE_AMD64))
         return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
     return relocated ? STATUS_IMAGE_NOT_AT_BASE : STATUS_SUCCESS;
+}
+
+NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 offset, SIZE_T *view_size,
+                              ULONG protect, ULONG allocation_type, ULONG_PTR zero_bits, const MI_EXTENDED *ext)
+{
+    NTSTATUS status = map_view(s, process, base, offset, view_size, protect, allocation_type, zero_bits, ext,
+                               0, FALSE, nullptr);
+    if (NT_SUCCESS(status) && (s->Flags & SEC_IMAGE) && PspImageNotifyRegistered())
+        PspNotifyImage(&s->FileName, process, *base, *view_size, s->File);
+    return status;
 }
 
 NTSTATUS MiMapViewOfSection(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 offset, SIZE_T *view_size,
@@ -1714,16 +2055,19 @@ NTSTATUS MiMapViewOfSection(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 
 }
 
 /* with preserve the range stays reserved as a placeholder, which only works for a view made in one. */
-NTSTATUS MiUnmapViewOfSectionEx(PEPROCESS process, PVOID base, ULONG flags)
+static NTSTATUS unmap_view(PEPROCESS process, PVOID base, ULONG flags, ULONG64 view_id)
 {
     PMMADDRESS_SPACE as = &process->AddressSpace;
     BOOLEAN preserve = (flags & UNMAP_PRESERVE_PLACEHOLDER) != 0;
     MiLockAddressSpace(as);
     PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
-    if (!vad || (vad->Type != MiVadImage && vad->Type != MiVadMapped)) {
+    if (!vad || (vad->Type != MiVadImage && vad->Type != MiVadMapped) ||
+        (view_id && (vad->StartVa != (ULONG_PTR)base || vad->SectionViewId != view_id))) {
         MiUnlockAddressSpace(as);
         return STATUS_NOT_MAPPED_VIEW;
     }
+    if (view_id)
+        preserve = (vad->Flags & MM_VAD_REPLACED) != 0;
     if (preserve && ((ULONG_PTR)base != vad->StartVa || !(vad->Flags & MM_VAD_REPLACED))) {
         MiUnlockAddressSpace(as);
         return STATUS_CONFLICTING_ADDRESSES;
@@ -1734,6 +2078,7 @@ NTSTATUS MiUnmapViewOfSectionEx(PEPROCESS process, PVOID base, ULONG flags)
     if (preserve) {
         vad->Section = nullptr;
         vad->SectionOffset = 0;
+        vad->SectionViewId = 0;
         vad->Type = MiVadPrivate;
         vad->InitialProtect = PAGE_NOACCESS;
         vad->Flags = MM_VAD_PLACEHOLDER;
@@ -1741,13 +2086,19 @@ NTSTATUS MiUnmapViewOfSectionEx(PEPROCESS process, PVOID base, ULONG flags)
         MiRemoveVad(as, vad);
     }
     MiUnlockAddressSpace(as);
+    NTSTATUS status = STATUS_SUCCESS;
     if (section) {
-        MiSectionWriteBack(section, view_offset, view_length);
+        status = MiSectionWriteBack(section, view_offset, view_length);
         ObDereferenceObject(section);
     }
     if (!preserve)
         ExFreePool(vad);
-    return STATUS_SUCCESS;
+    return status;
+}
+
+NTSTATUS MiUnmapViewOfSectionEx(PEPROCESS process, PVOID base, ULONG flags)
+{
+    return unmap_view(process, base, flags, 0);
 }
 
 NTSTATUS MiUnmapViewOfSection(PEPROCESS process, PVOID base)
@@ -1873,8 +2224,9 @@ NTSTATUS NTAPI NtCreateSection(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRI
     PSECTION section;
     BOOLEAN shared = FALSE;
     if (allocation & SEC_IMAGE) {
+        PEPROCESS process = PsCurrentProcess();
         /* a process that refuses low label images gets no section of one. */
-        if (file && (PsGetCurrentProcess()->MitigationPolicy[MIME_POLICY_IMAGE_LOAD] & MIME_IMAGE_LOAD_NO_LOW_LABEL)) {
+        if (file && (process->MitigationPolicy[MIME_POLICY_IMAGE_LOAD] & MIME_IMAGE_LOAD_NO_LOW_LABEL)) {
             SD_BLOB *sd;
             if (NT_SUCCESS(ObReferenceSecurity(file, &sd)) && sd) {
                 BOOLEAN low = SeSdIntegrityLevel(sd) < 0x2000;
@@ -1885,7 +2237,18 @@ NTSTATUS NTAPI NtCreateSection(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRI
                 }
             }
         }
-        status = file ? MiCreateImageSection(file, &section) : STATUS_INVALID_FILE_FOR_SECTION;
+        if (!file) {
+            status = STATUS_INVALID_FILE_FOR_SECTION;
+        } else {
+            /* Validate known disk files before rejecting them, without constructing an image section. */
+            BOOLEAN deny_disk_image = microsoft_only(process) && IopIsMimeFs(file) && file->FsContext &&
+                                      !(file->Flags & FO_DIRECTORY_FILE) && !IoGetRomFile(file);
+            status = create_image_section(file, deny_disk_image, &section);
+            if (NT_SUCCESS(status) && !section->RomUserImage && microsoft_only(process)) {
+                ObDereferenceObject(section);
+                status = STATUS_INVALID_IMAGE_HASH;
+            }
+        }
     } else {
         /* like windows, the sections of a file are views of the same pages: a file views write a copy of has one. */
         section = file ? file_copy_section(file, (ULONG64)size.QuadPart, allocation) : nullptr;
@@ -1949,20 +2312,73 @@ NTSTATUS NTAPI NtOpenSection(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBU
     return status;
 }
 
-NTSTATUS NTAPI NtMapViewOfSection(HANDLE section_handle, HANDLE process_handle, PVOID *base, ULONG_PTR zero_bits,
-                                  SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, SECTION_INHERIT inherit,
-                                  ULONG allocation_type, ULONG protect)
+static NTSTATUS capture_view(PVOID base, PVOID view_size, PLARGE_INTEGER offset, ULONG_PTR address_limit,
+                             PVOID *mapped_base, SIZE_T *mapped_size, PLARGE_INTEGER mapped_offset)
+{
+    *mapped_size = 0;
+    mapped_offset->QuadPart = 0;
+    if (address_limit) {
+        ULONG base32, size32 = 0;
+        NTSTATUS status = KiCopyFromUser(&base32, base, sizeof(base32));
+        if (NT_SUCCESS(status) && view_size)
+            status = KiCopyFromUser(&size32, view_size, sizeof(size32));
+        if (!NT_SUCCESS(status))
+            return status;
+        if ((ULONG64)base32 + size32 > address_limit)
+            return STATUS_NO_MEMORY;
+        *mapped_base = (PVOID)(ULONG_PTR)base32;
+        *mapped_size = size32;
+    } else if (!NT_SUCCESS(KiCopyFromUser(mapped_base, base, sizeof(*mapped_base))) ||
+               (view_size && !NT_SUCCESS(KiCopyFromUser(mapped_size, view_size, sizeof(*mapped_size))))) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (offset && !NT_SUCCESS(KiCopyFromUser(mapped_offset, offset, sizeof(*mapped_offset))))
+        return STATUS_ACCESS_VIOLATION;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS return_mapped_view(NTSTATUS status, PSECTION section, PEPROCESS process, ULONG64 view_id,
+                                   PVOID base, PVOID mapped_base, PVOID view_size, SIZE_T mapped_size, BOOLEAN wow32)
+{
+    /* Copy-out can fault in the caller's address space. Use the view identity
+     * when reacquiring the target lock so a replacement at this VA survives. */
+    NTSTATUS copied;
+    if (wow32) {
+        ULONG base32 = (ULONG)(ULONG_PTR)mapped_base, size32 = (ULONG)mapped_size;
+        copied = KiCopyToUser(base, &base32, sizeof(base32));
+        if (NT_SUCCESS(copied) && view_size)
+            copied = KiCopyToUser(view_size, &size32, sizeof(size32));
+    } else {
+        copied = KiCopyToUser(base, &mapped_base, sizeof(mapped_base));
+        if (NT_SUCCESS(copied) && view_size)
+            copied = KiCopyToUser(view_size, &mapped_size, sizeof(mapped_size));
+    }
+    if (!NT_SUCCESS(copied)) {
+        unmap_view(process, mapped_base, 0, view_id);
+        return copied;
+    }
+    if (section->Flags & SEC_IMAGE) {
+        if (PspImageNotifyRegistered())
+            PspNotifyImage(&section->FileName, process, mapped_base, mapped_size, section->File);
+        if (process == PsCurrentProcess())
+            DbgkMapViewOfSection(mapped_base);
+    }
+    return status;
+}
+
+static NTSTATUS map_section(HANDLE section_handle, HANDLE process_handle, PVOID base, ULONG_PTR zero_bits,
+                            SIZE_T commit_size, PLARGE_INTEGER offset, PVOID view_size, ULONG allocation_type,
+                            ULONG protect, ULONG_PTR address_limit)
 {
     PVOID b;
-    SIZE_T vs = 0;
-    LARGE_INTEGER off = {};
-    if (!NT_SUCCESS(KiCopyFromUser(&b, base, sizeof(b))) ||
-        (view_size && !NT_SUCCESS(KiCopyFromUser(&vs, view_size, sizeof(vs)))) ||
-        (offset && !NT_SUCCESS(KiCopyFromUser(&off, offset, sizeof(off)))))
-        return STATUS_ACCESS_VIOLATION;
+    SIZE_T vs;
+    LARGE_INTEGER off;
+    NTSTATUS status = capture_view(base, view_size, offset, address_limit, &b, &vs, &off);
+    if (!NT_SUCCESS(status))
+        return status;
     PSECTION section;
     ACCESS_MASK needed = protection_rights(protect, SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_MAP_EXECUTE);
-    NTSTATUS status = ObReferenceHandleFor(section_handle, needed, MmSectionType, KeGetPreviousMode(), &section);
+    status = ObReferenceHandleFor(section_handle, needed, MmSectionType, KeGetPreviousMode(), &section);
     if (!NT_SUCCESS(status))
         return status;
     PEPROCESS process;
@@ -1971,53 +2387,50 @@ NTSTATUS NTAPI NtMapViewOfSection(HANDLE section_handle, HANDLE process_handle, 
         ObDereferenceObject(section);
         return status;
     }
+    ULONG64 view_id;
     /* data mapped executable counts as dynamic code. */
     if ((protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
         !(section->Flags & SEC_IMAGE) && PsDynamicCodeBlocked(process))
         status = (NTSTATUS)0xC0000604L; /* STATUS_DYNAMIC_CODE_BLOCKED. */
     else
-        status = MiMapViewOfSectionEx(section, process, &b, (ULONG64)off.QuadPart, &vs, protect, allocation_type,
-                                      zero_bits, nullptr);
+        status = map_view(section, process, &b, (ULONG64)off.QuadPart, &vs, protect, allocation_type,
+                          zero_bits, nullptr, address_limit, process_handle == NtCurrentProcess(), &view_id);
     if (NT_SUCCESS(status) && !section->File && !(section->Flags & SEC_IMAGE) && (section->Flags & SEC_RESERVE) &&
         commit_size) {
         PVOID cbase = b;
         SIZE_T csize = commit_size < vs ? commit_size : vs;
-        NTSTATUS cst = MiAllocateVirtual(process, &cbase, &csize, MEM_COMMIT, protect);
+        NTSTATUS cst = MiCommitSectionView(process, &cbase, &csize, protect, view_id);
         if (!NT_SUCCESS(cst)) {
-            MiUnmapViewOfSection(process, b);
+            unmap_view(process, b, 0, view_id);
             status = cst;
         }
     }
-    if (NT_SUCCESS(status)) {
-        KiCopyToUser(base, &b, sizeof(b));
-        if (view_size)
-            KiCopyToUser(view_size, &vs, sizeof(vs));
-        if ((section->Flags & SEC_IMAGE) && process == PsCurrentProcess())
-            DbgkMapViewOfSection(b);
-    }
+    if (NT_SUCCESS(status))
+        status = return_mapped_view(status, section, process, view_id, base, b, view_size, vs, address_limit != 0);
     ObDereferenceObject(process);
     ObDereferenceObject(section);
     return status;
 }
 
-/* Windows limits the protection by the section handle's access. mime only checks the allocation type and protection. */
-NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section_handle, HANDLE process_handle, PVOID *base, PLARGE_INTEGER offset,
-                                    PSIZE_T view_size, ULONG allocation_type, ULONG protect,
-                                    PMEM_EXTENDED_PARAMETER parameters, ULONG count)
+static NTSTATUS map_section_ex(HANDLE section_handle, HANDLE process_handle, PVOID base, PLARGE_INTEGER offset,
+                               PVOID view_size, ULONG allocation_type, ULONG protect,
+                               PMEM_EXTENDED_PARAMETER parameters, ULONG count, ULONG_PTR address_limit)
 {
     PVOID b;
     SIZE_T vs;
-    LARGE_INTEGER off = {};
-    if (!NT_SUCCESS(KiCopyFromUser(&b, base, sizeof(b))) || !NT_SUCCESS(KiCopyFromUser(&vs, view_size, sizeof(vs))) ||
-        (offset && !NT_SUCCESS(KiCopyFromUser(&off, offset, sizeof(off)))))
+    LARGE_INTEGER off;
+    if (!view_size)
         return STATUS_ACCESS_VIOLATION;
+    NTSTATUS status = capture_view(base, view_size, offset, address_limit, &b, &vs, &off);
+    if (!NT_SUCCESS(status))
+        return status;
     if (!MiProtectionIsValid(protect & ~(ULONG)PAGE_TARGETS_INVALID))
         return STATUS_INVALID_PAGE_PROTECTION;
     if ((ULONG_PTR)b > 0x7FFFFFFEFFFFull || vs > 0x7FFFFFFF0000ull - (ULONG_PTR)b)
         return STATUS_INVALID_PARAMETER;
     PSECTION section;
     ACCESS_MASK needed = protection_rights(protect, SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_MAP_EXECUTE);
-    NTSTATUS status = ObReferenceHandleFor(section_handle, needed, MmSectionType, KeGetPreviousMode(), &section);
+    status = ObReferenceHandleFor(section_handle, needed, MmSectionType, KeGetPreviousMode(), &section);
     if (!NT_SUCCESS(status))
         return status;
     PEPROCESS process;
@@ -2027,7 +2440,8 @@ NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section_handle, HANDLE process_handle
         return status;
     }
     MI_EXTENDED ext;
-    status = MiCaptureExtendedParameters(parameters, count, 0x66, KeGetPreviousMode() == UserMode, &ext);
+    status = MiCaptureExtendedParameters(parameters, count, 0x66, KeGetPreviousMode() == UserMode,
+                                         address_limit != 0, &ext);
     if (NT_SUCCESS(status) && ((ext.Attributes & ~0x260ull) || ext.Node > 1 || (allocation_type & ~(ULONG)0x20906000)))
         status = STATUS_INVALID_PARAMETER;
     if (NT_SUCCESS(status) && (allocation_type & MEM_REPLACE_PLACEHOLDER) &&
@@ -2040,18 +2454,51 @@ NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section_handle, HANDLE process_handle
         status = STATUS_INVALID_PARAMETER;
     if (NT_SUCCESS(status) && (allocation_type & (MEM_LARGE_PAGES | MEM_ROTATE)))
         status = STATUS_NOT_SUPPORTED;
+    ULONG64 view_id;
     if (NT_SUCCESS(status))
-        status = MiMapViewOfSectionEx(section, process, &b, (ULONG64)off.QuadPart, &vs,
-                                      protect & ~(ULONG)PAGE_TARGETS_INVALID, allocation_type, 0, &ext);
-    if (NT_SUCCESS(status)) {
-        KiCopyToUser(base, &b, sizeof(b));
-        KiCopyToUser(view_size, &vs, sizeof(vs));
-        if ((section->Flags & SEC_IMAGE) && process == PsCurrentProcess())
-            DbgkMapViewOfSection(b);
-    }
+        status = map_view(section, process, &b, (ULONG64)off.QuadPart, &vs,
+                          protect & ~(ULONG)PAGE_TARGETS_INVALID, allocation_type, 0, &ext,
+                          address_limit, process_handle == NtCurrentProcess(), &view_id);
+    if (NT_SUCCESS(status))
+        status = return_mapped_view(status, section, process, view_id, base, b, view_size, vs, address_limit != 0);
     ObDereferenceObject(process);
     ObDereferenceObject(section);
     return status;
+}
+
+NTSTATUS NTAPI NtMapViewOfSection(HANDLE section_handle, HANDLE process_handle, PVOID *base, ULONG_PTR zero_bits,
+                                  SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, SECTION_INHERIT inherit,
+                                  ULONG allocation_type, ULONG protect)
+{
+    return map_section(section_handle, process_handle, base, zero_bits, commit_size, offset, view_size, allocation_type,
+                       protect, 0);
+}
+
+NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section_handle, HANDLE process_handle, PVOID *base, PLARGE_INTEGER offset,
+                                    PSIZE_T view_size, ULONG allocation_type, ULONG protect,
+                                    PMEM_EXTENDED_PARAMETER parameters, ULONG count)
+{
+    return map_section_ex(section_handle, process_handle, base, offset, view_size, allocation_type, protect,
+                          parameters, count, 0);
+}
+
+/* Both x86 thunks pass the original argument vector through a native system call. */
+NTSTATUS NTAPI MimeMapViewOfSection32(BOOLEAN extended, const ULONG *arguments)
+{
+    ULONG_PTR limit = PsCurrentProcess()->AddressSpace.AllocationLimit;
+    if (KeGetPreviousMode() != UserMode || !limit)
+        return STATUS_INVALID_SYSTEM_SERVICE;
+    ULONG a[10];
+    NTSTATUS status = KiCopyFromUser(a, arguments, (extended ? 9 : 10) * sizeof(*a));
+    if (!NT_SUCCESS(status))
+        return status;
+    HANDLE section = (HANDLE)(LONG_PTR)(LONG)a[0], target = (HANDLE)(LONG_PTR)(LONG)a[1];
+    PVOID base = (PVOID)(ULONG_PTR)a[2];
+    if (extended)
+        return map_section_ex(section, target, base, (PVOID)(ULONG_PTR)a[3], (PVOID)(ULONG_PTR)a[4],
+                              a[5], a[6], (PVOID)(ULONG_PTR)a[7], a[8], limit);
+    return map_section(section, target, base, a[3], a[4], (PVOID)(ULONG_PTR)a[5], (PVOID)(ULONG_PTR)a[6],
+                       a[8], a[9], limit);
 }
 
 NTSTATUS NTAPI ZwMapViewOfSection(HANDLE section, HANDLE process, PVOID *base, ULONG_PTR zero_bits, SIZE_T commit,
@@ -2196,5 +2643,7 @@ void MiInitializeSections(void)
     ObSetGenericMapping(&init, 0x20005, 0x20002, 0x20008, 0xF001F);
     MmSectionType = ObCreateObjectType(L"Section", &init);
     ExInitializeFastMutex(&g_write_back_lock);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_section_copy_locks); i++)
+        ExInitializeFastMutex(&g_section_copy_locks[i]);
     ExInitializeFastMutex(&g_section_grow_lock);
 }

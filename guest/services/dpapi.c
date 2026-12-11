@@ -887,9 +887,7 @@ void DpapiStart(void)
     RPC_STATUS status = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
                                                (RPC_WSTR)L"protected_storage", (void *)g_endpoint_sd);
     if (!status)
-        status = RpcServerRegisterIf3(dpapi_s_ifspec, nullptr, nullptr, RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY,
-                                      RPC_C_LISTEN_MAX_CALLS_DEFAULT, (unsigned int)-1, allow_local,
-                                      (void *)g_endpoint_sd);
+        status = I_RpcMimeRegisterLocalInterface(dpapi_s_ifspec, L"protected_storage", (unsigned int)-1, allow_local);
     if (status)
         SvcLog("dpapi: the rpc server did not start: %u", status);
 }

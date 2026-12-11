@@ -56,10 +56,21 @@ ULONG DbgPrintEx(ULONG component, ULONG level, PCSTR format, ...)
     return STATUS_SUCCESS;
 }
 
+ULONG_PTR KiBugCheckData[5];
+static LONG g_bugcheck_claimed;
+
 void NTAPI KeBugCheckEx(ULONG code, ULONG_PTR p1, ULONG_PTR p2, ULONG_PTR p3, ULONG_PTR p4)
 {
     char buf[256];
     KiDisableInterrupts();
+    BOOLEAN first = !__atomic_exchange_n(&g_bugcheck_claimed, 1, __ATOMIC_ACQ_REL);
+    if (first) {
+        KiBugCheckData[0] = code;
+        KiBugCheckData[1] = p1;
+        KiBugCheckData[2] = p2;
+        KiBugCheckData[3] = p3;
+        KiBugCheckData[4] = p4;
+    }
     ULONG64 fp = (ULONG64)__builtin_frame_address(0);
     KiLogPrintf("bug check on processor %u, thread %p", KeGetCurrentPrcb()->Number, KiCurrentThread());
     for (int depth = 0; depth < 16 && fp && !(fp & 7) && MmIsAddressValid((PVOID)fp) &&
@@ -72,6 +83,8 @@ void NTAPI KeBugCheckEx(ULONG code, ULONG_PTR p1, ULONG_PTR p2, ULONG_PTR p3, UL
         MiSpecialPoolBugCheckReport();
     mime_format(buf, sizeof(buf), "*** STOP: 0x%08X (0x%llX, 0x%llX, 0x%llX, 0x%llX)", code, (ULONG64)p1,
                 (ULONG64)p2, (ULONG64)p3, (ULONG64)p4);
+    if (first)
+        KiRunBugCheckCallbacks();
     HalPanic(buf);
 }
 
@@ -226,6 +239,7 @@ void KiInitializeProcessor(PKPCR pcr)
     KiInitializeProcessorArch();
     KiSwitchAddressSpace(&PsInitialSystemProcess->Pcb);
     HalInitializeProcessor();
+    HalMarkProcessorStarted();
     ULONG64 s = KiAcquireDispatcherLock();
     KiProgramNextTimer();
     KiReleaseDispatcherLock(s);
@@ -247,6 +261,7 @@ void KiInitializeKernel(MimeBootInfo *boot)
     KiAcquireKernelLock();
 
     HalInitialize(boot);
+    HalMarkProcessorStarted();
     KiBootStamp("hal");
     KiKernelLockPhys = HalPhysicalOf((const void *)KiKernelLock);
     /* lock holds over 100 microseconds are recorded with what held the lock. */
@@ -278,9 +293,7 @@ void KiInitializeKernel(MimeBootInfo *boot)
     KiForeignDirect = strstr(boot->cmdline, "foreign-direct") != nullptr;
     KiForeignUnlock = !KiForeignDirect && strstr(boot->cmdline, "foreign-locked") == nullptr;
 #endif
-    MiTraceRoutines = strstr(boot->cmdline, "trace-routines") != nullptr;
-    extern BOOLEAN MiDiscoverRoutines;
-    MiDiscoverRoutines = strstr(boot->cmdline, "discover-routines") != nullptr;
+    MiTraceRoutines = strstr(boot->cmdline, "trace-routines") || strstr(boot->cmdline, "discover-routines");
     extern BOOLEAN IoTraceFiles;
     IoTraceFiles = strstr(boot->cmdline, "trace-files") != nullptr;
     extern char KiTraceSyscallImage[16];
@@ -350,6 +363,9 @@ static void KiPhase1Initialization(PVOID context)
 {
     KiBootStamp("phase1");
     PspStartReaper();
+    NTSTATUS worker_status = ExpInitializeWorkQueues();
+    if (!NT_SUCCESS(worker_status))
+        KeBugCheckEx(0x32, worker_status, 0, 0, 0);
     MiInitializeLoadedModules();
     IoInitialize();
     ExInitializeAlpc();
@@ -357,6 +373,7 @@ static void KiPhase1Initialization(PVOID context)
     ExInitializeWorkerFactory();
     KiBootStamp("io");
     CmInitSystem1();
+    KiInitializeTransactions();
     KiBootStamp("registry");
     ExInitializeTimeZone();
     IopStartCameras();
@@ -365,9 +382,10 @@ static void KiPhase1Initialization(PVOID context)
     if (!NT_SUCCESS(status))
         KeBugCheckEx(0x0000006B, status, 0, 0, 0); /* PROCESS1_INITIALIZATION_FAILED. */
 
-    UNICODE_STRING win32k = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\win32k.sys");
+    static const UNICODE_STRING win32k = RTL_CONSTANT_STRING(L"Win32k");
+    ULONG64 attempt = IopBeginBootDriverAttempt(&win32k);
     PKLDR_DATA_TABLE_ENTRY module;
-    status = MmLoadSystemImage(&win32k, &module);
+    status = MiLoadBootWin32k(&module);
     if (NT_SUCCESS(status)) {
         PDRIVER_OBJECT driver;
         status = IoCreateDriver(L"\\Driver\\Win32k", (PDRIVER_INITIALIZE)module->EntryPoint, &driver);
@@ -376,6 +394,7 @@ static void KiPhase1Initialization(PVOID context)
     } else {
         KiLogPrintf("cannot load win32k.sys: %08x", status);
     }
+    IopEndBootDriverAttempt(attempt, status);
 
     KiBootStamp("win32k");
     KiBootReport();

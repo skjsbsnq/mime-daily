@@ -243,6 +243,19 @@
 [HKCR\AppID\{9BA05972-F6A8-11CF-A442-00A0C90A8F39}]
 "RunAs"="Interactive User"
 
+[HKCR\CLSID\{3480A401-BDE9-4407-BC02-798A866AC051}]
+@="App URI Handler Broker"
+"AppID"="{3480A401-BDE9-4407-BC02-798A866AC051}"
+[HKCR\CLSID\{3480A401-BDE9-4407-BC02-798A866AC051}\InprocServer32]
+@=expand:"%SystemRoot%\\System32\\windows.storage.dll"
+"ThreadingModel"="Both"
+[HKCR\AppID\{3480A401-BDE9-4407-BC02-798A866AC051}]
+"DllSurrogate"=""
+"RunAs"="Interactive User"
+[HKCR\CLSID\{82C7DE58-8086-4DA6-A2EF-C678CEBEE523}\InprocServer32]
+@=expand:"%SystemRoot%\\System32\\windows.storage.dll"
+"ThreadingModel"="Both"
+
 ; the program ids of the document object models and sax readers of msxml3 and msxml6, and of the installer's automation object.
 [HKCR\MSXML.DOMDocument\CLSID]
 @="{2933BF90-7B36-11D2-B20E-00C04F983E60}"

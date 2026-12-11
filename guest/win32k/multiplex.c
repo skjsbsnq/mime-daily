@@ -305,6 +305,12 @@ ULONG_PTR NTAPI NtUserCallTwoParam(ULONG_PTR param1, ULONG_PTR param2, ULONG rou
         }
         break;
     }
+    case MIME_TWOPARAM_DISPLAYADAPTERLUID:
+        r = DisplayAdapterLuid();
+        break;
+    case MIME_TWOPARAM_ADAPTERLUID:
+        r = KmtAdapterLuid((UINT)param1);
+        break;
     case MIME_TWOPARAM_GETMONITORINFO:
     case MIME_TWOPARAM_GETMONITORS:
         r = MonitorCall(param1, param2, routine);

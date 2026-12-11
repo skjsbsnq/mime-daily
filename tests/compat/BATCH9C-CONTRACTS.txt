@@ -4,6 +4,13 @@ All runs must use disposable isolated profiles; never run these registry/root-st
 fixtures in a user's daily profile. The tests may install and remove test roots,
 write per-user zone policies, and invoke private plaintext file EFS operations.
 
+The cert-contract, client-cert, http2-contract and tls-resume fixtures use an
+elevated child to add and remove their generated DER roots in the disposable
+guest's LocalMachine ROOT registry store. Run the fixture itself as the normal
+guest user. Pass "--batch9c-root=?" to a rebuilt fixture in a fresh disposable
+profile to capture LocalMachine read/write access and the original CurrentUser
+logical ROOT open/add path. The probe cleans up a successful addition.
+
 Four added probes, each x64/x86:
 - batch9c-http-contract: STA/MTA agile delegates, progress/cancel/refcounts,
   POST echo, cookie round-trip, redirect, gzip, TryGetString, retained-operation

@@ -12,6 +12,7 @@
 #include "../ntos.h"
 
 #include <mime/afd.h>
+#include <mime/dhcp6.h>
 
 #define AFD_CHUNK 65536
 #define AFD_MAX_BUFFERS 1024
@@ -1852,6 +1853,26 @@ static NTSTATUS do_config(PVOID output, ULONG out_len, ULONG_PTR *information)
     return status;
 }
 
+static NTSTATUS do_dhcp6(ULONG in_len, PVOID output, ULONG out_len, ULONG_PTR *information)
+{
+    if (in_len || !output || out_len < sizeof(MimeDhcp6Snapshot))
+        return STATUS_INVALID_PARAMETER;
+    MimeDhcp6Snapshot *reply = MmAllocateContiguousPages(PAGE_SIZE);
+    if (!reply)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG64 size = 0;
+    LONG error = host(MIME_HC_NET_DHCP6, pa(reply), sizeof(*reply), 0, 0, 0, &size);
+    NTSTATUS status = error == 10045 ? STATUS_NOT_SUPPORTED : error ? MimeAfdStatus(error) : STATUS_INVALID_PARAMETER;
+    if (!error && size == sizeof(*reply) && reply->version == MIME_DHCP6_VERSION &&
+        reply->count <= MIME_DHCP6_MAX_INTERFACES) {
+        status = KiCopyToUser(output, reply, sizeof(*reply));
+        if (NT_SUCCESS(status))
+            *information = sizeof(*reply);
+    }
+    MmFreeContiguousPages(reply, PAGE_SIZE);
+    return status;
+}
+
 /* every open socket with its addresses, for the tcp and udp tables. */
 static NTSTATUS do_sockets(PVOID output, ULONG out_len, ULONG_PTR *information)
 {
@@ -2142,6 +2163,9 @@ NTSTATUS AfdDeviceControl(PFILE_OBJECT file, HANDLE event, PVOID apc, PVOID cont
         break;
     case IOCTL_AFD_INTERFACES:
         status = do_interfaces(output, out_len, &information);
+        break;
+    case IOCTL_AFD_DHCP6:
+        status = do_dhcp6(in_len, output, out_len, &information);
         break;
     case IOCTL_AFD_CONFIG:
         status = do_config(output, out_len, &information);

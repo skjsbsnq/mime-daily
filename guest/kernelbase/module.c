@@ -140,10 +140,13 @@ BOOL WINAPI GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *module)
         if (!base)
             return FALSE;
     }
-    if (flags & GET_MODULE_HANDLE_EX_FLAG_PIN)
-        LdrAddRefDll(LDR_ADDREF_DLL_PIN, base);
-    else if (!(flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT))
-        LdrAddRefDll(0, base);
+    if (!(flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)) {
+        NTSTATUS status = LdrAddRefDll((flags & GET_MODULE_HANDLE_EX_FLAG_PIN) ? LDR_ADDREF_DLL_PIN : 0, base);
+        if (!NT_SUCCESS(status)) {
+            KbSetError(RtlNtStatusToDosError(status));
+            return FALSE;
+        }
+    }
     *module = base;
     return TRUE;
 }

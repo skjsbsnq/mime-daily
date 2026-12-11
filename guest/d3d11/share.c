@@ -120,11 +120,16 @@ static HRESULT ensure(D3dResource *r, BOOL legacy, LPCWSTR name, const SECURITY_
  * nt handles need a texture made with SHARED_NTHANDLE, legacy handles a texture shared without it. for any other
  * texture GetSharedHandle succeeds with no handle, like windows.
  */
-HRESULT D3dShareHandle(D3dResource *r, BOOL nt, const SECURITY_ATTRIBUTES *attributes, LPCWSTR name, HANDLE *out)
+HRESULT D3dShareHandle(D3dResource *r, BOOL nt, const SECURITY_ATTRIBUTES *attributes, DWORD access, LPCWSTR name, HANDLE *out)
 {
     if (nt) {
-        if (!(r->misc & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+        *out = nullptr;
+        if (!access || (access & ~(MIME_SHARED_READ | MIME_SHARED_WRITE)) ||
+            (attributes && (attributes->nLength != sizeof(*attributes) || attributes->lpSecurityDescriptor)) ||
+            !(r->misc & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
             return E_INVALIDARG;
+        if (access != (MIME_SHARED_READ | MIME_SHARED_WRITE))
+            return DXGI_ERROR_UNSUPPORTED;
     } else {
         if (r->misc & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)
             return E_INVALIDARG;
@@ -145,7 +150,7 @@ HRESULT D3dShareHandle(D3dResource *r, BOOL nt, const SECURITY_ATTRIBUTES *attri
         *out = MimeLegacyHandle(r->share.legacy);
         return r->share.legacy ? S_OK : E_INVALIDARG;
     }
-    return MimeShareHandle(&r->share, 0, attributes, out);
+    return MimeShareHandle(&r->share, access, attributes, out);
 }
 
 void D3dShareDestroy(D3dResource *r)
@@ -483,9 +488,11 @@ static DWORD WINAPI fence_waiter(void *context)
     wait.semaphoreCount = 1;
     wait.pSemaphores = &w->fence->semaphore;
     wait.pValues = &w->value;
-    if (device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX) == VK_SUCCESS)
+    if (device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX) == VK_SUCCESS) {
         fence_observe(w->fence, w->value);
-    SetEvent(w->event);
+        SetEvent(w->event);
+    }
+    CloseHandle(w->event);
     fence_release(&w->fence->iface);
     HeapFree(GetProcessHeap(), 0, w);
     return 0;
@@ -496,17 +503,17 @@ static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(ID3D11Fence *ifac
     D3dFence *f = fence_impl(iface);
     D3dDevice *device = f->child.device;
     if (fence_value(f) >= value) {
-        if (event)
-            SetEvent(event);
-        return S_OK;
+        return !event || SetEvent(event) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
     }
     if (!event) {
         VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
         wait.semaphoreCount = 1;
         wait.pSemaphores = &f->semaphore;
         wait.pValues = &value;
-        if (device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX) == VK_SUCCESS)
-            fence_observe(f, value);
+        VkResult result = device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
+        if (result != VK_SUCCESS)
+            return D3dCheckResult(device, result);
+        fence_observe(f, value);
         return S_OK;
     }
     FenceWait *w = HeapAlloc(GetProcessHeap(), 0, sizeof(*w));
@@ -514,10 +521,15 @@ static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(ID3D11Fence *ifac
         return E_OUTOFMEMORY;
     w->fence = f;
     w->value = value;
-    w->event = event;
+    HRESULT hr = MimeFenceReferenceEvent(event, &w->event);
+    if (FAILED(hr)) {
+        HeapFree(GetProcessHeap(), 0, w);
+        return hr;
+    }
     InterlockedIncrement(&f->child.refs);
     if (!QueueUserWorkItem(fence_waiter, w, WT_EXECUTELONGFUNCTION)) {
         InterlockedDecrement(&f->child.refs);
+        CloseHandle(w->event);
         HeapFree(GetProcessHeap(), 0, w);
         return E_FAIL;
     }
@@ -531,7 +543,7 @@ static HRESULT STDMETHODCALLTYPE fence_create_shared_handle(ID3D11Fence *iface, 
     D3dDevice *device = f->child.device;
     if (!handle)
         return E_INVALIDARG;
-    if (!(f->flags & D3D11_FENCE_FLAG_SHARED))
+    if (access != GENERIC_ALL || !(f->flags & D3D11_FENCE_FLAG_SHARED))
         return E_INVALIDARG;
     HRESULT hr = S_OK;
     AcquireSRWLockExclusive(&f->lock);
@@ -556,7 +568,7 @@ static HRESULT STDMETHODCALLTYPE fence_create_shared_handle(ID3D11Fence *iface, 
     }
     ReleaseSRWLockExclusive(&f->lock);
     if (SUCCEEDED(hr))
-        hr = MimeShareHandle(&f->share, 0, attributes, handle);
+        hr = MimeShareHandle(&f->share, MIME_SHARED_READ | MIME_SHARED_WRITE, attributes, handle);
     return hr;
 }
 

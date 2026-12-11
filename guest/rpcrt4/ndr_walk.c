@@ -27,7 +27,7 @@ void NdrpAlign(NDRC *c, ULONG mask)
     uchar *buffer = m->Buffer;
     uchar *aligned = (uchar *)(((ULONG_PTR)buffer + mask) & ~(ULONG_PTR)mask);
     if (aligned != buffer) {
-        if (m->BufferEnd && aligned > m->BufferEnd)
+        if ((ULONG_PTR)aligned < (ULONG_PTR)buffer || (m->BufferEnd && aligned > m->BufferEnd))
             NDR_RAISE(RPC_X_BAD_STUB_DATA);
         if (c->Pass == NDR_MARSHAL)
             memset(buffer, 0, (SIZE_T)(aligned - buffer));
@@ -77,10 +77,9 @@ ULONG NdrpU32(NDRC *c, ULONG value)
 /* count times size, which must fit the wire's 32 bits. */
 ULONG NdrpCheckedProduct(ULONG_PTR a, ULONG_PTR b)
 {
-    ULONGLONG product = (ULONGLONG)a * b;
-    if (product > 0xFFFFFFFFull)
+    if (a && b > 0xffffffffu / a)
         NDR_RAISE(RPC_S_INVALID_BOUND);
-    return (ULONG)product;
+    return (ULONG)(a * b);
 }
 
 /* ------------------------------------------------------------------ simple types */
@@ -210,6 +209,7 @@ static void queue_push(NDRC *c, uchar **slot, uchar *pointer, PFORMAT_STRING for
     it->Pointer = pointer;
     it->Format = format;
     it->RefId = refid;
+    it->InputCleanup = q->InputCleanup;
     it->Memory = c->M->Memory;
     if (q->Tail)
         q->Tail->Next = it;
@@ -240,9 +240,12 @@ static void queue_run(NDRC *c)
         if (!q->Head)
             q->Tail = nullptr;
         uchar *saved = c->M->Memory;
+        NDR_INPUT_CLEANUP *cleanup = q->InputCleanup;
         c->M->Memory = item.Memory;
+        q->InputCleanup = item.InputCleanup;
         pointee_walk(c, item.Slot, item.Pointer, item.Format, item.RefId);
         c->M->Memory = saved;
+        q->InputCleanup = cleanup;
     }
     q->Draining = FALSE;
 }
@@ -271,7 +274,7 @@ uchar *NdrpAllocObject(NDRC *c, uchar **memory, SIZE_T size, ULONG flags)
         if (size > NDR_MAX_ALLOC)
             NDR_RAISE(RPC_X_BAD_STUB_DATA);
         SIZE_T n = size ? size : 1;
-        *memory = NdrpAlloc(m, n);
+        *memory = NdrpAlloc(m, n, (flags & NDRF_DONT_TRACK) ? nullptr : c->Q->InputCleanup);
         memset(*memory, 0, n);
     }
     if (c->Q->PendingRefId) {
@@ -313,9 +316,13 @@ static void pointee_walk(NDRC *c, uchar **slot, uchar *pointer, PFORMAT_STRING p
         case NDR_MARSHAL:
             hooks->Marshal(c, pointer, pf);
             break;
-        case NDR_UNMARSHAL:
+        case NDR_UNMARSHAL: {
+            NDR_INPUT_FREE *input = NdrpReserveInput(c->Q->InputCleanup, pf);
             hooks->Unmarshal(c, slot, pf);
+            if (input)
+                input->Memory = *slot;
             break;
+        }
         case NDR_MEMSIZE:
             hooks->Skip(c);
             break;
@@ -345,14 +352,15 @@ static void pointee_walk(NDRC *c, uchar **slot, uchar *pointer, PFORMAT_STRING p
     PFORMAT_STRING pointee = (attrs & FC_SIMPLE_POINTER) ? pf + 2 : pf + 2 + *(const short *)(pf + 2);
     if (NDR_WIRE_READ(c->Pass)) {
         uchar *object = c->Pass == NDR_UNMARSHAL ? *slot : nullptr;
+        ULONG flags = (attrs & (FC_DONT_FREE | FC_ALLOCED_ON_STACK)) ? NDRF_DONT_TRACK : 0;
         if (attrs & FC_POINTER_DEREF) {
             /* the pointee is itself a pointer, in its own cell. */
-            NdrpAllocObject(c, &object, sizeof(void *), 0);
+            NdrpAllocObject(c, &object, sizeof(void *), flags);
             c->Q->PendingRefId = 0;
             uchar *dummy = nullptr;
             NdrpWalk(c, c->Pass == NDR_UNMARSHAL ? (uchar **)object : &dummy, pointee, 0);
         } else {
-            NdrpWalk(c, &object, pointee, 0);
+            NdrpWalk(c, &object, pointee, flags);
         }
         if (c->Pass == NDR_UNMARSHAL)
             *slot = object;
@@ -777,7 +785,8 @@ void NdrpWalk(NDRC *c, uchar **memory, PFORMAT_STRING f, ULONG flags)
  * creates the queue when there is none, runs it when the walk is done, and removes it even when an exception leaves. a
  * nested walk, as when a stub hands part of an object to an engine function, uses the outer walk's queue.
  */
-void NdrpWalkTop(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_STRING format, ULONG flags)
+void NdrpWalkWithInput(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_STRING format, ULONG flags,
+                       NDR_INPUT_CLEANUP *cleanup)
 {
     NDR_QUEUE *existing = m->pPointerQueueState;
     if (existing) {
@@ -787,6 +796,7 @@ void NdrpWalkTop(PMIDL_STUB_MESSAGE m, NDR_PASS pass, uchar **memory, PFORMAT_ST
     }
     NDR_QUEUE queue;
     queue_init(&queue, pass);
+    queue.InputCleanup = cleanup;
     m->pPointerQueueState = &queue;
     __try {
         NDRC c = {m, pass, &queue};

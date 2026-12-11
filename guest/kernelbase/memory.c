@@ -239,7 +239,7 @@ typedef struct KB_CFG_CALL_TARGET_INFO {
     ULONG_PTR Flags;
 } KB_CFG_CALL_TARGET_INFO;
 
-/* no CFG bitmap is kept, so an image's checks always pass and this only reports the targets as set. */
+/* The kernel reports how many call targets it installed. */
 DECLSPEC_EXPORT BOOL WINAPI SetProcessValidCallTargets(HANDLE process, PVOID base, SIZE_T size, ULONG count,
                                                       KB_CFG_CALL_TARGET_INFO *targets)
 {

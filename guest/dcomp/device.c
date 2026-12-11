@@ -198,13 +198,9 @@ HRESULT DcDeviceCommit(DcDevice *d)
     }
     d->commit_count++;
     /* a changed transform, clip or effect may sit under any target. */
-    if (changed) {
-        for (DcTarget *t = d->targets; t; t = t->next_in_device)
-            t->needs_compose = TRUE;
-        DcComposeAll(d, TRUE);
-    }
+    HRESULT hr = DcComposeAll(d, changed);
     DcDeviceUnlock(d);
-    return S_OK;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE dev_commit(void *This) { return DcDeviceCommit(dev(This)); }

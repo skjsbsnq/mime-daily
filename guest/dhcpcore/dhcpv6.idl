@@ -1,0 +1,83 @@
+[uuid(3c4728c5-f0ab-448b-bda1-6ce01eb0a6d6), version(1.0),
+ implicit_handle(handle_t Dhcpv6_IfHandle), pointer_default(unique)]
+interface Dhcpv6
+{
+    typedef [string] char *DOMAIN_NAME;
+    typedef struct DHCPV6_RPC_LUID {
+        unsigned hyper Value;
+    } DHCPV6_RPC_LUID;
+    typedef enum DHCPV6_RPC_STATE { Dhcpv6State0 = 0, Dhcpv6State1 = 1, Dhcpv6State2 = 2 } DHCPV6_RPC_STATE;
+    typedef struct DHCPV6_RPC_ADDRESS {
+        byte Bytes[16];
+    } DHCPV6_RPC_ADDRESS;
+    typedef struct DHCPV6_RPC_LEASE_ADDRESS {
+        DHCPV6_RPC_ADDRESS Address;
+        unsigned long Preferred;
+        unsigned long Valid;
+        unsigned long Obtained;
+        unsigned long Expires;
+    } DHCPV6_RPC_LEASE_ADDRESS;
+    typedef struct DHCPV6_RPC_ASSOCIATION {
+        unsigned long T1;
+        unsigned long T2;
+        unsigned long Obtained;
+        DHCPV6_RPC_LEASE_ADDRESS Addresses[2];
+        unsigned short Count;
+    } DHCPV6_RPC_ASSOCIATION;
+    typedef struct DHCPV6_RPC_PREFIX {
+        unsigned long Length;
+        DHCPV6_RPC_LEASE_ADDRESS Prefix;
+    } DHCPV6_RPC_PREFIX;
+    typedef struct DHCPV6_RPC_LEASE {
+        DHCPV6_RPC_STATE State;
+        DHCPV6_RPC_ASSOCIATION Association;
+        byte HasAssociation;
+        DHCPV6_RPC_PREFIX Delegated;
+        byte HasServer;
+        DHCPV6_RPC_ADDRESS Server;
+    } DHCPV6_RPC_LEASE;
+    typedef struct DHCPV6_RPC_DUID {
+        unsigned short Length;
+        [size_is(Length)] byte *Data;
+    } DHCPV6_RPC_DUID;
+    typedef struct DHCPV6_RPC_OPTIONS {
+        byte Flags[4];
+        unsigned long Version;
+        unsigned long Limit;
+        byte Stateless;
+        unsigned long ClassIdLength;
+        [size_is(ClassIdLength)] byte *ClassId;
+        unsigned long DomainCount;
+        [size_is(DomainCount)] DOMAIN_NAME *Domains;
+        unsigned long ServerCount;
+        [size_is(ServerCount)] DHCPV6_RPC_ADDRESS *Servers;
+    } DHCPV6_RPC_OPTIONS;
+    typedef struct DHCPV6_RPC_LEASE_ENTRY {
+        byte Found;
+        DHCPV6_RPC_LUID *Luid;
+        DHCPV6_RPC_LEASE *Lease;
+        DHCPV6_RPC_DUID *ServerDuid;
+        DHCPV6_RPC_DUID *ClientDuid;
+        DHCPV6_RPC_OPTIONS *Options;
+        unsigned long Iaid;
+    } DHCPV6_RPC_LEASE_ENTRY;
+    typedef struct DHCPV6_RPC_LEASE_ARRAY {
+        unsigned long Count;
+        [size_is(Count)] DHCPV6_RPC_LEASE_ENTRY *Entries;
+    } DHCPV6_RPC_LEASE_ARRAY;
+
+
+    unsigned long RequestPrefixEx([in, string] wchar_t *ServerName);
+    unsigned long RenewPrefixEx([in, string] wchar_t *ServerName);
+    unsigned long ReleasePrefixEx([in, string] wchar_t *ServerName);
+    unsigned long CancelOperation([in, string] wchar_t *ServerName);
+    unsigned long RequestParams([in, string] wchar_t *ServerName);
+    unsigned long AcquireParametersv6([in, string] wchar_t *ServerName);
+    unsigned long ReleaseParametersv6([in, string] wchar_t *ServerName);
+    unsigned long QueryLeaseInfov6([in, string] wchar_t *ServerName, [in] DHCPV6_RPC_LUID *Luid, [out] DHCPV6_RPC_LEASE *Lease, [out] DHCPV6_RPC_DUID *ServerDuid, [out] DHCPV6_RPC_DUID *ClientDuid, [out] DHCPV6_RPC_OPTIONS *Options, [out] unsigned long *Iaid);
+    unsigned long GetTraceArray([in, string] wchar_t *ServerName);
+    unsigned long SetUserClass([in, string] wchar_t *ServerName);
+    unsigned long QueryLeaseInfov6Array([in, string] wchar_t *ServerName, [in, out] DHCPV6_RPC_LEASE_ARRAY *Array);
+    unsigned long EnableDhcpv6([in, string] wchar_t *ServerName);
+    unsigned long RequestCachedParamsEx([in, string] wchar_t *ServerName);
+}

@@ -800,6 +800,8 @@ NTSTATUS Mx32QuerySystemInformation(const ULONG *a)
     case SystemTimeOfDayInformation:
     case SystemProcessorPerformanceInformation:
     case SystemKernelDebuggerInformation:
+    case SystemKernelDebuggerInformationEx:
+    case SystemBootGraphicsInformation:
     case SystemNumaHighestNodeInformation:
     case SystemEmulationProcessorInformation:
     /* Time zone records contain fixed-width data and inline strings, no pointers. */

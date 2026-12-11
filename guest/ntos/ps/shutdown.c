@@ -359,7 +359,7 @@ static NTSTATUS user_phase(void)
 /* ------------------------------------------------------------------ the machine */
 
 /* ends what is left and waits a while, so that handles get closed and files written. */
-static void end_everything(void)
+static NTSTATUS end_everything(void)
 {
     ULONG64 start = now_ms();
     for (;;) {
@@ -367,7 +367,8 @@ static void end_everything(void)
         ULONG64 s = KiAcquireDispatcherLock();
         for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
             PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
-            if (p->SystemProcess || p->Exited)
+            /* A direct NtShutdownSystem caller is still running the drain. */
+            if (p->SystemProcess || p->Exited || p == PsCurrentProcess())
                 continue;
             if (!p->Terminating)
                 PspTerminateProcess(p, STATUS_SYSTEM_SHUTDOWN);
@@ -378,34 +379,57 @@ static void end_everything(void)
         }
         KiReleaseDispatcherLock(s);
         if (!wait_for)
-            break;
+            return STATUS_SUCCESS;
         LARGE_INTEGER t = {.QuadPart = -500000};
         KeWaitForSingleObject(&wait_for->Pcb, Executive, KernelMode, FALSE, &t);
         ObDereferenceObject(wait_for);
         if (now_ms() - start > 5000)
-            break;
+            return STATUS_DEVICE_BUSY;
     }
 }
 
-[[noreturn]] void PsShutdownSystem(ULONG action)
+static NTSTATUS drain_files(void)
+{
+    NTSTATUS mapped = MmFlushAllMappedFiles();
+    NTSTATUS buffered = FsWbFlushAll();
+    return NT_SUCCESS(mapped) ? buffered : mapped;
+}
+
+NTSTATUS PsShutdownSystem(ULONG action)
 {
     ExAcquireFastMutex(&g.Lock);
-    BOOLEAN second = g.Stopping;
+    if (g.Stopping) {
+        ExReleaseFastMutex(&g.Lock);
+        return STATUS_SHUTDOWN_IN_PROGRESS;
+    }
     g.Stopping = TRUE;
     ExReleaseFastMutex(&g.Lock);
-    if (second) {
-        /* another thread is already doing it. */
-        KEVENT never;
-        KeInitializeEvent(&never, NotificationEvent, FALSE);
-        for (;;)
-            KeWaitForSingleObject(&never, Executive, KernelMode, FALSE, nullptr);
-    }
     KiLogPrintf("shutting down, action %u", action);
-    end_everything();
-    /* flush host files still held by handles, then the registry journal, so the drive sync covers both. */
-    FsWbFlushAll();
-    CmpJournalShutdown();
-    HalHypercall(MIME_HC_FS_SYNC, 0, 0, 0, 0, 0, 0, nullptr);
+
+    /* Check retained writes before tearing down the remaining processes.
+       Drain again after their handles and mappings have been released. */
+    NTSTATUS status = drain_files();
+    if (NT_SUCCESS(status))
+        status = end_everything();
+    if (NT_SUCCESS(status)) {
+        if (!(g.Control & MX_SHUTDOWN_IMMEDIATE))
+            TmShutdownSystem();
+        status = drain_files();
+    }
+    if (NT_SUCCESS(status))
+        status = CmpJournalShutdown();
+    if (NT_SUCCESS(status))
+        status = MimeFsHostStatus(HalHypercallUnlocked(MIME_HC_FS_SYNC, MIME_FS_VOLUME_SYSTEM,
+                                                        0, 0, 0, 0, 0, nullptr), FALSE);
+    if (!NT_SUCCESS(status)) {
+        KiLogPrintf("shutdown: action %u stopped with status %08x", action, status);
+        HalHypercallUnlocked(MIME_HC_BOOT_DRIVER, 4, (ULONG)status, 0, 0, 0, 0, nullptr);
+        reset_taken();
+        ExAcquireFastMutex(&g.Lock);
+        g.Stopping = FALSE;
+        ExReleaseFastMutex(&g.Lock);
+        return status;
+    }
     /* the host starts the machine again after a restart, and names the program that asked. */
     ULONG64 by[2];
     memcpy(by, g.RequesterName, sizeof(by));
@@ -454,9 +478,10 @@ static void NTAPI shutdown_thread(PVOID context)
         status = user_phase();
     }
     if (NT_SUCCESS(status) && (g.Flags & MX_EWX_MACHINE))
-        PsShutdownSystem((g.Flags & EWX_REBOOT) ? 1 : (g.Flags & (EWX_POWEROFF | EWX_HYBRID_SHUTDOWN)) ? 2 : 0);
+        status = PsShutdownSystem((g.Flags & EWX_REBOOT) ? ShutdownReboot :
+                                  (g.Flags & (EWX_POWEROFF | EWX_HYBRID_SHUTDOWN)) ? ShutdownPowerOff : ShutdownNoReboot);
     if (NT_SUCCESS(status) && (g.Control & MX_SHUTDOWN_IMMEDIATE))
-        end_everything();
+        status = end_everything();
     finish(status);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -567,7 +592,7 @@ NTSTATUS NTAPI NtShutdownSystem(SHUTDOWN_ACTION action)
         return STATUS_INVALID_PARAMETER;
     if (!SepSinglePrivilegeCheck(SHUTDOWN_PRIVILEGE, KeGetPreviousMode()))
         return STATUS_PRIVILEGE_NOT_HELD;
-    PsShutdownSystem((ULONG)action);
+    return PsShutdownSystem((ULONG)action);
 }
 
 /*
@@ -588,6 +613,12 @@ NTSTATUS NTAPI NtSetSystemInformation(SYSTEM_INFORMATION_CLASS klass, PVOID info
     enum { SystemErrorPortInformation = 114 };
     if ((ULONG)klass == SystemErrorPortInformation)
         return ExpSetErrorPort(info, length);
+    if (klass == SystemProcessorMicrocodeUpdateInformation) {
+        if (!SepSinglePrivilegeCheck(SE_LOAD_DRIVER_PRIVILEGE, KeGetPreviousMode()))
+            return STATUS_PRIVILEGE_NOT_HELD;
+        /* The HAL exposes the revision supplied by the host. Updates are owned by the host. */
+        return STATUS_NOT_SUPPORTED;
+    }
     if ((ULONG)klass == SystemMimePoolInformation) {
         ULONG operation;
         if (length != sizeof(operation) || !NT_SUCCESS(KiCopyFromUser(&operation, info, sizeof(operation))))

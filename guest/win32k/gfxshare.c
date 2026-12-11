@@ -12,6 +12,7 @@
 #include "win32k.h"
 
 #include <mime/gfxshare.h>
+#include <mime/display_config.h>
 
 typedef struct GFXSHARE {
     LIST_ENTRY Links;
@@ -20,6 +21,7 @@ typedef struct GFXSHARE {
     ULONG Size;
     ULONG Flags;
     ULONG Legacy;
+    HANDLE CreatorPid;
     UCHAR Data[MIME_GFXSHARE_MAX_DATA];
     /* the keyed mutex. */
     ULONG64 Key;
@@ -52,14 +54,20 @@ static void share_delete(PVOID object)
 
 static void types(void)
 {
-    if (g_resource_type)
+    UserEnter();
+    if (g_resource_type && g_sync_type) {
+        UserLeave();
         return;
+    }
     OBJECT_TYPE_INITIALIZER init = {};
     init.ValidAccessMask = STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 3;
     init.DeleteProcedure = share_delete;
     ObSetGenericMapping(&init, 0x20001, 0x20002, 0x20000, 0xF0003);
-    g_resource_type = ObCreateObjectType(L"DxgkSharedResource", &init);
-    g_sync_type = ObCreateObjectType(L"DxgkSharedSyncObject", &init);
+    if (!g_resource_type)
+        g_resource_type = ObCreateObjectType(L"DxgkSharedResource", &init);
+    if (!g_sync_type)
+        g_sync_type = ObCreateObjectType(L"DxgkSharedSyncObject", &init);
+    UserLeave();
 }
 
 static POBJECT_TYPE type_of(ULONG kind)
@@ -71,9 +79,13 @@ static POBJECT_TYPE type_of(ULONG kind)
 /* kind 0 accepts either kind. */
 static NTSTATUS reference(HANDLE handle, ULONG kind, GFXSHARE **out)
 {
-    types();
+    POBJECT_TYPE expected = type_of(kind);
+    if (kind && !expected)
+        return STATUS_INVALID_PARAMETER;
     PVOID object;
-    NTSTATUS status = ObReferenceHandle(handle, kind ? type_of(kind) : nullptr, UserMode, &object, nullptr);
+    /* Importers can both read and modify the host resource. Only the
+     * independent adapter-LUID query accepts a metadata-only handle. */
+    NTSTATUS status = ObReferenceObjectByHandle(handle, 3, expected, UserMode, &object, nullptr);
     if (!NT_SUCCESS(status))
         return status;
     POBJECT_TYPE type = ObGetObjectType(object);
@@ -136,6 +148,7 @@ static NTSTATUS create(MimeGfxShare *a)
         InitializeListHead(&s->Links);
         KeInitializeEvent(&s->Changed, NotificationEvent, FALSE);
         s->Kind = a->Kind;
+        s->CreatorPid = PsGetCurrentProcessId();
         s->Size = a->Size;
         s->Flags = a->Flags & MIME_GFXSHARE_KEYED_MUTEX;
         s->Id = (ULONG64)__atomic_fetch_add(&g_next_id, 1, __ATOMIC_RELAXED);
@@ -246,12 +259,19 @@ static NTSTATUS retire(MimeGfxShare *a)
     ULONG n = a->Legacy;
     KIRQL irql;
     KeAcquireSpinLock(&g_lock, &irql);
-    if (n && g_legacy[(n - 1) % MAX_LEGACY] && g_legacy[(n - 1) % MAX_LEGACY]->Legacy == n) {
-        g_legacy[(n - 1) % MAX_LEGACY]->Legacy = 0;
-        g_legacy[(n - 1) % MAX_LEGACY] = nullptr;
+    GFXSHARE *s = n ? g_legacy[(n - 1) % MAX_LEGACY] : nullptr;
+    NTSTATUS status = STATUS_INVALID_HANDLE;
+    if (s && s->Legacy == n) {
+        if (s->CreatorPid == PsGetCurrentProcessId()) {
+            s->Legacy = 0;
+            g_legacy[(n - 1) % MAX_LEGACY] = nullptr;
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_ACCESS_DENIED;
+        }
     }
     KeReleaseSpinLock(&g_lock, irql);
-    return STATUS_SUCCESS;
+    return status;
 }
 
 /*
@@ -332,7 +352,7 @@ static NTSTATUS release(MimeGfxShare *a)
         return status;
     KIRQL irql;
     KeAcquireSpinLock(&g_lock, &irql);
-    if (!(s->Flags & MIME_GFXSHARE_KEYED_MUTEX) || !s->Held) {
+    if (!(s->Flags & MIME_GFXSHARE_KEYED_MUTEX) || !s->Held || s->Holder != PsGetCurrentProcess()) {
         status = (s->Flags & MIME_GFXSHARE_KEYED_MUTEX) ? STATUS_MUTANT_NOT_OWNED : STATUS_INVALID_PARAMETER;
     } else {
         s->Held = FALSE;
@@ -373,6 +393,16 @@ NTSTATUS NTAPI NtGdiMimeGfxShare(ULONG op, PVOID user)
     if (!NT_SUCCESS(status))
         return STATUS_ACCESS_VIOLATION;
     switch (op) {
+    case MIME_GFXSHARE_VALIDATE_EVENT: {
+        PVOID event;
+        if (!ExEventObjectType)
+            return STATUS_DEVICE_NOT_READY;
+        status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)a.Handle, EVENT_MODIFY_STATE, ExEventObjectType,
+                                           UserMode, &event, nullptr);
+        if (NT_SUCCESS(status))
+            ObDereferenceObject(event);
+        return status;
+    }
     case MIME_GFXSHARE_CREATE:
         status = create(&a);
         break;
@@ -386,23 +416,23 @@ NTSTATUS NTAPI NtGdiMimeGfxShare(ULONG op, PVOID user)
         status = open_legacy(&a);
         break;
     case MIME_GFXSHARE_ACQUIRE:
-        status = acquire(&a);
-        break;
+        return acquire(&a);
     case MIME_GFXSHARE_RELEASE:
-        status = release(&a);
-        break;
+        return release(&a);
     case MIME_GFXSHARE_RETIRE:
-        status = retire(&a);
-        break;
+        return retire(&a);
     case MIME_GFXSHARE_ABANDON:
-        status = abandon(&a);
-        break;
+        return abandon(&a);
     default:
         return STATUS_INVALID_PARAMETER;
     }
     /* copied back whatever the status: a timeout and an abandoned mutex are answers too. */
-    if (!NT_SUCCESS(MimeCopyToUser(user, &a, sizeof(a))) && NT_SUCCESS(status))
+    if (!NT_SUCCESS(MimeCopyToUser(user, &a, sizeof(a)))) {
+        if (NT_SUCCESS(status) && (op == MIME_GFXSHARE_CREATE || op == MIME_GFXSHARE_OPEN_NAME ||
+                                   op == MIME_GFXSHARE_OPEN_LEGACY))
+            ZwClose((HANDLE)(ULONG_PTR)a.Handle);
         return STATUS_ACCESS_VIOLATION;
+    }
     return status;
 }
 
@@ -413,6 +443,10 @@ void GfxShareFreeProcess(W32PROCESS *p)
     KeAcquireSpinLock(&g_lock, &irql);
     for (PLIST_ENTRY l = g_all.Flink; l != &g_all; l = l->Flink) {
         GFXSHARE *s = CONTAINING_RECORD(l, GFXSHARE, Links);
+        if (s->CreatorPid == p->Pid && s->Legacy) {
+            g_legacy[(s->Legacy - 1) % MAX_LEGACY] = nullptr;
+            s->Legacy = 0;
+        }
         if (s->Held && s->Holder == p->Process) {
             s->Held = FALSE;
             s->Holder = nullptr;
@@ -421,4 +455,33 @@ void GfxShareFreeProcess(W32PROCESS *p)
         }
     }
     KeReleaseSpinLock(&g_lock, irql);
+}
+
+/* Retrieve immutable creator metadata through a typed, readable NT handle.
+ * Legacy shared numbers are resolved by the existing shared-handle opener. */
+NTSTATUS NTAPI NtGdiDdDDIGetSharedResourceAdapterLuid(MIME_KMT_SHARED_LUID *user)
+{
+    HANDLE handle;
+    NTSTATUS status = MimeCopyFromUser(&handle, user, sizeof(handle));
+    if (!NT_SUCCESS(status))
+        return status;
+    POBJECT_TYPE type = type_of(MIME_GFXSHARE_RESOURCE);
+    if (!type)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    GFXSHARE *s;
+    status = ObReferenceObjectByHandle(handle, 1, type, UserMode, (PVOID *)&s, nullptr);
+    if (!NT_SUCCESS(status))
+        return status;
+    MimeShareBlob blob;
+    if (s->Size != sizeof(blob)) {
+        status = STATUS_NOT_SUPPORTED;
+    } else {
+        memcpy(&blob, s->Data, sizeof(blob));
+        if (blob.magic != MIME_SHARE_MAGIC || (blob.kind != MIME_SHARE_TEXTURE && blob.kind != MIME_SHARE_BUFFER))
+            status = STATUS_NOT_SUPPORTED;
+        else
+            status = MimeCopyToUser(&user->Luid, &blob.adapter, sizeof(blob.adapter));
+    }
+    ObDereferenceObject(s);
+    return status;
 }

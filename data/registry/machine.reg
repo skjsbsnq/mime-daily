@@ -30,9 +30,11 @@
 ; which services each svchost group runs, read by svchost when it hosts a group.
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost]
 "DcomLaunch"=multi:"DcomLaunch"
-"LocalService"=multi:"NSI"
+"LocalService"=multi:"NSI","bthserv"
+"LocalServiceNetworkRestricted"=multi:"Dhcp"
+"LocalSystemNetworkRestricted"=multi:"NgcSvc"
 "LocalServiceNoNetwork"=multi:"CoreMessagingRegistrar"
-"NetworkService"=multi:"LanmanWorkstation","Dnscache"
+"NetworkService"=multi:"LanmanWorkstation","Dnscache","CryptSvc"
 "RPCSS"=multi:"RpcEptMapper","RpcSs"
 "WerSvcGroup"=multi:"WerSvc"
 

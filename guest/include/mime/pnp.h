@@ -48,6 +48,9 @@ typedef struct MIME_DEVICE_PROPERTIES {
 } MIME_DEVICE_PROPERTIES;
 
 #ifdef MIME_KERNEL_PNP
+NTSTATUS IopPnpAddEndpoint(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props, PDEVICE_OBJECT endpoint);
+BOOLEAN IopPnpEndpointStarted(PCWSTR instance, PDEVICE_OBJECT endpoint);
+NTSTATUS IopPnpEndpointTransition(PCWSTR instance, PDEVICE_OBJECT endpoint, UCHAR minor, BOOLEAN busy);
 NTKERNELAPI NTSTATUS NTAPI MimePnpAddDevice(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props);
 NTKERNELAPI void NTAPI MimePnpRemoveDevice(PCWSTR instance);
 NTKERNELAPI NTSTATUS NTAPI MimePnpAddInterface(PCWSTR instance, const GUID *klass, PCWSTR device);

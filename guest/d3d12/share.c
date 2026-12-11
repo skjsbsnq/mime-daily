@@ -78,7 +78,7 @@ HRESULT D12ResourceShare(D12Resource *r, const SECURITY_ATTRIBUTES *attributes, 
     }
     ReleaseSRWLockExclusive(&r->share_lock);
     if (SUCCEEDED(hr))
-        hr = MimeShareHandle(&r->share, 0, attributes, out);
+        hr = MimeShareHandle(&r->share, MIME_SHARED_READ | MIME_SHARED_WRITE, attributes, out);
     return hr;
 }
 

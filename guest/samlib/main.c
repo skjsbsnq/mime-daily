@@ -30,7 +30,7 @@ static handle_t bind_local(const WCHAR *name)
         status = RpcBindingFromStringBindingW(string, &binding);
     RpcStringFreeW(&string);
     if (!status)
-        status = RpcBindingSetAuthInfoW(binding, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+        status = RpcBindingSetAuthInfoW(binding, nullptr, RPC_C_AUTHN_LEVEL_CONNECT,
                                          RPC_C_AUTHN_WINNT, nullptr, RPC_C_AUTHZ_NONE);
     if (status) {
         if (binding)

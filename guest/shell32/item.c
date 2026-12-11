@@ -396,12 +396,35 @@ static LPWSTR make_url(LPCWSTR path)
     return url;
 }
 
+/* A single private identifier carries a protocol activation URL through the
+ * shell item array's normal clone, enumeration and persistence paths. */
+static const BYTE web_item_tag[] = {0xff, 'M', 'U', 'R', 'I', 1};
+static PCWSTR web_item_address(PCIDLIST_ABSOLUTE pidl)
+{
+    const BYTE *data = (const BYTE *)pidl;
+    const SIZE_T prefix = sizeof(USHORT) + sizeof(web_item_tag);
+    SIZE_T size = pidl->mkid.cb;
+    if (size < prefix + sizeof(WCHAR) || size % sizeof(WCHAR) || ILGetNext(pidl)->mkid.cb ||
+        memcmp(data + sizeof(USHORT), web_item_tag, sizeof(web_item_tag)))
+        return nullptr;
+    PCWSTR address = (PCWSTR)(data + prefix);
+    SIZE_T chars = (size - prefix) / sizeof(WCHAR);
+    return !address[chars - 1] && wcslen(address) == chars - 1 ? address : nullptr;
+}
+
 static HRESULT STDMETHODCALLTYPE item_get_display_name(IShellItem *This, SIGDN form, LPWSTR *name)
 {
     SH_ITEM *item = (SH_ITEM *)This;
     if (!name)
         return E_INVALIDARG;
     *name = nullptr;
+    PCWSTR url = web_item_address(item->Pidl);
+    if (url) {
+        if (form == SIGDN_FILESYSPATH)
+            return E_INVALIDARG;
+        *name = ShDuplicate(url);
+        return *name ? S_OK : E_OUTOFMEMORY;
+    }
     if (item->Desktop || item->Computer) {
         switch (form) {
         case SIGDN_NORMALDISPLAY:
@@ -660,6 +683,21 @@ HRESULT ShParseName(PCWSTR name, IBindCtx *context, PIDLIST_ABSOLUTE *pidl, DWOR
         *attributes = 0;
     if (!name)
         return E_INVALIDARG;
+    if (!_wcsnicmp(name, L"https://", 8) || !_wcsnicmp(name, L"http://", 7)) {
+        SIZE_T chars = wcslen(name) + 1;
+        SIZE_T prefix = sizeof(USHORT) + sizeof(web_item_tag);
+        if (chars > (0xffff - prefix) / sizeof(WCHAR))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+        SIZE_T bytes = prefix + chars * sizeof(WCHAR);
+        BYTE *data = ShAllocZero(bytes + sizeof(USHORT));
+        if (!data)
+            return E_OUTOFMEMORY;
+        *(USHORT *)data = (USHORT)bytes;
+        memcpy(data + sizeof(USHORT), web_item_tag, sizeof(web_item_tag));
+        memcpy(data + prefix, name, chars * sizeof(WCHAR));
+        *pidl = (PIDLIST_ABSOLUTE)data;
+        return S_OK;
+    }
     if (name[0] == L':' && name[1] == L':' && name[2] == L'{') {
         GUID clsid;
         if (_wcsicmp(name, L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") == 0) {

@@ -49,9 +49,11 @@ typedef LONG(WINAPI *BCRYPT_CLOSE)(PVOID, ULONG);
 ULONG WINAPI Tbsi_ShaHash(const WCHAR *algorithm, PUCHAR secret, ULONG secret_size, PUCHAR input, ULONG input_size,
                           PUCHAR output, ULONG output_size, PULONG digest_size)
 {
+    if (!algorithm || !digest_size || (!input && input_size) || (!secret && secret_size))
+        return STATUS_INVALID_PARAMETER_;
     if (lstrcmpW(algorithm, L"SHA1") && lstrcmpW(algorithm, L"SHA256") && lstrcmpW(algorithm, L"SHA384"))
         return STATUS_INVALID_PARAMETER_;
-    HMODULE module = LoadLibraryW(L"bcrypt.dll");
+    HMODULE module = LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     BCRYPT_OPEN open = module ? (BCRYPT_OPEN)GetProcAddress(module, "BCryptOpenAlgorithmProvider") : nullptr;
     BCRYPT_PROPERTY property = module ? (BCRYPT_PROPERTY)GetProcAddress(module, "BCryptGetProperty") : nullptr;
     BCRYPT_CREATE create = module ? (BCRYPT_CREATE)GetProcAddress(module, "BCryptCreateHash") : nullptr;
@@ -59,15 +61,20 @@ ULONG WINAPI Tbsi_ShaHash(const WCHAR *algorithm, PUCHAR secret, ULONG secret_si
     BCRYPT_FINISH finish = module ? (BCRYPT_FINISH)GetProcAddress(module, "BCryptFinishHash") : nullptr;
     BCRYPT_DESTROY destroy = module ? (BCRYPT_DESTROY)GetProcAddress(module, "BCryptDestroyHash") : nullptr;
     BCRYPT_CLOSE close = module ? (BCRYPT_CLOSE)GetProcAddress(module, "BCryptCloseAlgorithmProvider") : nullptr;
-    if (!open || !property || !create || !data || !finish || !destroy || !close)
+    if (!open || !property || !create || !data || !finish || !destroy || !close) {
+        if (module)
+            FreeLibrary(module);
         return 0xC0000135u;
+    }
     PVOID provider = nullptr, hash = nullptr;
     ULONG length = 0, returned;
     LONG status = open(&provider, algorithm, L"Microsoft Primitive Provider", secret_size && secret ? 8 : 0);
     if (status >= 0) {
         status = property(provider, L"HashDigestLength", (PUCHAR)&length, 4, &returned, 0);
+        if (status >= 0 && (returned != sizeof(length) || !length || length > 64))
+            status = (LONG)0xC0000001L;
         if (status >= 0) {
-            if (output && output_size) {
+            if (output) {
                 if (output_size < length) {
                     status = (LONG)0xC0000023;
                     *digest_size = length;
@@ -76,7 +83,7 @@ ULONG WINAPI Tbsi_ShaHash(const WCHAR *algorithm, PUCHAR secret, ULONG secret_si
                     if (status >= 0)
                         status = data(hash, input, input_size, 0);
                     if (status >= 0)
-                        status = finish(hash, output, output_size, 0);
+                        status = finish(hash, output, length, 0);
                 }
             } else {
                 *digest_size = length;
@@ -89,6 +96,7 @@ ULONG WINAPI Tbsi_ShaHash(const WCHAR *algorithm, PUCHAR secret, ULONG secret_si
         destroy(hash);
     if (provider)
         close(provider, 0);
+    FreeLibrary(module);
     return (ULONG)status;
 }
 
@@ -262,7 +270,7 @@ ULONG WINAPI GetDeviceIDString(WCHAR *text, UINT32 chars, PUINT32 needed, PUINT3
         *backed = 0;
     if (needed)
         *needed = 0;
-    if (text)
+    if (text && chars)
         *text = 0;
     BYTE *bytes = id;
     ULONG result = GetDeviceIDWithTimeout(id, sizeof(id), &size, 0, backed);
@@ -274,8 +282,8 @@ ULONG WINAPI GetDeviceIDString(WCHAR *text, UINT32 chars, PUINT32 needed, PUINT3
     }
     if (!result) {
         UINT32 want = 4 * ((size + 2) / 3) + 1;
-        if (chars < want) {
-            if (text && chars)
+        if (!text || chars < want) {
+            if (text)
                 result = HRESULT_INSUFFICIENT_BUFFER;
         } else {
             UINT32 at = 0;
@@ -369,34 +377,13 @@ ULONG WINAPI Tbsi_Create_Attestation_From_Log(const BYTE *log, ULONG size, PVOID
 
 /* ------------------------------------------------------------------ the tests of the driver */
 
-/* the driver answers the number of the interrupt and the state of the memory overwrite bit, a firmware tpm has neither. */
+/* These probes require a backend for interrupt information and the MOR bit. */
 ULONG WINAPI Tbsip_TestInterruptInformation(PUINT32 value)
 {
-    struct {
-        UINT32 version;
-        UINT32 flags;
-    } params = {2, 6};
-    TBS_HCONTEXT context = nullptr;
-    TBS_RESULT result = Tbsi_Context_Create((PCTBS_CONTEXT_PARAMS)&params, &context);
-    if (result)
-        return result;
-    Tbsip_Context_Close(context);
-    *value = 0;
-    return TBS_SUCCESS;
+    return value ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : TBS_E_INVALID_OUTPUT_POINTER;
 }
 
 ULONG WINAPI Tbsip_TestMorBit(PUINT32 value)
 {
-    struct {
-        UINT32 version;
-        UINT32 flags;
-    } params = {2, 6};
-    TBS_HCONTEXT context = nullptr;
-    TBS_RESULT result = Tbsi_Context_Create((PCTBS_CONTEXT_PARAMS)&params, &context);
-    if (result)
-        return result;
-    Tbsip_Context_Close(context);
-    if (value)
-        *value = 0;
-    return TBS_SUCCESS;
+    return value ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : TBS_E_INVALID_OUTPUT_POINTER;
 }

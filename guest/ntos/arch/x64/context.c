@@ -16,6 +16,14 @@ ULONG64 KiXsaveMask;
 static ULONG64 g_idt[512];
 static DECLSPEC_ALIGN(16) UCHAR g_fault_stacks[MAXIMUM_PROCESSORS][8192];
 
+/* IST1 is the only alternate stack selected by the x64 IDT. */
+BOOLEAN KiFaultStackBounds(ULONG_PTR address, ULONG_PTR *top)
+{
+    UCHAR *stack = g_fault_stacks[KeGetCurrentPrcb()->Number];
+    *top = (ULONG_PTR)stack + sizeof(g_fault_stacks[0]);
+    return address >= (ULONG_PTR)stack && address < *top;
+}
+
 #define CR4_PGE (1ull << 7)
 #define CR4_OSFXSR (1ull << 9)
 #define CR4_OSXMMEXCPT (1ull << 10)

@@ -29,10 +29,7 @@
 #define TLS_MINIMUM_AVAILABLE 64
 #define TLS_EXPANSION_SLOTS 1024
 
-typedef struct _RTL_BITMAP {
-    ULONG SizeOfBitMap;
-    PULONG Buffer;
-} RTL_BITMAP, *PRTL_BITMAP;
+#include <mime/rtlbitmap.h>
 
 NTSYSAPI void NTAPI RtlInitializeBitMap(PRTL_BITMAP bitmap, PULONG buffer, ULONG size);
 NTSYSAPI void NTAPI RtlSetBits(PRTL_BITMAP bitmap, ULONG start, ULONG count);
@@ -137,9 +134,7 @@ typedef struct _RTL_OSVERSIONINFOEXW {
     UCHAR wReserved;
 } RTL_OSVERSIONINFOEXW, *PRTL_OSVERSIONINFOEXW;
 
-typedef struct _TIME_FIELDS {
-    SHORT Year, Month, Day, Hour, Minute, Second, Milliseconds, Weekday;
-} TIME_FIELDS, *PTIME_FIELDS;
+#include <mime/rtltime.h>
 
 typedef enum _RTL_PATH_TYPE {
     RtlPathTypeUnknown,

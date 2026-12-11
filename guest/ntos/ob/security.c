@@ -72,6 +72,12 @@ NTSTATUS ObStoreSecurity(PVOID object, SD_BLOB *sd)
         if (status != STATUS_INVALID_DEVICE_REQUEST)
             return status;
     }
+    return ObStoreDefaultSecurity(object, sd);
+}
+
+NTSTATUS ObStoreDefaultSecurity(PVOID object, SD_BLOB *sd)
+{
+    OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
     ExAcquireFastMutex(&g_lock);
     SD_BLOB *old = (SD_BLOB *)(ULONG_PTR)h->Reserved;
     h->Reserved = (ULONG_PTR)SeSdReference(sd);

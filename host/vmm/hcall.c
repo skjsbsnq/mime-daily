@@ -1,4 +1,5 @@
 #include "vmm.h"
+#include "boot_record.h"
 
 #include <sys/mman.h>
 
@@ -239,6 +240,7 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
         break;
     }
     case MIME_HC_HALT:
+        mime_boot_note(regs[1] ? MIME_BOOT_GUEST_HALT_ERROR : MIME_BOOT_CLEAN, regs[1]);
         mime_info("guest powered off (code %llu)%s", (unsigned long long)regs[1], regs[2] ? ", to start again" : "");
         if (regs[2]) {
             memcpy(vm->restart_by, &regs[3], 16);
@@ -333,11 +335,20 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     case MIME_HC_FS_APPEND:
     case MIME_HC_GENUINE_OPEN:
     case MIME_HC_FS_DRIVES:
-    case MIME_HC_FS_WARM:
     case MIME_HC_FS_WINDOW_LOST:
     case MIME_HC_FS_WATCH:
     case MIME_HC_FS_UNWATCH:
     case MIME_HC_FS_CHANGES:
+        status = mime_fs_hcall(vm, nr, regs);
+        value = regs[1];
+        break;
+    case MIME_HC_FS_WARM:
+#ifdef __linux__
+        if (regs[2]) {
+            status = mime_window_prefault_read(vcpu, regs[1], regs[2]);
+            break;
+        }
+#endif
         status = mime_fs_hcall(vm, nr, regs);
         value = regs[1];
         break;
@@ -378,17 +389,27 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
         break;
     }
     case MIME_HC_WIN_PRESENT: {
-        const MimeWinPresent *p = mime_vm_phys(vm, regs[1], sizeof(MimeWinPresent));
-        if (!p || p->width > 16384 || p->height > 16384 || p->stride < p->width * 4) {
+        const volatile uint8_t *shared = mime_vm_phys(vm, regs[1], sizeof(MimeWinPresent));
+        MimeWinPresent frame;
+        if (!shared) {
             status = MIME_HC_STATUS_INVALID;
             break;
         }
-        const void *pixels = mime_vm_phys(vm, p->surface_phys, (uint64_t)p->stride * p->height);
+        /* Guest writes can overlap the copy. Validate and use only the copied bytes. */
+        for (size_t i = 0; i < sizeof(frame); i++)
+            ((uint8_t *)&frame)[i] = shared[i];
+        if (!frame.width || !frame.height || frame.width > 16384 || frame.height > 16384 ||
+            frame.stride < frame.width * 4) {
+            status = MIME_HC_STATUS_INVALID;
+            break;
+        }
+        const void *pixels = mime_vm_phys(vm, frame.surface_phys, (uint64_t)frame.stride * frame.height);
         if (!pixels) {
             status = MIME_HC_STATUS_INVALID;
             break;
         }
-        mime_ui_window_present(p->window_id, pixels, p->width, p->height, p->stride, p->dirty);
+        if (!mime_ui_window_present(frame.window_id, pixels, frame.width, frame.height, frame.stride, frame.dirty))
+            status = MIME_HC_STATUS_IO_ERROR;
         break;
     }
     case MIME_HC_WIN_READBACK: {
@@ -595,6 +616,9 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     case MIME_HC_VK_CLOSE:
         mime_vk_close(regs[1]);
         break;
+    case MIME_HC_KMT:
+        status = mime_kmt_call(vm, regs[1], regs[2], regs[3], regs[4], &value);
+        break;
     case MIME_HC_GFX_SHARE_FREE:
         mime_vk_share_free(regs[1]);
         break;
@@ -628,6 +652,37 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     case MIME_HC_CAMERA_CONTROL:
         status = mime_camera_control(vm, regs[1]);
         break;
+    case MIME_HC_CAMERA_POWER:
+        status = mime_camera_power(regs[1], regs[2], &value);
+        break;
+    case MIME_HC_BOOT_DRIVER:
+        if (regs[1] == 3) {
+            if (!mime_boot_note(MIME_BOOT_READY, 0))
+                status = MIME_HC_STATUS_IO_ERROR;
+        } else if (regs[1] == 4) {
+            mime_daemon_shutdown_failed();
+            if (!mime_boot_note(MIME_BOOT_SHUTDOWN_FAILED, regs[2]))
+                status = MIME_HC_STATUS_IO_ERROR;
+        } else if (regs[1] > 2)
+            status = MIME_HC_STATUS_INVALID;
+        else
+            value = mime_boot_note(regs[1] == 0 ? MIME_BOOT_DRIVER_START :
+                                   regs[1] == 1 ? MIME_BOOT_DRIVER_DONE : MIME_BOOT_DRIVER_FAILED, regs[2]);
+        break;
+    case MIME_HC_BLUETOOTH:
+        status = mime_bluetooth(vm, regs[1], regs[2], regs[3]);
+        break;
+    case MIME_HC_TPM_PROPERTY:
+        status = mime_tpm_property(regs[1], regs[2], regs[3], &value);
+        break;
+    case MIME_HC_RANDOM_BYTES: {
+        void *dst = regs[2] && regs[2] <= 4096 ? mime_vm_phys(vm, regs[1], regs[2]) : nullptr;
+        if (dst)
+            arc4random_buf(dst, (size_t)regs[2]);
+        else
+            status = MIME_HC_STATUS_INVALID;
+        break;
+    }
     case MIME_HC_CODEC:
         status = mime_codec_hcall(vm, regs, &value);
         break;
@@ -648,6 +703,7 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     case MIME_HC_NET_ANSWER:
     case MIME_HC_NET_INTERFACES:
     case MIME_HC_NET_CONFIG:
+    case MIME_HC_NET_DHCP6:
     case MIME_HC_NET_IPC:
         status = mime_net_hcall(vm, nr, regs);
         value = regs[1];

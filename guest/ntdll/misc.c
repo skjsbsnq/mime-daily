@@ -7,48 +7,8 @@
 
 /* ------------------------------------------------------------------ status to win32 error */
 
-typedef struct STATUS_MAP {
-    NTSTATUS Status;
-    ULONG Error;
-} STATUS_MAP;
-
-/* sorted by status for binary search. */
-static const STATUS_MAP g_status_map[] = {
-#include "statuses.inc"
-};
-
-/*
- * like windows: STATUS_PENDING is ERROR_IO_PENDING, a status with the customer bit is its own error, facility 7
- * carries a win32 error in its low word, and a status made from an hresult is looked up with those bits cleared.
- */
-NTDLL_EXPORT ULONG NTAPI RtlNtStatusToDosErrorNoTeb(NTSTATUS status)
-{
-    ULONG value = (ULONG)status;
-    if (!value)
-        return 0;
-    if (value == 259)
-        return 997;
-    if (value & 0x20000000)
-        return value;
-    if ((value & 0xFF0000) == 0x70000 && ((value >> 24) == 0xC0 || (value >> 24) == 0x80))
-        return value & 0xFFFF;
-    if ((value & 0xF0000000) == 0xD0000000)
-        value &= 0xCFFFFFFF;
-    ULONG lo = 0, hi = RTL_NUMBER_OF(g_status_map);
-    while (lo < hi) {
-        ULONG mid = (lo + hi) / 2;
-        if ((ULONG)g_status_map[mid].Status == value)
-            return g_status_map[mid].Error;
-        if ((ULONG)g_status_map[mid].Status < value)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    /* unlisted facility 1 statuses carry a win32 error in the low word. */
-    if ((value & 0xFFFF0000) == 0xC0010000)
-        return value & 0xFFFF;
-    return 317; /* ERROR_MR_MID_NOT_FOUND */
-}
+#define MIME_RTL_STATUS_API NTDLL_EXPORT
+#include "../rtl/status.inc"
 
 NTDLL_EXPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS status)
 {
@@ -396,37 +356,8 @@ NTDLL_EXPORT LONGLONG NTAPI RtlGetSystemTimePrecise(void)
     return (LONGLONG)MimePreciseTime(TRUE);
 }
 
-#define TICKS_PER_SECOND 10000000ll
-#define SECONDS_1601_TO_1970 11644473600ll
-#define SECONDS_1601_TO_1980 11960006400ll
-
-NTDLL_EXPORT BOOLEAN NTAPI RtlTimeToSecondsSince1970(const LARGE_INTEGER *time, PULONG seconds)
-{
-    LONGLONG s = time->QuadPart / TICKS_PER_SECOND - SECONDS_1601_TO_1970;
-    if (s < 0 || s > 0xFFFFFFFFll)
-        return FALSE;
-    *seconds = (ULONG)s;
-    return TRUE;
-}
-
-NTDLL_EXPORT void NTAPI RtlSecondsSince1970ToTime(ULONG seconds, PLARGE_INTEGER time)
-{
-    time->QuadPart = ((LONGLONG)seconds + SECONDS_1601_TO_1970) * TICKS_PER_SECOND;
-}
-
-NTDLL_EXPORT BOOLEAN NTAPI RtlTimeToSecondsSince1980(const LARGE_INTEGER *time, PULONG seconds)
-{
-    LONGLONG s = time->QuadPart / TICKS_PER_SECOND - SECONDS_1601_TO_1980;
-    if (s < 0 || s > 0xFFFFFFFFll)
-        return FALSE;
-    *seconds = (ULONG)s;
-    return TRUE;
-}
-
-NTDLL_EXPORT void NTAPI RtlSecondsSince1980ToTime(ULONG seconds, PLARGE_INTEGER time)
-{
-    time->QuadPart = ((LONGLONG)seconds + SECONDS_1601_TO_1980) * TICKS_PER_SECOND;
-}
+#define MIME_RTL_TIME_API NTDLL_EXPORT
+#include "../rtl/time.inc"
 
 NTDLL_EXPORT NTSTATUS NTAPI RtlSystemTimeToLocalTime(const LARGE_INTEGER *system, PLARGE_INTEGER local)
 {
@@ -442,72 +373,6 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlLocalTimeToSystemTime(const LARGE_INTEGER *local,
     LONGLONG bias = ((LONGLONG)k->TimeZoneBias.High1Time << 32) | k->TimeZoneBias.LowPart;
     system->QuadPart = local->QuadPart + bias;
     return STATUS_SUCCESS;
-}
-
-static const UCHAR g_month_days[2][12] = {{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31},
-                                          {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}};
-
-static BOOLEAN is_leap(LONG y)
-{
-    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-}
-
-NTDLL_EXPORT BOOLEAN NTAPI RtlTimeFieldsToTime(PTIME_FIELDS tf, PLARGE_INTEGER time)
-{
-    if (tf->Month < 1 || tf->Month > 12 || tf->Day < 1 || tf->Year < 1601 || tf->Hour > 23 || tf->Minute > 59 ||
-        tf->Second > 59 || tf->Milliseconds > 999)
-        return FALSE;
-    if (tf->Day > g_month_days[is_leap(tf->Year)][tf->Month - 1])
-        return FALSE;
-    LONGLONG days = 0;
-    for (LONG y = 1601; y < tf->Year; y++)
-        days += is_leap(y) ? 366 : 365;
-    for (LONG m = 1; m < tf->Month; m++)
-        days += g_month_days[is_leap(tf->Year)][m - 1];
-    days += tf->Day - 1;
-    LONGLONG secs = days * 86400 + tf->Hour * 3600 + tf->Minute * 60 + tf->Second;
-    time->QuadPart = secs * TICKS_PER_SECOND + (LONGLONG)tf->Milliseconds * 10000;
-    return TRUE;
-}
-
-/*
- * the weekday counts from Sunday, 1 January 1601 was a Monday. leap seconds that Windows can keep in the process
- * block are ignored.
- */
-NTDLL_EXPORT void NTAPI RtlTimeToTimeFields(PLARGE_INTEGER time, PVOID fields)
-{
-    PTIME_FIELDS tf = fields;
-    ULONGLONG ticks = (ULONGLONG)time->QuadPart;
-    ULONGLONG milliseconds = ticks / 10000;
-    ULONGLONG days = milliseconds / 86400000;
-    ULONG rest = (ULONG)(milliseconds % 86400000);
-    tf->Weekday = (SHORT)((days + 1) % 7);
-    LONG year = 1601;
-    /* 146097 days are 400 gregorian years, 36524 a century and 1461 four years. */
-    year += 400 * (LONG)(days / 146097);
-    days %= 146097;
-    LONG centuries = (LONG)(days / 36524);
-    if (centuries == 4)
-        centuries = 3;
-    year += 100 * centuries;
-    days -= (ULONGLONG)centuries * 36524;
-    year += 4 * (LONG)(days / 1461);
-    days %= 1461;
-    LONG single = (LONG)(days / 365);
-    if (single == 4)
-        single = 3;
-    year += single;
-    days -= (ULONGLONG)single * 365;
-    LONG month = 0;
-    while (days >= g_month_days[is_leap(year)][month])
-        days -= g_month_days[is_leap(year)][month++];
-    tf->Year = (SHORT)year;
-    tf->Month = (SHORT)(month + 1);
-    tf->Day = (SHORT)(days + 1);
-    tf->Hour = (SHORT)(rest / 3600000);
-    tf->Minute = (SHORT)(rest / 60000 % 60);
-    tf->Second = (SHORT)(rest / 1000 % 60);
-    tf->Milliseconds = (SHORT)(rest % 1000);
 }
 
 /* ------------------------------------------------------------------ pointer encoding */

@@ -1,0 +1,90 @@
+#ifndef MIME_NTOS_WMI_H
+#define MIME_NTOS_WMI_H
+
+#include "../ntos.h"
+
+#define WMIREG_ACTION_REGISTER 1
+#define WMIREG_ACTION_DEREGISTER 2
+#define WMIREG_ACTION_REREGISTER 3
+#define WMIREG_ACTION_UPDATE_GUIDS 4
+#define WMIREG_ACTION_BLOCK_IRPS 5
+#define WMIREG_FLAG_CALLBACK 0x80000000
+#define WMIREG_FLAG_TRACE_PROVIDER 0x00010000
+#define WMIREG_FLAG_EXPENSIVE 0x00000001
+#define WMIREG_FLAG_EVENT_ONLY_GUID 0x00000040
+#define WMIREG_FLAG_REMOVE_GUID 0x00010000
+
+#define IRP_MN_QUERY_ALL_DATA 0x00
+#define IRP_MN_QUERY_SINGLE_INSTANCE 0x01
+#define IRP_MN_CHANGE_SINGLE_INSTANCE 0x02
+#define IRP_MN_CHANGE_SINGLE_ITEM 0x03
+#define IRP_MN_ENABLE_EVENTS 0x04
+#define IRP_MN_DISABLE_EVENTS 0x05
+#define IRP_MN_ENABLE_COLLECTION 0x06
+#define IRP_MN_DISABLE_COLLECTION 0x07
+#define IRP_MN_REGINFO 0x08
+#define IRP_MN_EXECUTE_METHOD 0x09
+#define IRP_MN_REGINFO_EX 0x0b
+#define WMIREGISTER 0
+#define WMIUPDATE 1
+
+#define WNODE_FLAG_ALL_DATA 0x00000001
+#define WNODE_FLAG_SINGLE_INSTANCE 0x00000002
+#define WNODE_FLAG_SINGLE_ITEM 0x00000004
+#define WNODE_FLAG_TOO_SMALL 0x00000020
+#define WNODE_FLAG_INTERNAL 0x00000100
+#define WNODE_FLAG_METHOD_ITEM 0x00008000
+#define WNODE_FLAG_TRACED_GUID 0x00020000
+#define WNODE_FLAG_LOG_WNODE 0x00040000
+
+#define WMIGUID_QUERY 0x0001
+#define WMIGUID_NOTIFICATION 0x0004
+#define STATUS_WMI_GUID_NOT_FOUND_ ((NTSTATUS)0xC0000295L)
+#define STATUS_WMI_INSTANCE_NOT_FOUND_ ((NTSTATUS)0xC0000296L)
+#define WMI_TAG KI_TAG('W', 'm', 'i', 'p')
+
+typedef struct _WNODE_HEADER {
+    ULONG BufferSize;
+    ULONG ProviderId;
+    union {
+        ULONG64 HistoricalContext;
+        struct {
+            ULONG Version;
+            ULONG Linkage;
+        };
+    };
+    union {
+        HANDLE KernelHandle;
+        LARGE_INTEGER TimeStamp;
+    };
+    GUID Guid;
+    ULONG ClientContext;
+    ULONG Flags;
+} WNODE_HEADER, *PWNODE_HEADER;
+MIME_STATIC_ASSERT(sizeof(WNODE_HEADER) == 0x30, "WNODE_HEADER");
+
+typedef struct _WNODE_TOO_SMALL {
+    WNODE_HEADER WnodeHeader;
+    ULONG SizeNeeded;
+} WNODE_TOO_SMALL;
+
+typedef struct _WMIREGGUIDW {
+    GUID Guid;
+    ULONG Flags;
+    ULONG InstanceCount;
+    ULONG_PTR InstanceInfo;
+} WMIREGGUIDW;
+
+typedef struct _WMIREGINFOW {
+    ULONG BufferSize;
+    ULONG NextWmiRegInfo;
+    ULONG RegistryPath;
+    ULONG MofResourceName;
+    ULONG GuidCount;
+    WMIREGGUIDW WmiRegGuid[];
+} WMIREGINFOW;
+MIME_FIELD_AT(WMIREGINFOW, WmiRegGuid, 0x18);
+
+NTSTATUS NTAPI IoWMIRegistrationControl(PDEVICE_OBJECT device, ULONG action);
+
+#endif

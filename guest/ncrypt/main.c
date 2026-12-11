@@ -7,6 +7,7 @@
  */
 #define NCRYPTAPI
 #include <mime/win32/ncrypt.h>
+#include "passport_rpc.h"
 
 #define PROVIDER_MAGIC 0x44440001
 #define KEY_MAGIC 0x44440002
@@ -41,7 +42,7 @@ static INIT_ONCE g_bcrypt_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL WINAPI load_bcrypt(INIT_ONCE *once, void *param, void **context)
 {
-    HMODULE module = LoadLibraryW(L"bcrypt.dll");
+    HMODULE module = LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module)
         return TRUE;
     static const char *const names[] = {
@@ -69,11 +70,13 @@ static SECURITY_STATUS normalize(LONG status)
     case 0xC0000008: return NTE_INVALID_HANDLE;
     case 0xC000000D: return NTE_INVALID_PARAMETER;
     case 0xC0000017: case 0xC000009A: return NTE_NO_MEMORY;
+    case 0xC0000022: return NTE_PERM;
     case 0xC0000023: return NTE_BUFFER_TOO_SMALL;
     case 0xC00000BB: return NTE_NOT_SUPPORTED;
     case 0xC0000225: return NTE_NOT_SUPPORTED;
+    case 0xC000A000: return NTE_BAD_SIGNATURE;
     }
-    return status;
+    return NTE_FAIL;
 }
 
 /* ------------------------------------------------------------------ objects */
@@ -201,6 +204,8 @@ SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, LPC
     if (!handle)
         return NTE_INVALID_PARAMETER;
     *handle = 0;
+    if (name && !_wcsicmp(name, PASSPORT_PROVIDER_NAME))
+        return PassportOpen(handle, flags);
     if (name && *name && _wcsicmp(name, MS_KEY_STORAGE_PROVIDER)) {
         if (!_wcsicmp(name, MS_PLATFORM_CRYPTO_PROVIDER))
             return (flags & ~0x1040u) ? NTE_BAD_FLAGS : TBS_E_TPM_NOT_FOUND;
@@ -215,7 +220,7 @@ SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, LPC
 
 SECURITY_STATUS WINAPI NCryptEnumStorageProviders(DWORD *count, NCryptProviderName **list, DWORD flags)
 {
-    static const LPCWSTR names[] = {MS_KEY_STORAGE_PROVIDER, MS_PLATFORM_CRYPTO_PROVIDER};
+    static const LPCWSTR names[] = {MS_KEY_STORAGE_PROVIDER, MS_PLATFORM_CRYPTO_PROVIDER, PASSPORT_PROVIDER_NAME};
     if (!count || !list)
         return NTE_INVALID_PARAMETER;
     SIZE_T size = sizeof(names) / sizeof(names[0]) * sizeof(NCryptProviderName);
@@ -247,6 +252,8 @@ SECURITY_STATUS WINAPI NCryptFreeBuffer(PVOID buffer)
 
 SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
 {
+    if (PassportHandle(handle))
+        return PassportClose(handle);
     OBJECT *object = find_object(handle, 0);
     if (!object)
         return NTE_INVALID_HANDLE;
@@ -278,6 +285,8 @@ SECURITY_STATUS WINAPI NCryptIsAlgSupported(NCRYPT_PROV_HANDLE handle, LPCWSTR a
 
 BOOL WINAPI NCryptIsKeyHandle(NCRYPT_KEY_HANDLE handle)
 {
+    if (PassportHandle(handle))
+        return PassportIsKey(handle);
     return find_object(handle, KEY_MAGIC) != nullptr;
 }
 
@@ -455,7 +464,7 @@ static INIT_ONCE g_legacy_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL WINAPI load_legacy(INIT_ONCE *once, void *param, void **context)
 {
-    HMODULE module = LoadLibraryW(L"advapi32.dll");
+    HMODULE module = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module)
         return TRUE;
     g_legacy.acquire = (void *)GetProcAddress(module, "CryptAcquireContextW");
@@ -660,6 +669,8 @@ static void legacy_delete(KEY *key)
 SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE handle, NCRYPT_KEY_HANDLE *out, LPCWSTR algorithm,
                                                 LPCWSTR name, DWORD spec, DWORD flags)
 {
+    if (PassportHandle(handle))
+        return PassportCreate(handle, out, algorithm, name, spec, flags);
     if (!out)
         return NTE_INVALID_PARAMETER;
     PROVIDER *provider = find_object(handle, PROVIDER_MAGIC);
@@ -706,6 +717,8 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE handle, NCRYP
 
 SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
 {
+    if (PassportHandle(handle))
+        return PassportFinalize(handle, flags);
     KEY *key = find_object(handle, KEY_MAGIC);
     if (!key)
         return NTE_INVALID_HANDLE;
@@ -735,6 +748,8 @@ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
 SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE handle, NCRYPT_KEY_HANDLE *out, LPCWSTR name, DWORD spec,
                                      DWORD flags)
 {
+    if (PassportHandle(handle))
+        return PassportOpenKey(handle, out, name, spec, flags);
     if (!out)
         return NTE_INVALID_PARAMETER;
     PROVIDER *provider = find_object(handle, PROVIDER_MAGIC);
@@ -767,6 +782,8 @@ SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE handle, NCRYPT_KEY_HANDL
 
 SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
 {
+    if (PassportHandle(handle))
+        return PassportDelete(handle, flags);
     KEY *key = find_object(handle, KEY_MAGIC);
     if (!key)
         return NTE_INVALID_HANDLE;
@@ -907,6 +924,8 @@ static SECURITY_STATUS give_string(LPCWSTR value, PBYTE output, DWORD capacity, 
 SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE handle, LPCWSTR property, PBYTE output, DWORD size,
                                          DWORD *result, DWORD flags)
 {
+    if (PassportHandle(handle))
+        return PassportGet(handle, property, output, size, result, flags);
     OBJECT *object = find_object(handle, 0);
     if (!object || object->magic == SECRET_MAGIC)
         return NTE_INVALID_HANDLE;
@@ -958,6 +977,8 @@ SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE handle, LPCWSTR property,
 SECURITY_STATUS WINAPI NCryptSetProperty(NCRYPT_HANDLE handle, LPCWSTR property, PBYTE input, DWORD size,
                                          DWORD flags)
 {
+    if (PassportHandle(handle))
+        return PassportSet(handle, property, input, size, flags);
     OBJECT *object = find_object(handle, 0);
     if (!object || object->magic == SECRET_MAGIC)
         return NTE_INVALID_HANDLE;
@@ -992,16 +1013,18 @@ static KEY *usable_key(NCRYPT_KEY_HANDLE handle, SECURITY_STATUS *status)
     return *status ? nullptr : key;
 }
 
-static BOOL private_blob(LPCWSTR type)
+static BOOL public_blob(LPCWSTR type)
 {
-    return !wcscmp(type, L"RSAPRIVATEBLOB") || !wcscmp(type, L"RSAFULLPRIVATEBLOB") ||
-           !wcscmp(type, L"ECCPRIVATEBLOB") || !wcscmp(type, L"DSAPRIVATEBLOB") || !wcscmp(type, L"DHPRIVATEBLOB") ||
-           !wcscmp(type, L"PKCS8_PRIVATEKEY");
+    return !wcscmp(type, L"PUBLICBLOB") || !wcscmp(type, L"CAPIPUBLICBLOB") ||
+           !wcscmp(type, L"RSAPUBLICBLOB") || !wcscmp(type, L"ECCPUBLICBLOB") ||
+           !wcscmp(type, L"DSAPUBLICBLOB") || !wcscmp(type, L"DHPUBLICBLOB");
 }
 
 SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE handle, NCRYPT_KEY_HANDLE wrap, LPCWSTR type, void *params,
                                        PBYTE output, DWORD size, DWORD *result, DWORD flags)
 {
+    if (PassportHandle(handle))
+        return wrap || params ? NTE_NOT_SUPPORTED : PassportExport(handle, type, output, size, result, flags);
     SECURITY_STATUS status;
     KEY *key = usable_key(handle, &status);
     if (!key)
@@ -1010,7 +1033,7 @@ SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE handle, NCRYPT_KEY_HAND
         return NTE_INVALID_PARAMETER;
     if (wrap)
         return NTE_NOT_SUPPORTED;
-    if (private_blob(type) && !(key->export_policy & NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG))
+    if (!(key->export_policy & NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG) && !public_blob(type))
         return NTE_NOT_SUPPORTED;
     if (!g_bcrypt.export_key)
         return NTE_NOT_SUPPORTED;
@@ -1077,6 +1100,8 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE handle, NCRYPT_KEY_HAN
 SECURITY_STATUS WINAPI NCryptSignHash(NCRYPT_KEY_HANDLE handle, void *padding, PBYTE hash, DWORD hash_size,
                                       PBYTE signature, DWORD size, DWORD *result, DWORD flags)
 {
+    if (PassportHandle(handle))
+        return PassportSign(handle, padding, hash, hash_size, signature, size, result, flags);
     SECURITY_STATUS status;
     KEY *key = usable_key(handle, &status);
     if (!key)

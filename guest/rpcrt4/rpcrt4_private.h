@@ -30,10 +30,12 @@ typedef struct BINDING {
     UUID Object;
     PWSTR Protseq, Address, Endpoint, Options;
     BOOL HasAuth;
+    BOOL LocalMutualAuth;
     ULONG AuthnLevel, AuthnService, AuthzService;
     PWSTR Principal;
     ULONG ImpersonationType;
     ULONG_PTR OptionValue[31];
+    ULONG AssociationId;
     ULONG ComTimeout;
     ULONG CallTimeout;
     /* the call a server binding stands for. */
@@ -145,6 +147,7 @@ typedef struct RPC_STREAM {
     HANDLE Handle;
     HANDLE Event;
     BOOL Broken;
+    BOOL NonCancelable;
     ULONG Timeout;
 } RPC_STREAM;
 
@@ -171,6 +174,9 @@ void RpcpStreamClose(RPC_STREAM *stream);
 RPC_STATUS RpcpStreamSend(RPC_STREAM *stream, const void *data, ULONG length);
 RPC_STATUS RpcpStreamReceive(RPC_STREAM *stream, void *buffer, ULONG capacity, ULONG *received);
 RPC_STATUS RpcpPipeName(PCWSTR protseq, PCWSTR endpoint, PWSTR name, SIZE_T count);
+BOOL RpcpSecurityAuthorityEndpoint(PCWSTR protseq, PCWSTR endpoint);
+BOOL RpcpLocalPacketProtection(const BINDING *binding);
+ULONG RpcpStreamLocalProtection(const RPC_STREAM *stream);
 
 /* ------------------------------------------------------------------ threads */
 
@@ -208,6 +214,8 @@ RPC_STATUS RpcpClientBinding(RPC_MESSAGE *message, BINDING **binding);
 
 struct SCALL *RpcpCurrentCall(void);
 BINDING *RpcpCurrentCallBinding(void);
+RPC_STATUS RpcpVerifiedLocalWriter(RPC_BINDING_HANDLE binding, ULONG_PTR *pid);
+RPC_STATUS RpcpLocalProtection(RPC_BINDING_HANDLE binding, ULONG_PTR *level);
 
 /* ------------------------------------------------------------------ endpoint mapper */
 

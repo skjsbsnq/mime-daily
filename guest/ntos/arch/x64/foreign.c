@@ -18,7 +18,6 @@ PEXCEPTION_ROUTINE NTAPI RtlVirtualUnwind(ULONG type, ULONG64 base, ULONG64 pc, 
  */
 #define FOREIGN_RECORDS 1024
 #define FOREIGN_STUB 32
-#define FOREIGN_IMAGES 8
 #define FOREIGN_SITES 32
 
 #define FOREIGN_FREE 1
@@ -27,9 +26,16 @@ typedef struct _KI_FOREIGN_IMPORT {
     PVOID Target;           /* read by KiForeignCall at 0. */
     volatile ULONG64 Calls; /* at 8. */
     ULONG64 Flags;          /* at 16. */
+    /* -1 for exports without a verified fixed NTSTATUS prototype. */
+    LONG StackSlots;
     PVOID Export;
     char Name[48];
 } KI_FOREIGN_IMPORT;
+
+MIME_STATIC_ASSERT(offsetof(KI_FOREIGN_IMPORT, Target) == 0, "foreign target offset");
+MIME_STATIC_ASSERT(offsetof(KI_FOREIGN_IMPORT, Calls) == 8, "foreign counter offset");
+MIME_STATIC_ASSERT(offsetof(KI_FOREIGN_IMPORT, Flags) == 16, "foreign flag offset");
+const ULONG KiForeignKeptOffset = offsetof(KTHREAD, ForeignKept);
 
 extern char KiForeignCall[], KiForeignReturn[];
 BOOLEAN KiForeignDirect, KiForeignUnlock;
@@ -58,10 +64,16 @@ static KI_FOREIGN_IMPORT *g_records;
 static ULONG64 g_stub_pages[FOREIGN_RECORDS * FOREIGN_STUB / PAGE_SIZE];
 static PUCHAR g_stubs;
 static ULONG g_count;
-static struct {
-    ULONG_PTR Start, End;
-} g_images[FOREIGN_IMAGES];
-static ULONG g_image_count;
+static KI_FOREIGN_IMAGE *g_images;
+static PVOID g_direct_targets[RTL_NUMBER_OF(g_direct)], g_free_targets[RTL_NUMBER_OF(g_free)];
+
+void KiInitializeForeignImports(PVOID (*resolve)(const char *name))
+{
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_direct); i++)
+        g_direct_targets[i] = resolve(g_direct[i]);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_free); i++)
+        g_free_targets[i] = resolve(g_free[i]);
+}
 
 static struct {
     ULONG64 Samples, ByIrql[3];
@@ -75,20 +87,35 @@ static struct {
     ULONG64 Cr8Seen, Cr8Highest, Cr8Rip;
 } g_seen;
 
-void KiNoteForeignImage(PVOID base, SIZE_T size)
+/* Writers hold the loader mutex. Records stay allocated after removal so that
+ * interrupt-time readers can finish walking their old links. */
+void KiNoteForeignImage(KI_FOREIGN_IMAGE *image, PVOID base, SIZE_T size)
 {
-    if (g_image_count < FOREIGN_IMAGES) {
-        g_images[g_image_count].Start = (ULONG_PTR)base;
-        g_images[g_image_count].End = (ULONG_PTR)base + size;
-        __atomic_store_n(&g_image_count, g_image_count + 1, __ATOMIC_RELEASE);
+    image->Base = (ULONG_PTR)base;
+    image->Size = size;
+    image->Next = __atomic_load_n(&g_images, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_images, image, __ATOMIC_RELEASE);
+}
+
+void KiForgetForeignImage(KI_FOREIGN_IMAGE *image)
+{
+    for (KI_FOREIGN_IMAGE **link = &g_images; ; ) {
+        KI_FOREIGN_IMAGE *cur = __atomic_load_n(link, __ATOMIC_ACQUIRE);
+        if (!cur)
+            return;
+        if (cur == image) {
+            __atomic_store_n(link, __atomic_load_n(&cur->Next, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+            return;
+        }
+        link = &cur->Next;
     }
 }
 
 BOOLEAN KiIsForeignCode(ULONG_PTR pc)
 {
-    ULONG n = __atomic_load_n(&g_image_count, __ATOMIC_ACQUIRE);
-    for (ULONG i = 0; i < n; i++)
-        if (pc >= g_images[i].Start && pc < g_images[i].End)
+    for (KI_FOREIGN_IMAGE *i = __atomic_load_n(&g_images, __ATOMIC_ACQUIRE); i;
+         i = __atomic_load_n(&i->Next, __ATOMIC_ACQUIRE))
+        if (pc - i->Base < i->Size)
             return TRUE;
     return FALSE;
 }
@@ -117,46 +144,76 @@ static BOOLEAN make_room(void)
         return TRUE;
     KI_FOREIGN_IMPORT *records =
         ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*records) * FOREIGN_RECORDS, KI_TAG('K', 'i', 'F', 'r'));
-    PUCHAR stubs = MmAllocateSystemVa(RTL_NUMBER_OF(g_stub_pages));
-    if (!records || !stubs)
+    if (!records)
         return FALSE;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_stub_pages); i++) {
-        g_stub_pages[i] = MmAllocatePage();
-        if (!g_stub_pages[i])
-            return FALSE;
-        memset(HalPhysmap(g_stub_pages[i]), 0xCC, PAGE_SIZE);
-        MiMapPage(MiKernelRoot(), (ULONG_PTR)stubs + i * PAGE_SIZE, g_stub_pages[i], MM_KERNEL_RX);
+    PUCHAR stubs = MmAllocateSystemVa(RTL_NUMBER_OF(g_stub_pages));
+    if (!stubs) {
+        ExFreePool(records);
+        return FALSE;
+    }
+    ULONG mapped = 0;
+    for (; mapped < RTL_NUMBER_OF(g_stub_pages); mapped++) {
+        ULONG64 page = MmAllocatePage();
+        if (!page)
+            break;
+        memset(HalPhysmap(page), 0xCC, PAGE_SIZE);
+        if (!MiMapPage(MiKernelRoot(), (ULONG_PTR)stubs + mapped * PAGE_SIZE, page, MM_KERNEL_RX)) {
+            MmFreePage(page);
+            break;
+        }
+        g_stub_pages[mapped] = page;
+    }
+    if (mapped != RTL_NUMBER_OF(g_stub_pages)) {
+        while (mapped) {
+            --mapped;
+            MiUnmapPage(MiKernelRoot(), (ULONG_PTR)stubs + mapped * PAGE_SIZE, 0);
+            MmFreePage(g_stub_pages[mapped]);
+        }
+        MmFreeSystemVa(stubs, RTL_NUMBER_OF(g_stub_pages));
+        ExFreePool(records);
+        return FALSE;
     }
     g_stubs = stubs;
     g_records = records;
     return TRUE;
 }
 
-/* what a foreign driver calls for an export: its stub, or the export itself when it is data or there is no room. */
+/* what a foreign driver calls for an export: its stub, or the export itself for data and special calling conventions. */
 PVOID KiForeignImport(PVOID target, const char *name)
 {
-    if (KiForeignDirect || !target || !is_code(target) || !make_room())
+    if (KiForeignDirect || !target || !is_code(target))
         return target;
     for (ULONG k = 0; k < RTL_NUMBER_OF(g_direct); k++)
-        if (!strcmp(name, g_direct[k]))
+        if (target == g_direct_targets[k])
             return target;
+    if (!make_room())
+        return nullptr;
     for (ULONG i = 0; i < g_count; i++)
         if (g_records[i].Export == target)
             return g_stubs + i * FOREIGN_STUB;
     if (g_count == FOREIGN_RECORDS)
-        return target;
+        return nullptr;
     ULONG i = g_count;
     KI_FOREIGN_IMPORT *r = &g_records[i];
     r->Target = r->Export = target;
     r->Calls = 0;
     r->Flags = 0;
+    r->StackSlots = -1;
+    if (target == (PVOID)KeDelayExecutionThread)
+        r->StackSlots = 0;
+    else if (target == (PVOID)KeWaitForSingleObject)
+        r->StackSlots = 1;
+    else if (target == (PVOID)ObReferenceObjectByHandle)
+        r->StackSlots = 2;
+    else if (target == (PVOID)KeWaitForMultipleObjects)
+        r->StackSlots = 4;
     strncpy(r->Name, name, sizeof(r->Name) - 1);
     r->Name[sizeof(r->Name) - 1] = 0;
     for (ULONG k = 0; k < RTL_NUMBER_OF(g_free); k++)
-        if (!strcmp(name, g_free[k]))
+        if (target == g_free_targets[k])
             r->Flags = FOREIGN_FREE;
     /* the last reference ends the object, which is the kernel lock's work. */
-    if (!strcmp(name, "ObfDereferenceObject"))
+    if (target == (PVOID)ObfDereferenceObject)
         r->Target = (PVOID)KiForeignDereference;
     /* mov r11, record; jmp [rip]; the address of KiForeignCall. the stub page is written through the physmap. */
     PUCHAR w = (PUCHAR)HalPhysmap(g_stub_pages[i * FOREIGN_STUB / PAGE_SIZE]) + i * FOREIGN_STUB % PAGE_SIZE;
@@ -191,13 +248,30 @@ static void pop_frame(PKTHREAD thread)
         thread->ForeignCount--;
 }
 
-ULONG64 KiForeignEnter(ULONG64 *to, const ULONG64 *from)
+ULONG64 KiForeignEnter(ULONG64 *to, const ULONG64 *from, const KI_FOREIGN_IMPORT *import)
 {
     PKTHREAD thread = KiCurrentThread();
-    if (to) {
-        ULONG64 top = (ULONG64)thread->InitialStack;
-        for (ULONG i = 0; i < 16 && ((ULONG64)from >= top || (ULONG64)(from + i + 1) <= top); i++)
-            to[i] = from[i];
+    BOOLEAN invalid_stack = FALSE;
+    if (to && import->StackSlots != 0) {
+        ULONG_PTR address = (ULONG_PTR)from;
+        ULONG_PTR caller_sp = address - 5 * sizeof(*from);
+        ULONG_PTR top = (ULONG_PTR)thread->InitialStack;
+        BOOLEAN known = caller_sp >= (ULONG_PTR)thread->StackLimit && caller_sp < top;
+        if (!known)
+            known = KiFaultStackBounds(caller_sp, &top);
+        SIZE_T slots = known && address <= top ? (top - address) / sizeof(*from) : 0;
+        if (import->StackSlots >= 0) {
+            if (!known || (address & 7) || (ULONG)import->StackSlots > slots)
+                return ~(ULONG64)0;
+            slots = (ULONG)import->StackSlots;
+        } else if (!known || (address & 7)) {
+            /* Unknown return types cannot represent a common failure status. */
+            invalid_stack = TRUE;
+        } else if (slots > 16) {
+            slots = 16;
+        }
+        if (slots)
+            memcpy(to, from, slots * sizeof(*from));
     }
     ULONG64 s = KiDisableInterrupts();
     PKPCR pcr = KeGetPcr();
@@ -216,6 +290,10 @@ ULONG64 KiForeignEnter(ULONG64 *to, const ULONG64 *from)
     if (took)
         push_frame(thread, to ? (ULONG_PTR)to : (ULONG_PTR)__builtin_frame_address(0));
     KiRestoreInterrupts(s);
+    if (invalid_stack) {
+        DECLSPEC_NORETURN void NTAPI RtlRaiseStatus(NTSTATUS status);
+        RtlRaiseStatus((NTSTATUS)0xc0000028); /* STATUS_BAD_STACK */
+    }
     return took;
 }
 
@@ -264,7 +342,7 @@ LONG_PTR FASTCALL KiForeignDereference(PVOID object)
 {
     if (ObDereferenceObjectFast(object))
         return 1;
-    ULONG64 took = KiForeignEnter(nullptr, nullptr);
+    ULONG64 took = KiForeignEnter(nullptr, nullptr, nullptr);
     LONG_PTR count = ObfDereferenceObject(object);
     KiForeignLeave(took);
     return count;
@@ -289,14 +367,17 @@ void KiForeignRestore(PCONTEXT context)
     while (thread->ForeignCount && thread->ForeignCount <= RTL_NUMBER_OF(thread->ForeignFrames) &&
            thread->ForeignFrames[thread->ForeignCount - 1] < context->Rsp)
         thread->ForeignCount--;
-    if (!thread->ForeignCount && KiIsForeignCode(context->Rip) && KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number &&
-        pcr->Irql < DISPATCH_LEVEL && (context->EFlags & 0x200)) {
-        thread->ForeignKept = FALSE;
-        g_unlocked.Resumed++;
-        if (pcr->FlushPending)
-            KiSettleTlbFlush();
-        __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
-        KiReleaseKernelLock();
+    if (!thread->ForeignCount && KiIsForeignCode(context->Rip) && KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
+        if (pcr->Irql < DISPATCH_LEVEL && (context->EFlags & 0x200)) {
+            thread->ForeignKept = FALSE;
+            g_unlocked.Resumed++;
+            if (pcr->FlushPending)
+                KiSettleTlbFlush();
+            __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
+            KiReleaseKernelLock();
+        } else {
+            thread->ForeignKept = TRUE;
+        }
     }
     KiRestoreInterrupts(s);
 }
@@ -315,7 +396,7 @@ void KiForeignRun(PKSTART_ROUTINE routine, PVOID context)
     KiReleaseKernelLock();
     KiRestoreInterrupts(s);
     routine(context);
-    KiForeignEnter(nullptr, nullptr);
+    KiForeignEnter(nullptr, nullptr, nullptr);
     thread->ForeignUnlocked = FALSE;
     thread->ForeignKept = FALSE;
     thread->ForeignCount = 0;
@@ -333,7 +414,7 @@ static ULONG64 entered_from(PKTRAP_FRAME frame)
     PKTHREAD thread = KiCurrentThread();
     if (!thread)
         return 0;
-    ULONG64 top = (ULONG64)thread->InitialStack, limit = (ULONG64)thread->StackLimit - 0x100000;
+    ULONG64 top = (ULONG64)thread->InitialStack, limit = (ULONG64)thread->StackLimit;
     CONTEXT c;
     memset(&c, 0, sizeof(c));
     c.Rip = frame->Rip;
@@ -349,7 +430,7 @@ static ULONG64 entered_from(PKTRAP_FRAME frame)
     for (ULONG depth = 0; depth < 64; depth++) {
         if (!KiIsForeignCode(c.Rip))
             return MiIsCodeAddress(c.Rip) ? c.Rip : 0;
-        if (c.Rsp < limit || c.Rsp + 8 > top || (c.Rsp & 7))
+        if (c.Rsp < limit || c.Rsp >= top || top - c.Rsp < 8 || (c.Rsp & 7))
             return 0;
         ULONG64 base;
         PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
@@ -418,7 +499,7 @@ void KiObserveKernelInterrupt(PKTRAP_FRAME frame, KIRQL irql)
 
 void KiDumpForeignStats(void)
 {
-    if (!g_image_count)
+    if (!__atomic_load_n(&g_images, __ATOMIC_ACQUIRE))
         return;
     ULONG64 all = 0;
     for (ULONG i = 0; i < g_count; i++)

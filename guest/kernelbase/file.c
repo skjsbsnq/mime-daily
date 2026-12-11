@@ -499,7 +499,7 @@ BOOL WINAPI WriteFile(HANDLE file, LPCVOID buffer, DWORD length, LPDWORD written
 {
     if (written)
         *written = 0;
-    IO_STATUS_BLOCK local;
+    IO_STATUS_BLOCK local = {};
     NTSTATUS status;
     if (overlapped) {
         LARGE_INTEGER offset;
@@ -527,11 +527,9 @@ BOOL WINAPI WriteFile(HANDLE file, LPCVOID buffer, DWORD length, LPDWORD written
         NtWaitForSingleObject(file, FALSE, nullptr);
         status = local.Status;
     }
-    if (!NT_SUCCESS(status))
-        return KbSetStatus(status);
     if (written)
         *written = (DWORD)local.Information;
-    return TRUE;
+    return NT_SUCCESS(status) ? TRUE : KbSetStatus(status);
 }
 
 /* the pages of a scatter or gather request, which always finishes through the overlapped structure. */
@@ -675,8 +673,9 @@ BOOL WINAPI CancelIoEx(HANDLE file, LPOVERLAPPED overlapped)
 
 BOOL WINAPI CancelSynchronousIo(HANDLE thread)
 {
-    KbSetError(ERROR_NOT_FOUND);
-    return FALSE;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status = NtCancelSynchronousIoFile(thread, nullptr, &iosb);
+    return NT_SUCCESS(status) ? TRUE : KbSetStatus(status);
 }
 
 /* ------------------------------------------------------------------ size and position */

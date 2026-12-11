@@ -1,0 +1,29 @@
+[uuid(2acb9d68-b434-4b3e-b966-e06b4b3a84cb), version(1.0), pointer_default(unique)]
+interface BthServ
+{
+    typedef [context_handle] void *CLIENT;
+    typedef struct { unsigned long pid, tid; } CLIENT_ID;
+    typedef enum { Cached, Local, Remote, Any } QUERY_TYPE;
+    typedef struct {
+        unsigned long size;
+        unsigned hyper address;
+        unsigned long device_class;
+        long connected, remembered, authenticated;
+        unsigned short last_seen[8], last_used[8];
+        wchar_t name[248];
+    } DEVICE_INFO;
+
+    error_status_t Open([in] handle_t h, [out] CLIENT *client, [out] long *result, [in] CLIENT_ID id);
+    error_status_t Close([in, out] CLIENT *client, [out] long *result);
+    // Reserved procedures fault before their argument stream is decoded.
+    void Reserved2([in] CLIENT client);
+    void Reserved3([in] CLIENT client);
+    void Reserved4([in] CLIENT client);
+    error_status_t GetDeviceInfo([in] CLIENT client, [out] long *result, [in] QUERY_TYPE type,
+                                 [in] unsigned hyper *address, [in, out] DEVICE_INFO *info);
+    error_status_t SetDeviceName([in] CLIENT client, [out] long *result, [in] unsigned hyper *address,
+                                 [in] wchar_t (*name)[248]);
+    void Reserved7([in] CLIENT client);
+    error_status_t ActivateService([in] CLIENT client, [out] long *result, [in] unsigned hyper *address,
+                                   [in] unsigned long size, [in, size_is(size)] byte *record);
+}

@@ -1,5 +1,33 @@
     .text
     .p2align 4, 0x90
+    .globl _NtCreateKeyedEvent@16
+_NtCreateKeyedEvent@16:
+    movl $0x00B7, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $16
+    .p2align 4, 0x90
+    .globl _NtOpenKeyedEvent@12
+_NtOpenKeyedEvent@12:
+    movl $0x012E, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $12
+    .p2align 4, 0x90
+    .globl _NtReleaseKeyedEvent@16
+_NtReleaseKeyedEvent@16:
+    movl $0x017D, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $16
+    .p2align 4, 0x90
+    .globl _NtWaitForKeyedEvent@16
+_NtWaitForKeyedEvent@16:
+    movl $0x01E5, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $16
+    .p2align 4, 0x90
     .globl _NtAlertThread@4
 _NtAlertThread@4:
     movl $0x30070, %eax
@@ -101,6 +129,13 @@ _NtGetContextThread@8:
     .globl _NtCancelIoFileEx@12
 _NtCancelIoFileEx@12:
     movl $0x94, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $12
+    .p2align 4, 0x90
+    .globl _NtCancelSynchronousIoFile@12
+_NtCancelSynchronousIoFile@12:
+    movl $0x95, %eax
     movl $_Wow64SystemServiceCall, %edx
     calll *%edx
     retl $12
@@ -790,6 +825,13 @@ _NtSetSystemInformation@12:
     movl $_Wow64SystemServiceCall, %edx
     calll *%edx
     retl $12
+    .p2align 4, 0x90
+    .globl _NtSystemDebugControl@24
+_NtSystemDebugControl@24:
+    movl $0x1d0, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $24
     .p2align 4, 0x90
     .globl _NtShutdownSystem@4
 _NtShutdownSystem@4:
@@ -1627,3 +1669,17 @@ _NtSetInformationKey@16:
     movl $_Wow64SystemServiceCall, %edx
     calll *%edx
     retl $16
+
+    .macro ktm_syscall symbol, number, bytes
+    .p2align 4, 0x90
+    .globl \symbol
+\symbol:
+    movl $\number, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $\bytes
+    .endm
+
+#include "mime_svc_nt.h"
+#define KTM_SYSCALL(name, symbol, bytes) ktm_syscall symbol, MIME_SVC_##name, bytes
+#include "../ktm_syscalls.inc"

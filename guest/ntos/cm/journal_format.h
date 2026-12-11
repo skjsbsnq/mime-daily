@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <mime/root_store.h>
 
 #define CM_JOURNAL_HEADER 56u
 #define CM_JOURNAL_MAX_PATH 4094u
@@ -16,6 +17,7 @@
 #define CM_JOURNAL_DELETE_VALUE 3u
 #define CM_JOURNAL_DELETE_KEY 4u
 #define CM_JOURNAL_SET_SECURITY 5u
+#define CM_JOURNAL_CREATE_PROTECTED_ROOTS 6u
 #define CM_JOURNAL_MAX_SECURITY (64u << 10)
 #define CM_JOURNAL_LINK 1u
 
@@ -54,7 +56,7 @@ static inline void cm_journal_put64(uint8_t *p, uint64_t n)
 /* the operations this build applies; any other record is framed, checked and skipped. */
 static inline bool cm_journal_known(uint32_t operation)
 {
-    return operation >= CM_JOURNAL_CREATE_KEY && operation <= CM_JOURNAL_SET_SECURITY;
+    return operation >= CM_JOURNAL_CREATE_KEY && operation <= CM_JOURNAL_CREATE_PROTECTED_ROOTS;
 }
 
 static inline uint32_t cm_journal_size(const CmJournalRecord *r)
@@ -165,6 +167,10 @@ static inline bool cm_journal_decode(const uint8_t *p, size_t size, CmJournalRec
         return !r->type && !r->data_bytes;
     case CM_JOURNAL_DELETE_KEY:
         return !r->type && !r->name_bytes && !r->data_bytes;
+    case CM_JOURNAL_CREATE_PROTECTED_ROOTS:
+        /* Type holds the length of the effective descriptor preceding the catalog. */
+        return !r->name_bytes && r->type >= 20 && r->type <= CM_JOURNAL_MAX_SECURITY &&
+               r->data_bytes >= r->type + 24 && r->data_bytes <= r->type + MIME_ROOT_CATALOG_MAX;
     default:
         return !r->type && !r->name_bytes && r->data_bytes >= 20 && r->data_bytes <= CM_JOURNAL_MAX_SECURITY;
     }

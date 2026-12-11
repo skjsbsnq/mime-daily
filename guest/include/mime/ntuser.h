@@ -212,6 +212,8 @@ enum {
     MIME_TWOPARAM_REGISTERHOTKEY,       /* window or 0, ULONG[3] of the identifier, the MOD_* and the key -> TRUE, or 0 with the error. */
     MIME_TWOPARAM_UNREGISTERHOTKEY,     /* window or 0, the identifier -> TRUE, or 0 with the error. */
     MIME_TWOPARAM_THREADWINDOWS,        /* thread id or 0 for the foreground thread, ULONG[3] of its active, focus and capture window -> 1, 2 for the calling thread, or 0 with the error. */
+    MIME_TWOPARAM_ADAPTERLUID,          /* an open process-local adapter handle -> low LUID or 0. */
+    MIME_TWOPARAM_DISPLAYADAPTERLUID,   /* the adapter driving the desktop. */
 };
 
 /* what MIME_TWOPARAM_GETMONITORS returns per monitor. */
@@ -291,9 +293,26 @@ enum {
     MIME_HWNDPARAM_GETTITLEBARINFO,     /* TITLEBARINFO or TITLEBARINFOEX pointer, told apart by cbSize. */
     MIME_HWNDPARAM_DIRECTPROC,          /* MIME_DIRECT_PROC pointer: whether user32 calls the procedure itself. */
     MIME_HWNDPARAM_GETCLASSDWORD,       /* byte offset into the class extra bytes -> a DWORD. */
+    MIME_HWNDPARAM_PRESENTOPAQUE,       /* MIME_OPAQUE_PRESENT, bitmap is a process-owned 32-bit DDB. */
+    MIME_HWNDPARAM_PREPAREOPAQUE,       /* snapshot the target before the GPU readback */
+    MIME_HWNDPARAM_QUERY_PRESENTLAYER, /* placement without registering a presenter */
+    MIME_HWNDPARAM_PRESENTOPAQUEBITS,  /* MIME_OPAQUE_BITS, captures staging pixels before taking the USER lock. */
     MIME_HWNDPARAM_GETWINDOWPROC = 0x100,
     MIME_HWNDPARAM_GETCLASSPROC,
 };
+
+/* Fixed-width packet shared by native and 32-bit compositors. */
+typedef struct MIME_OPAQUE_PRESENT {
+    ULONG WindowGeneration, MonitorGeneration;
+    ULONG Width, Height, Bitmap;
+} MIME_OPAQUE_PRESENT;
+
+typedef struct MIME_OPAQUE_BITS {
+    MIME_OPAQUE_PRESENT Target;
+    ULONG Pitch;
+    ULONG64 Pixels;
+} MIME_OPAQUE_BITS;
+MIME_STATIC_ASSERT(sizeof(MIME_OPAQUE_BITS) == 32, "MIME_OPAQUE_BITS");
 
 /* what MIME_HWNDPARAM_DPICONVERT converts a point between. */
 enum {

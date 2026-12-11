@@ -141,6 +141,22 @@ static void run(void)
     if (lowbox) CloseHandle(lowbox);
     if (base) CloseHandle(base);
     system_account_test();
+    NTSTATUS anonymous = NtImpersonateAnonymousToken(NtCurrentThread());
+    check(NT_SUCCESS(anonymous), "impersonate Anonymous Logon for the protected binding check");
+    if (NT_SUCCESS(anonymous)) {
+        BOOL denied = FALSE;
+        binding = nullptr;
+        __try {
+            binding = bind_endpoint(L"lsasspirpc");
+            denied = (ULONG)sspirpc_SspirConnectRpc(binding, "Batch16", 0, &flags, &caps, &context) == 0xC0000022;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            denied = __exception_code() == RPC_S_ACCESS_DENIED;
+        }
+        if (binding)
+            RpcBindingFree(&binding);
+        RevertToSelf();
+        check(denied && !context, "protected SSP binding denies the actual anonymous caller");
+    }
     auth_level = 0;
     binding = bind_endpoint(L"lsasspirpc");
     BOOL rejected = FALSE;

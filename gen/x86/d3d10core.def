@@ -4,7 +4,7 @@ EXPORTS
     D3D10CoreGetSupportedVersions=_D3D10CoreGetSupportedVersions@12 @15
     D3D10CoreGetVersion=_D3D10CoreGetVersion@0 @16
     D3D10CoreRegisterLayers=_D3D10CoreRegisterLayers@0 @17
-    D3DKMTCloseAdapter=_D3DKMTCloseAdapter@4 @1
+    D3DKMTCloseAdapter=gdi32.D3DKMTCloseAdapter @1
     D3DKMTCreateAllocation=_D3DKMTCreateAllocation@4 @18
     D3DKMTCreateContext=_D3DKMTCreateContext@4 @19
     D3DKMTCreateDevice=_D3DKMTCreateDevice@4 @20
@@ -16,15 +16,15 @@ EXPORTS
     D3DKMTEscape=_D3DKMTEscape@4 @22
     D3DKMTGetContextSchedulingPriority=_D3DKMTGetContextSchedulingPriority@4 @23
     D3DKMTGetDeviceState=_D3DKMTGetDeviceState@4 @24
-    D3DKMTGetDisplayModeList=_D3DKMTGetDisplayModeList@4 @25
+    D3DKMTGetDisplayModeList=gdi32.D3DKMTGetDisplayModeList @25
     D3DKMTGetMultisampleMethodList=_D3DKMTGetMultisampleMethodList@4 @26
     D3DKMTGetRuntimeData=_D3DKMTGetRuntimeData@4 @27
     D3DKMTGetSharedPrimaryHandle=_D3DKMTGetSharedPrimaryHandle@4 @28
     D3DKMTLock=_D3DKMTLock@4 @29
-    D3DKMTOpenAdapterFromHdc=_D3DKMTOpenAdapterFromHdc@4 @30
+    D3DKMTOpenAdapterFromHdc=gdi32.D3DKMTOpenAdapterFromHdc @30
     D3DKMTOpenResource=_D3DKMTOpenResource@4 @31
     D3DKMTPresent=_D3DKMTPresent@4 @6
-    D3DKMTQueryAdapterInfo=_D3DKMTQueryAdapterInfo@4 @7
+    D3DKMTQueryAdapterInfo=gdi32.D3DKMTQueryAdapterInfo @7
     D3DKMTQueryAllocationResidency=_D3DKMTQueryAllocationResidency@4 @32
     D3DKMTQueryResourceInfo=_D3DKMTQueryResourceInfo@4 @33
     D3DKMTRender=_D3DKMTRender@4 @34

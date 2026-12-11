@@ -2,6 +2,7 @@
  * dispatcher objects and waits.
  */
 #include "../ntos.h"
+#include "../ex/keyed.h"
 
 /* ------------------------------------------------------------ objects */
 
@@ -157,6 +158,7 @@ static BOOLEAN acquire_object(PDISPATCHER_HEADER h, PKTHREAD thread)
 {
     switch (h->Type) {
     case EventSynchronizationObject:
+    case KI_TIMER2_SYNCHRONIZATION_OBJECT:
     case TimerSynchronizationObject:
         h->SignalState = 0;
         break;
@@ -214,17 +216,86 @@ static BOOLEAN thread_all_signaled(PKTHREAD thread)
 
 static void cancel_thread_timer(PKTHREAD thread);
 
+/* A queue removal owns its output and wait block until dispatcher completion. */
+typedef struct {
+    KWAIT_BLOCK Block;
+    PKQUEUE Queue;
+    LIST_ENTRY Removed;
+    ULONG Capacity, Count;
+} QUEUE_REMOVAL;
+
+static BOOLEAN take_queue_entries(PETHREAD thread, QUEUE_REMOVAL *request)
+{
+    PKQUEUE queue = request->Queue;
+    if (IsListEmpty(&queue->EntryListHead) || (!thread->KernelQueueActive && queue->CurrentCount >= queue->MaximumCount))
+        return FALSE;
+    if (!thread->KernelQueueActive) {
+        ++queue->CurrentCount;
+        thread->KernelQueueActive = TRUE;
+    }
+    do {
+        PLIST_ENTRY entry = RemoveHeadList(&queue->EntryListHead);
+        InsertTailList(&request->Removed, entry);
+        ++request->Count;
+        --queue->Header.SignalState;
+    } while (request->Count < request->Capacity && !IsListEmpty(&queue->EntryListHead));
+    return TRUE;
+}
+
+static void wake_queue(PKQUEUE queue)
+{
+    for (PLIST_ENTRY link = queue->Header.WaitListHead.Flink; link != &queue->Header.WaitListHead;) {
+        PKWAIT_BLOCK block = CONTAINING_RECORD(link, KWAIT_BLOCK, WaitListEntry);
+        link = link->Flink;
+        if (block->BlockState != 3)
+            continue;
+        QUEUE_REMOVAL *request = CONTAINING_RECORD(block, QUEUE_REMOVAL, Block);
+        if (!take_queue_entries((PETHREAD)block->Thread, request))
+            break;
+        KiUnwaitThread(block->Thread, STATUS_SUCCESS);
+    }
+}
+
+/* Called under the dispatcher lock on exit or when switching queues. */
+void KiLeaveKernelQueue(PETHREAD thread)
+{
+    PKQUEUE queue = thread->KernelQueue;
+    if (!queue)
+        return;
+    RemoveEntryList(&thread->KernelQueueLink);
+    thread->KernelQueue = nullptr;
+    thread->ResumeQueueSlot = FALSE;
+    if (thread->KernelQueueActive) {
+        thread->KernelQueueActive = FALSE;
+        --queue->CurrentCount;
+        wake_queue(queue);
+    }
+}
+
 /* dispatcher lock held. */
 void KiUnwaitThread(PKTHREAD thread, LONG_PTR status)
 {
     KI_ASSERT_DISPATCHER_LOCK("a wait ended");
     for (PKWAIT_BLOCK b = thread->WaitBlockList; b; b = b->NextWaitBlock) {
+        /* A keyed wait owns both links until this single completion point. */
+        if (b->BlockState == 2) {
+            EXP_KEYED_PARTICIPANT *entry = CONTAINING_RECORD((PKEVENT)b->Object, EXP_KEYED_PARTICIPANT, Event);
+            RemoveEntryList(&entry->Link);
+        }
         if (b->BlockState) {
             RemoveEntryList(&b->WaitListEntry);
             b->BlockState = 0;
         }
     }
     cancel_thread_timer(thread);
+    PETHREAD worker = (PETHREAD)thread;
+    if (worker->ResumeQueueSlot) {
+        worker->ResumeQueueSlot = FALSE;
+        if (!worker->KernelQueueActive) {
+            worker->KernelQueueActive = TRUE;
+            ++worker->KernelQueue->CurrentCount;
+        }
+    }
     thread->WaitBlockList = nullptr;
     thread->WaitStatus = status;
     KiReadyThread(thread);
@@ -273,13 +344,29 @@ void KiInsertTimer(PKTIMER timer, ULONG64 due_interrupt_time);
  */
 static ULONG64 round_to_tick(PKTHREAD thread, KPROCESSOR_MODE mode, ULONG64 due)
 {
-    if (mode != UserMode || !due || ((PEPROCESS)thread->Process)->TimerResolution || (KiOptions & KI_OPT_PRECISE_TIMERS))
+    if (mode != UserMode || !due || __atomic_load_n(&((PEPROCESS)thread->Process)->TimerResolution, __ATOMIC_RELAXED) || (KiOptions & KI_OPT_PRECISE_TIMERS))
         return due;
     return (due + KI_CLOCK_TICK_HNS - 1) / KI_CLOCK_TICK_HNS * KI_CLOCK_TICK_HNS;
 }
 
-NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASON reason, KPROCESSOR_MODE mode,
-                       BOOLEAN alertable, PLARGE_INTEGER timeout, PKWAIT_BLOCK blocks)
+static BOOLEAN match_keyed_wait(EXP_KEYED_PARTICIPANT *entry)
+{
+    PLIST_ENTRY head = &entry->Queues[!entry->WantsWait];
+    for (PLIST_ENTRY link = head->Flink; link != head; link = link->Flink) {
+        EXP_KEYED_PARTICIPANT *peer = CONTAINING_RECORD(link, EXP_KEYED_PARTICIPANT, Link);
+        if (peer->Process == entry->Process && peer->Key == entry->Key) {
+            peer->Event.Header.SignalState = 1;
+            KiSignalWaiters(&peer->Event.Header, 0);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Each entry point supplies its wait kind so ordinary waits can omit the keyed and queue-removal branches. */
+FORCEINLINE NTSTATUS wait_objects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASON reason,
+                                  KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER timeout,
+                                  PKWAIT_BLOCK blocks, EXP_KEYED_PARTICIPANT *keyed, QUEUE_REMOVAL *removal)
 {
     PKTHREAD thread = KiCurrentThread();
     KIRQL irql = KiCurrentIrql();
@@ -301,7 +388,7 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
     ULONG64 due = 0;
     if (timeout && timeout->QuadPart != 0) {
         if (timeout->QuadPart < 0)
-            due = KiQueryInterruptTime() + (ULONG64)(-timeout->QuadPart);
+            due = KiQueryInterruptTime() + (0ull - (ULONG64)timeout->QuadPart);
         else
             due = (ULONG64)timeout->QuadPart > KeBootFiletime ? (ULONG64)timeout->QuadPart - KeBootFiletime : 1;
         due = round_to_tick(thread, mode, due);
@@ -309,6 +396,12 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
 
     for (;;) {
         ULONG64 s = KiAcquireDispatcherLock();
+
+        if (keyed && match_keyed_wait(keyed)) {
+            KiReleaseDispatcherLock(s);
+            KiCheckPreemption();
+            return STATUS_SUCCESS;
+        }
 
         if (thread->KernelApcPending && !thread->KernelApcDisable && !thread->SpecialApcDisable &&
             KeGetPcr()->Irql == PASSIVE_LEVEL) {
@@ -322,7 +415,16 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
             continue;
         }
 
-        if (type == WaitAny) {
+        if (removal) {
+            if (((PETHREAD)thread)->KernelQueue != removal->Queue) {
+                KiReleaseDispatcherLock(s);
+                return STATUS_ABANDONED;
+            }
+            if (take_queue_entries((PETHREAD)thread, removal)) {
+                KiReleaseDispatcherLock(s);
+                return STATUS_SUCCESS;
+            }
+        } else if (type == WaitAny) {
             for (ULONG i = 0; i < count; i++) {
                 PDISPATCHER_HEADER h = objects[i];
                 if (is_signaled(h, thread)) {
@@ -361,6 +463,16 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
             return STATUS_TIMEOUT;
         }
 
+        PETHREAD worker = (PETHREAD)thread;
+        if (worker->KernelQueueActive) {
+            worker->KernelQueueActive = FALSE;
+            worker->ResumeQueueSlot = !removal;
+            --worker->KernelQueue->CurrentCount;
+            wake_queue(worker->KernelQueue);
+        }
+        if (keyed)
+            InsertTailList(&keyed->Queues[keyed->WantsWait], &keyed->Link);
+
         PKWAIT_BLOCK prev = nullptr;
         thread->WaitBlockList = nullptr;
         for (ULONG i = 0; i < count; i++) {
@@ -369,9 +481,13 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
             b->Object = objects[i];
             b->WaitKey = (USHORT)i;
             b->WaitType = (UCHAR)type;
-            b->BlockState = 1;
+            b->BlockState = removal ? 3 : keyed ? 2 : 1;
             b->NextWaitBlock = nullptr;
-            InsertTailList(&((PDISPATCHER_HEADER)objects[i])->WaitListHead, &b->WaitListEntry);
+            PLIST_ENTRY list = &((PDISPATCHER_HEADER)objects[i])->WaitListHead;
+            if (removal)
+                InsertHeadList(list, &b->WaitListEntry);
+            else
+                InsertTailList(list, &b->WaitListEntry);
             if (prev)
                 prev->NextWaitBlock = b;
             else
@@ -409,6 +525,19 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
             continue;
         return (NTSTATUS)status;
     }
+}
+
+NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASON reason, KPROCESSOR_MODE mode,
+                       BOOLEAN alertable, PLARGE_INTEGER timeout, PKWAIT_BLOCK blocks)
+{
+    return wait_objects(count, objects, type, reason, mode, alertable, timeout, blocks, nullptr, nullptr);
+}
+
+NTSTATUS KiWaitForKeyedEvent(EXP_KEYED_PARTICIPANT *entry, KPROCESSOR_MODE mode, BOOLEAN alertable,
+                             PLARGE_INTEGER timeout)
+{
+    PVOID object = &entry->Event;
+    return wait_objects(1, &object, WaitAny, WrKeyedEvent, mode, alertable, timeout, nullptr, entry, nullptr);
 }
 
 NTSTATUS NTAPI KeWaitForSingleObject(PVOID object, KWAIT_REASON reason, KPROCESSOR_MODE mode, BOOLEAN alertable,
@@ -453,4 +582,103 @@ NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, P
     }
     NTSTATUS status = KiWaitObjects(0, nullptr, WaitAny, DelayExecution, mode, alertable, interval, nullptr);
     return status == STATUS_TIMEOUT ? STATUS_SUCCESS : status;
+}
+
+void NTAPI KeInitializeQueue(PRKQUEUE queue, ULONG count)
+{
+    memset(queue, 0, sizeof(*queue));
+    queue->Header.Type = QueueObject;
+    queue->Header.Size = sizeof(*queue) / sizeof(LONG);
+    InitializeListHead(&queue->Header.WaitListHead);
+    InitializeListHead(&queue->EntryListHead);
+    InitializeListHead(&queue->ThreadListHead);
+    queue->MaximumCount = count ? count : KeNumberProcessors;
+}
+
+LONG NTAPI KeReadStateQueue(PRKQUEUE queue)
+{
+    ULONG64 lock = KiAcquireDispatcherLock();
+    LONG count = queue->Header.SignalState;
+    KiReleaseDispatcherLock(lock);
+    return count;
+}
+
+static LONG insert_queue(PRKQUEUE queue, PLIST_ENTRY entry, BOOLEAN head)
+{
+    ULONG64 lock = KiAcquireDispatcherLock();
+    LONG before = queue->Header.SignalState++;
+    if (head)
+        InsertHeadList(&queue->EntryListHead, entry);
+    else
+        InsertTailList(&queue->EntryListHead, entry);
+    wake_queue(queue);
+    KiReleaseDispatcherLock(lock);
+    return before;
+}
+
+LONG NTAPI KeInsertQueue(PRKQUEUE queue, PLIST_ENTRY entry)
+{
+    return insert_queue(queue, entry, FALSE);
+}
+
+LONG NTAPI KeInsertHeadQueue(PRKQUEUE queue, PLIST_ENTRY entry)
+{
+    return insert_queue(queue, entry, TRUE);
+}
+
+ULONG NTAPI KeRemoveQueueEx(PRKQUEUE queue, KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER timeout,
+                            PLIST_ENTRY *entries, ULONG count)
+{
+    if (!count)
+        return 0;
+    PETHREAD thread = PsCurrentThread();
+    ULONG64 lock = KiAcquireDispatcherLock();
+    if (thread->KernelQueue != queue) {
+        KiLeaveKernelQueue(thread);
+        InsertTailList(&queue->ThreadListHead, &thread->KernelQueueLink);
+        thread->KernelQueue = queue;
+    }
+    KiReleaseDispatcherLock(lock);
+    QUEUE_REMOVAL removal = {.Queue = queue, .Capacity = count};
+    InitializeListHead(&removal.Removed);
+    PVOID object = queue;
+    NTSTATUS status = wait_objects(1, &object, WaitAny, WrQueue, mode, alertable, timeout,
+                                   &removal.Block, nullptr, &removal);
+    if (status == STATUS_SUCCESS) {
+        for (ULONG i = 0; i < removal.Count; i++)
+            entries[i] = RemoveHeadList(&removal.Removed);
+        return removal.Count;
+    }
+    entries[0] = (PLIST_ENTRY)(ULONG_PTR)(ULONG)status;
+    return 1;
+}
+
+PLIST_ENTRY NTAPI KeRemoveQueue(PRKQUEUE queue, KPROCESSOR_MODE mode, PLARGE_INTEGER timeout)
+{
+    PLIST_ENTRY entry;
+    KeRemoveQueueEx(queue, mode, FALSE, timeout, &entry, 1);
+    return entry;
+}
+
+PLIST_ENTRY NTAPI KeRundownQueue(PRKQUEUE queue)
+{
+    ULONG64 lock = KiAcquireDispatcherLock();
+    PLIST_ENTRY first = nullptr;
+    if (!IsListEmpty(&queue->EntryListHead)) {
+        first = queue->EntryListHead.Flink;
+        first->Blink = queue->EntryListHead.Blink;
+        first->Blink->Flink = first;
+        InitializeListHead(&queue->EntryListHead);
+    }
+    queue->Header.SignalState = 0;
+    while (!IsListEmpty(&queue->ThreadListHead)) {
+        PETHREAD thread = CONTAINING_RECORD(queue->ThreadListHead.Flink, ETHREAD, KernelQueueLink);
+        KiLeaveKernelQueue(thread);
+    }
+    while (!IsListEmpty(&queue->Header.WaitListHead)) {
+        PKWAIT_BLOCK block = CONTAINING_RECORD(queue->Header.WaitListHead.Flink, KWAIT_BLOCK, WaitListEntry);
+        KiUnwaitThread(block->Thread, STATUS_ABANDONED);
+    }
+    KiReleaseDispatcherLock(lock);
+    return first;
 }

@@ -5,6 +5,8 @@
 #include "dxgi_private.h"
 #include "../d3d11/gfxshare.h"
 #include <mime/ntuser.h>
+#include <mime/display_config.h>
+#include <mime/win32/d3d11.h>
 #include <mime/ntrtl.h>
 
 static DxgiFactory *impl(IDXGIFactory7 *iface) { return CONTAINING_RECORD(iface, DxgiFactory, iface); }
@@ -119,8 +121,18 @@ static HRESULT STDMETHODCALLTYPE factory_create_swap_chain_for_hwnd(IDXGIFactory
     if (!device || !window || !desc || !IsWindow(window))
         return DXGI_ERROR_INVALID_CALL;
     IMimeDXGIPresenter *presenter = nullptr;
-    if (FAILED(device->lpVtbl->QueryInterface(device, &IID_IMimeDXGIPresenter, (void **)&presenter)))
-        return DXGI_ERROR_INVALID_CALL;
+    HRESULT queried = device->lpVtbl->QueryInterface(device, &IID_IMimeDXGIPresenter, (void **)&presenter);
+    if (FAILED(queried)) {
+        if (queried == E_NOINTERFACE) {
+            IUnknown *d3d;
+            if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_ID3D11Device, (void **)&d3d))) {
+                d3d->lpVtbl->Release(d3d);
+                return DXGI_ERROR_UNSUPPORTED;
+            }
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        return queried;
+    }
     HRESULT hr = presenter->lpVtbl->CreateSwapChain(presenter, (IDXGIFactory *)iface, window, desc, fullscreen,
                                                     restrict_to, swapchain);
     presenter->lpVtbl->Release(presenter);
@@ -193,19 +205,13 @@ static HRESULT STDMETHODCALLTYPE factory_get_shared_resource_adapter_luid(IDXGIF
             return DXGI_ERROR_INVALID_CALL;
         own = resource = (HANDLE)(ULONG_PTR)leg.Handle;
     }
-    MimeShareBlob blob = {};
-    MimeGfxShare a = {
-        .Handle = (ULONG_PTR)resource,
-        .Kind = MIME_GFXSHARE_RESOURCE,
-        .Data = (ULONG_PTR)&blob,
-        .Size = sizeof(blob),
-    };
-    NTSTATUS status = NtGdiMimeGfxShare(MIME_GFXSHARE_OPEN, &a);
+    MIME_KMT_SHARED_LUID query = {.Resource = resource};
+    NTSTATUS status = NtGdiDdDDIGetSharedResourceAdapterLuid(&query);
     if (own)
         CloseHandle(own);
-    if (!NT_SUCCESS(status) || a.Size != sizeof(blob) || blob.magic != MIME_SHARE_MAGIC)
+    if (!NT_SUCCESS(status))
         return DXGI_ERROR_INVALID_CALL;
-    *luid = blob.adapter;
+    *luid = query.Luid;
     return S_OK;
 }
 

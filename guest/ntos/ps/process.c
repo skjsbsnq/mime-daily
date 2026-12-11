@@ -189,6 +189,7 @@ NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out)
     if (!NT_SUCCESS(status))
         return status;
     memset(process, 0, sizeof(*process));
+    ExInitializeRundownProtection(&process->ExitRundown);
     process->Pcb.Header.Type = ProcessObject;
     process->Pcb.Header.Size = sizeof(KPROCESS) / 8;
     InitializeListHead(&process->Pcb.Header.WaitListHead);
@@ -238,6 +239,7 @@ NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out)
 /* runs on the last exiting thread of the process. */
 void PspProcessExit(PEPROCESS process)
 {
+    ExWaitForRundownProtectionRelease(&process->ExitRundown);
     KiLogPrintf("process %u (%s) exited with status %08x", (ULONG)(ULONG_PTR)process->UniqueProcessId,
                 process->ImageFileName, process->ExitStatus);
     process->ExitStatusReady = TRUE;
@@ -1194,6 +1196,7 @@ void PsInitialize(void)
     PEPROCESS system;
     ObCreateObject(PsProcessTypeObject, nullptr, KernelMode, sizeof(EPROCESS), (PVOID *)&system);
     memset(system, 0, sizeof(*system));
+    ExInitializeRundownProtection(&system->ExitRundown);
     system->Pcb.Header.Type = ProcessObject;
     InitializeListHead(&system->Pcb.Header.WaitListHead);
     InitializeListHead(&system->Pcb.ThreadListHead);

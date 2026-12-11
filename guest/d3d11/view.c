@@ -7,6 +7,20 @@
 
 #define VTBL_FN(f) ((void *)(f))
 
+typedef struct D3dSwapchainBinding {
+    VkImageView image_view;
+    UINT heap_index;
+} D3dSwapchainBinding;
+
+struct D3dSwapchainView {
+    D3dSwapchainView *next;
+    D3dView *view;
+    VkImageViewCreateInfo info;
+    VkImageUsageFlags usage;
+    D3dSwapchainBinding backing;
+    D3dSwapchainBinding images[D3D_SWAPCHAIN_IMAGES];
+};
+
 static D3dView *impl(void *iface) { return CONTAINING_RECORD(iface, D3dView, iface); }
 
 D3dView *D3dViewFrom(void *iface, D3dViewKind kind)
@@ -49,6 +63,28 @@ static void view_destroy(D3dView *view)
 {
     D3dDevice *device = view->child.device;
     UINT64 serial = D3D_MAX(view->resource->last_use, device->next_serial);
+    D3dResource *r = view->resource;
+    D3dSwapchainView *swap = view->swapchain_view;
+    if (swap) {
+        AcquireSRWLockExclusive(&r->swapchain_views_lock);
+        for (D3dSwapchainView **link = &r->swapchain_views; *link; link = &(*link)->next)
+            if (*link == swap) {
+                *link = swap->next;
+                break;
+            }
+        for (UINT i = 0; i < D3D_SWAPCHAIN_IMAGES; i++) {
+            D3dSwapchainBinding *b = &swap->images[i];
+            D3dDefer(device, r->last_use, D3D_GARBAGE_IMAGE_VIEW, (UINT64)b->image_view);
+            if (b->heap_index)
+                D3dHeapFree(device, view->heap_kind, b->heap_index);
+        }
+        if (swap->view) {
+            view->image_view = swap->backing.image_view;
+            view->heap_index = swap->backing.heap_index;
+        }
+        ReleaseSRWLockExclusive(&r->swapchain_views_lock);
+        HeapFree(GetProcessHeap(), 0, swap);
+    }
     D3dDefer(device, serial, D3D_GARBAGE_IMAGE_VIEW, (UINT64)view->image_view);
     D3dDefer(device, serial, D3D_GARBAGE_BUFFER_VIEW, (UINT64)view->buffer_view);
     if (view->heap_index)
@@ -317,13 +353,87 @@ static VkResult image_view(D3dDevice *device, D3dView *view, VkImageViewType typ
     VkImageViewUsageCreateInfo usage_info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     usage_info.usage = usage;
     VkImageViewCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage_info};
-    info.image = view->resource->tex.image;
+    info.image = view->resource->backing_image ? view->resource->backing_image : view->resource->tex.image;
     info.viewType = type;
     info.format = format;
     info.components = swizzle;
     info.subresourceRange = view->range;
     view->format = format;
+    if (view->resource->backing_image) {
+        view->swapchain_view = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*view->swapchain_view));
+        if (!view->swapchain_view)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        view->swapchain_view->info = info;
+        view->swapchain_view->info.pNext = nullptr;
+        view->swapchain_view->usage = usage;
+    }
     return device->vk.vkCreateImageView(device->vk.device, &info, nullptr, &view->image_view);
+}
+
+static BOOL prepare_swapchain_view(D3dSwapchainView *swap, VkImage image, UINT index)
+{
+    D3dSwapchainBinding *binding = &swap->images[index];
+    if (binding->image_view)
+        return TRUE;
+    D3dView *view = swap->view;
+    D3dDevice *device = view->child.device;
+    D3dVk *vk = &device->vk;
+    VkImageViewUsageCreateInfo usage = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, swap->usage};
+    VkImageViewCreateInfo info = swap->info;
+    info.pNext = &usage;
+    info.image = image;
+    if (vk->vkCreateImageView(vk->device, &info, nullptr, &binding->image_view) != VK_SUCCESS)
+        return FALSE;
+    if (swap->backing.heap_index) {
+        binding->heap_index = D3dHeapAlloc(device, view->heap_kind);
+        if (!binding->heap_index) {
+            vk->vkDestroyImageView(vk->device, binding->image_view, nullptr);
+            binding->image_view = VK_NULL_HANDLE;
+            return FALSE;
+        }
+        D3dHeapWriteImage(device, view->heap_kind, binding->heap_index, binding->image_view);
+    }
+    return TRUE;
+}
+
+BOOL D3dResourceRotateSwapchainImage(D3dResource *r, VkImage image, UINT index)
+{
+    AcquireSRWLockExclusive(&r->swapchain_views_lock);
+    for (D3dSwapchainView *v = r->swapchain_views; v; v = v->next)
+        if (!prepare_swapchain_view(v, image, index)) {
+            ReleaseSRWLockExclusive(&r->swapchain_views_lock);
+            return FALSE;
+        }
+    for (D3dSwapchainView *v = r->swapchain_views; v; v = v->next) {
+        v->view->image_view = v->images[index].image_view;
+        v->view->heap_index = v->images[index].heap_index;
+    }
+    r->tex.image = image;
+    r->swapchain_image = index;
+    ReleaseSRWLockExclusive(&r->swapchain_views_lock);
+    return TRUE;
+}
+
+/* The old generation has finished on the GPU before its views are destroyed. */
+void D3dResourceRestoreSwapchainImage(D3dResource *r)
+{
+    D3dDevice *device = r->child.device;
+    AcquireSRWLockExclusive(&r->swapchain_views_lock);
+    for (D3dSwapchainView *v = r->swapchain_views; v; v = v->next) {
+        for (UINT i = 0; i < D3D_SWAPCHAIN_IMAGES; i++) {
+            D3dSwapchainBinding *b = &v->images[i];
+            if (b->image_view)
+                device->vk.vkDestroyImageView(device->vk.device, b->image_view, nullptr);
+            if (b->heap_index)
+                D3dHeapFree(device, v->view->heap_kind, b->heap_index);
+        }
+        memset(v->images, 0, sizeof(v->images));
+        v->view->image_view = v->backing.image_view;
+        v->view->heap_index = v->backing.heap_index;
+    }
+    r->tex.image = r->backing_image;
+    r->swapchain_image = D3D_SWAPCHAIN_IMAGES;
+    ReleaseSRWLockExclusive(&r->swapchain_views_lock);
 }
 
 /* writes the texel view of the buffer's current range to the view's own heap index. */
@@ -787,6 +897,25 @@ HRESULT D3dCreateView(D3dDevice *device, D3dViewKind kind, ID3D11Resource *resou
     if (FAILED(hr)) {
         view_destroy(view);
         return hr;
+    }
+    if (view->swapchain_view) {
+        D3dSwapchainView *v = view->swapchain_view;
+        v->view = view;
+        v->backing = (D3dSwapchainBinding){view->image_view, view->heap_index};
+        AcquireSRWLockExclusive(&r->swapchain_views_lock);
+        UINT index = r->swapchain_image;
+        if (index < D3D_SWAPCHAIN_IMAGES && !prepare_swapchain_view(v, r->tex.image, index)) {
+            ReleaseSRWLockExclusive(&r->swapchain_views_lock);
+            view_destroy(view);
+            return E_OUTOFMEMORY;
+        }
+        if (index < D3D_SWAPCHAIN_IMAGES) {
+            view->image_view = v->images[index].image_view;
+            view->heap_index = v->images[index].heap_index;
+        }
+        v->next = r->swapchain_views;
+        r->swapchain_views = v;
+        ReleaseSRWLockExclusive(&r->swapchain_views_lock);
     }
     *out = view;
     return S_OK;

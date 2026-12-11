@@ -19,6 +19,7 @@ typedef struct FS_RANGE_LOCK {
 
 static FAST_MUTEX g_lock;
 static FS_RANGE_LOCK *g_active, *g_pending;
+static FS_IO_RANGE *g_io;
 
 void FsLocksInitialize(void)
 {
@@ -27,10 +28,13 @@ void FsLocksInitialize(void)
 
 static BOOLEAN overlaps(const FS_RANGE_LOCK *a, const FS_RANGE_LOCK *b)
 {
-    if ((!a->Length && !b->Length) || (!a->Length && !a->Start) || (!b->Length && !b->Start))
+    if (a->Volume != b->Volume || a->FileId != b->FileId)
         return FALSE;
-    return a->Volume == b->Volume && a->FileId == b->FileId &&
-           a->Start <= b->Start + b->Length - 1 && b->Start <= a->Start + a->Length - 1;
+    if (a->Start < b->Start)
+        return b->Start - a->Start < a->Length;
+    if (b->Start < a->Start)
+        return a->Start - b->Start < b->Length;
+    return a->Length && b->Length;
 }
 
 static BOOLEAN same_owner(const FS_RANGE_LOCK *a, const FS_RANGE_LOCK *b)
@@ -38,10 +42,26 @@ static BOOLEAN same_owner(const FS_RANGE_LOCK *a, const FS_RANGE_LOCK *b)
     return a->File == b->File && a->Process == b->Process && a->Key == b->Key;
 }
 
+static BOOLEAN io_conflict(const FS_RANGE_LOCK *lock, const FS_IO_RANGE *io)
+{
+    if (!lock->Length || lock->Volume != io->Volume || lock->FileId != io->FileId)
+        return FALSE;
+    /* Host append determines the offset at the write, including concurrent host writers. */
+    if (io->Append)
+        return TRUE;
+    FS_RANGE_LOCK range = {.File = io->File, .Process = io->Process, .Volume = io->Volume, .FileId = io->FileId,
+                           .Start = io->Start, .Length = io->Length, .Key = io->Key};
+    return overlaps(lock, &range) && (io->Write ? !lock->Exclusive || !same_owner(lock, &range) :
+                                                lock->Exclusive && !same_owner(lock, &range));
+}
+
 static BOOLEAN conflict(const FS_RANGE_LOCK *wanted)
 {
     for (FS_RANGE_LOCK *lock = g_active; lock; lock = lock->Next)
         if (overlaps(wanted, lock) && (wanted->Exclusive || (lock->Exclusive && !same_owner(wanted, lock))))
+            return TRUE;
+    for (FS_IO_RANGE *io = g_io; io; io = io->Next)
+        if (io_conflict(wanted, io))
             return TRUE;
     return FALSE;
 }
@@ -107,14 +127,16 @@ static NTSTATUS capture_range(PFILE_OBJECT file, PLARGE_INTEGER offset, PLARGE_I
     }
     if (!NT_SUCCESS(status))
         return status;
-    if (size.QuadPart && (ULONG64)start.QuadPart + (ULONG64)size.QuadPart - 1 < (ULONG64)start.QuadPart)
+    /* LockFileEx passes unsigned DWORD pairs, including whole-file lengths above INT64_MAX. */
+    ULONG64 first = (ULONG64)start.QuadPart, count = (ULONG64)size.QuadPart;
+    if (count && count - 1 > ~(ULONG64)0 - first)
         return STATUS_INVALID_LOCK_RANGE;
     if (!MimeFsLockIdentity(file, &range->Volume, &range->FileId))
         return STATUS_INVALID_DEVICE_REQUEST;
     range->File = file;
     range->Process = PsCurrentProcess();
-    range->Start = start.QuadPart;
-    range->Length = size.QuadPart;
+    range->Start = first;
+    range->Length = count;
     range->Key = key;
     return STATUS_SUCCESS;
 }
@@ -225,15 +247,16 @@ NTSTATUS NTAPI NtUnlockFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PLARGE_INTEGER
     return NT_SUCCESS(copied) ? status : copied;
 }
 
-NTSTATUS FsLocksCancel(PFILE_OBJECT file, PETHREAD thread, PVOID iosb)
+static NTSTATUS cancel(PFILE_OBJECT file, PEPROCESS process, PETHREAD thread, PVOID iosb, BOOLEAN synchronous)
 {
     LIST_ENTRY ready;
     InitializeListHead(&ready);
     ExAcquireFastMutex(&g_lock);
     for (FS_RANGE_LOCK **link = &g_pending; *link;) {
         FS_RANGE_LOCK *lock = *link;
-        if (lock->File != file || lock->Process != PsCurrentProcess() ||
-            (thread && lock->Request->Thread != thread) || (iosb && ((ULONG_PTR)lock->Request->Iosb & ~(ULONG_PTR)1) != ((ULONG_PTR)iosb & ~(ULONG_PTR)1))) {
+        if ((file && lock->File != file) || (process && lock->Process != process) ||
+            (thread && lock->Request->Thread != thread) || (synchronous && !lock->Request->Waiter) ||
+            (iosb && ((ULONG_PTR)lock->Request->Iosb >> 1) != ((ULONG_PTR)iosb >> 1))) {
             link = &lock->Next;
             continue;
         }
@@ -245,6 +268,16 @@ NTSTATUS FsLocksCancel(PFILE_OBJECT file, PETHREAD thread, PVOID iosb)
     BOOLEAN found = !IsListEmpty(&ready);
     finish(&ready);
     return found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+NTSTATUS FsLocksCancel(PFILE_OBJECT file, PETHREAD thread, PVOID iosb)
+{
+    return cancel(file, PsCurrentProcess(), thread, iosb, FALSE);
+}
+
+NTSTATUS FsLocksCancelThread(PETHREAD thread, PVOID iosb, BOOLEAN synchronous)
+{
+    return cancel(nullptr, nullptr, thread, iosb, synchronous);
 }
 
 void FsLocksCleanup(PFILE_OBJECT file, PEPROCESS process)
@@ -283,33 +316,42 @@ void FsLocksCleanup(PFILE_OBJECT file, PEPROCESS process)
     finish(&ready);
 }
 
-/* whether any byte range of the file is locked, so a write that cannot name its offset yet need not look for one. */
-BOOLEAN FsLocksHeld(PFILE_OBJECT file)
+NTSTATUS FsLocksBeginIo(FS_IO_RANGE *range, PFILE_OBJECT file, PEPROCESS process, BOOLEAN write,
+                         ULONG64 start, ULONG64 length, ULONG key, BOOLEAN append)
 {
-    FS_RANGE_LOCK probe = {};
-    if (!MimeFsLockIdentity(file, &probe.Volume, &probe.FileId))
-        return FALSE;
-    BOOLEAN held = FALSE;
+    *range = (FS_IO_RANGE){.File = file, .Process = process, .Start = start, .Length = length,
+                           .Key = key, .Write = write, .Append = append};
+    if (!length || !MimeFsLockIdentity(file, &range->Volume, &range->FileId))
+        return STATUS_SUCCESS;
+    if (!append && (start > 0x7fffffffffffffffULL || length - 1 > 0x7fffffffffffffffULL - start))
+        return STATUS_INVALID_LOCK_RANGE;
     ExAcquireFastMutex(&g_lock);
-    for (FS_RANGE_LOCK *lock = g_active; lock && !held; lock = lock->Next)
-        held = lock->Volume == probe.Volume && lock->FileId == probe.FileId;
+    for (FS_RANGE_LOCK *lock = g_active; lock; lock = lock->Next) {
+        if (io_conflict(lock, range)) {
+            ExReleaseFastMutex(&g_lock);
+            return STATUS_FILE_LOCK_CONFLICT;
+        }
+    }
+    range->Held = TRUE;
+    range->Next = g_io;
+    g_io = range;
     ExReleaseFastMutex(&g_lock);
-    return held;
+    return STATUS_SUCCESS;
 }
 
-NTSTATUS FsLocksCheck(PFILE_OBJECT file, BOOLEAN write, ULONG64 start, ULONG length, ULONG key)
+void FsLocksEndIo(FS_IO_RANGE *range)
 {
-    FS_RANGE_LOCK range = {.File = file, .Process = PsCurrentProcess(), .Start = start, .Length = length, .Key = key};
-    if (!length || !MimeFsLockIdentity(file, &range.Volume, &range.FileId))
-        return STATUS_SUCCESS;
-    NTSTATUS status = STATUS_SUCCESS;
+    if (!range->Held)
+        return;
+    LIST_ENTRY ready;
+    InitializeListHead(&ready);
     ExAcquireFastMutex(&g_lock);
-    for (FS_RANGE_LOCK *lock = g_active; lock; lock = lock->Next)
-        if (overlaps(lock, &range) && (write ? !lock->Exclusive || !same_owner(lock, &range) :
-                                               lock->Exclusive && !same_owner(lock, &range))) {
-            status = STATUS_FILE_LOCK_CONFLICT;
-            break;
-        }
+    FS_IO_RANGE **link = &g_io;
+    while (*link != range)
+        link = &(*link)->Next;
+    *link = range->Next;
+    if (g_pending)
+        grant_waiters(&ready);
     ExReleaseFastMutex(&g_lock);
-    return status;
+    finish(&ready);
 }

@@ -20,6 +20,7 @@
  * name is not kept, as a host link has one text only.
  */
 #include "vmm.h"
+#include "boot_record.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -327,6 +328,8 @@ uint64_t mime_fs_reparse_set(MimeVm *vm, MimeFsHandle *fh, uint64_t pa)
         if (tag != r.tag)
             return MIME_HC_STATUS_TAG_MISMATCH;
     } else if (S_ISDIR(st.st_mode)) {
+        if (mime_boot_directory_protected(&st))
+            return MIME_HC_STATUS_ACCESS_DENIED;
         directory = true;
         if (!directory_is_empty(fh->host_path))
             return MIME_HC_STATUS_NOT_EMPTY;

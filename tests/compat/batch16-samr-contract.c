@@ -23,6 +23,11 @@ static void free_alias_info(SAMPR_ALIAS_INFO_BUFFER *info)
 static void run(void)
 {
     SAMPR_HANDLE server = nullptr, domain = nullptr, alias = nullptr, read = nullptr, builtin = nullptr;
+    auth_level = RPC_C_AUTHN_LEVEL_PKT_INTEGRITY;
+    check(!samr_SamrConnect2(nullptr, &server, 0x20) && server, "integrity-level local binding can query SAM");
+    if (server)
+        samr_SamrCloseHandle(&server);
+    auth_level = RPC_C_AUTHN_LEVEL_PKT_PRIVACY;
     check(!samr_SamrConnect2(nullptr, &server, 0x30) && server, "authenticated SAM server connection");
     HANDLE token = nullptr;
     BYTE data[256], domain_sid[68];

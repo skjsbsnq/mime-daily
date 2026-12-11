@@ -67,6 +67,7 @@ typedef struct Request {
     VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rt_maintenance;
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_pipeline;
     VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesEXT group_handles;
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2;
 } Request;
 
 typedef struct Props {
@@ -139,6 +140,14 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     }
     BOOL shader_object = ok11;
     BOOL descriptor_buffer = ok12;
+    char fast_math[2];
+    DWORD error = GetLastError();
+    DWORD length = GetEnvironmentVariableA("MIME_D3D11_FAST_MATH", fast_math, sizeof(fast_math));
+    SetLastError(error);
+    BOOL has_float_controls2 = shader_object && length == 1 && fast_math[0] == '1' &&
+                               has_extension(available, count, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
+    if (has_float_controls2)
+        r->names[n++] = VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME;
 #define WANT(name, flag)                                                                                               \
     if (has_extension(available, count, name)) {                                                                     \
         r->names[n++] = name;                                                                                          \
@@ -276,6 +285,10 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         SET(r->derivatives, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR);
         LINK(r->derivatives);
     }
+    if (has_float_controls2) {
+        SET(r->float_controls2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
+        LINK(r->float_controls2);
+    }
     if (p->has_rt) {
         SET(r->as, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
         SET(r->ray_query, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
@@ -390,6 +403,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     /* for copies between depth or stencil and color images. */
     if (!r->maintenance8.maintenance8)
         p->has_maintenance8 = FALSE;
+    p->has_float_controls2 = r->float_controls2.shaderFloatControls2;
     /* builds run on the gpu only, without capture and replay. */
     r->as.accelerationStructureCaptureReplay = r->as.accelerationStructureHostCommands = FALSE;
     r->as.accelerationStructureIndirectBuild = FALSE;
@@ -575,7 +589,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
 
 _Static_assert(sizeof(MimeVkProfile) <= MIME_VK_PROFILE_BYTES, "the profile fits what dxgi keeps");
 
-HRESULT MimeVkAcquire(IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v, MimeVkShared *out)
+HRESULT MimeVkAcquire(IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v, BOOL windowed, MimeVkShared *out)
 {
     memset(out, 0, sizeof(*out));
     IMimeDXGIAdapter *mime = nullptr;
@@ -600,6 +614,7 @@ HRESULT MimeVkAcquire(IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v, MimeVkSh
         } else {
             hr = build(&fn, (VkPhysicalDevice)v->PhysicalDevice, profile, request);
             if (SUCCEEDED(hr)) {
+                profile->windowed = windowed;
                 hr = mime->lpVtbl->AcquireSharedVulkan(mime, &request->info, profile, sizeof(*profile), &shared);
                 if (FAILED(hr))
                     profile_log("d3d: vkCreateDevice failed");

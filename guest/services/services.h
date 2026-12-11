@@ -169,6 +169,7 @@ struct SERVICE {
     DWORD StartPending; /* a thread is starting it. */
     /* for the recovery actions. */
     DWORD FailureCount;
+    DWORD RestartBackoff;
     ULONGLONG LastFailureTick;
     PSECURITY_DESCRIPTOR Sd;
     NOTIFY *Notify;
@@ -420,6 +421,7 @@ DWORD SspiRedeem(DWORD pid, const UCHAR *id, UINT64 *handle);
 
 /* boot.c */
 void BootStart(void);
+DWORD BootAcceptConfiguration(void);
 void TriggerStart(void);
 void ShutdownInit(void);
 void TimerAdd(DWORD delay, void (*callback)(void *), void *context);

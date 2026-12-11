@@ -61,6 +61,7 @@ typedef enum _KOBJECTS {
     TimerSynchronizationObject = 9,
     ApcObject = 18,
     DpcObject = 19,
+    DeviceQueueObject = 20,
 } KOBJECTS;
 
 typedef struct _DISPATCHER_HEADER {
@@ -119,6 +120,15 @@ typedef struct _KTIMER {
     LONG Period;
 } KTIMER, *PKTIMER, *PRKTIMER;
 MIME_STATIC_ASSERT(sizeof(KTIMER) == 0x40, "KTIMER");
+
+typedef struct _KQUEUE {
+    DISPATCHER_HEADER Header;
+    LIST_ENTRY EntryListHead;
+    volatile ULONG CurrentCount;
+    ULONG MaximumCount;
+    LIST_ENTRY ThreadListHead;
+} KQUEUE, *PKQUEUE, *PRKQUEUE;
+MIME_STATIC_ASSERT(sizeof(KQUEUE) == 0x40, "KQUEUE");
 
 typedef enum _KAPC_ENVIRONMENT {
     OriginalApcEnvironment,
@@ -262,6 +272,12 @@ typedef struct _MDL {
 #define MDL_MAPPED_TO_SYSTEM_VA 0x0001
 #define MDL_PAGES_LOCKED 0x0002
 #define MDL_SOURCE_IS_NONPAGED_POOL 0x0004
+#define MDL_PARTIAL 0x0010
+#define MDL_PARTIAL_HAS_BEEN_MAPPED 0x0020
+#define MDL_WRITE_OPERATION 0x0080
+#define MDL_PARENT_MAPPED_SYSTEM_VA 0x0100
+#define MdlMappingNoWrite 0x80000000u
+#define MdlMappingNoExecute 0x40000000u
 
 typedef LARGE_INTEGER PHYSICAL_ADDRESS, *PPHYSICAL_ADDRESS;
 
@@ -328,6 +344,7 @@ typedef LARGE_INTEGER PHYSICAL_ADDRESS, *PPHYSICAL_ADDRESS;
 #define DO_EXCLUSIVE 0x00000008
 #define DO_DIRECT_IO 0x00000010
 #define DO_DEVICE_INITIALIZING 0x00000080
+#define DO_BUS_ENUMERATED_DEVICE 0x00001000
 
 #define FILE_DEVICE_DISK 0x00000007
 #define FILE_DEVICE_DISK_FILE_SYSTEM 0x00000008
@@ -351,6 +368,7 @@ typedef LARGE_INTEGER PHYSICAL_ADDRESS, *PPHYSICAL_ADDRESS;
 #define IRP_NOCACHE 0x00000001
 #define IRP_PAGING_IO 0x00000002
 #define IRP_SYNCHRONOUS_API 0x00000004
+#define IRP_ASSOCIATED_IRP 0x00000008
 #define IRP_BUFFERED_IO 0x00000010
 #define IRP_DEALLOCATE_BUFFER 0x00000020
 #define IRP_INPUT_OPERATION 0x00000040
@@ -369,6 +387,59 @@ typedef struct _IO_SECURITY_CONTEXT {
     ACCESS_MASK GrantedAccess;
     BOOLEAN Checked;
 } IO_SECURITY_CONTEXT, *PIO_SECURITY_CONTEXT;
+
+/* the power manager. */
+#ifndef MIME_SYSTEM_POWER_STATE_DEFINED
+#define MIME_SYSTEM_POWER_STATE_DEFINED
+typedef enum _SYSTEM_POWER_STATE {
+    PowerSystemUnspecified = 0,
+    PowerSystemWorking = 1,
+    PowerSystemSleeping1 = 2,
+    PowerSystemSleeping2 = 3,
+    PowerSystemSleeping3 = 4,
+    PowerSystemHibernate = 5,
+    PowerSystemShutdown = 6,
+    PowerSystemMaximum = 7
+} SYSTEM_POWER_STATE, *PSYSTEM_POWER_STATE;
+#endif
+
+typedef enum _DEVICE_POWER_STATE {
+    PowerDeviceUnspecified = 0,
+    PowerDeviceD0,
+    PowerDeviceD1,
+    PowerDeviceD2,
+    PowerDeviceD3,
+    PowerDeviceMaximum
+} DEVICE_POWER_STATE, *PDEVICE_POWER_STATE;
+
+typedef union _POWER_STATE {
+    SYSTEM_POWER_STATE SystemState;
+    DEVICE_POWER_STATE DeviceState;
+} POWER_STATE, *PPOWER_STATE;
+
+typedef enum _POWER_STATE_TYPE { SystemPowerState = 0, DevicePowerState } POWER_STATE_TYPE, *PPOWER_STATE_TYPE;
+
+typedef enum {
+    PowerActionNone = 0,
+    PowerActionReserved,
+    PowerActionSleep,
+    PowerActionHibernate,
+    PowerActionShutdown,
+    PowerActionShutdownReset,
+    PowerActionShutdownOff,
+    PowerActionWarmEject,
+    PowerActionDisplayOff
+} POWER_ACTION, *PPOWER_ACTION;
+
+#define IRP_MN_WAIT_WAKE 0x00
+#define IRP_MN_POWER_SEQUENCE 0x01
+#define IRP_MN_SET_POWER 0x02
+#define IRP_MN_QUERY_POWER 0x03
+
+#define IRP_MN_START_DEVICE 0x00
+#define IRP_MN_REMOVE_DEVICE 0x02
+#define IRP_MN_STOP_DEVICE 0x04
+#define IRP_MN_SURPRISE_REMOVAL 0x17
 
 typedef struct _IO_STACK_LOCATION {
     UCHAR MajorFunction;
@@ -429,6 +500,18 @@ typedef struct _IO_STACK_LOCATION {
             PVOID Type3InputBuffer;
         } DeviceIoControl;
         struct {
+            SYSTEM_POWER_STATE PowerState;
+        } WaitWake;
+        struct {
+            union {
+                ULONG SystemContext;
+                ULONG SystemPowerStateContext;
+            };
+            DECLSPEC_ALIGN(8) POWER_STATE_TYPE Type;
+            DECLSPEC_ALIGN(8) POWER_STATE State;
+            DECLSPEC_ALIGN(8) POWER_ACTION ShutdownType;
+        } Power;
+        struct {
             PVOID Argument1;
             PVOID Argument2;
             PVOID Argument3;
@@ -454,6 +537,29 @@ typedef struct _KDEVICE_QUEUE_ENTRY {
     ULONG SortKey;
     BOOLEAN Inserted;
 } KDEVICE_QUEUE_ENTRY, *PKDEVICE_QUEUE_ENTRY;
+
+typedef struct _KDEVICE_QUEUE {
+    CSHORT Type;
+    CSHORT Size;
+    LIST_ENTRY DeviceListHead;
+    KSPIN_LOCK Lock;
+    union {
+        BOOLEAN Busy;
+        struct {
+            LONG64 Reserved : 8;
+            LONG64 Hint : 56;
+        };
+    };
+} KDEVICE_QUEUE, *PKDEVICE_QUEUE;
+MIME_STATIC_ASSERT(sizeof(KDEVICE_QUEUE) == 0x28, "KDEVICE_QUEUE");
+
+NTKERNELAPI void NTAPI KeInitializeDeviceQueue(PKDEVICE_QUEUE queue);
+NTKERNELAPI BOOLEAN NTAPI KeInsertDeviceQueue(PKDEVICE_QUEUE queue, PKDEVICE_QUEUE_ENTRY entry);
+NTKERNELAPI BOOLEAN NTAPI KeInsertByKeyDeviceQueue(PKDEVICE_QUEUE queue, PKDEVICE_QUEUE_ENTRY entry, ULONG key);
+NTKERNELAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveDeviceQueue(PKDEVICE_QUEUE queue);
+NTKERNELAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveByKeyDeviceQueue(PKDEVICE_QUEUE queue, ULONG key);
+NTKERNELAPI PKDEVICE_QUEUE_ENTRY NTAPI KeRemoveByKeyDeviceQueueIfBusy(PKDEVICE_QUEUE queue, ULONG key);
+NTKERNELAPI BOOLEAN NTAPI KeRemoveEntryDeviceQueue(PKDEVICE_QUEUE queue, PKDEVICE_QUEUE_ENTRY entry);
 
 typedef struct _IRP {
     CSHORT Type;
@@ -577,7 +683,7 @@ typedef struct DECLSPEC_ALIGN(16) _DEVICE_OBJECT {
     CCHAR StackSize;
     ULONG64 QueueReserved[9];
     ULONG AlignmentRequirement;
-    ULONG64 DeviceQueue[5];
+    KDEVICE_QUEUE DeviceQueue;
     KDPC Dpc;
     ULONG ActiveThreadCount;
     PVOID SecurityDescriptor;
@@ -689,6 +795,106 @@ FORCEINLINE void IoSetCompletionRoutine(PIRP irp, PIO_COMPLETION_ROUTINE routine
         next->Control |= SL_INVOKE_ON_CANCEL;
 }
 
+typedef struct _IO_REMOVE_LOCK_COMMON_BLOCK {
+    BOOLEAN Removed;
+    BOOLEAN Reserved[3];
+    volatile LONG IoCount;
+    KEVENT RemoveEvent;
+} IO_REMOVE_LOCK_COMMON_BLOCK;
+
+typedef struct _IO_REMOVE_LOCK_TRACKING_BLOCK {
+    struct _IO_REMOVE_LOCK_TRACKING_BLOCK *Link;
+    PVOID Tag;
+    LARGE_INTEGER TimeLocked;
+    PCSTR File;
+    ULONG Line;
+} IO_REMOVE_LOCK_TRACKING_BLOCK, *PIO_REMOVE_LOCK_TRACKING_BLOCK;
+
+typedef struct _IO_REMOVE_LOCK_DBG_BLOCK {
+    LONG Signature;
+    ULONG HighWatermark;
+    LONGLONG MaxLockedTicks;
+    LONG AllocateTag;
+    LIST_ENTRY LockList;
+    KSPIN_LOCK Spin;
+    volatile LONG LowMemoryCount;
+    ULONG Reserved1[4];
+    PVOID Reserved2;
+    PIO_REMOVE_LOCK_TRACKING_BLOCK Blocks;
+} IO_REMOVE_LOCK_DBG_BLOCK;
+
+typedef struct _IO_REMOVE_LOCK {
+    IO_REMOVE_LOCK_COMMON_BLOCK Common;
+} IO_REMOVE_LOCK, *PIO_REMOVE_LOCK;
+MIME_STATIC_ASSERT(sizeof(IO_REMOVE_LOCK) == 0x20, "IO_REMOVE_LOCK");
+MIME_STATIC_ASSERT(sizeof(IO_REMOVE_LOCK_COMMON_BLOCK) + sizeof(IO_REMOVE_LOCK_DBG_BLOCK) == 120, "IO_REMOVE_LOCK dbg");
+
+/* cancel safe queues: the driver's routines, and the context that pairs a queued irp with its queue. */
+#define IO_TYPE_CSQ_IRP_CONTEXT 1
+#define IO_TYPE_CSQ 2
+#define IO_TYPE_CSQ_EX 3
+
+struct _IO_CSQ;
+typedef struct _IO_CSQ_IRP_CONTEXT {
+    ULONG Type;
+    PIRP Irp;
+    struct _IO_CSQ *Csq;
+} IO_CSQ_IRP_CONTEXT, *PIO_CSQ_IRP_CONTEXT;
+
+typedef void(NTAPI *PIO_CSQ_INSERT_IRP)(struct _IO_CSQ *Csq, PIRP Irp);
+typedef NTSTATUS(NTAPI *PIO_CSQ_INSERT_IRP_EX)(struct _IO_CSQ *Csq, PIRP Irp, PVOID InsertContext);
+typedef void(NTAPI *PIO_CSQ_REMOVE_IRP)(struct _IO_CSQ *Csq, PIRP Irp);
+typedef PIRP(NTAPI *PIO_CSQ_PEEK_NEXT_IRP)(struct _IO_CSQ *Csq, PIRP Irp, PVOID PeekContext);
+typedef void(NTAPI *PIO_CSQ_ACQUIRE_LOCK)(struct _IO_CSQ *Csq, PKIRQL Irql);
+typedef void(NTAPI *PIO_CSQ_RELEASE_LOCK)(struct _IO_CSQ *Csq, KIRQL Irql);
+typedef void(NTAPI *PIO_CSQ_COMPLETE_CANCELED_IRP)(struct _IO_CSQ *Csq, PIRP Irp);
+
+typedef struct _IO_CSQ {
+    ULONG Type;
+    PIO_CSQ_INSERT_IRP CsqInsertIrp;
+    PIO_CSQ_REMOVE_IRP CsqRemoveIrp;
+    PIO_CSQ_PEEK_NEXT_IRP CsqPeekNextIrp;
+    PIO_CSQ_ACQUIRE_LOCK CsqAcquireLock;
+    PIO_CSQ_RELEASE_LOCK CsqReleaseLock;
+    PIO_CSQ_COMPLETE_CANCELED_IRP CsqCompleteCanceledIrp;
+    PVOID ReservePointer;
+} IO_CSQ, *PIO_CSQ;
+MIME_STATIC_ASSERT(sizeof(IO_CSQ) == 0x40, "IO_CSQ");
+
+/* who has a file open for what, kept by file systems in their own structures. */
+typedef struct _SHARE_ACCESS {
+    ULONG OpenCount;
+    ULONG Readers;
+    ULONG Writers;
+    ULONG Deleters;
+    ULONG SharedRead;
+    ULONG SharedWrite;
+    ULONG SharedDelete;
+} SHARE_ACCESS, *PSHARE_ACCESS;
+
+NTKERNELAPI void NTAPI IoAcquireCancelSpinLock(PKIRQL irql);
+NTKERNELAPI void NTAPI IoReleaseCancelSpinLock(KIRQL irql);
+NTKERNELAPI BOOLEAN NTAPI IoCancelIrp(PIRP irp);
+NTKERNELAPI void NTAPI IoInitializeRemoveLockEx(PIO_REMOVE_LOCK lock, ULONG tag, ULONG minutes, ULONG high_watermark, ULONG size);
+NTKERNELAPI NTSTATUS NTAPI IoAcquireRemoveLockEx(PIO_REMOVE_LOCK lock, PVOID tag, PCSTR file, ULONG line, ULONG size);
+NTKERNELAPI void NTAPI IoReleaseRemoveLockEx(PIO_REMOVE_LOCK lock, PVOID tag, ULONG size);
+NTKERNELAPI void NTAPI IoReleaseRemoveLockAndWaitEx(PIO_REMOVE_LOCK lock, PVOID tag, ULONG size);
+NTKERNELAPI NTSTATUS NTAPI IoCsqInitialize(PIO_CSQ csq, PIO_CSQ_INSERT_IRP insert, PIO_CSQ_REMOVE_IRP remove,
+                               PIO_CSQ_PEEK_NEXT_IRP peek, PIO_CSQ_ACQUIRE_LOCK acquire, PIO_CSQ_RELEASE_LOCK release,
+                               PIO_CSQ_COMPLETE_CANCELED_IRP complete);
+NTKERNELAPI NTSTATUS NTAPI IoCsqInitializeEx(PIO_CSQ csq, PIO_CSQ_INSERT_IRP_EX insert, PIO_CSQ_REMOVE_IRP remove,
+                                 PIO_CSQ_PEEK_NEXT_IRP peek, PIO_CSQ_ACQUIRE_LOCK acquire,
+                                 PIO_CSQ_RELEASE_LOCK release, PIO_CSQ_COMPLETE_CANCELED_IRP complete);
+NTKERNELAPI NTSTATUS NTAPI IoCsqInsertIrpEx(PIO_CSQ csq, PIRP irp, PIO_CSQ_IRP_CONTEXT context, PVOID insert_context);
+NTKERNELAPI void NTAPI IoCsqInsertIrp(PIO_CSQ csq, PIRP irp, PIO_CSQ_IRP_CONTEXT context);
+NTKERNELAPI PIRP NTAPI IoCsqRemoveNextIrp(PIO_CSQ csq, PVOID peek_context);
+NTKERNELAPI PIRP NTAPI IoCsqRemoveIrp(PIO_CSQ csq, PIO_CSQ_IRP_CONTEXT context);
+NTKERNELAPI NTSTATUS NTAPI IoCheckShareAccess(ACCESS_MASK desired, ULONG shared, PFILE_OBJECT file, PSHARE_ACCESS share,
+                                    BOOLEAN update);
+NTKERNELAPI void NTAPI IoSetShareAccess(ACCESS_MASK desired, ULONG shared, PFILE_OBJECT file, PSHARE_ACCESS share);
+NTKERNELAPI void NTAPI IoUpdateShareAccess(PFILE_OBJECT file, PSHARE_ACCESS share);
+NTKERNELAPI void NTAPI IoRemoveShareAccess(PFILE_OBJECT file, PSHARE_ACCESS share);
+
 typedef void(NTAPI *PKSTART_ROUTINE)(PVOID StartContext);
 
 /* system service tables, registered by win32k with KeAddSystemServiceTable. */
@@ -797,6 +1003,64 @@ NTKERNELAPI BOOLEAN NTAPI ExAcquireResourceSharedLite(PERESOURCE resource, BOOLE
 NTKERNELAPI void FASTCALL ExReleaseResourceLite(PERESOURCE resource);
 
 NTKERNELAPI PVOID NTAPI ExAllocatePool2(POOL_FLAGS flags, SIZE_T size, ULONG tag);
+/* Event tracing providers. */
+typedef ULONGLONG REGHANDLE, *PREGHANDLE;
+typedef struct _EVENT_DESCRIPTOR {
+    USHORT Id;
+    UCHAR Version, Channel, Level, Opcode;
+    USHORT Task;
+    ULONGLONG Keyword;
+} EVENT_DESCRIPTOR, *PEVENT_DESCRIPTOR;
+typedef const EVENT_DESCRIPTOR *PCEVENT_DESCRIPTOR;
+typedef struct _EVENT_DATA_DESCRIPTOR {
+    ULONGLONG Ptr;
+    ULONG Size;
+    ULONG Reserved;
+} EVENT_DATA_DESCRIPTOR, *PEVENT_DATA_DESCRIPTOR;
+typedef struct _EVENT_FILTER_DESCRIPTOR {
+    ULONGLONG Ptr;
+    ULONG Size, Type;
+} EVENT_FILTER_DESCRIPTOR, *PEVENT_FILTER_DESCRIPTOR;
+typedef void (NTAPI *PETWENABLECALLBACK)(const GUID *source, ULONG control, UCHAR level, ULONGLONG any,
+                                      ULONGLONG all, PEVENT_FILTER_DESCRIPTOR filter, PVOID context);
+
+NTKERNELAPI NTSTATUS NTAPI EtwRegister(const GUID *provider, PETWENABLECALLBACK callback, PVOID context,
+                                      PREGHANDLE handle);
+NTKERNELAPI NTSTATUS NTAPI EtwUnregister(REGHANDLE handle);
+NTKERNELAPI BOOLEAN NTAPI EtwEventEnabled(REGHANDLE handle, PCEVENT_DESCRIPTOR descriptor);
+NTKERNELAPI BOOLEAN NTAPI EtwProviderEnabled(REGHANDLE handle, UCHAR level, ULONGLONG keyword);
+NTKERNELAPI NTSTATUS NTAPI EtwWrite(REGHANDLE handle, PCEVENT_DESCRIPTOR descriptor, const GUID *activity,
+                                   ULONG count, PEVENT_DATA_DESCRIPTOR data);
+NTKERNELAPI NTSTATUS NTAPI EtwWriteTransfer(REGHANDLE handle, PCEVENT_DESCRIPTOR descriptor, const GUID *activity,
+                                           const GUID *related, ULONG count, PEVENT_DATA_DESCRIPTOR data);
+
+typedef union _EX_RUNDOWN_REF {
+    ULONG_PTR Count;
+    PVOID Ptr;
+} EX_RUNDOWN_REF, *PEX_RUNDOWN_REF;
+typedef struct _EX_RUNDOWN_REF_CACHE_AWARE EX_RUNDOWN_REF_CACHE_AWARE, *PEX_RUNDOWN_REF_CACHE_AWARE;
+NTKERNELAPI void NTAPI ExInitializeRundownProtection(PEX_RUNDOWN_REF ref);
+NTKERNELAPI void NTAPI ExReInitializeRundownProtection(PEX_RUNDOWN_REF ref);
+NTKERNELAPI BOOLEAN FASTCALL ExAcquireRundownProtectionEx(PEX_RUNDOWN_REF ref, ULONG count);
+NTKERNELAPI BOOLEAN FASTCALL ExAcquireRundownProtection(PEX_RUNDOWN_REF ref);
+NTKERNELAPI void FASTCALL ExReleaseRundownProtectionEx(PEX_RUNDOWN_REF ref, ULONG count);
+NTKERNELAPI void FASTCALL ExReleaseRundownProtection(PEX_RUNDOWN_REF ref);
+NTKERNELAPI void FASTCALL ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref);
+NTKERNELAPI void FASTCALL ExRundownCompleted(PEX_RUNDOWN_REF ref);
+NTKERNELAPI PEX_RUNDOWN_REF_CACHE_AWARE NTAPI ExAllocateCacheAwareRundownProtection(POOL_TYPE pool, ULONG tag);
+NTKERNELAPI SIZE_T NTAPI ExSizeOfRundownProtectionCacheAware(void);
+NTKERNELAPI void NTAPI ExInitializeRundownProtectionCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref, SIZE_T size);
+NTKERNELAPI void NTAPI ExFreeCacheAwareRundownProtection(PEX_RUNDOWN_REF_CACHE_AWARE ref);
+NTKERNELAPI BOOLEAN FASTCALL ExAcquireRundownProtectionCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref);
+NTKERNELAPI BOOLEAN FASTCALL ExAcquireRundownProtectionCacheAwareEx(PEX_RUNDOWN_REF_CACHE_AWARE ref, ULONG count);
+NTKERNELAPI void FASTCALL ExReleaseRundownProtectionCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref);
+NTKERNELAPI void FASTCALL ExReleaseRundownProtectionCacheAwareEx(PEX_RUNDOWN_REF_CACHE_AWARE ref, ULONG count);
+NTKERNELAPI void FASTCALL ExWaitForRundownProtectionReleaseCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref);
+NTKERNELAPI void FASTCALL ExRundownCompletedCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref);
+NTKERNELAPI void FASTCALL ExReInitializeRundownProtectionCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref);
+
+NTKERNELAPI void NTAPI ExQueryTimerResolution(PULONG maximum, PULONG minimum, PULONG current);
+NTKERNELAPI ULONG NTAPI ExSetTimerResolution(ULONG desired, BOOLEAN set);
 NTKERNELAPI PVOID NTAPI ExAllocatePoolWithTag(POOL_TYPE type, SIZE_T size, ULONG tag);
 NTKERNELAPI PVOID NTAPI ExAllocatePool(POOL_TYPE type, SIZE_T size);
 NTKERNELAPI PVOID NTAPI ExAllocatePoolZero(POOL_TYPE type, SIZE_T size, ULONG tag);
@@ -818,6 +1082,12 @@ NTKERNELAPI NTSTATUS NTAPI PsCreateSystemThread(PHANDLE handle, ULONG access, PO
                                                 HANDLE process, PCLIENT_ID client, PKSTART_ROUTINE routine,
                                                 PVOID context);
 NTKERNELAPI NTSTATUS NTAPI PsTerminateSystemThread(NTSTATUS status);
+NTKERNELAPI NTSTATUS NTAPI PsAcquireProcessExitSynchronization(PEPROCESS process);
+NTKERNELAPI void NTAPI PsReleaseProcessExitSynchronization(PEPROCESS process);
+NTKERNELAPI NTSTATUS NTAPI PsAssignProcessToJobObject(PVOID job, PEPROCESS process, ULONG flags);
+NTKERNELAPI ULONG NTAPI PsGetJobSessionId(PVOID job);
+NTKERNELAPI PVOID NTAPI PsGetJobProperty(PVOID job, ULONG_PTR key);
+NTKERNELAPI NTSTATUS NTAPI PsSetJobProperty(PVOID job, ULONG_PTR key, PVOID value);
 NTKERNELAPI NTSTATUS NTAPI PsLookupProcessByProcessId(HANDLE id, PEPROCESS *process);
 NTKERNELAPI NTSTATUS NTAPI PsLookupThreadByThreadId(HANDLE id, PETHREAD *thread);
 NTKERNELAPI HANDLE NTAPI PsGetProcessId(PEPROCESS process);
@@ -852,6 +1122,7 @@ extern NTKERNELAPI POBJECT_TYPE *MmSectionObjectType;
 
 NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type,
                                                      KPROCESSOR_MODE mode, PVOID *object, PVOID info);
+NTKERNELAPI BOOLEAN NTAPI ObReferenceObjectSafe(PVOID object);
 NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByPointer(PVOID object, ACCESS_MASK access, POBJECT_TYPE type,
                                                       KPROCESSOR_MODE mode);
 NTKERNELAPI LONG_PTR FASTCALL ObfReferenceObject(PVOID object);
@@ -937,13 +1208,27 @@ NTKERNELAPI void FASTCALL IofCompleteRequest(PIRP irp, CCHAR boost);
 #define IoCallDriver(d, i) IofCallDriver(d, i)
 #define IoCompleteRequest(i, b) IofCompleteRequest(i, b)
 NTKERNELAPI PIRP NTAPI IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota);
+NTKERNELAPI PEPROCESS NTAPI IoGetRequestorProcess(PIRP irp);
+NTKERNELAPI ULONG NTAPI IoGetRequestorProcessId(PIRP irp);
+NTKERNELAPI NTSTATUS NTAPI IoGetRequestorSessionId(PIRP irp, PULONG session_id);
+NTKERNELAPI BOOLEAN NTAPI IoIs32bitProcess(PIRP irp);
+NTKERNELAPI void NTAPI CcFlushCache(PSECTION_OBJECT_POINTERS pointers, PLARGE_INTEGER offset, ULONG length,
+                                    PIO_STATUS_BLOCK iosb);
 NTKERNELAPI void NTAPI IoFreeIrp(PIRP irp);
+NTKERNELAPI PIRP NTAPI IoMakeAssociatedIrp(PIRP master, CCHAR stack_size);
+NTKERNELAPI PIRP NTAPI IoBuildAsynchronousFsdRequest(ULONG major, PDEVICE_OBJECT device, PVOID buffer, ULONG length,
+                                                     PLARGE_INTEGER offset, PIO_STATUS_BLOCK iosb);
 NTKERNELAPI PIRP NTAPI IoBuildSynchronousFsdRequest(ULONG major, PDEVICE_OBJECT device, PVOID buffer, ULONG length,
                                                     PLARGE_INTEGER offset, PKEVENT event, PIO_STATUS_BLOCK iosb);
 NTKERNELAPI PIRP NTAPI IoBuildDeviceIoControlRequest(ULONG code, PDEVICE_OBJECT device, PVOID input, ULONG in_len,
                                                      PVOID output, ULONG out_len, BOOLEAN internal, PKEVENT event,
                                                      PIO_STATUS_BLOCK iosb);
 NTKERNELAPI PDEVICE_OBJECT NTAPI IoGetRelatedDeviceObject(PFILE_OBJECT file);
+typedef void(NTAPI *PREQUEST_POWER_COMPLETE)(PDEVICE_OBJECT, UCHAR, POWER_STATE, PVOID, PIO_STATUS_BLOCK);
+NTKERNELAPI NTSTATUS NTAPI PoRequestPowerIrp(PDEVICE_OBJECT device, UCHAR minor, POWER_STATE state,
+                                             PREQUEST_POWER_COMPLETE complete, PVOID context, PIRP *out);
+NTKERNELAPI NTSTATUS NTAPI PoCallDriver(PDEVICE_OBJECT device, PIRP irp);
+NTKERNELAPI PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(PDEVICE_OBJECT device);
 NTKERNELAPI PDEVICE_OBJECT NTAPI IoGetAttachedDevice(PDEVICE_OBJECT device);
 NTKERNELAPI PDEVICE_OBJECT NTAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT source, PDEVICE_OBJECT target);
 NTKERNELAPI void NTAPI IoDetachDevice(PDEVICE_OBJECT target);
@@ -952,7 +1237,7 @@ NTKERNELAPI NTSTATUS NTAPI IoGetDeviceObjectPointer(PUNICODE_STRING name, ACCESS
 NTKERNELAPI PMDL NTAPI IoAllocateMdl(PVOID va, ULONG length, BOOLEAN secondary, BOOLEAN charge, PIRP irp);
 typedef enum _MEMORY_CACHING_TYPE { MmNonCached, MmCached, MmWriteCombined } MEMORY_CACHING_TYPE;
 typedef enum _LOCK_OPERATION { IoReadAccess, IoWriteAccess, IoModifyAccess } LOCK_OPERATION;
-extern NTKERNELAPI ULONG_PTR MmUserProbeAddress;
+extern NTKERNELAPI const ULONG_PTR MmUserProbeAddress;
 NTKERNELAPI void NTAPI MmBuildMdlForNonPagedPool(PMDL mdl);
 NTKERNELAPI void NTAPI MmProbeAndLockPages(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operation);
 NTKERNELAPI void NTAPI MmUnlockPages(PMDL mdl);

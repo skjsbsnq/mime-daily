@@ -477,6 +477,7 @@ typedef struct {
 #define RPC_C_USE_INTERNET_PORT 0x1
 #define RPC_C_USE_INTRANET_PORT 0x2
 #define RPC_C_DONT_FAIL 0x4
+#define MIME_RPC_ENDPOINT_DEDICATED 0x80000000u
 
 #define RPC_C_OPT_BINDING_NONCAUSAL 9
 #define RPC_C_OPT_SECURITY_CALLBACK 10
@@ -484,6 +485,12 @@ typedef struct {
 #define RPC_C_OPT_CALL_TIMEOUT 12
 #define RPC_C_OPT_DONT_LINGER 13
 #define RPC_C_OPT_MAX_OPTIONS 14
+/* Mime local transport extension. Checked against the connected pipe before sending a bind. */
+#define MIME_RPC_OPT_SERVER_PID 30
+/* Read-only on an active server call. Resolved by the message transport. */
+#define MIME_RPC_OPT_LOCAL_WRITER 31
+/* Read-only on a security authority call over a process-bound NPFS channel. */
+#define MIME_RPC_OPT_LOCAL_PROTECTION 32
 
 #define RPC_C_EP_ALL_ELTS 0
 #define RPC_C_EP_MATCH_BY_IF 1
@@ -532,6 +539,7 @@ typedef struct {
 
 #define RPC_C_QOS_IDENTITY_STATIC 0
 #define RPC_C_QOS_IDENTITY_DYNAMIC 1
+#define RPC_C_QOS_CAPABILITIES_MUTUAL_AUTH 1u
 
 #define RPC_C_AUTHN_NONE 0
 #define RPC_C_AUTHN_DCE_PRIVATE 1
@@ -579,6 +587,12 @@ typedef struct _SEC_WINNT_AUTH_IDENTITY_W {
 typedef void(__RPC_API *RPC_AUTH_KEY_RETRIEVAL_FN)(void *arg, unsigned short *principal, ULONG version, void **key,
                                                    RPC_STATUS *status);
 typedef RPC_STATUS(RPC_ENTRY RPC_IF_CALLBACK_FN)(RPC_IF_HANDLE interface_uuid, void *context);
+
+RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcMimeRegisterLocalInterface(RPC_IF_HANDLE iface, PCWSTR endpoint,
+                                                              unsigned int max_rpc_size, RPC_IF_CALLBACK_FN *callback);
+
+RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcMimeBeginPublication(RPC_BINDING_HANDLE binding);
+
 typedef void(RPC_ENTRY RPC_SECURITY_CALLBACK_FN)(void *context);
 typedef void(__RPC_API RPC_OBJECT_INQ_FN)(UUID *object, UUID *type, RPC_STATUS *status);
 typedef int(__RPC_API *RPC_MGMT_AUTHORIZATION_FN)(RPC_BINDING_HANDLE client, ULONG operation, RPC_STATUS *status);

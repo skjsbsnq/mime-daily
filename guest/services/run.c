@@ -317,15 +317,27 @@ static void handle_failure(SERVICE *s)
     if (DbReadFailureActions(s, &actions, buffer, &reboot, &command)) {
         s->FailureCount++;
         s->LastFailureTick = GetTickCount64();
+        s->RestartBackoff = 0;
         return;
     }
     ULONGLONG now = GetTickCount64();
+    BOOL recent = s->FailureCount && now - s->LastFailureTick < 60000;
     if (s->FailureCount && actions.dwResetPeriod != INFINITE && now >= s->LastFailureTick + 1000ull * actions.dwResetPeriod)
         s->FailureCount = 0;
     SC_ACTION action = {SC_ACTION_NONE, 0};
     if (actions.cActions) {
         DWORD index = s->FailureCount < actions.cActions ? s->FailureCount : actions.cActions - 1;
         action = actions.lpsaActions[index];
+    }
+    /* Repeated short-lived restarts can starve the machine. Keep the configured
+     * action and its minimum delay, even when it resets the failure count immediately. */
+    if (recent && (action.Type == SC_ACTION_RESTART || action.Type == SC_ACTION_OWN_RESTART)) {
+        DWORD backoff = s->RestartBackoff ? s->RestartBackoff * 2 : 1000;
+        s->RestartBackoff = backoff < 30000 ? backoff : 30000;
+        if (action.Delay < s->RestartBackoff)
+            action.Delay = s->RestartBackoff;
+    } else {
+        s->RestartBackoff = 0;
     }
     s->LastFailureTick = now;
     s->FailureCount++;
@@ -393,6 +405,9 @@ static void NTAPI process_wait(PVOID context, BOOLEAN timed_out)
     (void)timed_out;
     IMAGE *img = context;
     EnterCriticalSection(&g_lock);
+    /* The one-shot callback has fired, but its registration still owns a process handle. */
+    UnregisterWaitEx(img->Wait, nullptr);
+    img->Wait = nullptr;
     RunProcessExited(img);
     MainCollect();
     LeaveCriticalSection(&g_lock);
@@ -993,6 +1008,7 @@ typedef struct START_SET {
     DWORD Count, Capacity;
     const WCHAR **Groups;
     DWORD GroupCount, GroupCapacity;
+    BOOL AllocationFailed;
 } START_SET;
 
 static BOOL driver_of(const SERVICE *s)
@@ -1037,8 +1053,10 @@ static void set_push(START_SET *set, SERVICE *s)
     if (set->Count == set->Capacity) {
         DWORD capacity = set->Capacity ? set->Capacity * 2 : 16;
         SERVICE **grown = SvcAlloc(capacity * sizeof(*grown));
-        if (!grown)
+        if (!grown) {
+            set->AllocationFailed = TRUE;
             return;
+        }
         if (set->Count)
             memcpy(grown, set->Items, set->Count * sizeof(*grown));
         SvcFree(set->Items);
@@ -1054,8 +1072,10 @@ static void set_push_group(START_SET *set, const WCHAR *group)
     if (set->GroupCount == set->GroupCapacity) {
         DWORD capacity = set->GroupCapacity ? set->GroupCapacity * 2 : 8;
         const WCHAR **grown = SvcAlloc(capacity * sizeof(*grown));
-        if (!grown)
+        if (!grown) {
+            set->AllocationFailed = TRUE;
             return;
+        }
         if (set->GroupCount)
             memcpy(grown, set->Groups, set->GroupCount * sizeof(*grown));
         SvcFree(set->Groups);
@@ -1138,10 +1158,12 @@ static void state_on_joining(SERVICE *s, DWORD flags)
 
 static void add_to_set(START_SET *set, SERVICE *s, DWORD flags)
 {
-    if (set_has(set, s))
+    if (set->AllocationFailed || set_has(set, s))
+        return;
+    set_push(set, s);
+    if (set->AllocationFailed)
         return;
     state_on_joining(s, flags);
-    set_push(set, s);
     for (const WCHAR *d = s->DepServices; d && *d; d += wcslen(d) + 1) {
         SERVICE *dep = DbFind(d);
         if (dep && DbLoadRecord(dep))
@@ -1151,6 +1173,8 @@ static void add_to_set(START_SET *set, SERVICE *s, DWORD flags)
         if (set_has_group(set, g))
             continue;
         set_push_group(set, g);
+        if (set->AllocationFailed)
+            return;
         for (SERVICE *m = g_services; m; m = m->Next)
             if (DbLoadRecord(m) && DbGroupMember(m, g))
                 add_to_set(set, m, flags);
@@ -1494,6 +1518,8 @@ static DWORD start_marked(SERVICE *target, BOOL wait_target, DWORD flags, DWORD 
 
 static DWORD start_in_set(SERVICE *target, START_SET *set, DWORD flags, DWORD count, const WCHAR *const *arguments)
 {
+    if (set->AllocationFailed)
+        return ERROR_NOT_ENOUGH_MEMORY;
     SERVICE **list = sort_set(set);
     if (!list)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -1516,6 +1542,17 @@ static DWORD start_in_set(SERVICE *target, START_SET *set, DWORD flags, DWORD co
         DWORD error = start_marked(target, wait_target, flags, count, arguments, list, n);
         if (error && !first_error)
             first_error = error;
+    }
+    if (!first_error && (flags & START_AUTO)) {
+        for (DWORD i = 0; i < n; i++) {
+            DWORD error = list[i]->StartError;
+            if (list[i]->StartState == SS_FAILED &&
+                (error == ERROR_NOT_ENOUGH_MEMORY || error == ERROR_OUTOFMEMORY ||
+                 error == ERROR_SERVICE_REQUEST_TIMEOUT || error == ERROR_SERVICE_START_HANG)) {
+                first_error = error;
+                break;
+            }
+        }
     }
     SvcFree(list);
     return first_error;

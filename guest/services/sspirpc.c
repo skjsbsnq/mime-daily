@@ -213,9 +213,7 @@ void SspiRpcStart(void)
     RPC_STATUS status = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
                                                (RPC_WSTR)L"lsasspirpc", endpoint_sd);
     if (!status)
-        status = RpcServerRegisterIf3(sspirpc_s_ifspec, nullptr, nullptr,
-                                      RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY | RPC_IF_SEC_NO_CACHE, RPC_C_LISTEN_MAX_CALLS_DEFAULT,
-                                      SCM_MAX_MESSAGE, sspi_allow_local, endpoint_sd);
+        status = I_RpcMimeRegisterLocalInterface(sspirpc_s_ifspec, L"lsasspirpc", SCM_MAX_MESSAGE, sspi_allow_local);
     if (status)
         SvcLog("sspirpc: the rpc server did not start: %u", status);
     else

@@ -24,29 +24,16 @@ static ULONG g_buffers;
 /* per file bucket, buffers with unflushed data: read without the lock to see whether a file has any. */
 static volatile LONG g_pending[WB_BUCKETS];
 static volatile LONG g_dirty;
-/*
- * files with a section or a window in use, which buffer no writes and cannot be truncated. there are few at a time, so
- * a table searched under the lock; the total is also kept apart so writes to unmapped files can skip the search.
- */
-#define WB_MAPPED_FILES 256
-static struct {
+/* Track each mapped file by volume and file ID, including opens through a different name. */
+typedef struct FS_WB_MAPPING {
+    LIST_ENTRY Links;
     ULONG Volume;
     ULONG64 FileId;
     LONG Count;
-    LONG ImageCount; /* of the count, the windows of image sections. */
-} g_mapped_files[WB_MAPPED_FILES];
+    LONG ImageCount;
+} FS_WB_MAPPING;
+static LIST_ENTRY g_mapped_files[WB_BUCKETS];
 static volatile LONG g_mapped_total;
-static LONG g_mapped_overflow; /* uses the table had no room for: meanwhile every file counts as mapped. */
-/*
- * files with more than one name. a buffer is found by the name its handle was opened by, so a look at the file by another
- * name has to flush the buffers of these whatever they were opened by.
- */
-#define WB_LINKED_FILES 64
-static struct {
-    ULONG Volume;
-    ULONG64 FileId;
-} g_linked_files[WB_LINKED_FILES];
-static ULONG g_linked_next;
 static KEVENT g_wake;
 static volatile LONG g_worker;
 static BOOLEAN g_ready;
@@ -68,7 +55,7 @@ static void mark_clean(FS_WB *wb)
     __atomic_sub_fetch(&g_dirty, 1, __ATOMIC_SEQ_CST);
 }
 
-/* lock held. the buffer is emptied whatever happens. */
+/* g_lock pins this exact buffer through the synchronous host call, including the completion update. */
 static NTSTATUS flush_locked(FS_WB *wb)
 {
     if (!wb->Length)
@@ -77,19 +64,25 @@ static NTSTATUS flush_locked(FS_WB *wb)
     ULONG sent = wb->Length;
     ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_WRITE, wb->Host, wb->Start, HalPhysicalOf(wb->Buffer), sent, 0, 0, &got);
     NTSTATUS status = MimeFsHostStatus(hs, FALSE);
-    if (NT_SUCCESS(status) && got < sent) {
-        KiLogPrintf("fs: the host wrote %llu of %u bytes at %llu of file %llu, the buffer now holds %u", got, (unsigned)sent,
-                    wb->Start, wb->FileId, (unsigned)wb->Length);
-        status = STATUS_DISK_FULL;
+    if (NT_SUCCESS(status)) {
+        if (got == sent) {
+            wb->Length = 0;
+            mark_clean(wb);
+        } else if (got < sent) {
+            if (got) {
+                wb->Start += got;
+                wb->Length -= (ULONG)got;
+                memmove(wb->Buffer, wb->Buffer + got, wb->Length);
+            }
+            status = STATUS_DISK_FULL;
+        } else {
+            status = STATUS_DATA_ERROR;
+        }
     }
-    wb->Length = 0;
-    mark_clean(wb);
-    if (!NT_SUCCESS(status)) {
-        /* the buffered data is lost, so a later write would leave a hole in the file: fail them all. */
-        if (NT_SUCCESS(wb->Failed))
-            wb->Failed = status;
-        KiLogPrintf("fs: %u bytes at %llu of file %llu were not written: %08x", (unsigned)sent, wb->Start, wb->FileId, status);
-    }
+    if (!NT_SUCCESS(status) && status != wb->Failed)
+        KiLogPrintf("fs: writeback of file %llu at %llu has %u bytes pending: %08x",
+                    wb->FileId, wb->Start, wb->Length, status);
+    wb->Failed = status;
     return status;
 }
 
@@ -100,6 +93,12 @@ static void release_buffer(FS_WB *wb)
     wb->Buffer = nullptr;
     wb->Kept = FALSE;
     g_buffers--;
+    if (wb->ClosedOwner) {
+        HalHypercallUnlocked(MIME_HC_FS_CLOSE, wb->Host, 0, 0, 0, 0, 0, nullptr);
+        if (wb->ClosedName.Buffer)
+            ExFreePool(wb->ClosedName.Buffer);
+        ExFreePool(wb->ClosedOwner);
+    }
 }
 
 /* the same file, or one below the directory. names are volume relative and start with a backslash. */
@@ -129,8 +128,10 @@ static BOOLEAN tick(void)
         FS_WB *wb = CONTAINING_RECORD(e, FS_WB, Links);
         e = e->Flink;
         if (wb->Length) {
-            flush_locked(wb);
-            wb->Idle = 0;
+            if (NT_SUCCESS(wb->Failed) || ++wb->Idle >= 100) {
+                flush_locked(wb);
+                wb->Idle = 0;
+            }
         } else if (++wb->Idle >= WB_IDLE_TICKS) {
             release_buffer(wb);
         }
@@ -155,6 +156,8 @@ void FsWbInitialize(void)
 {
     ExInitializeFastMutex(&g_lock);
     InitializeListHead(&g_kept);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_mapped_files); i++)
+        InitializeListHead(&g_mapped_files[i]);
     KeInitializeEvent(&g_wake, SynchronizationEvent, FALSE);
     g_ready = TRUE;
 }
@@ -168,60 +171,55 @@ void FsWbOpen(FS_WB *wb, ULONG volume, ULONG64 file_id, ULONG64 host, PCUNICODE_
     wb->Name = name;
 }
 
-void FsWbNoteLinked(ULONG volume, ULONG64 file_id)
+/* g_lock protects the buckets and both counts. */
+static FS_WB_MAPPING *find_mapping(ULONG volume, ULONG64 file_id, PLIST_ENTRY head)
 {
-    ExAcquireFastMutex(&g_lock);
-    BOOLEAN known = FALSE;
-    for (ULONG i = 0; i < WB_LINKED_FILES && !known; i++)
-        known = g_linked_files[i].FileId == file_id && g_linked_files[i].Volume == volume;
-    if (!known) {
-        g_linked_files[g_linked_next % WB_LINKED_FILES].Volume = volume;
-        g_linked_files[g_linked_next++ % WB_LINKED_FILES].FileId = file_id;
+    for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+        FS_WB_MAPPING *mapping = CONTAINING_RECORD(e, FS_WB_MAPPING, Links);
+        if (mapping->Volume == volume && mapping->FileId == file_id)
+            return mapping;
     }
-    ExReleaseFastMutex(&g_lock);
+    return nullptr;
 }
 
-/* lock held. */
-static BOOLEAN linked_locked(ULONG volume, ULONG64 file_id)
+BOOLEAN FsWbPinMapping(ULONG volume, ULONG64 file_id, BOOLEAN image)
 {
-    for (ULONG i = 0; i < WB_LINKED_FILES; i++) {
-        if (g_linked_files[i].FileId == file_id && g_linked_files[i].Volume == volume)
-            return TRUE;
-    }
-    return FALSE;
-}
-
-void FsWbMapped(ULONG volume, ULONG64 file_id, LONG delta)
-{
+    PLIST_ENTRY head = &g_mapped_files[bucket(volume, file_id)];
     ExAcquireFastMutex(&g_lock);
-    LONG slot = -1, free_slot = -1;
-    for (LONG i = 0; i < WB_MAPPED_FILES; i++) {
-        if (g_mapped_files[i].Count && g_mapped_files[i].Volume == volume && g_mapped_files[i].FileId == file_id)
-            slot = i;
-        else if (!g_mapped_files[i].Count && free_slot < 0)
-            free_slot = i;
-    }
-    if (slot < 0 && delta > 0 && free_slot >= 0) {
-        g_mapped_files[free_slot].Volume = volume;
-        g_mapped_files[free_slot].FileId = file_id;
-        slot = free_slot;
-    }
-    if (slot >= 0)
-        g_mapped_files[slot].Count += delta;
-    else
-        g_mapped_overflow += delta;
-    __atomic_add_fetch(&g_mapped_total, delta, __ATOMIC_SEQ_CST);
-    ExReleaseFastMutex(&g_lock);
-}
-
-void FsWbImageMapped(ULONG volume, ULONG64 file_id, LONG delta)
-{
-    ExAcquireFastMutex(&g_lock);
-    for (LONG i = 0; i < WB_MAPPED_FILES; i++)
-        if (g_mapped_files[i].Count && g_mapped_files[i].Volume == volume && g_mapped_files[i].FileId == file_id) {
-            g_mapped_files[i].ImageCount += delta;
-            break;
+    FS_WB_MAPPING *mapping = find_mapping(volume, file_id, head);
+    if (!mapping) {
+        mapping = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*mapping), KI_TAG('F', 's', 'W', 'm'));
+        if (!mapping) {
+            ExReleaseFastMutex(&g_lock);
+            return FALSE;
         }
+        mapping->Volume = volume;
+        mapping->FileId = file_id;
+        mapping->Count = 0;
+        mapping->ImageCount = 0;
+        InsertHeadList(head, &mapping->Links);
+    }
+    mapping->Count++;
+    if (image)
+        mapping->ImageCount++;
+    __atomic_add_fetch(&g_mapped_total, 1, __ATOMIC_SEQ_CST);
+    ExReleaseFastMutex(&g_lock);
+    return TRUE;
+}
+
+void FsWbUnpinMapping(ULONG volume, ULONG64 file_id, BOOLEAN image)
+{
+    ExAcquireFastMutex(&g_lock);
+    FS_WB_MAPPING *mapping = find_mapping(volume, file_id, &g_mapped_files[bucket(volume, file_id)]);
+    if (mapping) {
+        if (image)
+            mapping->ImageCount--;
+        if (--mapping->Count == 0) {
+            RemoveEntryList(&mapping->Links);
+            ExFreePool(mapping);
+        }
+        __atomic_sub_fetch(&g_mapped_total, 1, __ATOMIC_SEQ_CST);
+    }
     ExReleaseFastMutex(&g_lock);
 }
 
@@ -229,11 +227,9 @@ BOOLEAN FsWbIsImageMapped(ULONG volume, ULONG64 file_id)
 {
     if (!__atomic_load_n(&g_mapped_total, __ATOMIC_SEQ_CST))
         return FALSE;
-    BOOLEAN mapped = FALSE;
     ExAcquireFastMutex(&g_lock);
-    for (LONG i = 0; i < WB_MAPPED_FILES && !mapped; i++)
-        mapped = g_mapped_files[i].Count && g_mapped_files[i].ImageCount > 0 && g_mapped_files[i].Volume == volume &&
-                 g_mapped_files[i].FileId == file_id;
+    FS_WB_MAPPING *mapping = find_mapping(volume, file_id, &g_mapped_files[bucket(volume, file_id)]);
+    BOOLEAN mapped = mapping && mapping->ImageCount > 0;
     ExReleaseFastMutex(&g_lock);
     return mapped;
 }
@@ -243,27 +239,19 @@ BOOLEAN FsWbAnyMapped(void)
     return __atomic_load_n(&g_mapped_total, __ATOMIC_SEQ_CST) != 0;
 }
 
+static BOOLEAN mapped_locked(ULONG volume, ULONG64 file_id)
+{
+    return find_mapping(volume, file_id, &g_mapped_files[bucket(volume, file_id)]) != nullptr;
+}
+
 BOOLEAN FsWbIsMapped(ULONG volume, ULONG64 file_id)
 {
     if (!__atomic_load_n(&g_mapped_total, __ATOMIC_SEQ_CST))
         return FALSE;
-    BOOLEAN mapped = FALSE;
     ExAcquireFastMutex(&g_lock);
-    for (LONG i = 0; i < WB_MAPPED_FILES && !mapped; i++)
-        mapped = g_mapped_files[i].Count && g_mapped_files[i].Volume == volume && g_mapped_files[i].FileId == file_id;
+    BOOLEAN mapped = mapped_locked(volume, file_id);
     ExReleaseFastMutex(&g_lock);
     return mapped;
-}
-
-/* lock held. a file the table lost track of counts as mapped, the safe side for a write. */
-static BOOLEAN mapped_locked(ULONG volume, ULONG64 file_id)
-{
-    if (g_mapped_overflow > 0)
-        return TRUE;
-    for (LONG i = 0; i < WB_MAPPED_FILES; i++)
-        if (g_mapped_files[i].Count && g_mapped_files[i].Volume == volume && g_mapped_files[i].FileId == file_id)
-            return TRUE;
-    return FALSE;
 }
 
 BOOLEAN FsWbWrite(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, NTSTATUS *status)
@@ -273,17 +261,28 @@ BOOLEAN FsWbWrite(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, NTS
         return FALSE;
     /* a view or a window reads the host's pages and must see the write when it returns. what this handle
        buffered before the first one was made was flushed then. */
-    if (__atomic_load_n(&g_mapped_total, __ATOMIC_SEQ_CST) > 0 && FsWbIsMapped(wb->Volume, wb->FileId))
+    if (FsWbIsMapped(wb->Volume, wb->FileId))
         return FALSE;
-    BOOLEAN start_worker = FALSE;
+    if (!__atomic_load_n(&g_worker, __ATOMIC_ACQUIRE)) {
+        LONG idle = 0;
+        if (__atomic_compare_exchange_n(&g_worker, &idle, 1, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (!NT_SUCCESS(PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, worker, nullptr))) {
+                __atomic_store_n(&g_worker, 0, __ATOMIC_RELEASE);
+                return FALSE;
+            }
+            __atomic_store_n(&g_worker, 2, __ATOMIC_RELEASE);
+        }
+    }
+    if (__atomic_load_n(&g_worker, __ATOMIC_ACQUIRE) != 2)
+        return FALSE;
     ExAcquireFastMutex(&g_lock);
     /* a window made during this write is counted before it flushes the buffers, which is why this check comes here. */
-    if (__atomic_load_n(&g_mapped_total, __ATOMIC_SEQ_CST) > 0 && mapped_locked(wb->Volume, wb->FileId)) {
+    if (mapped_locked(wb->Volume, wb->FileId)) {
         ExReleaseFastMutex(&g_lock);
         return FALSE;
     }
     if (!NT_SUCCESS(wb->Failed)) {
-        /* a flush failed after its write had returned: every later write reports it and none lands. */
+        /* Preserve the failed batch until a successful retry. */
         *status = wb->Failed;
         ExReleaseFastMutex(&g_lock);
         return TRUE;
@@ -292,8 +291,13 @@ BOOLEAN FsWbWrite(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, NTS
     if (__atomic_load_n(&g_pending[bucket(wb->Volume, wb->FileId)], __ATOMIC_SEQ_CST) > (wb->Length ? 1 : 0)) {
         for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept; e = e->Flink) {
             FS_WB *other = CONTAINING_RECORD(e, FS_WB, Links);
-            if (other != wb && other->Length && other->Volume == wb->Volume && other->FileId == wb->FileId)
-                flush_locked(other);
+            if (other != wb && other->Length && other->Volume == wb->Volume && other->FileId == wb->FileId) {
+                *status = flush_locked(other);
+                if (!NT_SUCCESS(*status)) {
+                    ExReleaseFastMutex(&g_lock);
+                    return TRUE;
+                }
+            }
         }
     }
     wb->Idle = 0;
@@ -327,18 +331,14 @@ BOOLEAN FsWbWrite(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, NTS
         BOOLEAN first = IsListEmpty(&g_kept);
         InsertTailList(&g_kept, &wb->Links);
         g_buffers++;
-        if (first) {
+        if (first)
             KeSetEvent(&g_wake, IO_NO_INCREMENT, FALSE);
-            start_worker = !__atomic_exchange_n(&g_worker, 1, __ATOMIC_SEQ_CST);
-        }
     }
     wb->Start = offset;
     memcpy(wb->Buffer, data, length);
     wb->Length = length;
     mark_dirty(wb);
     ExReleaseFastMutex(&g_lock);
-    if (start_worker && !NT_SUCCESS(PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, worker, nullptr)))
-        __atomic_store_n(&g_worker, 0, __ATOMIC_SEQ_CST);
     return TRUE;
 }
 
@@ -352,52 +352,121 @@ ULONG64 FsWbPendingEnd(FS_WB *wb)
     return end;
 }
 
-void FsWbSyncOthers(FS_WB *wb)
+NTSTATUS FsWbSyncOthers(FS_WB *wb)
 {
     if (!wb->Host || __atomic_load_n(&g_pending[bucket(wb->Volume, wb->FileId)], __ATOMIC_SEQ_CST) <= (wb->Length ? 1 : 0))
-        return;
-    ExAcquireFastMutex(&g_lock);
-    for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept; e = e->Flink) {
-        FS_WB *other = CONTAINING_RECORD(e, FS_WB, Links);
-        if (other != wb && other->Length && other->Volume == wb->Volume && other->FileId == wb->FileId)
-            flush_locked(other);
-    }
-    ExReleaseFastMutex(&g_lock);
-}
-
-NTSTATUS FsWbSync(FS_WB *wb)
-{
-    if (!wb->Host || (NT_SUCCESS(wb->Failed) && !__atomic_load_n(&g_pending[bucket(wb->Volume, wb->FileId)], __ATOMIC_SEQ_CST)))
         return STATUS_SUCCESS;
     NTSTATUS status = STATUS_SUCCESS;
     ExAcquireFastMutex(&g_lock);
     for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept; e = e->Flink) {
         FS_WB *other = CONTAINING_RECORD(e, FS_WB, Links);
-        if (other->Length && other->Volume == wb->Volume && other->FileId == wb->FileId) {
-            NTSTATUS st = flush_locked(other);
-            if (other == wb && !NT_SUCCESS(st))
-                status = st;
-        }
-    }
-    if (NT_SUCCESS(status) && !NT_SUCCESS(wb->Failed)) {
-        status = wb->Failed;
+        if (other != wb && other->Length && other->Volume == wb->Volume && other->FileId == wb->FileId)
+            if (!NT_SUCCESS(status = flush_locked(other)))
+                break;
     }
     ExReleaseFastMutex(&g_lock);
     return status;
 }
 
-void FsWbSyncPath(ULONG volume, PCUNICODE_STRING path, BOOLEAN directory)
+static NTSTATUS sync_file_locked(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 end, PULONG_PTR written)
+{
+    for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept; e = e->Flink) {
+        FS_WB *other = CONTAINING_RECORD(e, FS_WB, Links);
+        ULONG length = other->Length;
+        if (length && other->Volume == volume && other->FileId == file_id &&
+            other->Start < end && offset < other->Start + length) {
+            /* Keep a buffered run together so a short write can retain its suffix. */
+            NTSTATUS status = flush_locked(other);
+            if (written)
+                *written += length - other->Length;
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS FsWbFlushRange(ULONG volume, ULONG64 file_id, ULONG64 offset, ULONG64 length, PULONG_PTR written)
+{
+    if (!length || !__atomic_load_n(&g_pending[bucket(volume, file_id)], __ATOMIC_SEQ_CST))
+        return STATUS_SUCCESS;
+    ExAcquireFastMutex(&g_lock);
+    NTSTATUS status = sync_file_locked(volume, file_id, offset, offset + length, written);
+    ExReleaseFastMutex(&g_lock);
+    return status;
+}
+
+NTSTATUS FsWbSync(FS_WB *wb)
+{
+    return wb->Host ? FsWbFlushRange(wb->Volume, wb->FileId, 0, ~0ull, nullptr) : STATUS_SUCCESS;
+}
+
+/* Exclude a new buffered write or a section pin between draining the file and changing its extent. */
+NTSTATUS FsWbSetSize(FS_WB *wb, ULONG64 size, BOOLEAN allocation)
+{
+    if (!wb->Host || size > 0x7fffffffffffffffULL)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&g_lock);
+    NTSTATUS status = sync_file_locked(wb->Volume, wb->FileId, 0, ~0ull, nullptr);
+    BOOLEAN mapped = mapped_locked(wb->Volume, wb->FileId);
+    BOOLEAN truncate = TRUE;
+    if (NT_SUCCESS(status) && (mapped || allocation)) {
+        MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('F','s','S','z'));
+        if (!info)
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        else {
+            status = MimeFsHostStatus(HalHypercallUnlocked(MIME_HC_FS_QUERY, wb->Host, HalPhysicalOf(info),
+                                                           0, 0, 0, 0, nullptr), FALSE);
+            if (NT_SUCCESS(status) && size < info->size && mapped)
+                status = (NTSTATUS)0xC0000243L; /* STATUS_USER_MAPPED_FILE */
+            if (NT_SUCCESS(status) && allocation && size >= info->size) {
+                truncate = FALSE;
+                if (size > info->allocation_size) {
+                    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_SPARSE, wb->Host, MIME_FS_RESERVE_ALLOCATION,
+                                                      0, size, 0, 0, nullptr);
+                    status = hs == MIME_HC_STATUS_UNSUPPORTED ? STATUS_NOT_SUPPORTED : MimeFsHostStatus(hs, FALSE);
+                } else if (size < info->allocation_size && (info->allocation_size - size) >= PAGE_SIZE)
+                    status = STATUS_NOT_SUPPORTED;
+            }
+            ExFreePool(info);
+        }
+    }
+    if (NT_SUCCESS(status) && truncate) {
+        FsCacheInvalidate(wb->Volume, wb->FileId);
+        status = MimeFsHostStatus(HalHypercallUnlocked(MIME_HC_FS_SET_SIZE, wb->Host, size, 0, 0, 0, 0, nullptr), FALSE);
+    }
+    ExReleaseFastMutex(&g_lock);
+    return status;
+}
+
+/* Keep new buffered writes out from the drain through host zeroing. */
+NTSTATUS FsWbZeroRange(FS_WB *wb, ULONG64 op, ULONG64 start, ULONG64 end, PULONG64 zeroed)
+{
+    ExAcquireFastMutex(&g_lock);
+    NTSTATUS status = sync_file_locked(wb->Volume, wb->FileId, 0, ~0ull, nullptr);
+    if (NT_SUCCESS(status)) {
+        FsCacheInvalidate(wb->Volume, wb->FileId);
+        status = MimeFsHostStatus(HalHypercallUnlocked(MIME_HC_FS_SPARSE, wb->Host, op, start, end, 0, 0, zeroed),
+                                  FALSE);
+    }
+    ExReleaseFastMutex(&g_lock);
+    return status;
+}
+
+NTSTATUS FsWbSyncPath(ULONG volume, PCUNICODE_STRING path, BOOLEAN directory)
 {
     if (!__atomic_load_n(&g_dirty, __ATOMIC_SEQ_CST))
-        return;
+        return STATUS_SUCCESS;
+    NTSTATUS status = STATUS_SUCCESS;
     ExAcquireFastMutex(&g_lock);
     for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept; e = e->Flink) {
         FS_WB *wb = CONTAINING_RECORD(e, FS_WB, Links);
-        if (wb->Length && wb->Volume == volume &&
-            (name_matches(wb->Name, path, directory) || (!directory && linked_locked(volume, wb->FileId))))
-            flush_locked(wb);
+        if (wb->Length && wb->Volume == volume && name_matches(wb->Name, path, directory))
+            if (!NT_SUCCESS(status = flush_locked(wb)))
+                break;
     }
     ExReleaseFastMutex(&g_lock);
+    return status;
 }
 
 void FsWbNameLock(void)
@@ -410,36 +479,62 @@ void FsWbNameUnlock(void)
     ExReleaseFastMutex(&g_lock);
 }
 
-void FsWbClose(FS_WB *wb)
+/* A final close can transfer its FCB and host handle to the flusher until retry succeeds. */
+BOOLEAN FsWbFinishClose(FS_WB *wb, PVOID owner, PUNICODE_STRING closing_name)
 {
     if (!wb->Kept)
-        return;
+        return FALSE;
+    BOOLEAN retained = FALSE;
     ExAcquireFastMutex(&g_lock);
-    flush_locked(wb);
-    if (wb->Kept)
-        release_buffer(wb);
+    if (wb->Kept) {
+        if (NT_SUCCESS(flush_locked(wb)))
+            release_buffer(wb);
+        else if (owner) {
+            wb->ClosedName = *closing_name;
+            *closing_name = (UNICODE_STRING){};
+            wb->Name = &wb->ClosedName;
+            wb->ClosedOwner = owner;
+            retained = TRUE;
+        }
+    }
     ExReleaseFastMutex(&g_lock);
+    return retained;
 }
 
-static void flush_all(ULONG volume, BOOLEAN every)
+void FsWbClose(FS_WB *wb)
+{
+    FsWbFinishClose(wb, nullptr, nullptr);
+}
+
+static NTSTATUS flush_all(ULONG volume, BOOLEAN every)
 {
     if (!g_ready)
-        return;
+        return STATUS_SUCCESS;
+    NTSTATUS status = STATUS_SUCCESS;
     ExAcquireFastMutex(&g_lock);
     for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept; e = e->Flink) {
         FS_WB *wb = CONTAINING_RECORD(e, FS_WB, Links);
-        if (every || wb->Volume == volume)
-            flush_locked(wb);
+        if (every || wb->Volume == volume) {
+            NTSTATUS one = flush_locked(wb);
+            if (!NT_SUCCESS(one))
+                status = one;
+        }
     }
     ExReleaseFastMutex(&g_lock);
+    return status;
 }
 
-void FsWbFlushAll(void)
+NTSTATUS FsWbFlushAll(void)
 {
-    flush_all(0, TRUE);
+    return flush_all(0, TRUE);
 }
 
-void FsWbFlushVolume(ULONG volume)
+NTSTATUS FsWbFlushVolume(ULONG volume)
 {
-    flush_all(volume, FALSE);
+    return flush_all(volume, FALSE);
+}
+
+NTSTATUS NTAPI CcWaitForCurrentLazyWriterActivity(void)
+{
+    return flush_all(0, TRUE);
 }

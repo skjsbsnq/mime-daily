@@ -326,10 +326,10 @@ static void end_rendering(D3dContext *c)
         end_stream_output(c, c->cmd->buffer);
     c->child.device->vk.vkCmdEndRendering(c->cmd->buffer);
     c->rendering = FALSE;
-    c->pending_barrier = TRUE;
+    c->pending_barrier = D3D_BARRIER_FULL;
 }
 
-VkCommandBuffer D3dContextCommands(D3dContext *c, BOOL transfer)
+VkCommandBuffer D3dContextCommandsRaw(D3dContext *c, BOOL transfer)
 {
     begin_commands(c);
     if (!c->cmd)
@@ -338,13 +338,62 @@ VkCommandBuffer D3dContextCommands(D3dContext *c, BOOL transfer)
         end_rendering(c);
     if (c->pending_barrier && !c->rendering) {
         D3dBarrier(c->cmd->buffer, c->child.device);
-        c->pending_barrier = FALSE;
+        c->pending_barrier = D3D_BARRIER_NONE;
     }
     return c->cmd->buffer;
 }
 
+static BOOL preserve_back_buffers(D3dContext *c, const D3dResource *overwrite)
+{
+    return c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE || !c->child.device->direct_preserves ||
+           D3dPreserveDirectBackBuffers(c, overwrite);
+}
+
+VkCommandBuffer D3dContextCommands(D3dContext *c, BOOL transfer)
+{
+    return preserve_back_buffers(c, nullptr) ? D3dContextCommandsRaw(c, transfer) : VK_NULL_HANDLE;
+}
+
+VkCommandBuffer D3dContextOverwriteCommands(D3dContext *c, const D3dResource *overwrite)
+{
+    return preserve_back_buffers(c, overwrite) ? D3dContextCommandsRaw(c, TRUE) : VK_NULL_HANDLE;
+}
+
+static BOOL private_clear_image(const D3dResource *r)
+{
+    return r->tex.image && !(r->misc & D3D_SHARE_MISC);
+}
+
+VkCommandBuffer D3dContextClearCommands(D3dContext *c, const D3dResource *r, BOOL full)
+{
+    if (!preserve_back_buffers(c, full ? r : nullptr))
+        return VK_NULL_HANDLE;
+    if (c->cmd && !c->rendering && c->pending_barrier == D3D_BARRIER_CLEARS &&
+        c->clear_image_count < RTL_NUMBER_OF(c->clear_images) && private_clear_image(r)) {
+        /* Distinct, non-aliasing images do not need a dependency between the clears. */
+        for (UINT i = 0; i < c->clear_image_count; i++)
+            if (c->clear_images[i] == r->tex.image)
+                return D3dContextCommandsRaw(c, TRUE);
+        return c->cmd->buffer;
+    }
+    return D3dContextCommandsRaw(c, TRUE);
+}
+
+void D3dContextCleared(D3dContext *c, const D3dResource *r)
+{
+    if (!private_clear_image(r)) {
+        c->pending_barrier = D3D_BARRIER_FULL;
+        return;
+    }
+    if (c->pending_barrier != D3D_BARRIER_CLEARS)
+        c->clear_image_count = 0;
+    c->clear_images[c->clear_image_count++] = r->tex.image;
+    c->pending_barrier = D3D_BARRIER_CLEARS;
+}
+
 /* returns the serial the submission signals. */
-UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal)
+UINT64 D3dContextSubmitChecked(D3dContext *c, const VkSemaphoreSubmitInfo *wait,
+                               const VkSemaphoreSubmitInfo *signal, BOOL checked)
 {
     D3dDevice *device = c->child.device;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -357,16 +406,21 @@ UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const 
          */
         D3dQueriesCopy(c, c->cmd->buffer);
         D3dBarrier(c->cmd->buffer, device);
-        c->pending_barrier = FALSE;
+        c->pending_barrier = D3D_BARRIER_NONE;
         device->vk.vkEndCommandBuffer(c->cmd->buffer);
         cmd = c->cmd->buffer;
     }
-    UINT64 serial = D3dSubmit(device, cmd, wait, signal);
+    UINT64 serial = D3dSubmit(device, cmd, wait, signal, checked);
     if (c->cmd) {
         c->cmd->serial = serial;
         c->cmd = nullptr;
     }
     return serial;
+}
+
+UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal)
+{
+    return D3dContextSubmitChecked(c, wait, signal, FALSE);
 }
 
 void D3dContextFlush(D3dContext *c)
@@ -898,6 +952,22 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
     }
 }
 
+/* Rotating a bitblt back buffer preserves its bindings. Refresh Vulkan state at the next draw. */
+void D3dContextRefreshResource(D3dContext *c, D3dResource *r)
+{
+    for (UINT i = 0; i < D3D_STAGES; i++) {
+        D3dStageState *s = &c->stages[i];
+        if (!s->table_valid || !s->shader)
+            continue;
+        for (UINT k = 0; k < s->shader->info.table_count; k++)
+            if (s->table_resources[k] == r) {
+                s->table_valid = FALSE;
+                break;
+            }
+    }
+    c->targets_dirty = TRUE;
+}
+
 static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAccessView *const *views,
                         const UINT *initial_counts)
 {
@@ -1060,7 +1130,7 @@ static void STDMETHODCALLTYPE so_set_targets(ID3D11DeviceContext4 *iface, UINT c
                 continue;
             device->vk.vkCmdUpdateBuffer(cmd, r->buf.buffer, r->buf.offset + r->buf.so_counter, 4, &c->so_offset[i]);
             D3dContextUse(c, r);
-            c->pending_barrier = TRUE;
+            c->pending_barrier = D3D_BARRIER_FULL;
         }
     }
 }
@@ -1779,7 +1849,7 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
 {
     D3dDevice *device = c->child.device;
     D3dVk *vk = &device->vk;
-    if (!c->stages[D3D_VS].shader)
+    if (!c->stages[D3D_VS].shader || !preserve_back_buffers(c, nullptr))
         return FALSE;
     begin_commands(c);
     draw_checkpoint(sample);
@@ -1792,7 +1862,7 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
     if (!c->rendering) {
         if (c->pending_barrier) {
             D3dBarrier(cmd, device);
-            c->pending_barrier = FALSE;
+            c->pending_barrier = D3D_BARRIER_NONE;
         }
         begin_rendering(c, cmd);
     }
@@ -1814,11 +1884,19 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
                                            VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
                                            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_TASK_BIT_EXT,
                                            VK_SHADER_STAGE_MESH_BIT_EXT};
-        VkShaderEXT shaders[7] = {c->stages[D3D_VS].shader->shader,
-                                  ps_shader,
-                                  gs_shader,
-                                  c->stages[D3D_HS].shader ? c->stages[D3D_HS].shader->shader : VK_NULL_HANDLE,
-                                  c->stages[D3D_DS].shader ? c->stages[D3D_DS].shader->shader : VK_NULL_HANDLE};
+        D3dShader *hs = c->stages[D3D_HS].shader, *ds = c->stages[D3D_DS].shader;
+        D3dShader *vs = c->stages[D3D_VS].shader;
+        VkShaderEXT vs_shader = vs->shader, ds_shader = ds ? ds->shader : VK_NULL_HANDLE;
+        if (device->lazy_shader_stages) {
+            VkShaderStageFlagBits after_ds = gs_shader ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+            VkShaderStageFlagBits after_vs = hs ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT : after_ds;
+            vs_shader = D3dShaderFeeding(vs, after_vs);
+            if (ds)
+                ds_shader = D3dShaderFeeding(ds, after_ds);
+            if (!vs_shader || (ds && !ds_shader))
+                return FALSE;
+        }
+        VkShaderEXT shaders[7] = {vs_shader, ps_shader, gs_shader, hs ? hs->shader : VK_NULL_HANDLE, ds_shader};
         UINT count = 2 + (device->has_geometry ? 1 : 0);
         if (device->has_tessellation) {
             if (!device->has_geometry) {
@@ -2043,7 +2121,7 @@ static void STDMETHODCALLTYPE dispatch(ID3D11DeviceContext4 *iface, UINT x, UINT
     if (!x || !y || !z || !prepare_dispatch(c))
         return;
     c->child.device->vk.vkCmdDispatch(c->cmd->buffer, x, y, z);
-    c->pending_barrier = TRUE;
+    c->pending_barrier = D3D_BARRIER_FULL;
 }
 
 static void STDMETHODCALLTYPE dispatch_indirect(ID3D11DeviceContext4 *iface, ID3D11Buffer *buffer, UINT offset)
@@ -2058,7 +2136,7 @@ static void STDMETHODCALLTYPE dispatch_indirect(ID3D11DeviceContext4 *iface, ID3
     VkDeviceSize base;
     D3dContextBufferRange(c, r, &args, &base);
     c->child.device->vk.vkCmdDispatchIndirect(c->cmd->buffer, args, base + offset);
-    c->pending_barrier = TRUE;
+    c->pending_barrier = D3D_BARRIER_FULL;
 }
 
 /* ------------------------------------------------------------------ queries and predication */
@@ -2237,6 +2315,7 @@ typedef struct D3dCommandList {
     IUnknown **held;
     UINT held_count;
     UINT64 last_serial;
+    BOOL compositor;
 } D3dCommandList;
 
 static D3dCommandList *list_impl(void *iface) { return CONTAINING_RECORD(iface, D3dCommandList, iface); }
@@ -2294,7 +2373,14 @@ static HRESULT STDMETHODCALLTYPE list_get_private_data(void *iface, REFGUID guid
 
 static HRESULT STDMETHODCALLTYPE list_set_private_data(void *iface, REFGUID guid, UINT size, const void *data)
 {
-    return MimePrivateSet(&list_impl(iface)->child.data, guid, size, data);
+    D3dCommandList *list = list_impl(iface);
+    if (IsEqualGUID(guid, &MIME_D3D11_COMPOSITOR_COMMANDS)) {
+        if (size != sizeof(BOOL) || !data)
+            return E_INVALIDARG;
+        list->compositor = *(const BOOL *)data;
+        return S_OK;
+    }
+    return MimePrivateSet(&list->child.data, guid, size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE list_set_private_data_interface(void *iface, REFGUID guid, const IUnknown *data)
@@ -2328,8 +2414,15 @@ static void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext4 *iface, 
         D3dLog("d3d11: command lists executed by deferred contexts are not implemented");
         return;
     }
-    D3dContextFlush(c);
-    UINT64 serial = D3dSubmit(c->child.device, list->cmd, nullptr, nullptr);
+    if (list->compositor && c->cmd) {
+        if (!D3dContextSubmitChecked(c, nullptr, nullptr, TRUE))
+            return;
+    } else {
+        D3dContextFlush(c);
+    }
+    UINT64 serial = D3dSubmit(c->child.device, list->cmd, nullptr, nullptr, list->compositor);
+    if (!serial)
+        return;
     list->last_serial = serial;
     for (UINT i = 0; i < list->resource_count; i++) {
         if (list->resources[i]->last_use < serial)
@@ -2471,7 +2564,7 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     c->list_resource_count = c->list_resource_capacity = 0;
     c->list_map_count = 0;
     c->list_range_count = 0;
-    c->pending_barrier = FALSE;
+    c->pending_barrier = D3D_BARRIER_NONE;
     *out = &list->iface;
     return S_OK;
 }

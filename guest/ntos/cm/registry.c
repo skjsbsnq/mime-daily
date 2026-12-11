@@ -11,6 +11,27 @@
 #define MAX_REPARSE 16
 #define MAX_PATH_CHARS 2048
 
+static LONG g_boot_accepted;
+
+BOOLEAN CmBootAccepted(void)
+{
+    return __atomic_load_n(&g_boot_accepted, __ATOMIC_ACQUIRE) != 0;
+}
+
+NTSTATUS NTAPI NtInitializeRegistry(USHORT flag)
+{
+    if (flag < 2 || (KeGetPreviousMode() == UserMode && !SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, UserMode)))
+        return STATUS_ACCESS_DENIED;
+    LONG previous = 0;
+    if (!__atomic_compare_exchange_n(&g_boot_accepted, &previous, 1, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+        previous == 2)
+        return STATUS_ACCESS_DENIED;
+    if (HalHypercallUnlocked(MIME_HC_BOOT_DRIVER, 3, 0, 0, 0, 0, 0, nullptr) != MIME_HC_STATUS_OK)
+        return STATUS_IO_DEVICE_ERROR;
+    __atomic_store_n(&g_boot_accepted, 2, __ATOMIC_RELEASE);
+    return STATUS_SUCCESS;
+}
+
 FAST_MUTEX CmpLock;
 CM_NODE *CmpRoot;
 POBJECT_TYPE CmKeyType;
@@ -1439,8 +1460,192 @@ NTSTATUS NTAPI NtQueryKey(HANDLE key, ULONG klass, PVOID info, ULONG length, PUL
     return NT_SUCCESS(status) ? out_finish(&o, fixed, info, length, returned) : status;
 }
 
+static BOOLEAN protected_root_descriptor(const SD_BLOB *sd)
+{
+    const SECURITY_DESCRIPTOR_RELATIVE *desc = (const void *)sd->Data;
+    ULONG mask = SE_DACL_PRESENT | SE_SACL_PRESENT | SE_DACL_PROTECTED | SE_SACL_PROTECTED;
+    if ((desc->Control & mask) != mask || !desc->Owner || !desc->Sacl || !desc->Dacl ||
+        SeSdIntegrityLevel(sd) != 0x3000)
+        return FALSE;
+    const ACL *sacl = (const void *)(sd->Data + desc->Sacl);
+    const UCHAR *ace = (const UCHAR *)(sacl + 1);
+    return sacl->AceCount == 1 && ace[0] == SYSTEM_MANDATORY_LABEL_ACE_TYPE && !ace[1] &&
+           cm_journal_get32(ace + 4) == 1; /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */
+}
+
+/* The normal assignment must preserve the protected ACLs and owner.
+ * The primary group may be supplied by the service token. */
+static BOOLEAN root_protection_matches(const SD_BLOB *requested, const SD_BLOB *assigned)
+{
+    if (!protected_root_descriptor(requested) || !protected_root_descriptor(assigned))
+        return FALSE;
+    const SECURITY_DESCRIPTOR_RELATIVE *a = (const void *)requested->Data, *b = (const void *)assigned->Data;
+    const UCHAR *owner = requested->Data + a->Owner, *other = assigned->Data + b->Owner;
+    const ACL *dacl = (const void *)(requested->Data + a->Dacl), *d = (const void *)(assigned->Data + b->Dacl);
+    const ACL *sacl = (const void *)(requested->Data + a->Sacl), *s = (const void *)(assigned->Data + b->Sacl);
+    return owner[1] == other[1] && !memcmp(owner, other, 8u + 4u * owner[1]) &&
+           dacl->AclSize == d->AclSize && !memcmp(dacl, d, d->AclSize) &&
+           sacl->AclSize == s->AclSize && !memcmp(sacl, s, s->AclSize);
+}
+
+static BOOLEAN valid_root_catalog(const UCHAR *data, ULONG length)
+{
+    if (length < 24 || length > MIME_ROOT_CATALOG_MAX || cm_journal_get32(data) != 24 ||
+        cm_journal_get32(data + 4) != 1 || cm_journal_get32(data + 20) != 24)
+        return FALSE;
+    ULONG count = cm_journal_get32(data + 16);
+    if (count > 4096 || length != 24 + count * 20)
+        return FALSE;
+    for (ULONG i = 1; i < count; i++)
+        if (memcmp(data + 24 + 20 * (i - 1), data + 24 + 20 * i, 20) >= 0)
+            return FALSE;
+    return TRUE;
+}
+
+static const WCHAR protected_roots_name[] = L"ProtectedRoots";
+
+static BOOLEAN root_store_parent(const CM_NODE *node)
+{
+    static const WCHAR *const parts[] = {L"Root", L"SystemCertificates", L"Microsoft", L"Software"};
+    for (ULONG i = 0; node && i < RTL_NUMBER_OF(parts); i++)
+        node = node_is(node, parts[i]) ? node->Parent : nullptr;
+    return node && g_user_key && node->Parent == g_user_key;
+}
+
+/* Check the service process separately from the impersonated hive caller. */
+static BOOLEAN cryptsvc_process(PTOKEN token)
+{
+    UCHAR sid[32];
+    static const ULONG service[] = {80, 242729624u, 280608522u, 2219052887u, 3187409060u, 2225943459u};
+    SepMakeSid(sid, 5, RTL_NUMBER_OF(service), service);
+    BOOLEAN allowed = FALSE;
+    SepLockTokens();
+    for (ULONG i = 1; i < token->GroupCount; i++)
+        if ((token->Groups[i].Attributes & (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY)) == SE_GROUP_ENABLED &&
+            SepSidEqual(token->Groups[i].Sid, sid)) {
+            allowed = TRUE;
+            break;
+        }
+    SepUnlockTokens();
+    return allowed;
+}
+
+/* All fallible work precedes linking the new child. Its journal record holds
+ * both the final descriptor and the initial value, including across a restart. */
+static NTSTATUS publish_root_node(CM_NODE *parent, SD_BLOB *sd, const UCHAR *catalog, ULONG length,
+                                  LARGE_INTEGER changed, BOOLEAN replay)
+{
+    static const WCHAR value_name[] = L"Certificates";
+    CM_NODE *child = new_node(parent, protected_roots_name, RTL_NUMBER_OF(protected_roots_name) - 1);
+    CM_VALUE *value = new_value(value_name, RTL_NUMBER_OF(value_name) - 1);
+    UCHAR *bytes = ExAllocatePool2(POOL_FLAG_NON_PAGED, length, KI_TAG('C','m','R','v'));
+    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    if (child && value && bytes) {
+        child->Flags = CM_NODE_CHILDREN_LOADED | CM_NODE_VALUES_LOADED;
+        child->LastWrite = changed;
+        memcpy(bytes, catalog, length);
+        if (replay) {
+            status = STATUS_SUCCESS;
+        } else {
+            ULONG record_size = sd->Length + length;
+            UCHAR *record = ExAllocatePool2(POOL_FLAG_NON_PAGED, record_size, KI_TAG('C','m','R','j'));
+            if (record) {
+                memcpy(record, sd->Data, sd->Length);
+                memcpy(record + sd->Length, bytes, length);
+                status = CmpJournalAppend(child, CM_JOURNAL_CREATE_PROTECTED_ROOTS, sd->Length, nullptr, 0,
+                                          record, record_size, changed);
+                ExFreePool(record);
+            }
+        }
+        if (NT_SUCCESS(status)) {
+            value->Type = REG_BINARY;
+            value->DataLength = length;
+            value->Data = bytes;
+            value->Written = TRUE;
+            link_value(child, value);
+            child->Sd = SeSdReference(sd);
+            link_child(parent, child);
+            parent->LastWrite = child->LastWrite;
+            __atomic_add_fetch(&CmpWriteGeneration, 1, __ATOMIC_RELEASE);
+            CmpNotifyChange(parent, REG_NOTIFY_CHANGE_NAME);
+        }
+    }
+    if (!NT_SUCCESS(status)) {
+        if (child) ExFreePool(child);
+        if (value) ExFreePool(value);
+        if (bytes) ExFreePool(bytes);
+    }
+    return status;
+}
+
+static NTSTATUS create_protected_roots(HANDLE handle, PVOID input, ULONG length)
+{
+    if (length < sizeof(MimeRootStoreCreate) + 20 + 24 ||
+        length > sizeof(MimeRootStoreCreate) + CM_JOURNAL_MAX_SECURITY + MIME_ROOT_CATALOG_MAX)
+        return STATUS_INVALID_PARAMETER;
+    MimeRootStoreCreate *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, length, KI_TAG('C','m','R','q'));
+    if (!req)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = KiCopyFromUser(req, input, length);
+    if (NT_SUCCESS(status) && (req->security_bytes > CM_JOURNAL_MAX_SECURITY ||
+        req->security_bytes > length - sizeof(*req) || req->catalog_bytes != length - sizeof(*req) - req->security_bytes ||
+        !valid_root_catalog(req->data + req->security_bytes, req->catalog_bytes)))
+        status = STATUS_INVALID_PARAMETER;
+    SD_BLOB *creator = nullptr, *parent_sd = nullptr, *assigned = nullptr;
+    if (NT_SUCCESS(status))
+        status = SeSdFromBytes(req->data, req->security_bytes, &creator);
+    CM_KEY_BODY *body;
+    CM_NODE *parent;
+    if (NT_SUCCESS(status))
+        status = lock_key(handle, KEY_CREATE_SUB_KEY_, &body, &parent);
+    if (NT_SUCCESS(status)) {
+        PTOKEN service = SepReferencePrimaryToken(PsCurrentProcess());
+        if (!service || !cryptsvc_process(service) || !root_store_parent(parent) || !SeAccessEnforced ||
+            !PsCurrentThread()->ImpersonationToken ||
+            (parent->Flags & (CM_NODE_VOLATILE | CM_NODE_APP_HIVE | CM_NODE_LINK)))
+            status = STATUS_ACCESS_DENIED;
+        else if (!CmpRootWatchPending(body))
+            status = STATUS_RETRY;
+        else
+            status = CmpLoadChildren(parent);
+        if (NT_SUCCESS(status) && find_child_raw(parent, protected_roots_name, RTL_NUMBER_OF(protected_roots_name) - 1))
+            status = STATUS_OBJECT_NAME_COLLISION;
+        if (NT_SUCCESS(status))
+            status = effective_sd(parent, &parent_sd);
+        ACCESS_MASK granted;
+        if (NT_SUCCESS(status))
+            status = SeCheckAccess(parent_sd, key_mapping(), KEY_CREATE_SUB_KEY_, 0, 0, &granted);
+        if (NT_SUCCESS(status) && !protected_root_descriptor(creator))
+            status = STATUS_ACCESS_DENIED;
+        if (NT_SUCCESS(status)) {
+            /* Request the normal auto-inheritance pass so it preserves the
+             * protection bits and excludes the parent's ACLs. */
+            SECURITY_DESCRIPTOR_RELATIVE *desc = (void *)creator->Data;
+            desc->Control |= SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED |
+                             SE_SACL_AUTO_INHERIT_REQ | SE_SACL_AUTO_INHERITED;
+            status = SeSdAssignForSubject(parent_sd, creator, key_mapping(), TRUE, KeGetPreviousMode(), service, &assigned);
+        }
+        if (NT_SUCCESS(status) && !root_protection_matches(creator, assigned))
+            status = STATUS_ACCESS_DENIED;
+        if (NT_SUCCESS(status))
+            status = SeCheckAccess(assigned, key_mapping(), KEY_SET_VALUE, 0, SE_ACCESS_AS_SELF, &granted);
+        if (NT_SUCCESS(status))
+            status = publish_root_node(parent, assigned, req->data + req->security_bytes, req->catalog_bytes, now(), FALSE);
+        if (service)
+            ObDereferenceObject(service);
+        unlock_key(body);
+    }
+    SeSdDereference(assigned);
+    SeSdDereference(parent_sd);
+    SeSdDereference(creator);
+    ExFreePool(req);
+    return status;
+}
+
 NTSTATUS NTAPI NtSetInformationKey(HANDLE key, ULONG klass, PVOID info, ULONG length)
 {
+    if (klass == MIME_KEY_CREATE_PROTECTED_ROOTS)
+        return create_protected_roots(key, info, length);
     if (klass > 5)
         return STATUS_INVALID_INFO_CLASS;
     if (length != (klass ? 4u : 8u))
@@ -1475,7 +1680,11 @@ NTSTATUS NTAPI NtEnumerateKey(HANDLE key, ULONG index, ULONG klass, PVOID info, 
     NTSTATUS status = lock_key(key, KEY_ENUMERATE_SUB_KEYS, &body, &node);
     if (!NT_SUCCESS(status))
         return status;
-    CmpLoadChildren(node);
+    status = CmpLoadChildren(node);
+    if (!NT_SUCCESS(status)) {
+        unlock_key(body);
+        return status;
+    }
     CM_NODE *child = find_child_at(node->ChildTree, index);
     trace_registry('S', node->Hive ? 'h' : 'j', node, nullptr, 0, nullptr, 0);
     OUT_BUFFER o;
@@ -1499,7 +1708,12 @@ NTSTATUS NTAPI NtQueryValueKey(HANDLE key, PUNICODE_STRING name, ULONG klass, PV
         KiFreeCapturedString(&captured);
         return status;
     }
-    CmpLoadValues(node);
+    status = CmpLoadValues(node);
+    if (!NT_SUCCESS(status)) {
+        unlock_key(body);
+        KiFreeCapturedString(&captured);
+        return status;
+    }
     CM_VALUE *v = CmpFindValue(node, captured.Buffer, captured.Length / sizeof(WCHAR));
     trace_registry('V', !v ? 'm' : v->Written ? 'w' : 'h', node, nullptr, 0, captured.Buffer, captured.Length / sizeof(WCHAR));
     OUT_BUFFER o;
@@ -1518,7 +1732,11 @@ NTSTATUS NTAPI NtEnumerateValueKey(HANDLE key, ULONG index, ULONG klass, PVOID i
     NTSTATUS status = lock_key(key, KEY_QUERY_VALUE, &body, &node);
     if (!NT_SUCCESS(status))
         return status;
-    CmpLoadValues(node);
+    status = CmpLoadValues(node);
+    if (!NT_SUCCESS(status)) {
+        unlock_key(body);
+        return status;
+    }
     CM_VALUE *v = node->Values;
     for (ULONG i = 0; v && i < index; i++)
         v = v->Next;
@@ -1633,6 +1851,44 @@ NTSTATUS CmpRestoreJournal(const CmJournalRecord *record, const UCHAR *payload, 
     const ULONG prefix = 9 * sizeof(WCHAR);
     ULONG bytes = record->path_bytes - prefix;
     ULONG chars = bytes / sizeof(WCHAR);
+    const UCHAR *data = payload + record->path_bytes + record->name_bytes;
+    if (record->operation == CM_JOURNAL_CREATE_PROTECTED_ROOTS) {
+        const ULONG suffix = RTL_NUMBER_OF(protected_roots_name);
+        const WCHAR *path = (const WCHAR *)(payload + prefix);
+        ULONG catalog_bytes = record->data_bytes - record->type;
+        if (chars <= suffix || path[chars - suffix] != L'\\' ||
+            compare_names(path + chars - suffix + 1, suffix - 1, protected_roots_name, suffix - 1) ||
+            !valid_root_catalog(data + record->type, catalog_bytes))
+            return STATUS_REGISTRY_CORRUPT;
+
+        previous->Node = nullptr;
+        memcpy(previous->Buffer, path, (chars - suffix) * sizeof(WCHAR));
+        CM_PARSE_CONTEXT open = {FALSE, TRUE, 0, 0, TRUE};
+        CM_NODE *parent;
+        BOOLEAN followed_link;
+        NTSTATUS status = walk(CmpRoot, previous->Buffer, chars - suffix, OBJ_OPENLINK, &open, &parent, &followed_link);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (followed_link || !root_store_parent(parent) ||
+            (parent->Flags & (CM_NODE_LINK | CM_NODE_VOLATILE | CM_NODE_APP_HIVE)))
+            return STATUS_REGISTRY_CORRUPT;
+        status = CmpLoadChildren(parent);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (find_child_raw(parent, protected_roots_name, suffix - 1))
+            return STATUS_REGISTRY_CORRUPT;
+
+        SD_BLOB *sd = nullptr;
+        status = SeSdFromBytes(data, record->type, &sd);
+        if (NT_SUCCESS(status)) {
+            LARGE_INTEGER changed = {.QuadPart = (LONGLONG)record->last_write};
+            status = protected_root_descriptor(sd)
+                ? publish_root_node(parent, sd, data + record->type, catalog_bytes, changed, TRUE)
+                : STATUS_REGISTRY_CORRUPT;
+            SeSdDereference(sd);
+        }
+        return status;
+    }
     CM_NODE *node = previous->Node;
     NTSTATUS status = STATUS_SUCCESS;
     if (!node || chars != previous->Chars || memcmp(previous->Buffer, payload + prefix, bytes)) {
@@ -1658,7 +1914,6 @@ NTSTATUS CmpRestoreJournal(const CmJournalRecord *record, const UCHAR *payload, 
     if (node->Flags & CM_NODE_VOLATILE)
         return STATUS_REGISTRY_CORRUPT;
     const WCHAR *name = (const WCHAR *)(payload + record->path_bytes);
-    const UCHAR *data = payload + record->path_bytes + record->name_bytes;
     switch (record->operation) {
     case CM_JOURNAL_CREATE_KEY:
         if (record->type & CM_JOURNAL_LINK)

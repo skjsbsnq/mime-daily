@@ -1514,7 +1514,8 @@ static NTSTATUS load_dll(PCWSTR name, LOAD_CONTEXT *ctx, PLDR_DATA_TABLE_ENTRY *
     PLDR_DATA_TABLE_ENTRY e = redirected ? find_by_path(path) : qualified ? find_loaded_path(name) : find_by_name(base_name);
     if (e) {
         e->ReferenceCount++;
-        e->ObsoleteLoadCount++;
+        if (e->ObsoleteLoadCount < 0xfffe) /* 0xffff is the permanent loader pin. */
+            e->ObsoleteLoadCount++;
     }
     RtlReleaseSRWLockExclusive(&g_table_lock);
     if (e) {
@@ -1919,7 +1920,8 @@ NTDLL_EXPORT NTSTATUS NTAPI LdrLoadDll(PCWSTR search_path, PULONG flags, PCUNICO
         BOOLEAN ready = e && module_ready(e);
         if (ready) {
             e->ReferenceCount++;
-            e->ObsoleteLoadCount++;
+            if (e->ObsoleteLoadCount < 0xfffe) /* 0xffff is the permanent loader pin. */
+                e->ObsoleteLoadCount++;
             *base = e->DllBase;
         }
         RtlReleaseSRWLockExclusive(&g_table_lock);

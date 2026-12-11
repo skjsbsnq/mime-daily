@@ -14,9 +14,15 @@
 #define LINK_CHARS 260
 #define REFERENCE_CHARS 32
 
+typedef enum { PnpStarted, PnpQueryStop, PnpStopped, PnpQueryRemove, PnpSurpriseRemoved } PNP_IO_STATE;
+
 typedef struct DEVNODE {
     LIST_ENTRY Links;
     struct DEVNODE *Parent;
+    BOOLEAN Removing;
+    PDEVICE_OBJECT Endpoint;
+    PNP_IO_STATE State;
+    PNP_IO_STATE BeforeRemove;
     WCHAR Instance[INSTANCE_CHARS];
     LIST_ENTRY Interfaces;
 } DEVNODE;
@@ -39,16 +45,17 @@ typedef struct PNP_EPOCH {
 
 static LIST_ENTRY g_devnodes = {&g_devnodes, &g_devnodes};
 static KGUARDED_MUTEX g_lock;
-static BOOLEAN g_ready;
+
 static ULONG g_generation = 1;
 static PNP_EPOCH *g_epoch;
 
+void IopInitializePnpTree(void)
+{
+    KeInitializeGuardedMutex(&g_lock);
+}
+
 static void lock(void)
 {
-    if (!g_ready) {
-        KeInitializeGuardedMutex(&g_lock);
-        g_ready = TRUE;
-    }
     KeAcquireGuardedMutex(&g_lock);
 }
 
@@ -111,15 +118,30 @@ static void set_value(CM_NODE *key, PCWSTR name, PCWSTR value, BOOLEAN multi)
 /* ------------------------------------------------------------------ devices */
 
 /* adds a device under its parent, with the properties windows' installers would leave in its Enum key. */
-NTSTATUS NTAPI MimePnpAddDevice(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props)
+NTSTATUS IopPnpAddEndpoint(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props, PDEVICE_OBJECT endpoint)
 {
     if (wcslen(instance) >= INSTANCE_CHARS)
         return STATUS_NAME_TOO_LONG;
     WCHAR path[INSTANCE_CHARS + 64] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
     wcscat(path, instance);
-    CM_NODE *key = CmpOpenPath(path, TRUE);
-    if (!key)
+    DEVNODE *d = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), KI_TAG('P', 'n', 'p', 'D'));
+    if (!d)
         return STATUS_INSUFFICIENT_RESOURCES;
+    memset(d, 0, sizeof(*d));
+    memcpy(d->Instance, instance, (wcslen(instance) + 1) * sizeof(WCHAR));
+    InitializeListHead(&d->Interfaces);
+    lock();
+    if (find(d->Instance)) {
+        unlock();
+        ExFreePool(d);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    CM_NODE *key = CmpOpenPath(path, TRUE);
+    if (!key) {
+        unlock();
+        ExFreePool(d);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     set_value(key, L"DeviceDesc", props->DeviceDesc, FALSE);
     set_value(key, L"HardwareID", props->HardwareIds, TRUE);
     set_value(key, L"CompatibleIDs", props->CompatibleIds, TRUE);
@@ -130,18 +152,112 @@ NTSTATUS NTAPI MimePnpAddDevice(PCWSTR instance, PCWSTR parent, const MIME_DEVIC
     set_value(key, L"LocationInformation", props->Location, FALSE);
     set_value(key, L"ContainerID", props->ContainerId, FALSE);
     set_value(key, L"FriendlyName", props->FriendlyName, FALSE);
-    DEVNODE *d = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), KI_TAG('P', 'n', 'p', 'D'));
-    if (!d)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    memset(d, 0, sizeof(*d));
-    memcpy(d->Instance, instance, (wcslen(instance) + 1) * sizeof(WCHAR));
-    InitializeListHead(&d->Interfaces);
-    lock();
     d->Parent = parent ? find(parent) : nullptr;
+    d->Endpoint = endpoint;
+    if (endpoint)
+        ObReferenceObject(endpoint);
     InsertTailList(&g_devnodes, &d->Links);
     changed();
     unlock();
     return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MimePnpAddDevice(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props)
+{
+    return IopPnpAddEndpoint(instance, parent, props, nullptr);
+}
+
+/* The endpoint driver serializes requests and transitions using its device mutex. */
+BOOLEAN IopPnpEndpointStarted(PCWSTR instance, PDEVICE_OBJECT endpoint)
+{
+    lock();
+    DEVNODE *d = find(instance);
+    BOOLEAN started = d && d->Endpoint == endpoint && d->State == PnpStarted;
+    unlock();
+    return started;
+}
+
+/* Publish under the same lock that removes this endpoint's devnode. */
+NTSTATUS IopPnpRegisterPowerFramework(PDEVICE_OBJECT endpoint, struct FX_DEVICE *device)
+{
+    NTSTATUS status = STATUS_NO_SUCH_DEVICE;
+    BOOLEAN managed = FALSE;
+    lock();
+    for (PLIST_ENTRY link = g_devnodes.Flink; link != &g_devnodes; link = link->Flink) {
+        DEVNODE *node = CONTAINING_RECORD(link, DEVNODE, Links);
+        if (node->Endpoint != endpoint)
+            continue;
+        managed = TRUE;
+        if (!node->Removing && node->State == PnpStarted)
+            status = PopPublishFxDevice(device);
+        break;
+    }
+    if (!managed) {
+        ULONG64 state = KiAcquireDispatcherLock();
+        if (IopPdoStarted(endpoint))
+            status = PopPublishFxDevice(device);
+        KiReleaseDispatcherLock(state);
+    }
+    unlock();
+    return status;
+}
+
+NTSTATUS IopPnpEndpointTransition(PCWSTR instance, PDEVICE_OBJECT endpoint, UCHAR minor, BOOLEAN busy)
+{
+    lock();
+    DEVNODE *d = find(instance);
+    NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
+    if (!d || d->Endpoint != endpoint) {
+        status = STATUS_NO_SUCH_DEVICE;
+    } else {
+        PNP_IO_STATE state = d->State;
+        switch (minor) {
+        case 0: /* START_DEVICE */
+            if (state == PnpStopped || state == PnpStarted)
+                d->State = PnpStarted, status = STATUS_SUCCESS;
+            break;
+        case 1: /* QUERY_REMOVE_DEVICE */
+            if (state == PnpStarted || state == PnpStopped) {
+                if (busy)
+                    status = STATUS_DEVICE_BUSY;
+                else {
+                    d->BeforeRemove = state;
+                    d->State = PnpQueryRemove;
+                    status = STATUS_SUCCESS;
+                }
+            }
+            break;
+        case 3: /* CANCEL_REMOVE_DEVICE */
+            if (state == PnpQueryRemove)
+                d->State = d->BeforeRemove, status = STATUS_SUCCESS;
+            break;
+        case 4: /* STOP_DEVICE */
+            if (state == PnpQueryStop && !busy)
+                d->State = PnpStopped, status = STATUS_SUCCESS;
+            break;
+        case 5: /* QUERY_STOP_DEVICE */
+            if (state == PnpStarted && !busy)
+                d->State = PnpQueryStop, status = STATUS_SUCCESS;
+            else if (busy)
+                status = STATUS_DEVICE_BUSY;
+            break;
+        case 6: /* CANCEL_STOP_DEVICE */
+            if (state == PnpQueryStop)
+                d->State = PnpStarted, status = STATUS_SUCCESS;
+            break;
+        case 0x17: /* SURPRISE_REMOVAL */
+            PopRemoveFxEndpoint(endpoint);
+            d->State = PnpSurpriseRemoved;
+            status = STATUS_SUCCESS;
+            break;
+        default:
+            status = STATUS_NOT_SUPPORTED;
+        }
+        if (d->State != state)
+            changed();
+    }
+    unlock();
+    return status;
 }
 
 static void remove_interface(DEVINTERFACE *i)
@@ -161,16 +277,29 @@ void NTAPI MimePnpRemoveDevice(PCWSTR instance)
     lock();
     DEVNODE *d = find(instance);
     if (d) {
-        for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes;) {
-            DEVNODE *c = CONTAINING_RECORD(e, DEVNODE, Links);
+        LIST_ENTRY removed;
+        InitializeListHead(&removed);
+        d->Removing = TRUE;
+        /* Nodes are appended after their parent. Hold all removed nodes until the scan finishes. */
+        for (PLIST_ENTRY e = &d->Links; e != &g_devnodes;) {
+            DEVNODE *node = CONTAINING_RECORD(e, DEVNODE, Links);
             e = e->Flink;
-            if (c->Parent == d)
-                c->Parent = nullptr;
+            if (node == d || (node->Parent && node->Parent->Removing)) {
+                node->Removing = TRUE;
+                RemoveEntryList(&node->Links);
+                InsertTailList(&removed, &node->Links);
+            }
         }
-        while (!IsListEmpty(&d->Interfaces))
-            remove_interface(CONTAINING_RECORD(d->Interfaces.Flink, DEVINTERFACE, Links));
-        RemoveEntryList(&d->Links);
-        ExFreePool(d);
+        while (!IsListEmpty(&removed)) {
+            DEVNODE *node = CONTAINING_RECORD(RemoveTailList(&removed), DEVNODE, Links);
+            while (!IsListEmpty(&node->Interfaces))
+                remove_interface(CONTAINING_RECORD(node->Interfaces.Flink, DEVINTERFACE, Links));
+            if (node->Endpoint) {
+                PopRemoveFxEndpoint(node->Endpoint);
+                ObDereferenceObject(node->Endpoint);
+            }
+            ExFreePool(node);
+        }
         changed();
     }
     unlock();
@@ -225,6 +354,56 @@ NTSTATUS NTAPI MimePnpAddInterfaceRef(PCWSTR instance, const GUID *klass, PCWSTR
 NTSTATUS NTAPI MimePnpAddInterface(PCWSTR instance, const GUID *klass, PCWSTR device)
 {
     return MimePnpAddInterfaceRef(instance, klass, device, nullptr);
+}
+
+/* Capture a kernel-style multi-string from one generation of the device tree. */
+NTSTATUS NTAPI IoGetDeviceInterfaces(const GUID *klass, PDEVICE_OBJECT endpoint, ULONG flags, PWSTR *list)
+{
+    if (!klass || !list || flags & ~1u)
+        return STATUS_INVALID_PARAMETER;
+    *list = nullptr;
+    lock();
+    SIZE_T chars = 1;
+    PWSTR buffer = nullptr;
+    for (ULONG pass = 0; pass < 2; pass++) {
+        PWSTR at = buffer;
+        for (PLIST_ENTRY e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+            DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+            if ((endpoint && endpoint != d->Endpoint) ||
+                (!(flags & 1) && (d->State == PnpStopped || d->State == PnpSurpriseRemoved)))
+                continue;
+            for (PLIST_ENTRY f = d->Interfaces.Flink; f != &d->Interfaces; f = f->Flink) {
+                DEVINTERFACE *i = CONTAINING_RECORD(f, DEVINTERFACE, Links);
+                if (memcmp(klass, &i->Class, sizeof(*klass)))
+                    continue;
+                SIZE_T n = wcslen(i->Link), ref = wcslen(i->Reference);
+                if (!pass) {
+                    chars += 5 + n + (ref ? ref + 1 : 0);
+                    continue;
+                }
+                memcpy(at, L"\\??\\", 4 * sizeof(WCHAR));
+                at += 4;
+                memcpy(at, i->Link, n * sizeof(WCHAR));
+                at += n;
+                if (ref) {
+                    *at++ = L'\\';
+                    memcpy(at, i->Reference, ref * sizeof(WCHAR));
+                    at += ref;
+                }
+                *at++ = 0;
+            }
+        }
+        if (pass) {
+            *at = 0;
+        } else {
+            buffer = ExAllocatePool2(POOL_FLAG_PAGED, chars * sizeof(WCHAR), KI_TAG('P','n','p','L'));
+            if (!buffer)
+                break;
+        }
+    }
+    unlock();
+    *list = buffer;
+    return buffer ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 /* ------------------------------------------------------------------ NtPlugPlayControl */

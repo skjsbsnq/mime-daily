@@ -4,6 +4,7 @@
  * even for values no submission signals yet.
  */
 #include "d3d12_private.h"
+#include <mime/mvk_wire.h>
 
 /* ------------------------------------------------------------------ fences */
 
@@ -14,38 +15,31 @@ static D12Fence *fence_impl(ID3D12Fence1 *iface) { return CONTAINING_RECORD(ifac
 
 D12Fence *D12FenceFrom(ID3D12Fence *iface) { return iface ? CONTAINING_RECORD(iface, D12Fence, iface) : nullptr; }
 
+static UINT64 fence_note_completion(D12Fence *fence, UINT64 value)
+{
+    UINT64 previous = __atomic_load_n(&fence->completed, __ATOMIC_RELAXED);
+    while (value > previous &&
+           !__atomic_compare_exchange_n(&fence->completed, &previous, value, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+    return D12_MAX(value, previous);
+}
+
 /* asks the host for the last value the gpu or cpu signalled. */
 UINT64 D12FenceValue(D12Fence *fence)
 {
     D12Device *device = fence->child.device;
-    UINT64 value = fence->completed;
-    if (device->vk.vkGetSemaphoreCounterValue(device->vk.device, fence->semaphore, &value) == VK_SUCCESS &&
-        value > fence->completed)
-        fence->completed = value;
-    return fence->completed;
+    UINT64 value;
+    if (device->vk.vkGetSemaphoreCounterValue(device->vk.device, fence->semaphore, &value) == VK_SUCCESS)
+        return fence_note_completion(fence, value);
+    return __atomic_load_n(&fence->completed, __ATOMIC_RELAXED);
 }
 
-static void fences_block(D12Device *device, UINT count, ID3D12Fence *const *fences, const UINT64 *values, BOOL any)
+static HRESULT fence_block(D12Fence *fence, UINT64 value)
 {
-    VkSemaphore semaphores[64];
-    count = D12_MIN(count, (UINT)RTL_NUMBER_OF(semaphores));
-    for (UINT i = 0; i < count; i++)
-        semaphores[i] = D12FenceFrom(fences[i])->semaphore;
-    VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-    wait.flags = any ? VK_SEMAPHORE_WAIT_ANY_BIT : 0;
-    wait.semaphoreCount = count;
-    wait.pSemaphores = semaphores;
-    wait.pValues = values;
-    device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
-}
-
-static void fence_block(D12Fence *fence, UINT64 value)
-{
-    ID3D12Fence *iface = (ID3D12Fence *)&fence->iface;
-    fences_block(fence->child.device, 1, &iface, &value, FALSE);
-    /* the host's value reached it, which its mirror may not show yet. */
-    if (value > fence->completed)
-        fence->completed = value;
+    HRESULT hr = D12WaitTimeline(fence->child.device, fence->semaphore, value);
+    if (SUCCEEDED(hr))
+        fence_note_completion(fence, value);
+    return hr;
 }
 
 static BOOL grow_array(void **array, UINT *capacity, UINT count, SIZE_T size)
@@ -61,37 +55,166 @@ static BOOL grow_array(void **array, UINT *capacity, UINT count, SIZE_T size)
     return TRUE;
 }
 
+typedef struct FenceGroup {
+    struct FenceGroup *next;
+    HANDLE event;
+    VkSemaphoreWaitInfo wait;
+    ID3D12Fence *fences[];
+} FenceGroup;
+
+static void finish_groups(FenceGroup *groups, BOOL signal)
+{
+    while (groups) {
+        FenceGroup *group = groups;
+        groups = group->next;
+        for (UINT i = 0; i < group->wait.semaphoreCount; i++)
+            group->fences[i]->lpVtbl->Release(group->fences[i]);
+        if (signal)
+            SetEvent(group->event);
+        CloseHandle(group->event);
+        HeapFree(GetProcessHeap(), 0, group);
+    }
+}
+
+typedef struct WaitTargets {
+    VkSemaphore *semaphores;
+    UINT64 *values;
+    UINT count, capacity;
+    BOOL incomplete;
+} WaitTargets;
+
+static void watch_target(WaitTargets *targets, VkSemaphore semaphore, UINT64 value)
+{
+    for (UINT i = 0; i < targets->count; i++) {
+        if (targets->semaphores[i] == semaphore) {
+            targets->values[i] = D12_MIN(targets->values[i], value);
+            return;
+        }
+    }
+    /* Bound the host wait and periodically retry registrations beyond it. */
+    if (targets->count == 256) {
+        targets->incomplete = TRUE;
+        return;
+    }
+    if (targets->count == targets->capacity) {
+        UINT capacity = targets->capacity ? targets->capacity * 2 : 16;
+        VkSemaphore *semaphores = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*semaphores));
+        UINT64 *values = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*values));
+        if (!semaphores || !values) {
+            targets->incomplete = TRUE;
+            HeapFree(GetProcessHeap(), 0, semaphores);
+            HeapFree(GetProcessHeap(), 0, values);
+            return;
+        }
+        if (targets->count) {
+            memcpy(semaphores, targets->semaphores, targets->count * sizeof(*semaphores));
+            memcpy(values, targets->values, targets->count * sizeof(*values));
+        }
+        HeapFree(GetProcessHeap(), 0, targets->semaphores);
+        HeapFree(GetProcessHeap(), 0, targets->values);
+        targets->semaphores = semaphores;
+        targets->values = values;
+        targets->capacity = capacity;
+    }
+    targets->semaphores[targets->count] = semaphore;
+    targets->values[targets->count++] = value;
+}
+
+static UINT64 read_waiter_value(D12Fence *fence, UINT64 scan)
+{
+    if (fence->waiter_scan != scan) {
+        fence->waiter_value = D12FenceValue(fence);
+        fence->waiter_scan = scan;
+    }
+    return fence->waiter_value;
+}
+
+static FenceGroup *check_groups(D12Device *device, WaitTargets *targets, UINT64 scan)
+{
+    FenceGroup *ready = nullptr;
+    for (FenceGroup **link = &device->waiting_groups; *link;) {
+        FenceGroup *group = *link;
+        UINT completed = 0;
+        for (UINT i = 0; i < group->wait.semaphoreCount; i++)
+            completed += read_waiter_value(D12FenceFrom(group->fences[i]), scan) >= group->wait.pValues[i];
+        if (completed == group->wait.semaphoreCount || (group->wait.flags && completed)) {
+            *link = group->next;
+            group->next = ready;
+            ready = group;
+        } else {
+            for (UINT i = 0; i < group->wait.semaphoreCount; i++) {
+                D12Fence *fence = D12FenceFrom(group->fences[i]);
+                if (fence->waiter_value < group->wait.pValues[i])
+                    watch_target(targets, group->wait.pSemaphores[i], group->wait.pValues[i]);
+            }
+            link = &group->next;
+        }
+    }
+    return ready;
+}
+
+static void cancel_waits(D12Device *device, HRESULT error)
+{
+    AcquireSRWLockExclusive(&device->fence_lock);
+    D12DeviceFail(device, error);
+    D12Fence *pending = device->waiting_fences;
+    FenceGroup *groups = device->waiting_groups;
+    device->waiting_fences = nullptr;
+    device->waiting_groups = nullptr;
+    ReleaseSRWLockExclusive(&device->fence_lock);
+    while (pending) {
+        D12Fence *next = pending->next_waiting;
+        pending->next_waiting = nullptr;
+        for (UINT i = 0; i < pending->wait_count; i++) {
+            SetEvent(pending->waits[i].event);
+            CloseHandle(pending->waits[i].event);
+        }
+        pending->wait_count = 0;
+        pending->iface.lpVtbl->Release(&pending->iface);
+        pending = next;
+    }
+    finish_groups(groups, TRUE);
+}
+
 /*
- * sets the events of satisfied waits, then waits for any waiting fence's next value or for the wake semaphore,
- * which a new wait signals. A fence nobody waits on any more is let go before the events are set, so a program that
+ * sets the events of satisfied waits, then waits for any fence's next value or for a new registration.
+ * A fence nobody waits on any more is let go before the events are set, so a program that
  * wakes on its event and releases its objects finds nothing of the device still held by this thread.
  */
 static DWORD WINAPI waiter_main(void *param)
 {
     D12Device *device = param;
-    VkSemaphore *semaphores = nullptr;
-    UINT64 *values = nullptr;
-    UINT capacity = 0;
+    WaitTargets targets = {};
     HANDLE *fired = nullptr;
-    D12Fence **done = nullptr;
-    UINT fired_count = 0, fired_capacity = 0, done_count = 0, done_capacity = 0;
+    UINT fired_count = 0, fired_capacity = 0;
+    UINT64 scan = 0;
     BOOL gone = FALSE;
     device->waiter_id = GetCurrentThreadId();
     device->waiter_exit = &gone;
-    while (!device->waiter_stop) {
-        UINT64 wakes = __atomic_load_n((const volatile UINT64 *)&device->waiter_wakes, __ATOMIC_ACQUIRE);
-        UINT n = 0;
+    while (!__atomic_load_n(&device->waiter_stop, __ATOMIC_ACQUIRE)) {
+        scan++;
+        targets.count = 0;
+        targets.incomplete = FALSE;
+        D12Fence *done = nullptr;
         AcquireSRWLockExclusive(&device->fence_lock);
+        HRESULT error = D12DeviceStatus(device, FALSE);
+        if (FAILED(error)) {
+            ReleaseSRWLockExclusive(&device->fence_lock);
+            cancel_waits(device, error);
+            break;
+        }
         for (D12Fence **link = &device->waiting_fences; *link;) {
             D12Fence *fence = *link;
-            UINT64 value = D12FenceValue(fence), next = UINT64_MAX;
+            UINT64 value = read_waiter_value(fence, scan), next = UINT64_MAX;
             AcquireSRWLockExclusive(&fence->lock);
             for (UINT i = 0; i < fence->wait_count;) {
                 if (fence->waits[i].value <= value) {
                     if (grow_array((void **)&fired, &fired_capacity, fired_count, sizeof(*fired)))
                         fired[fired_count++] = fence->waits[i].event;
-                    else
+                    else {
                         SetEvent(fence->waits[i].event);
+                        CloseHandle(fence->waits[i].event);
+                    }
                     fence->waits[i] = fence->waits[--fence->wait_count];
                 } else {
                     next = D12_MIN(next, fence->waits[i].value);
@@ -103,79 +226,63 @@ static DWORD WINAPI waiter_main(void *param)
             if (empty) {
                 *link = fence->next_waiting;
                 fence->next_waiting = nullptr;
-                if (grow_array((void **)&done, &done_capacity, done_count, sizeof(*done)))
-                    done[done_count++] = fence;
-                else
-                    fence->iface.lpVtbl->Release(&fence->iface);
+                fence->next_completed = done;
+                done = fence;
                 continue;
             }
-            if (n + 2 > capacity) {
-                UINT grown = capacity ? capacity * 2 : 16;
-                VkSemaphore *s = HeapAlloc(GetProcessHeap(), 0, grown * sizeof(*s));
-                UINT64 *v = HeapAlloc(GetProcessHeap(), 0, grown * sizeof(*v));
-                if (s && v) {
-                    if (n) {
-                        memcpy(s, semaphores, n * sizeof(*s));
-                        memcpy(v, values, n * sizeof(*v));
-                    }
-                    HeapFree(GetProcessHeap(), 0, semaphores);
-                    HeapFree(GetProcessHeap(), 0, values);
-                    semaphores = s, values = v, capacity = grown;
-                } else {
-                    HeapFree(GetProcessHeap(), 0, s);
-                    HeapFree(GetProcessHeap(), 0, v);
-                }
-            }
-            if (n + 1 < capacity) {
-                semaphores[n] = fence->semaphore;
-                values[n++] = next;
-            }
+            watch_target(&targets, fence->semaphore, next);
             link = &fence->next_waiting;
         }
+        FenceGroup *ready = check_groups(device, &targets, scan);
         ReleaseSRWLockExclusive(&device->fence_lock);
         /* the last reference of a program that has let go of everything is this one, and ends the device here. */
-        for (UINT i = 0; i < done_count; i++)
-            done[i]->iface.lpVtbl->Release(&done[i]->iface);
-        for (UINT i = 0; i < fired_count; i++)
+        while (done) {
+            D12Fence *next = done->next_completed;
+            done->next_completed = nullptr;
+            done->iface.lpVtbl->Release(&done->iface);
+            done = next;
+        }
+        for (UINT i = 0; i < fired_count; i++) {
             SetEvent(fired[i]);
-        done_count = fired_count = 0;
+            CloseHandle(fired[i]);
+        }
+        fired_count = 0;
+        finish_groups(ready, TRUE);
         if (gone)
             break;
-        VkSemaphore wake = device->waiter_wake;
-        UINT64 woken = wakes + 1;
+        if (!targets.count) {
+            WaitForSingleObject(device->waiter_wake, targets.incomplete ? 10 : INFINITE);
+            continue;
+        }
         VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
         wait.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
-        wait.semaphoreCount = n + 1;
-        wait.pSemaphores = n ? semaphores : &wake;
-        wait.pValues = n ? values : &woken;
-        if (n) {
-            semaphores[n] = wake;
-            values[n] = woken;
+        wait.semaphoreCount = targets.count;
+        wait.pSemaphores = targets.semaphores;
+        wait.pValues = targets.values;
+        UINT64 timeout = targets.incomplete ? 10000000ull : 100000000ull;
+        VkResult result = device->vk.wait_semaphores(device->vk.device, &wait, timeout, device->waiter_wake);
+        if (result != VK_SUCCESS && result != VK_TIMEOUT && result != VK_NOT_READY) {
+            cancel_waits(device, D12VkError(result));
+            break;
         }
-        device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
     }
-    HeapFree(GetProcessHeap(), 0, semaphores);
-    HeapFree(GetProcessHeap(), 0, values);
+    HeapFree(GetProcessHeap(), 0, targets.semaphores);
+    HeapFree(GetProcessHeap(), 0, targets.values);
     HeapFree(GetProcessHeap(), 0, fired);
-    HeapFree(GetProcessHeap(), 0, done);
     return 0;
 }
 
 void D12FenceWake(D12Device *device)
 {
-    if (!device->waiter)
-        return;
-    VkSemaphoreSignalInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
-    signal.semaphore = device->waiter_wake;
-    signal.value = (UINT64)InterlockedIncrement64(&device->waiter_wakes);
-    device->vk.vkSignalSemaphore(device->vk.device, &signal);
+    if (device->waiter)
+        SetEvent(device->waiter_wake);
 }
 
 void D12FenceWaiterStop(D12Device *device)
 {
     if (!device->waiter)
         return;
-    device->waiter_stop = TRUE;
+    __atomic_store_n(&device->waiter_stop, TRUE, __ATOMIC_RELEASE);
     if (GetCurrentThreadId() == device->waiter_id) {
         /* the waiter let go of the last reference itself, and leaves its loop when this returns. */
         *device->waiter_exit = TRUE;
@@ -193,6 +300,11 @@ static HRESULT add_wait(D12Fence *fence, UINT64 value, HANDLE event)
 {
     D12Device *device = fence->child.device;
     AcquireSRWLockExclusive(&device->fence_lock);
+    HRESULT hr = D12DeviceStatus(device, FALSE);
+    if (FAILED(hr)) {
+        ReleaseSRWLockExclusive(&device->fence_lock);
+        return hr;
+    }
     if (!device->waiter && !(device->waiter = CreateThread(nullptr, 0, waiter_main, device, 0, nullptr))) {
         ReleaseSRWLockExclusive(&device->fence_lock);
         return E_OUTOFMEMORY;
@@ -281,22 +393,28 @@ static HRESULT STDMETHODCALLTYPE fence_get_device(ID3D12Fence1 *iface, REFIID ri
 
 static UINT64 STDMETHODCALLTYPE fence_get_completed_value(ID3D12Fence1 *iface)
 {
-    return D12FenceValue(fence_impl(iface));
+    D12Fence *fence = fence_impl(iface);
+    return FAILED(D12DeviceStatus(fence->child.device, FALSE)) ? UINT64_MAX : D12FenceValue(fence);
 }
 
 static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(ID3D12Fence1 *iface, UINT64 value, HANDLE event)
 {
     D12Fence *fence = fence_impl(iface);
-    if (D12FenceValue(fence) >= value) {
-        if (event)
-            SetEvent(event);
-        return S_OK;
+    HRESULT hr = D12DeviceStatus(fence->child.device, FALSE);
+    if (FAILED(hr))
+        return hr;
+    if (D12FenceValue(fence) >= value)
+        return !event || SetEvent(event) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    if (!event)
+        return fence_block(fence, value);
+    HANDLE owned;
+    hr = MimeFenceReferenceEvent(event, &owned);
+    if (SUCCEEDED(hr)) {
+        hr = add_wait(fence, value, owned);
+        if (FAILED(hr))
+            CloseHandle(owned);
     }
-    if (!event) {
-        fence_block(fence, value);
-        return S_OK;
-    }
-    return add_wait(fence, value, event);
+    return hr;
 }
 
 /*
@@ -307,13 +425,18 @@ static HRESULT STDMETHODCALLTYPE fence_signal(ID3D12Fence1 *iface, UINT64 value)
 {
     D12Fence *fence = fence_impl(iface);
     D12Device *device = fence->child.device;
+    HRESULT hr = D12DeviceStatus(device, TRUE);
+    if (FAILED(hr))
+        return hr;
     BOOL higher = value > D12FenceValue(fence);
     if (higher) {
         VkSemaphoreSignalInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
         info.semaphore = fence->semaphore;
         info.value = value;
-        device->vk.vkSignalSemaphore(device->vk.device, &info);
-        fence->completed = value;
+        hr = D12VkError(device->vk.vkSignalSemaphore(device->vk.device, &info));
+        if (FAILED(hr))
+            return hr;
+        fence_note_completion(fence, value);
     }
     AcquireSRWLockExclusive(&device->submit_lock);
     if (value > fence->queued)
@@ -383,33 +506,76 @@ HRESULT D12CreateFence(D12Device *device, UINT64 value, D3D12_FENCE_FLAGS flags,
     return S_OK;
 }
 
-/* SetEventOnMultipleFenceCompletion: each fence is waited on in turn, and the event set once all or any are done. */
 HRESULT D12SetEventOnFences(D12Device *device, ID3D12Fence *const *fences, const UINT64 *values, UINT count,
                             UINT flags, HANDLE event)
 {
-    if (!count || !fences || !values)
+    if (!count || !fences || !values || (flags & ~1u))
         return E_INVALIDARG;
-    BOOL any = flags & 1;
+    HRESULT removed = D12DeviceStatus(device, FALSE);
+    if (FAILED(removed))
+        return removed;
     UINT done = 0;
-    for (UINT i = 0; i < count; i++)
-        if (D12FenceValue(D12FenceFrom(fences[i])) >= values[i])
-            done++;
-    if (done == count || (any && done)) {
-        if (event)
-            SetEvent(event);
-        return S_OK;
+    for (UINT i = 0; i < count; i++) {
+        if (!fences[i] || (const void *)fences[i]->lpVtbl != &g_fence_vtbl ||
+            D12FenceFrom(fences[i])->child.device != device)
+            return E_INVALIDARG;
+        done += D12FenceValue(D12FenceFrom(fences[i])) >= values[i];
     }
-    if (!event) {
-        fences_block(device, count, fences, values, any);
-        return S_OK;
+    if (done == count || (flags && done))
+        return !event || SetEvent(event) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    if (count == 1)
+        return fence_set_event_on_completion(&D12FenceFrom(fences[0])->iface, values[0], event);
+
+    /* Align the Vulkan handles and values even in a 32-bit process. The
+     * worker owns the copied targets and a reference to every semaphore owner. */
+    SIZE_T item = sizeof(ID3D12Fence *) + sizeof(VkSemaphore) + sizeof(UINT64);
+    if (count > ((SIZE_T)-1 - sizeof(FenceGroup) - 7) / item)
+        return E_OUTOFMEMORY;
+    FenceGroup *group = HeapAlloc(GetProcessHeap(), 0, sizeof(*group) + count * item + 7);
+    if (!group)
+        return E_OUTOFMEMORY;
+    VkSemaphore *sems = (VkSemaphore *)(((ULONG_PTR)(group->fences + count) + 7) & ~(ULONG_PTR)7);
+    UINT64 *targets = (UINT64 *)(sems + count);
+    for (UINT i = 0; i < count; i++) {
+        group->fences[i] = fences[i];
+        sems[i] = D12FenceFrom(fences[i])->semaphore;
+        targets[i] = values[i];
     }
-    /* guessed: the fences' own waits stand in, and the last one sets the event for all of them. */
-    if (any || count == 1)
-        return add_wait(D12FenceFrom(fences[0]), values[0], event);
-    for (UINT i = 0; i < count; i++)
-        fence_block(D12FenceFrom(fences[i]), values[i]);
-    SetEvent(event);
-    return S_OK;
+    group->wait = (VkSemaphoreWaitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr,
+                                       flags ? VK_SEMAPHORE_WAIT_ANY_BIT : 0, count, sems, targets};
+    HRESULT hr;
+    if (event) {
+        hr = MimeFenceReferenceEvent(event, &group->event);
+        if (SUCCEEDED(hr)) {
+            AcquireSRWLockExclusive(&device->fence_lock);
+            hr = D12DeviceStatus(device, FALSE);
+            if (SUCCEEDED(hr) && !device->waiter &&
+                !(device->waiter = CreateThread(nullptr, 0, waiter_main, device, 0, nullptr)))
+                hr = HRESULT_FROM_WIN32(GetLastError());
+            if (SUCCEEDED(hr)) {
+                for (UINT i = 0; i < count; i++)
+                    fences[i]->lpVtbl->AddRef(fences[i]);
+                group->next = device->waiting_groups;
+                device->waiting_groups = group;
+            }
+            ReleaseSRWLockExclusive(&device->fence_lock);
+            if (SUCCEEDED(hr)) {
+                D12FenceWake(device);
+                return S_OK;
+            }
+            CloseHandle(group->event);
+        }
+    } else {
+        while (SUCCEEDED(hr = D12DeviceStatus(device, FALSE))) {
+            VkResult result = device->vk.vkWaitSemaphores(device->vk.device, &group->wait, 100000000ull);
+            if (result != VK_TIMEOUT) {
+                hr = D12VkError(result);
+                break;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, group);
+    return hr;
 }
 
 /* ------------------------------------------------------------------ queues */
@@ -424,18 +590,21 @@ D12Queue *D12QueueFrom(ID3D12CommandQueue *iface) { return iface ? queue_impl(if
  * timeline. returns the timeline serial the submission signals.
  */
 static UINT64 submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
-                     UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count)
+                     UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count, BOOL defer)
 {
     D12Device *device = queue->child.device;
+    if (FAILED(D12DeviceStatus(device, FALSE)))
+        return 0;
+    VkCommandBufferSubmitInfo cmds[65];
+    VkSemaphoreSubmitInfo wait_infos[9], signal_infos[9];
+    UINT n = 0, w = 0, s = 0;
+    /* The submit lock keeps the queue serial stable across descriptor recording. */
+    VkCommandBuffer upload = D12DescriptorsUpload(queue, queue->next_serial);
     UINT64 init_serial;
     VkCommandBuffer init = D12TakeInitCommands(device, &init_serial);
-    VkCommandBufferSubmitInfo cmds[65], init_cmd = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
-    VkSemaphoreSubmitInfo wait_infos[9], signal_infos[9];
+    VkCommandBufferSubmitInfo init_cmd = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
     VkSemaphoreSubmitInfo init_signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, device->init_timeline,
                                          init_serial, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    UINT n = 0, w = 0, s = 0;
-    /* the submit lock keeps the queue's next serial until it is taken below. */
-    VkCommandBuffer upload = D12DescriptorsUpload(queue, queue->next_serial);
     if (upload)
         cmds[n++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, upload};
     for (UINT i = 0; i < count && n < RTL_NUMBER_OF(cmds); i++)
@@ -457,9 +626,8 @@ static UINT64 submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count
         wait_infos[w].semaphore = queue->timeline;
         wait_infos[w].value = queue->bind_serial;
         wait_infos[w++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        queue->bind_serial = 0;
     }
-    UINT64 serial = queue->next_serial++;
+    UINT64 serial = queue->next_serial;
     signal_infos[s] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal_infos[s].semaphore = queue->timeline;
     signal_infos[s].value = serial;
@@ -479,9 +647,27 @@ static UINT64 submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count
     batches[b].pCommandBufferInfos = cmds;
     batches[b].signalSemaphoreInfoCount = s;
     batches[b++].pSignalSemaphoreInfos = signal_infos;
-    if (device->vk.vkQueueSubmit2(queue->queue, b, batches, VK_NULL_HANDLE) != VK_SUCCESS)
+    /* An initialization serial or descriptor upload is published only after
+     * the host accepted the work. Signal and Wait also need the host result. */
+    VkResult result = device->submit_slot != MVK_D12_NO_SLOT
+        ? device->vk.submit2(queue->queue, b, batches, device->submit_slot, defer && !init && !upload)
+        : device->vk.vkQueueSubmit2(queue->queue, b, batches, VK_NULL_HANDLE);
+    if (result != VK_SUCCESS) {
+        D12DeviceFail(device, D12VkError(result));
         D12Log("d3d12: vkQueueSubmit2 failed");
+        serial = 0;
+    } else {
+        queue->next_serial++;
+        queue->bind_serial = 0;
+    }
     ReleaseSRWLockExclusive(queue->queue_lock);
+    if (init) {
+        if (serial)
+            device->init_serial = init_serial;
+        D12InitDone(device);
+    }
+    if (!serial && upload)
+        D12DescriptorsRejectUpload(queue);
     return serial;
 }
 
@@ -518,7 +704,7 @@ static BOOL reachable(D12Fence *fence, UINT64 value)
 static void run_execute(D12Queue *queue, const VkCommandBuffer *buffers, UINT count)
 {
     for (UINT at = 0; at < count; at += 64)
-        submit(queue, buffers + at, D12_MIN(count - at, 64u), nullptr, 0, nullptr, 0);
+        submit(queue, buffers + at, D12_MIN(count - at, 64u), nullptr, 0, nullptr, 0, TRUE);
 }
 
 /* Vulkan timelines only go up: a value at or below one already signalled is not signalled again. */
@@ -526,10 +712,10 @@ static void run_signal(D12Queue *queue, D12Fence *fence, UINT64 value)
 {
     if (value <= fence->queued)
         return;
-    fence->queued = value;
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, fence->semaphore, value,
                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    submit(queue, nullptr, 0, nullptr, 0, &signal, 1);
+    if (submit(queue, nullptr, 0, nullptr, 0, &signal, 1, FALSE))
+        fence->queued = value;
 }
 
 static void run_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, const VkCommandBuffer *buffers,
@@ -542,7 +728,7 @@ static void run_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, co
     } else {
         VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, fence->semaphore, value,
                                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-        submit(queue, nullptr, 0, &wait, 1, nullptr, 0);
+        submit(queue, nullptr, 0, &wait, 1, nullptr, 0, FALSE);
     }
 }
 
@@ -596,12 +782,17 @@ static void free_ops(D12QueueOp *op)
 }
 
 /* runs an operation of the program's, unless work before it is held back or it waits for what nothing signals yet. */
-static void queue_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, const VkCommandBuffer *buffers,
+static HRESULT queue_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, const VkCommandBuffer *buffers,
                      UINT count)
 {
     D12Device *device = queue->child.device;
     D12QueueOp *done = nullptr;
     AcquireSRWLockExclusive(&device->submit_lock);
+    HRESULT hr = D12DeviceStatus(device, FALSE);
+    if (FAILED(hr)) {
+        ReleaseSRWLockExclusive(&device->submit_lock);
+        return hr;
+    }
     if (queue->held || (kind == OP_WAIT && !reachable(fence, value))) {
         D12QueueOp *op = HeapAlloc(GetProcessHeap(), 0, sizeof(*op) + count * sizeof(*buffers));
         if (op) {
@@ -613,16 +804,17 @@ static void queue_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, 
             *queue->held_tail = op;
             queue->held_tail = &op->next;
             ReleaseSRWLockExclusive(&device->submit_lock);
-            return;
+            return S_OK;
         }
-        /* with no memory to hold it, the order of the queue matters more than the wait. */
-        done = run_held(queue, done);
+        ReleaseSRWLockExclusive(&device->submit_lock);
+        return E_OUTOFMEMORY;
     }
     run_op(queue, kind, fence, value, buffers, count);
     if (kind == OP_SIGNAL)
         done = release_held(device, done);
     ReleaseSRWLockExclusive(&device->submit_lock);
     free_ops(done);
+    return D12DeviceStatus(device, FALSE);
 }
 
 /*
@@ -635,7 +827,7 @@ static void settle(D12Queue *queue)
     D12QueueOp *done = nullptr;
     AcquireSRWLockExclusive(&device->submit_lock);
     ULONGLONG start = GetTickCount64();
-    while (queue->held) {
+    while (queue->held && SUCCEEDED(D12DeviceStatus(device, FALSE))) {
         ULONGLONG waited = GetTickCount64() - start;
         if (waited >= 1000 ||
             !SleepConditionVariableSRW(&device->released, &device->submit_lock, (DWORD)(1000 - waited), 0))
@@ -656,7 +848,7 @@ UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT coun
     settle(queue);
     AcquireSRWLockExclusive(&device->submit_lock);
     D12QueueOp *done = queue->held ? run_held(queue, nullptr) : nullptr;
-    UINT64 serial = submit(queue, buffers, count, waits, wait_count, signals, signal_count);
+    UINT64 serial = submit(queue, buffers, count, waits, wait_count, signals, signal_count, TRUE);
     ReleaseSRWLockExclusive(&device->submit_lock);
     free_ops(done);
     return serial;
@@ -666,14 +858,17 @@ VkResult D12QueueWaitIdle(D12Queue *queue)
 {
     D12Device *device = queue->child.device;
     settle(queue);
+    AcquireSRWLockShared(queue->queue_lock);
     UINT64 serial = queue->next_serial - 1;
-    if (!serial)
+    ReleaseSRWLockShared(queue->queue_lock);
+    if (SUCCEEDED(D12DeviceStatus(device, TRUE)) && SUCCEEDED(D12WaitTimeline(device, queue->timeline, serial)))
         return VK_SUCCESS;
-    VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-    wait.semaphoreCount = 1;
-    wait.pSemaphores = &queue->timeline;
-    wait.pValues = &serial;
-    return device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
+    /* The last serial may never signal. Drain the actual queue before any
+     * command buffers, descriptors or synchronization objects are destroyed. */
+    AcquireSRWLockExclusive(queue->queue_lock);
+    VkResult result = device->vk.vkQueueWaitIdle(queue->queue);
+    ReleaseSRWLockExclusive(queue->queue_lock);
+    return result == VK_SUCCESS ? VK_ERROR_DEVICE_LOST : result;
 }
 
 static HRESULT STDMETHODCALLTYPE queue_query(ID3D12CommandQueue *iface, REFIID riid, void **out)
@@ -786,7 +981,9 @@ static void STDMETHODCALLTYPE queue_execute_command_lists(ID3D12CommandQueue *if
         if (cmd)
             buffers[n++] = cmd;
     }
-    queue_op(queue, OP_EXECUTE, nullptr, 0, buffers, n);
+    HRESULT hr = queue_op(queue, OP_EXECUTE, nullptr, 0, buffers, n);
+    if (FAILED(hr))
+        D12DeviceFail(queue->child.device, hr);
     if (buffers != local)
         HeapFree(GetProcessHeap(), 0, buffers);
 }
@@ -801,21 +998,20 @@ static HRESULT STDMETHODCALLTYPE queue_signal(ID3D12CommandQueue *iface, ID3D12F
 {
     D12Queue *queue = queue_impl(iface);
     D12Fence *fence = D12FenceFrom(fence_iface);
-    if (!fence)
+    if (!fence || (const void *)fence_iface->lpVtbl != &g_fence_vtbl || fence->child.device != queue->child.device)
         return E_INVALIDARG;
-    queue_op(queue, OP_SIGNAL, fence, value, nullptr, 0);
-    D12FenceWake(queue->child.device);
-    return S_OK;
+    /* The native timeline already wakes pending fence registrations when this
+     * value completes. Waking the worker here adds a synchronous host call. */
+    return queue_op(queue, OP_SIGNAL, fence, value, nullptr, 0);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_wait(ID3D12CommandQueue *iface, ID3D12Fence *fence_iface, UINT64 value)
 {
     D12Queue *queue = queue_impl(iface);
     D12Fence *fence = D12FenceFrom(fence_iface);
-    if (!fence)
+    if (!fence || (const void *)fence_iface->lpVtbl != &g_fence_vtbl || fence->child.device != queue->child.device)
         return E_INVALIDARG;
-    queue_op(queue, OP_WAIT, fence, value, nullptr, 0);
-    return S_OK;
+    return queue_op(queue, OP_WAIT, fence, value, nullptr, 0);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_get_timestamp_frequency(ID3D12CommandQueue *iface, UINT64 *frequency)
@@ -992,7 +1188,7 @@ HRESULT D12FenceShare(D12Fence *fence, const SECURITY_ATTRIBUTES *attributes, LP
     }
     ReleaseSRWLockExclusive(&fence->lock);
     if (SUCCEEDED(hr))
-        hr = MimeShareHandle(&fence->share, 0, attributes, out);
+        hr = MimeShareHandle(&fence->share, MIME_SHARED_READ | MIME_SHARED_WRITE, attributes, out);
     return hr;
 }
 

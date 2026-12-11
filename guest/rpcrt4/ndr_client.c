@@ -47,7 +47,7 @@ static void size_params(PMIDL_STUB_MESSAGE m, const NDR_PROC *p)
         if ((prm.Attrs & (PA_MUST_SIZE | PA_IS_IN | PA_IS_PIPE)) != (PA_MUST_SIZE | PA_IS_IN))
             continue;
         uchar *slot = p->Args + prm.Offset;
-        if (prm.Attrs & 0x800) {
+        if (prm.Attrs & PA_OUT_BUFFER_PRESENT) {
             m->BufferLength = ((m->BufferLength + 3) & ~3u) + 4;
             continue;
         }
@@ -69,7 +69,7 @@ static void marshal_params(PMIDL_STUB_MESSAGE m, const NDR_PROC *p, BOOL promote
         if ((prm.Attrs & (PA_IS_IN | PA_IS_PIPE)) != PA_IS_IN)
             continue;
         uchar *slot = p->Args + prm.Offset;
-        if (prm.Attrs & 0x800) {
+        if (prm.Attrs & PA_OUT_BUFFER_PRESENT) {
             NDRC c = {m, NDR_MARSHAL, nullptr};
             NdrpAlign(&c, 3);
             *(ULONG *)NdrpTake(&c, 4) = *(ULONG_PTR *)slot != 0;
@@ -89,6 +89,29 @@ static void marshal_params(PMIDL_STUB_MESSAGE m, const NDR_PROC *p, BOOL promote
     }
 }
 
+static void unmarshal_output_buffer(PMIDL_STUB_MESSAGE m, const NDR_PROC *p, const NDR_PARAM *prm, uchar *output)
+{
+    PFORMAT_STRING type = p->Types + prm->TypeOffset;
+    if (type[0] != FC_UP || type[1])
+        NDR_RAISE(RPC_X_BAD_STUB_DATA);
+    type += 2 + *(const short *)(type + 2);
+    if (type[0] != FC_CARRAY || type[1] || *(const USHORT *)(type + 2) != 1 ||
+        type[4 + NDR_DESC_SIZE(m)] != FC_BYTE)
+        NDR_RAISE(RPC_X_BAD_STUB_DATA);
+
+    /* This parameter's capacity is an input. Validate the reply before writing to its existing buffer. */
+    NDRC c = {m, NDR_UNMARSHAL, nullptr};
+    BOOL present = NdrpU32(&c, 0) != 0;
+    if (present != (output != nullptr))
+        NDR_RAISE(RPC_X_BAD_STUB_DATA);
+    if (!present)
+        return;
+    ULONG count = NdrpU32(&c, 0);
+    if (count != NdrpComputeConformance(m, nullptr, type + 4))
+        NDR_RAISE(RPC_S_INVALID_BOUND);
+    memcpy(output, NdrpTake(&c, count), count);
+}
+
 static void unmarshal_params(PMIDL_STUB_MESSAGE m, const NDR_PROC *p, ULONG_PTR *ret)
 {
     for (ULONG i = 0; i < p->NumParams; i++) {
@@ -100,6 +123,10 @@ static void unmarshal_params(PMIDL_STUB_MESSAGE m, const NDR_PROC *p, ULONG_PTR 
         if (!(prm.Attrs & PA_IS_OUT))
             continue;
         uchar *slot = (prm.Attrs & PA_IS_RETURN) ? (uchar *)ret : p->Args + prm.Offset;
+        if (prm.Attrs & PA_OUT_BUFFER_PRESENT) {
+            unmarshal_output_buffer(m, p, &prm, *(uchar **)slot);
+            continue;
+        }
         if (prm.Attrs & PA_IS_BASETYPE) {
             if (prm.Attrs & PA_IS_SIMPLE_REF)
                 slot = *(uchar **)slot;

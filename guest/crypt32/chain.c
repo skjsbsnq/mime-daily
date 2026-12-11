@@ -277,16 +277,17 @@ void WINAPI CertFreeCertificateChainEngine(HCERTCHAINENGINE hChainEngine)
 BOOL WINAPI CertResyncCertificateChainEngine(HCERTCHAINENGINE hChainEngine)
 {
     if (is_default(hChainEngine)) {
-        release_engine(default_engine(hChainEngine != HCCE_CURRENT_USER, TRUE));
+        cr_engine *engine = default_engine(hChainEngine != HCCE_CURRENT_USER, TRUE);
+        if (!engine)
+            return FALSE;
+        release_engine(engine);
         return TRUE;
     }
     cr_engine *engine = (cr_engine *)hChainEngine;
     if (engine->magic != ENGINE_MAGIC)
         return CrFail(E_INVALIDARG);
-    CrResyncStore(CrStore(engine->world));
-    if (engine->disallowed)
-        CrResyncStore(CrStore(engine->disallowed));
-    return TRUE;
+    return CrResyncStore(CrStore(engine->world)) &&
+           (!engine->disallowed || CrResyncStore(CrStore(engine->disallowed)));
 }
 
 /* ------------------------------------------------------------------ building */

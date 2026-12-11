@@ -1,5 +1,6 @@
 /* GetAdaptersAddresses, GetAdaptersInfo, network and adapter parameters, and the ipv4 interface list. */
 #include "private.h"
+#include <mime/dhcp6.h>
 
 /* ------------------------------------------------------------------ GetAdaptersAddresses */
 
@@ -72,8 +73,27 @@ static void dns_suffix(const IPH_SNAPSHOT *s, WCHAR *out, SIZE_T count)
     out[i] = 0;
 }
 
+static const MimeDhcp6Lease *adapter_lease(const IPH_SNAPSHOT *s, const IPH_ADAPTER *a,
+                                          const MimeDhcp6Snapshot *snapshot)
+{
+    if (!snapshot || a->mac_length != 6)
+        return nullptr;
+    for (DWORD i = 0; i < snapshot->count; i++) {
+        const MimeDhcp6Lease *lease = &snapshot->leases[i];
+        if (lease->result != MIME_DHCP6_LEASE || lease->index != a->index || memcmp(lease->mac, a->mac, 6) ||
+            lease->client_size < 3 || lease->client_size > MIME_DHCP6_DUID_MAX)
+            continue;
+        for (ULONG j = 0; j < a->address_count; j++) {
+            const IPH_ADDRESS *addr = &s->addresses[a->first_address + j];
+            if (addr->family == AF_INET6 && !memcmp(addr->bytes, lease->address, 16))
+                return lease;
+        }
+    }
+    return nullptr;
+}
+
 static void layout_adapter(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER *a, ULONG family, ULONG flags,
-                           IP_ADAPTER_ADDRESSES **link)
+                           IP_ADAPTER_ADDRESSES **link, const MimeDhcp6Lease *lease)
 {
     IP_ADAPTER_ADDRESSES *out = take(l, sizeof(*out), 8);
     if (out) {
@@ -124,6 +144,25 @@ static void layout_adapter(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER *
             memcpy(sa, &full.Ipv4, sizeof(*sa));
             out->Dhcpv4Server.lpSockaddr = (SOCKADDR *)sa;
             out->Dhcpv4Server.iSockaddrLength = (INT)sizeof(*sa);
+        }
+    }
+    if (lease) {
+        if (out) {
+            memcpy(out->Dhcpv6ClientDuid, lease->client, lease->client_size);
+            out->Dhcpv6ClientDuidLength = lease->client_size;
+            out->Dhcpv6Iaid = lease->iaid;
+        }
+        if (memcmp(lease->server_address, (const BYTE[16]){}, 16)) {
+            SOCKADDR_IN6 *sa = take(l, sizeof(*sa), 8);
+            if (out && sa) {
+                SOCKADDR_INET full;
+                ULONG scope = lease->server_address[0] == 0xfe && (lease->server_address[1] & 0xc0) == 0x80
+                    ? a->index : 0;
+                IphSockaddr(&full, AF_INET6, lease->server_address, scope);
+                *sa = full.Ipv6;
+                out->Dhcpv6Server.lpSockaddr = (SOCKADDR *)sa;
+                out->Dhcpv6Server.iSockaddrLength = sizeof(*sa);
+            }
         }
     }
     if (!(flags & GAA_FLAG_SKIP_UNICAST)) {
@@ -276,7 +315,8 @@ static void order_adapters(const IPH_SNAPSHOT *s, const IPH_ADAPTER **order)
     }
 }
 
-static SIZE_T layout_all(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER **order, ULONG family, ULONG flags)
+static SIZE_T layout_all(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER **order, ULONG family, ULONG flags,
+                         const MimeDhcp6Snapshot *snapshot)
 {
     IP_ADAPTER_ADDRESSES *link = nullptr;
     SIZE_T count = 0;
@@ -284,10 +324,46 @@ static SIZE_T layout_all(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER **o
         if (!listed(order[i], family, flags))
             continue;
         l->used = (l->used + 7) & ~(SIZE_T)7;
-        layout_adapter(l, s, order[i], family, flags, &link);
+        layout_adapter(l, s, order[i], family, flags, &link, adapter_lease(s, order[i], snapshot));
         count++;
     }
     return count;
+}
+
+/* Read persisted identity when the current lease did not provide one. */
+static void read_dhcp6_identity(IP_ADAPTER_ADDRESSES *first)
+{
+    HKEY parameters = nullptr;
+    BYTE duid[MAX_DHCPV6_DUID_LENGTH];
+    DWORD length = sizeof(duid);
+    for (IP_ADAPTER_ADDRESSES *a = first; a; a = a->Next) {
+        if (a->Dhcpv6ClientDuidLength || !a->Ipv6IfIndex || a->PhysicalAddressLength != 6 ||
+            (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211))
+            continue;
+        if (!parameters) {
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters",
+                              0, KEY_READ, &parameters))
+                return;
+            DWORD type;
+            if (RegQueryValueExW(parameters, L"Dhcpv6DUID", nullptr, &type, duid, &length) ||
+                type != REG_BINARY || length < 3 || length > sizeof(duid) || !(duid[0] || duid[1]))
+                break;
+        }
+        WCHAR path[64] = L"Interfaces\\";
+        SIZE_T prefix = wcslen(path);
+        /* AdapterName is the local snapshot's printable interface GUID. */
+        for (SIZE_T i = 0; i < 38; i++)
+            path[prefix + i] = (BYTE)a->AdapterName[i];
+        DWORD iaid, size = sizeof(iaid);
+        if (RegGetValueW(parameters, path, L"Dhcpv6Iaid", RRF_RT_REG_DWORD, nullptr, &iaid, &size) ||
+            size != sizeof(iaid))
+            continue;
+        memcpy(a->Dhcpv6ClientDuid, duid, length);
+        a->Dhcpv6ClientDuidLength = length;
+        a->Dhcpv6Iaid = iaid;
+    }
+    if (parameters)
+        RegCloseKey(parameters);
 }
 
 ULONG WINAPI GetAdaptersAddresses(ULONG family, ULONG flags, PVOID reserved, PIP_ADAPTER_ADDRESSES addresses,
@@ -302,9 +378,23 @@ ULONG WINAPI GetAdaptersAddresses(ULONG family, ULONG flags, PVOID reserved, PIP
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     order_adapters(s, order);
+    MimeDhcp6Snapshot snapshot;
+    const MimeDhcp6Snapshot *dhcp6 = nullptr;
+    if (family != AF_INET && !(flags & GAA_FLAG_SKIP_UNICAST)) {
+        for (ULONG i = 0; i < s->adapter_count; i++) {
+            if (!order[i]->ipv6 || !order[i]->up || order[i]->mac_length != 6)
+                continue;
+            ULONG_PTR bytes;
+            if (NT_SUCCESS(IphDeviceControl(IOCTL_AFD_DHCP6, &snapshot, sizeof(snapshot), &bytes)) &&
+                bytes == sizeof(snapshot) && snapshot.version == MIME_DHCP6_VERSION &&
+                snapshot.count <= MIME_DHCP6_MAX_INTERFACES)
+                dhcp6 = &snapshot;
+            break;
+        }
+    }
     LAYOUT measure = {nullptr, 0};
     ULONG error = NO_ERROR;
-    if (!layout_all(&measure, s, order, family, flags)) {
+    if (!layout_all(&measure, s, order, family, flags, dhcp6)) {
         error = ERROR_NO_DATA;
     } else if (measure.used > 0xFFFFFFFF) {
         error = ERROR_INVALID_DATA;
@@ -316,7 +406,9 @@ ULONG WINAPI GetAdaptersAddresses(ULONG family, ULONG flags, PVOID reserved, PIP
     } else {
         memset(addresses, 0, *size);
         LAYOUT write = {(BYTE *)addresses, 0};
-        layout_all(&write, s, order, family, flags);
+        layout_all(&write, s, order, family, flags, dhcp6);
+        if (family != AF_INET)
+            read_dhcp6_identity(addresses);
     }
     IphFree(order);
     IphRelease(s);

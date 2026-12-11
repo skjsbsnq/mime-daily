@@ -679,8 +679,6 @@ NTSTATUS SepAssignTokenSecurity(PTOKEN token, const OBJECT_ATTRIBUTES *attribute
         status = SeSdForToken(token, SeTokenObjectType->Init.GenericMapping, &sd);
         if (NT_SUCCESS(status))
             ObAttachSecurity(token, sd);
-        else if (status == STATUS_NO_TOKEN)
-            status = STATUS_SUCCESS;
     }
     if (NT_SUCCESS(status))
         SepFinalizeTokenSecurity(token);
@@ -718,25 +716,25 @@ NTSTATUS SepReferenceTokenByHandle(HANDLE handle, ACCESS_MASK required, PTOKEN *
             return STATUS_ACCESS_DENIED;
         PETHREAD thread = PsCurrentThread();
         PTOKEN t = nullptr;
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if (pseudo == -4) {
             t = (PTOKEN)PsCurrentProcess()->Token;
         } else if (pseudo == -5) {
             t = thread->ImpersonationToken;
             if (!t) {
-                ExReleaseFastMutex(&SeLock);
+                SepUnlockTokens();
                 return STATUS_NO_TOKEN;
             }
         } else {
             t = thread->ImpersonationToken ? thread->ImpersonationToken : (PTOKEN)PsCurrentProcess()->Token;
         }
         if (pseudo != -4 && thread->ImpersonationToken == t && thread->ImpersonationLevel == SecurityAnonymous) {
-            ExReleaseFastMutex(&SeLock);
+            SepUnlockTokens();
             return STATUS_CANT_OPEN_ANONYMOUS;
         }
         if (t)
             ObReferenceObject(t);
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         if (!t)
             return STATUS_NO_TOKEN;
         *token = t;
@@ -793,19 +791,23 @@ NTSTATUS SepAssignNewProcessSecurity(PEPROCESS process, PETHREAD thread, SD_BLOB
 
 NTSTATUS SepAssignProcessToken(PEPROCESS child, PEPROCESS parent)
 {
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN source = parent && !parent->SystemProcess && parent->Token ? parent->Token : g_session_token;
     NTSTATUS status;
     PTOKEN t = SepDuplicate(source, TokenPrimary, 0, FALSE, &status);
-    if (t) {
-        t->InUse = TRUE;
-        child->Token = t;
+    SepUnlockTokens();
+    if (!t)
+        return status;
+    status = SepAssignTokenSecurity(t, nullptr, TRUE);
+    if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(t);
+        return status;
     }
-    ExReleaseFastMutex(&SeLock);
-    /* the token a process runs with is open to the process by its own default list and level. */
-    if (t)
-        SepAssignTokenSecurity(t, nullptr, TRUE);
-    return status;
+    SepLockTokens();
+    t->InUse = TRUE;
+    child->Token = t;
+    SepUnlockTokens();
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -814,30 +816,30 @@ NTSTATUS SepAssignProcessToken(PEPROCESS child, PEPROCESS parent)
  */
 PTOKEN SepCreateServiceControllerToken(void)
 {
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = SepDuplicate(g_system_token, TokenPrimary, 0, FALSE, nullptr);
     if (t)
         t->SessionId = 0;
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     return t;
 }
 
 /* the full token of the machine's user, for a program that asked for administrator rights. */
 PTOKEN SepCreateElevatedUserToken(void)
 {
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = SepDuplicate(g_elevated_token, TokenPrimary, 0, FALSE, nullptr);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     return t;
 }
 
 /* a process's session is its token's. */
 ULONG SepTokenSessionId(PEPROCESS process)
 {
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = process->Token;
     ULONG session = t ? t->SessionId : 1;
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     return session;
 }
 
@@ -845,20 +847,27 @@ ULONG SepTokenSessionId(PEPROCESS process)
  * the process runs with a copy of the token, as in windows, so its token's descriptor is its own and the given token
  * stays free for the next process. ProcessAccessToken hands a process the token itself, see SepSetProcessAccessToken.
  */
-void SepSetProcessToken(PEPROCESS process, PTOKEN token)
+NTSTATUS SepSetProcessToken(PEPROCESS process, PTOKEN token)
 {
-    ExAcquireFastMutex(&SeLock);
-    PTOKEN old = process->Token;
-    PTOKEN copy = SepDuplicate(token, TokenPrimary, 0, FALSE, nullptr);
-    if (copy) {
-        copy->InUse = TRUE;
-        process->Token = copy;
+    NTSTATUS status;
+    SepLockTokens();
+    PTOKEN copy = SepDuplicate(token, TokenPrimary, 0, FALSE, &status);
+    SepUnlockTokens();
+    if (!copy)
+        return status;
+    status = SepAssignTokenSecurity(copy, nullptr, TRUE);
+    if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(copy);
+        return status;
     }
-    ExReleaseFastMutex(&SeLock);
-    if (copy)
-        SepAssignTokenSecurity(copy, nullptr, TRUE);
+    SepLockTokens();
+    PTOKEN old = process->Token;
+    copy->InUse = TRUE;
+    process->Token = copy;
+    SepUnlockTokens();
     if (old)
         ObDereferenceObject(old);
+    return STATUS_SUCCESS;
 }
 
 void SepFreeProcessToken(PEPROCESS process)
@@ -872,21 +881,21 @@ void SepFreeProcessToken(PEPROCESS process)
 /* the token the thread acts with, referenced. */
 PTOKEN SepReferenceEffectiveToken(PETHREAD thread)
 {
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = thread->ImpersonationToken ? thread->ImpersonationToken : (PTOKEN)((PEPROCESS)thread->Tcb.Process)->Token;
     if (t)
         ObReferenceObject(t);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     return t;
 }
 
 PTOKEN SepReferencePrimaryToken(PEPROCESS process)
 {
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = process->Token;
     if (t)
         ObReferenceObject(t);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     return t;
 }
 
@@ -898,9 +907,9 @@ BOOLEAN SepSinglePrivilegeCheck(ULONG luid, KPROCESSOR_MODE mode)
     PTOKEN t = SepReferenceEffectiveToken(PsCurrentThread());
     if (!t)
         return FALSE;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     BOOLEAN held = (t->Present & t->Enabled & privilege_bit(luid)) != 0;
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     ObDereferenceObject(t);
     return held;
 }
@@ -966,7 +975,7 @@ NTSTATUS SepImpersonateClient(PETHREAD thread, PTOKEN token, BOOLEAN copy_on_ope
 {
     PTOKEN old = nullptr, use = nullptr;
     NTSTATUS status = STATUS_SUCCESS;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     if (!token) {
         old = thread->ImpersonationToken;
         thread->ImpersonationToken = nullptr;
@@ -990,7 +999,7 @@ NTSTATUS SepImpersonateClient(PETHREAD thread, PTOKEN token, BOOLEAN copy_on_ope
             thread->CopyOnOpen = copy_on_open;
         }
     }
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     if (old)
         ObDereferenceObject(old);
     if (NT_SUCCESS(status) && (token ? use != nullptr : old != nullptr))
@@ -1001,9 +1010,9 @@ NTSTATUS SepImpersonateClient(PETHREAD thread, PTOKEN token, BOOLEAN copy_on_ope
 /* a copy of a named pipe client's identity, which can only be impersonated. */
 PTOKEN SepDuplicateForPipe(PTOKEN token, ULONG level, BOOLEAN effective_only)
 {
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = SepDuplicate(token, TokenImpersonation, level, effective_only, nullptr);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     return t;
 }
 

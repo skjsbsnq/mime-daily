@@ -3,6 +3,9 @@
 #include <mime/win32/winbase.h>
 #include <mime/win32/wincrypt.h>
 #include <mime/win32/winhttp.h>
+#include "batch9c-test-root.h"
+
+static const WCHAR *const fixture_roots[] = {L"server.der"};
 static unsigned failures;
 static void check(BOOL ok, const char *s) {
   HANDLE o = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -10,22 +13,6 @@ static void check(BOOL ok, const char *s) {
   WriteFile(o, s, lstrlenA(s), 0, 0);
   WriteFile(o, "\r\n", 2, 0, 0);
   failures += !ok;
-}
-static DWORD load(const WCHAR *name, BYTE *buf, DWORD cap) {
-  WCHAR path[1024];
-  GetModuleFileNameW(0, path, 1024);
-  WCHAR *p = path + lstrlenW(path);
-  while (p > path && p[-1] != L'\\')
-    --p;
-  lstrcpyW(p, name);
-  HANDLE f =
-      CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
-  DWORD n = 0;
-  if (f != INVALID_HANDLE_VALUE) {
-    ReadFile(f, buf, cap, &n, 0);
-    CloseHandle(f);
-  }
-  return n;
 }
 static BOOL request(HINTERNET session, USHORT port) {
   HINTERNET c = WinHttpConnect(session, L"localhost", port, 0),
@@ -48,14 +35,9 @@ static BOOL request(HINTERNET session, USHORT port) {
   return ok;
 }
 void mainCRTStartup(void) {
-  BYTE der[8192];
-  DWORD n = load(L"server.der", der, sizeof(der));
-  HCERTSTORE roots = CertOpenSystemStoreW(0, L"ROOT");
-  PCCERT_CONTEXT added = 0;
-  check(n && roots &&
-            CertAddEncodedCertificateToStore(roots, X509_ASN_ENCODING, der, n,
-                                             CERT_STORE_ADD_ALWAYS, &added),
-        "server root installed in the isolated store");
+  run_root_helper(ARRAYSIZE(fixture_roots));
+  BOOL added = fixture_root(0, TRUE);
+  check(added, "server root installed in the isolated store");
   for (unsigned i = 0; i < 2; i++) {
     HINTERNET session = WinHttpOpen(L"Batch9 TLS resumption",
                                     WINHTTP_ACCESS_TYPE_NO_PROXY, 0, 0, 0);
@@ -73,10 +55,8 @@ void mainCRTStartup(void) {
     check(request(session, port), "third TLS connection after ticket renewal");
     WinHttpCloseHandle(session);
   }
-  if (added)
-    CertDeleteCertificateFromStore(added);
-  if (roots)
-    CertCloseStore(roots, 0);
+  if (added && !fixture_root(0, FALSE))
+    failures++;
   check(!failures, "BATCH9C TLS RESUME REGRESSION PASS");
   ExitProcess(failures ? 1 : 0);
 }

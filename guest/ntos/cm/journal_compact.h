@@ -215,6 +215,9 @@ static inline void cm_compact_note(CmCompact *c, uint64_t offset, const CmJourna
         e->domain = cm_compact_mix(key, 'V', name);
         break;
     }
+    case CM_JOURNAL_CREATE_PROTECTED_ROOTS:
+        e->domain = cm_compact_mix(key, 'R', 0);
+        break;
     case CM_JOURNAL_SET_SECURITY:
         e->domain = cm_compact_mix(key, 'S', 0);
         break;

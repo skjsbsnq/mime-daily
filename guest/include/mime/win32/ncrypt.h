@@ -11,6 +11,10 @@
 typedef LONG SECURITY_STATUS;
 typedef ULONG_PTR NCRYPT_HANDLE, NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_SECRET_HANDLE;
 
+/* A Passport mutation lost its durable outcome. Open the name again
+ * after the service and registry are available to check current state. */
+#define MIME_NGC_E_COMMIT_UNKNOWN ((LONG)0x8004A901)
+
 #ifndef NTE_BAD_FLAGS
 #define NTE_BAD_FLAGS ((SECURITY_STATUS)0x80090009L)
 #endif

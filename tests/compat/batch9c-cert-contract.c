@@ -4,6 +4,12 @@
 #include <mime/win32/wincrypt.h>
 #include <mime/win32/wininet.h>
 #include <mime/win32/winrt_async.h>
+#include "batch9c-test-root.h"
+
+static const WCHAR *const fixture_roots[] = {
+    L"cert.der", L"cross_root_a.der", L"cross_ca_self.der", L"server.der"
+};
+
 static unsigned failures;
 static void check(BOOL ok, const char *s) {
   HANDLE o = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -499,17 +505,13 @@ static void cross_signed_and_chain_order(void) {
   if (!n_ra || !n_cs || !n_ca || !n_ce || !n_lf)
     return;
 
-  PCCERT_CONTEXT c_ra = CertCreateCertificateContext(X509_ASN_ENCODING, root_a, n_ra);
-  PCCERT_CONTEXT c_cs = CertCreateCertificateContext(X509_ASN_ENCODING, ca_self, n_cs);
   PCCERT_CONTEXT c_ca = CertCreateCertificateContext(X509_ASN_ENCODING, ca_by_a, n_ca);
   PCCERT_CONTEXT c_ce = CertCreateCertificateContext(X509_ASN_ENCODING, ca_exp, n_ce);
   PCCERT_CONTEXT c_lf = CertCreateCertificateContext(X509_ASN_ENCODING, leaf_der, n_lf);
 
-  HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
-  PCCERT_CONTEXT add_ra = 0, add_cs = 0;
-  check(root && CertAddCertificateContextToStore(root, c_ra, CERT_STORE_ADD_ALWAYS, &add_ra) &&
-            CertAddCertificateContextToStore(root, c_cs, CERT_STORE_ADD_ALWAYS, &add_cs),
-        "install CrossRootA and CrossCA_Self into ROOT");
+  BOOL add_ra = fixture_root(1, TRUE);
+  BOOL add_cs = add_ra && fixture_root(2, TRUE);
+  check(add_ra && add_cs, "install CrossRootA and CrossCA_Self into ROOT");
 
   // 1. Valid additional store containing CrossCA_ByA (same subject+key as CrossCA_Self in ROOT)
   //    MUST win over CrossCA_Self -> 3-element chain Leaf -> CrossCA_ByA (0x1001) -> CrossRootA (0x1000)
@@ -587,14 +589,10 @@ static void cross_signed_and_chain_order(void) {
     rel(wrt_leaf);
   }
 
-  if (add_ra)
-    CertDeleteCertificateFromStore(add_ra);
-  if (add_cs)
-    CertDeleteCertificateFromStore(add_cs);
-  if (root)
-    CertCloseStore(root, 0);
-  CertFreeCertificateContext(c_ra);
-  CertFreeCertificateContext(c_cs);
+  if (add_ra && !fixture_root(1, FALSE))
+    failures++;
+  if (add_cs && !fixture_root(2, FALSE))
+    failures++;
   CertFreeCertificateContext(c_ca);
   CertFreeCertificateContext(c_ce);
   CertFreeCertificateContext(c_lf);
@@ -715,11 +713,8 @@ static void custom_validation(void) {
 }
 static void offline_chain(const BYTE *der, DWORD n) {
   PCCERT_CONTEXT cert = CertCreateCertificateContext(X509_ASN_ENCODING, der, n);
-  HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
-  PCCERT_CONTEXT added = 0;
-  check(root && CertAddCertificateContextToStore(root, cert,
-                                                 CERT_STORE_ADD_ALWAYS, &added),
-        "install isolated exact-match root");
+  BOOL added = fixture_root(0, TRUE);
+  check(added, "install isolated exact-match root");
   PCCERT_CHAIN_CONTEXT chain = 0;
   CERT_CHAIN_PARA para = {sizeof(para)};
   check(CertGetCertificateChain(0, cert, 0, 0, &para, 0, 0, &chain) && chain,
@@ -754,10 +749,8 @@ static void offline_chain(const BYTE *der, DWORD n) {
           "SSL IGNORE_REVOCATION preserves offline failure");
     CertFreeCertificateChain(chain);
   }
-  if (added)
-    CertDeleteCertificateFromStore(added);
-  if (root)
-    CertCloseStore(root, 0);
+  if (added && !fixture_root(0, FALSE))
+    failures++;
   CertFreeCertificateContext(leaf);
   CertFreeCertificateContext(cert);
 }
@@ -766,12 +759,8 @@ static void wininet_chain(void) {
   DWORD n = fixture(L"server.der", der, sizeof(der));
   if (!n)
     return;
-  HCERTSTORE roots = CertOpenSystemStoreW(0, L"ROOT");
-  PCCERT_CONTEXT added = 0;
-  check(roots &&
-            CertAddEncodedCertificateToStore(roots, X509_ASN_ENCODING, der, n,
-                                             CERT_STORE_ADD_ALWAYS, &added),
-        "install TLS fixture root");
+  BOOL added = fixture_root(3, TRUE);
+  check(added, "install TLS fixture root");
   HINTERNET session = InternetOpenW(L"GR certificate",
                                     INTERNET_OPEN_TYPE_DIRECT, 0, 0, 0),
             conn = InternetConnectW(session, L"localhost", 18443, 0, 0,
@@ -799,12 +788,11 @@ static void wininet_chain(void) {
   InternetCloseHandle(conn);
   InternetCloseHandle(session);
   custom_validation();
-  if (added)
-    CertDeleteCertificateFromStore(added);
-  if (roots)
-    CertCloseStore(roots, 0);
+  if (added && !fixture_root(3, FALSE))
+    failures++;
 }
 void mainCRTStartup(void) {
+  run_root_helper(ARRAYSIZE(fixture_roots));
   RoInitialize(RO_INIT_MULTITHREADED);
   BYTE der[8192];
   DWORD n = fixture(L"cert.der", der, sizeof(der));

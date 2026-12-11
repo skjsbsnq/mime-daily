@@ -222,6 +222,23 @@ static void kernel_exception(PKTRAP_FRAME frame)
         __asm__ volatile("mov %0, %%dr6" ::"r"(0xFFFF0FF0ull));
         return;
     }
+    if (frame->Vector == 0x20)
+        return;
+    if (frame->Vector == 0x29) {
+        KiDumpTrapFrame("kernel fast fail", frame);
+        KeBugCheckEx(0x139, frame->Rcx, (ULONG_PTR)frame, 0, 0);
+    }
+    /* A concurrent pop/flush may have reclaimed the old first entry. Retry
+     * only the speculative Next load, and only after the sequenced head changed. */
+    extern char KiSListReadNext[], KiSListRetry[];
+    if (frame->Vector == 14 && frame->Rip == (ULONG_PTR)KiSListReadNext && frame->Cr2 == frame->R8) {
+        ULONG64 *head = (ULONG64 *)frame->R9;
+        if (__atomic_load_n(head, __ATOMIC_ACQUIRE) != frame->Rax ||
+            __atomic_load_n(head + 1, __ATOMIC_ACQUIRE) != frame->Rdx) {
+            frame->Rip = (ULONG_PTR)KiSListRetry;
+            return;
+        }
+    }
     /* a fault on kernel memory, or a trap that is not a page fault, is rare enough to keep a line of. */
     if (frame->Vector != 14 || frame->Cr2 > MIME_USER_ADDRESS_LIMIT)
         KiLogPrintf("kernel exception %u at rip %p rsp %p cr2 %p err %x", frame->Vector, (PVOID)frame->Rip,

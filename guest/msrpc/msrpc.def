@@ -1,0 +1,11 @@
+LIBRARY msrpc.sys
+EXPORTS
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    MesDecodeBufferHandleCreate
+    MesEncodeIncrementalHandleCreate
+    MesHandleFree
+    MesIncrementalHandleReset
+    NdrMesTypeDecode3
+    NdrMesTypeEncode3
+    RpcExceptionFilter

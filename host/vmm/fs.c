@@ -1,5 +1,6 @@
 /* host filesystem device. guest volumes map to host directories; mimefs forwards IRPs here. */
 #include "vmm.h"
+#include "boot_record.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -323,12 +324,17 @@ static bool host_path(MimeVm *vm, uint32_t volume, const uint16_t *path, uint32_
 
 static void sd_memory_forget(const struct stat *st);
 
-/* the registry journal, and the file a new one is written to before it takes the journal's place. */
+/* Registry persistence and the Passport wrapping secret, including their staging files. */
 static bool is_private_registry(MimeVm *vm, const char *path)
 {
-    const char *name = path + strlen(vm->paths->drive_c);
+    size_t root = strlen(vm->paths->drive_c);
+    if (strncmp(path, vm->paths->drive_c, root))
+        return false;
+    const char *name = path + root;
     return !strcasecmp(name, "/Windows/System32/config/registry.journal") ||
-           !strcasecmp(name, "/Windows/System32/config/registry.journal.new");
+           !strcasecmp(name, "/Windows/System32/config/registry.journal.new") ||
+           !strcasecmp(name, "/Windows/System32/config/passport.wrap") ||
+           !strcasecmp(name, "/Windows/System32/config/passport.wrap.new");
 }
 
 /*
@@ -408,6 +414,8 @@ static void free_handle(MimeVm *vm, uint64_t h)
         MimeFsStat gone;
         MimeFsTimes times = {};
         bool known = (fh->is_link ? mime_fs_lstat(fh->host_path, &gone) : mime_fs_stat(fh->host_path, &gone)) == 0;
+        if (known && mime_boot_directory_protected(&gone.st))
+            goto released;
         if (known) {
             mime_fs_times(fh->host_path, -1, &gone, &times);
             pthread_mutex_lock(&vm->fs_lock);
@@ -423,6 +431,7 @@ static void free_handle(MimeVm *vm, uint64_t h)
                 mime_fs_times_forget(&gone.st);
         }
     }
+released:
     free(fh->host_path);
     free(fh->dir_entries);
     free(fh);
@@ -549,7 +558,7 @@ static uint64_t fs_set_basic(MimeVm *vm, MimeFsHandle *fh, uint64_t pa)
 }
 
 /* the zeroes a range of a file gets written as, in pieces of a fixed buffer. */
-static uint64_t write_zeroes(int fd, uint64_t start, uint64_t end)
+static uint64_t write_zeroes(int fd, uint64_t start, uint64_t end, uint64_t *count)
 {
     static const uint8_t zeroes[65536];
     while (start < end) {
@@ -563,6 +572,7 @@ static uint64_t write_zeroes(int fd, uint64_t start, uint64_t end)
         if (!done)
             return MIME_HC_STATUS_IO_ERROR;
         start += (uint64_t)done;
+        *count += (uint64_t)done;
     }
     return MIME_HC_STATUS_OK;
 }
@@ -603,24 +613,45 @@ static uint64_t fs_sparse(MimeVm *vm, MimeFsHandle *fh, uint64_t op, uint64_t st
     }
     if (end > INT64_MAX || start > end)
         return MIME_HC_STATUS_INVALID;
+    if (op == MIME_FS_RESERVE_ALLOCATION) {
+#if defined(__linux__)
+        if (!end || start || end < size)
+            return MIME_HC_STATUS_INVALID;
+        if (fallocate(fh->fd, FALLOC_FL_KEEP_SIZE, 0, (off_t)end) < 0)
+            return errno == EOPNOTSUPP || errno == ENOSYS ? MIME_HC_STATUS_UNSUPPORTED : errno_status(errno);
+        return MIME_HC_STATUS_OK;
+#else
+        return MIME_HC_STATUS_UNSUPPORTED;
+#endif
+    }
     if (op == MIME_FS_SPARSE_ZERO || op == MIME_FS_SPARSE_PUNCH) {
+        *count = 0;
         if (end > size)
             end = size;
         if (start >= end)
             return MIME_HC_STATUS_OK;
         mime_fswatch_self(fh->host_path, MIME_FSWATCH_MODIFY);
-        uint64_t first = (start + MIME_FS_SPARSE_UNIT - 1) & ~(MIME_FS_SPARSE_UNIT - 1);
-        uint64_t last = end & ~(MIME_FS_SPARSE_UNIT - 1);
         uint64_t status = MIME_HC_STATUS_OK;
 #ifdef __linux__
-        if (op == MIME_FS_SPARSE_PUNCH && first < last &&
-            fallocate(fh->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)first, (off_t)(last - first)) == 0) {
-            status = write_zeroes(fh->fd, start, first);
-            if (status == MIME_HC_STATUS_OK)
-                status = write_zeroes(fh->fd, last, end);
-        } else
+        uint64_t first = (start + MIME_FS_SPARSE_UNIT - 1) & ~(MIME_FS_SPARSE_UNIT - 1);
+        uint64_t last = end & ~(MIME_FS_SPARSE_UNIT - 1);
+        if (op == MIME_FS_SPARSE_PUNCH && first < last) {
+            status = write_zeroes(fh->fd, start, first, count);
+            if (status == MIME_HC_STATUS_OK) {
+                if (fallocate(fh->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)first,
+                              (off_t)(last - first)) == 0) {
+                    *count += last - first;
+                    start = last;
+                } else if (errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL) {
+                    start = first;
+                } else {
+                    status = errno_status(errno);
+                }
+            }
+        }
 #endif
-            status = write_zeroes(fh->fd, start, end);
+        if (status == MIME_HC_STATUS_OK)
+            status = write_zeroes(fh->fd, start, end, count);
         mime_fswatch_self(fh->host_path, MIME_FSWATCH_MODIFY);
         return status;
     }
@@ -1085,6 +1116,10 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
         close(fd);
         return status;
     }
+    if (private_registry && (!S_ISREG(ms.st.st_mode) || ms.st.st_nlink != 1)) {
+        close(fd);
+        return MIME_HC_STATUS_ACCESS_DENIED;
+    }
     st = ms.st;
     if (action == FILE_CREATED) {
         /* a name that lost a file lately gives its creation time to the new one. */
@@ -1100,7 +1135,8 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
         futimens(fd, times);
         mime_fs_fstat(fd, &ms);
     }
-    if (private_registry && S_ISREG(st.st_mode) && (action == FILE_CREATED || st.st_size == 0)) {
+    bool wrapping = private_registry && !strcasecmp(strrchr(path, '/') + 1, "passport.wrap");
+    if (private_registry && (action == FILE_CREATED || st.st_size == 0 || wrapping)) {
         /* retry the directory sync until a record is in the journal, when the entry is known to be there. */
         uint64_t status = flush_parent(path);
         if (status != MIME_HC_STATUS_OK) {
@@ -1494,6 +1530,8 @@ static uint64_t fs_rename(MimeVm *vm, const uint64_t a[8])
     }
     if (!strcmp(src->host_path, target))
         return MIME_HC_STATUS_OK;
+    if (mime_boot_directory_protected(&from))
+        return MIME_HC_STATUS_ACCESS_DENIED;
     size_t from_length = strlen(src->host_path);
     if (S_ISDIR(from.st_mode) && !strncmp(target, src->host_path, from_length) && target[from_length] == '/')
         return MIME_HC_STATUS_INVALID;
@@ -1518,9 +1556,13 @@ static uint64_t fs_rename(MimeVm *vm, const uint64_t a[8])
         bool tunnel = !exists && mime_fs_tunnel_take(target, &tunneled);
         mime_fs_times_set(target, src->fd, tunnel ? &tunneled : nullptr, &now);
     }
-    /* the journal takes its place for good only when the directory says so. */
-    if (src->volume == MIME_FS_VOLUME_SYSTEM && is_private_registry(vm, target))
-        flush_parent(target);
+    /* Complete bookkeeping even when the rename landed but its durability is uncertain. */
+    uint64_t result = MIME_HC_STATUS_OK;
+    if (src->volume == MIME_FS_VOLUME_SYSTEM && is_private_registry(vm, target)) {
+        uint64_t durable = flush_parent(target);
+        if (!strcasecmp(leaf, "passport.wrap"))
+            result = durable;
+    }
 
     char *old = mime_xstrdup(src->host_path);
     pthread_mutex_lock(&vm->fs_lock);
@@ -1542,7 +1584,7 @@ static uint64_t fs_rename(MimeVm *vm, const uint64_t a[8])
     }
     pthread_mutex_unlock(&vm->fs_lock);
     free(old);
-    return MIME_HC_STATUS_OK;
+    return result;
 }
 
 /*
@@ -1550,73 +1592,53 @@ static uint64_t fs_rename(MimeVm *vm, const uint64_t a[8])
  * the end under the file's own lock: guest writers and host programs that append alike cannot get in each other's
  * way. the offset the data went to is where the descriptor's position ended up, less what was written.
  */
-static pthread_mutex_t g_append_lock = PTHREAD_MUTEX_INITIALIZER;
-
 static int open_append_fd(const MimeFsHandle *fh)
 {
+    int access = fcntl(fh->fd, F_GETFL);
+    if (access < 0)
+        return -1;
+    if ((access & O_ACCMODE) == O_RDONLY) {
+        errno = EACCES;
+        return -1;
+    }
 #ifdef __linux__
     char path[64];
     snprintf(path, sizeof(path), "/proc/self/fd/%d", fh->fd);
-    return open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
 #else
     char path[MIME_PATH_MAX];
     if (fcntl(fh->fd, F_GETPATH, path) < 0)
         return -1;
-    return open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
 #endif
+    int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    struct stat original, reopened;
+    if (fstat(fh->fd, &original) < 0 || fstat(fd, &reopened) < 0 ||
+        original.st_dev != reopened.st_dev || original.st_ino != reopened.st_ino) {
+        close(fd);
+        errno = ESTALE;
+        return -1;
+    }
+    return fd;
 }
 
 /* the bytes written, or -1 with errno set. */
 static ssize_t append_write(MimeFsHandle *fh, const void *buf, size_t length, uint64_t *start)
 {
-    ssize_t done = 0;
+    ssize_t done = -1;
     pthread_mutex_lock(&fh->append_lock);
     if (!fh->append_tried) {
-        fh->append_tried = true;
         fh->append_fd = open_append_fd(fh);
+        fh->append_tried = fh->append_fd >= 0;
     }
-    if (fh->append_fd >= 0) {
-        while ((size_t)done < length) {
-            ssize_t part = write(fh->append_fd, (const char *)buf + done, length - (size_t)done);
-            if (part < 0 && errno == EINTR)
-                continue;
-            if (part == 0)
-                errno = ENOSPC;
-            if (part <= 0) {
-                if (done == 0)
-                    done = -1;
-                break;
-            }
-            done += part;
+    if (fh->append_tried) {
+        do {
+            done = write(fh->append_fd, buf, length);
+        } while (done < 0 && errno == EINTR);
+        if (done > 0) {
+            off_t end = lseek(fh->append_fd, 0, SEEK_CUR);
+            *start = end >= done ? (uint64_t)(end - done) : UINT64_MAX;
         }
-        off_t end = done > 0 ? lseek(fh->append_fd, 0, SEEK_CUR) : 0;
-        *start = end >= done && done > 0 ? (uint64_t)(end - done) : 0;
-    } else {
-        /* a file that cannot be opened again is appended to at the size it has, which guest writers still agree on. */
-        pthread_mutex_lock(&g_append_lock);
-        struct stat st;
-        if (fstat(fh->fd, &st) < 0) {
-            done = -1;
-        } else {
-            *start = (uint64_t)st.st_size;
-            while ((size_t)done < length) {
-                ssize_t part = pwrite(fh->fd, (const char *)buf + done, (size_t)(length - (size_t)done),
-                                      (off_t)(*start + (uint64_t)done));
-                if (part < 0 && errno == EINTR)
-                    continue;
-                if (part == 0)
-                    errno = ENOSPC;
-                if (part <= 0) {
-                    if (done == 0)
-                        done = -1;
-                    break;
-                }
-                done += part;
-            }
-        }
-        int inner = errno;
-        pthread_mutex_unlock(&g_append_lock);
-        errno = inner;
     }
     int saved = errno;
     pthread_mutex_unlock(&fh->append_lock);
@@ -1695,12 +1717,13 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
     case MIME_HC_FS_WRITE: {
         MimeFsHandle *fh = get_handle(vm, a[1]);
         void *buf = mime_vm_phys(vm, a[3], a[4]);
-        if (!fh || !buf) {
+        void *actual = nr == MIME_HC_FS_APPEND && a[5] ? mime_vm_phys(vm, a[5], sizeof(uint64_t)) : nullptr;
+        if (!fh || !buf || (nr == MIME_HC_FS_APPEND && a[5] && !actual)) {
             status = MIME_HC_STATUS_INVALID;
             break;
         }
         if (fh->is_link) {
-            status = nr == MIME_HC_FS_WRITE ? MIME_HC_STATUS_ACCESS_DENIED : MIME_HC_STATUS_OK;
+            status = nr == MIME_HC_FS_READ ? MIME_HC_STATUS_OK : MIME_HC_STATUS_ACCESS_DENIED;
             break;
         }
         if (fh->is_dir) {
@@ -1730,17 +1753,24 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         } else if (nr == MIME_HC_FS_APPEND) {
             uint64_t start = 0;
             n = append_write(fh, buf, (size_t)a[4], &start);
+            int error = errno;
+            if (actual) {
+                uint64_t count = n > 0 ? (uint64_t)n : 0;
+                memcpy(actual, &count, sizeof(count));
+            }
             mime_fswatch_self(fh->host_path, MIME_FSWATCH_MODIFY);
             if (n > 0) {
                 if (keeping)
                     times_after_write(fh, &before, &kept);
                 mime_fs_touch_access(fh, false);
                 if ((uint64_t)n < a[4])
-                    mime_warn("fs: append of %llu bytes to %s stopped after %lld bytes: %s", (unsigned long long)a[4],
-                              fh->host_path, (long long)n, strerror(errno));
+                    mime_warn("fs: append of %llu bytes to %s stopped after %lld bytes", (unsigned long long)a[4],
+                              fh->host_path, (long long)n);
             }
             if (n < 0)
-                status = errno_status(errno);
+                status = errno_status(error);
+            else if (!actual && (uint64_t)n != a[4])
+                status = MIME_HC_STATUS_IO_ERROR;
             else
                 regs[1] = start;
             break;
@@ -1925,9 +1955,15 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         MimeFsHandle *fh = get_handle(vm, a[1]);
         if (!fh)
             status = MIME_HC_STATUS_INVALID;
-        else if (a[2] && fh->is_dir && fh->host_path && !dir_empty(fh->host_path))
-            status = MIME_HC_STATUS_NOT_EMPTY;
-        else
+        else if (a[2] && fh->is_dir && fh->host_path) {
+            struct stat st;
+            if (!fstat(fh->fd, &st) && mime_boot_directory_protected(&st))
+                status = MIME_HC_STATUS_ACCESS_DENIED;
+            else if (!dir_empty(fh->host_path))
+                status = MIME_HC_STATUS_NOT_EMPTY;
+            else
+                fh->delete_on_close = true;
+        } else
             fh->delete_on_close = a[2] != 0;
         break;
     }

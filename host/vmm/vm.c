@@ -238,6 +238,7 @@ void mime_vm_destroy(MimeVm *vm)
             pthread_join(vm->vcpus[i].thread, nullptr);
     }
     mime_fs_close_all(vm);
+    mime_bluetooth_close(vm);
     mime_net_close_all();
     mime_codec_close_all();
     /* vulkan connections import guest memory into the driver: they go before it is unmapped. */

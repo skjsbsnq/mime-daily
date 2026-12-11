@@ -1,3 +1,7 @@
+if(DEFINED FILES_LIST)
+    file(READ "${FILES_LIST}" FILES)
+endif()
+
 if(SYSTEM STREQUAL "Darwin")
     set(section ".section __TEXT,__const")
     set(prefix _)

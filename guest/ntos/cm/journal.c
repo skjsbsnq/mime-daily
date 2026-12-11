@@ -206,7 +206,7 @@ void CmpJournalInitialize(void)
     HANDLE handle;
     IO_STATUS_BLOCK io;
     CmpJournalStatus = IopCreateFile(&handle, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &attributes,
-                                     &io, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN_IF,
+                                     &io, FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN_IF,
                                      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
                                      KernelMode);
     if (NT_SUCCESS(CmpJournalStatus)) {
@@ -283,10 +283,9 @@ void CmpJournalStart(void)
         KiLogPrintf("registry: journal has no flush worker: %08x", status);
 }
 
-void CmpJournalShutdown(void)
+NTSTATUS CmpJournalShutdown(void)
 {
-    if (CmpJournalFile && CmpJournalReady)
-        make_durable();
+    return CmpJournalReady && CmpJournalFile ? make_durable() : CmpJournalStatus;
 }
 
 NTSTATUS CmpJournalAppend(CM_NODE *node, ULONG operation, ULONG type, const WCHAR *name, ULONG chars,

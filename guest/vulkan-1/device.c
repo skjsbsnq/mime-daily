@@ -116,7 +116,7 @@ static void zfree(void *p)
 VkResult mvk_device_extensions(VkPhysicalDevice physical, VkExtensionProperties **list, uint32_t *count);
 
 static VkResult create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, VkDevice *out,
-                              bool d3d11_fifo)
+                              uint64_t wsi_hint)
 {
     VkExtensionProperties *list;
     uint32_t n;
@@ -163,8 +163,8 @@ static VkResult create_device(VkPhysicalDevice physical, const VkDeviceCreateInf
             mvk_put_u64(e, queue->obj.id);
         }
     }
-    if (d3d11_fifo)
-        mvk_put_d3d11_fifo_hint(e);
+    if (wsi_hint)
+        mvk_put_wsi_hint(e, wsi_hint);
     MvkDecoder *d = mvk_call_wait(e);
     r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_INITIALIZATION_FAILED;
     mvk_call_done(d);
@@ -184,13 +184,19 @@ static VkResult create_device(VkPhysicalDevice physical, const VkDeviceCreateInf
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                               const VkAllocationCallbacks *allocator, VkDevice *out)
 {
-    return create_device(physical, info, out, false);
+    return create_device(physical, info, out, 0);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d11_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                                      const VkAllocationCallbacks *allocator, VkDevice *out)
 {
-    return create_device(physical, info, out, true);
+    return create_device(physical, info, out, MVK_D3D11_FIFO_HINT);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d12_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                                       const VkAllocationCallbacks *allocator, VkDevice *out)
+{
+    return create_device(physical, info, out, MVK_D3D12_PRESENT_HINT);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator)
@@ -844,8 +850,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t count, cons
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
-                                              VkFence fence)
+static VkResult submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence, BOOL checked,
+                        uint32_t d12_slot)
 {
     BOOL tracked = fence != VK_NULL_HANDLE;
     for (uint32_t i = 0; i < count && tracked; i++)
@@ -856,7 +862,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t count, con
     const VkSubmitInfo2 *last = count ? &submits[count - 1] : nullptr;
     BOOL inline_signal = tracked && last && !last->pNext && last->signalSemaphoreInfoCount <= 15;
     uint32_t unmodified = count - (inline_signal ? 1 : 0);
-    MvkEncoder *e = mvk_call_begin(MVK_OP_QUEUE_SUBMIT2);
+    BOOL d12 = d12_slot != MVK_D12_NO_SLOT;
+    MvkEncoder *e = mvk_call_begin(d12 ? MVK_OP_D12_SUBMIT2 : MVK_OP_QUEUE_SUBMIT2);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (d12)
+        mvk_put_u32(e, d12_slot);
     mvk_put_u64(e, queue->obj.id);
     mvk_put_u32(e, unmodified + (tracked ? 1 : 0));
     for (uint32_t i = 0; i < unmodified; i++)
@@ -880,12 +891,43 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t count, con
         }
     }
     mvk_put_u64(e, tracked ? 0 : (uint64_t)fence);
-    mvk_call_end(e);
+    if (e->overflow)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (checked) {
+        VkResult result = mvk_call_result(e);
+        if (result != VK_SUCCESS)
+            return result;
+    } else {
+        mvk_call_end(e);
+        if (d12)
+            return mvk_d12_submit_status(d12_slot, VK_FALSE);
+    }
     if (tracked)
         fence_submitted(fence, queue, value);
     else if (fence)
         mvk_fence_host(fence);
     return VK_SUCCESS;
+}
+
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence)
+{
+    return submit2(queue, count, submits, fence, FALSE, MVK_D12_NO_SLOT);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_queue_submit2_checked(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
+                                                       VkFence fence)
+{
+    return submit2(queue, count, submits, fence, TRUE, MVK_D12_NO_SLOT);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_queue_submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
+                                                    uint32_t slot, VkBool32 defer)
+{
+    VkResult status = mvk_d12_submit_status(slot, VK_FALSE);
+    if (status != VK_SUCCESS)
+        return status;
+    return submit2(queue, count, submits, VK_NULL_HANDLE, !defer, slot);
 }
 
 static VkResult result_call(MvkEncoder *e)
@@ -918,19 +960,41 @@ VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device)
     return r;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue queue, uint32_t count, const VkBindSparseInfo *info,
-                                                 VkFence fence)
+static VkResult bind_sparse(VkQueue queue, uint32_t count, const VkBindSparseInfo *info,
+                            VkFence fence, BOOL checked)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_QUEUE_BIND_SPARSE);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, queue->obj.id);
     mvk_put_u32(e, count);
     for (uint32_t i = 0; i < count; i++)
         mvk_put_VkBindSparseInfo(e, &info[i]);
     mvk_put_u64(e, (uint64_t)fence);
-    mvk_call_end(e);
+    if (e->overflow)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (checked) {
+        VkResult result = mvk_call_result(e);
+        if (result != VK_SUCCESS)
+            return result;
+    } else {
+        mvk_call_end(e);
+    }
     if (fence)
         mvk_fence_host(fence);
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue queue, uint32_t count, const VkBindSparseInfo *info,
+                                                 VkFence fence)
+{
+    return bind_sparse(queue, count, info, fence, FALSE);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_queue_bind_sparse_checked(VkQueue queue, uint32_t count, const VkBindSparseInfo *info,
+                                                            VkFence fence)
+{
+    return bind_sparse(queue, count, info, fence, TRUE);
 }
 
 /* ------------------------------------------------------------------ synchronization */
@@ -1298,6 +1362,8 @@ static void mirror(uint64_t semaphore, uint64_t initial, BOOL lazy)
             slot = i;
     if (slot >= 0) {
         g_mirrors[slot] = (Mirror){semaphore, 0, initial};
+        uint64_t bit = UINT64_C(1) << (slot % 64);
+        __atomic_fetch_and(&mvk_mirror_wake()[slot / 64], ~bit, __ATOMIC_RELAXED);
         __atomic_store_n(&slots[slot], initial, __ATOMIC_RELEASE);
         MvkEncoder *e = mvk_call_begin(MVK_OP_MIRROR_SEMAPHORE);
         mvk_put_u64(e, semaphore);
@@ -1414,13 +1480,25 @@ static BOOL slots_reached(const VkSemaphoreWaitInfo *info, const int *slots)
     return !any;
 }
 
+static BOOL request_mirror_wake(int slot, uint64_t target)
+{
+    uint64_t bit = UINT64_C(1) << (slot % 64);
+    __atomic_fetch_or(&mvk_mirror_wake()[slot / 64], bit, __ATOMIC_SEQ_CST);
+    /* The publisher stores the counter before consuming the request. If it
+     * already checked for a request, the recheck observes its publication. */
+    return __atomic_load_n(&mvk_mirrors()[slot], __ATOMIC_SEQ_CST) >= target;
+}
+
 /*
  * the host's watcher moves a mirror before it counts the event of a watch, so a wait on mirrored semaphores reads
  * them and needs no reply: a reply waits behind everything the ring holds. the host is still asked after a
  * round without news, since it is the one that learns of a lost device.
  */
-VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *info, uint64_t timeout)
+static VkResult wait_semaphores(VkDevice device, const VkSemaphoreWaitInfo *info, uint64_t timeout, HANDLE interrupt,
+                                BOOL wake_from_mirror)
 {
+    if (mvk_lost())
+        return VK_ERROR_DEVICE_LOST;
     int slots[MIRROR_WAIT];
     BOOL mirrored = mirror_slots(info, slots);
     if (mirrored) {
@@ -1439,12 +1517,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice device, const VkSemapho
     }
     ULONGLONG start = GetTickCount64();
     for (BOOL ask = !mirrored;;) {
+        if (interrupt && WaitForSingleObject(interrupt, 0) == WAIT_OBJECT_0)
+            return VK_NOT_READY;
         uint64_t seen = mvk_events();
         VkResult r = VK_TIMEOUT;
         if (mirrored && slots_reached(info, slots))
             return VK_SUCCESS;
         if (ask) {
             MvkEncoder *e = mvk_call_begin(MVK_OP_WAIT_SEMAPHORES);
+            if (!e)
+                return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
             mvk_put_VkSemaphoreWaitInfo(e, info);
             mvk_put_u64(e, 0);
             r = result_call(e);
@@ -1452,7 +1534,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice device, const VkSemapho
         ULONG left = timeout ? remaining_ms(timeout, start) : 0;
         if (r != VK_TIMEOUT || !left)
             return r;
+        /* A mirror can advance while the connection is still replaying the
+         * command stream in front of the watch. Keep the watch as a fallback. */
+        if (wake_from_mirror && mirrored && info->semaphoreCount == 1 && request_mirror_wake(slots[0], info->pValues[0]))
+            return VK_SUCCESS;
         MvkEncoder *e = mvk_call_begin(MVK_OP_WATCH_SEMAPHORES);
+        if (!e)
+            return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
         mvk_put_u32(e, info->semaphoreCount);
         for (uint32_t i = 0; i < info->semaphoreCount; i++) {
             mvk_put_u64(e, (uint64_t)info->pSemaphores[i]);
@@ -1460,9 +1548,28 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice device, const VkSemapho
         }
         mvk_call_end(e);
         /* poll at least every 100 ms in case a wake up is lost. */
-        BOOL news = mvk_wait_events(seen, left < 100 ? left : 100, !mirrored);
-        ask = !mirrored || !news;
+        NTSTATUS news = mvk_wait_events(seen, left < 100 ? left : 100, !mirrored, interrupt);
+        if (interrupt && news == STATUS_ALERTED)
+            return VK_NOT_READY;
+        ask = !mirrored || news != STATUS_SUCCESS;
     }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *info, uint64_t timeout)
+{
+    return wait_semaphores(device, info, timeout, nullptr, FALSE);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d3d11_wait_present_serial(VkDevice device, const VkSemaphoreWaitInfo *info,
+                                                           uint64_t timeout)
+{
+    return wait_semaphores(device, info, timeout, nullptr, TRUE);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_wait_semaphores(VkDevice device, const VkSemaphoreWaitInfo *info,
+                                                     uint64_t timeout, HANDLE interrupt)
+{
+    return wait_semaphores(device, info, timeout, interrupt, FALSE);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t *value)
@@ -1593,14 +1700,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetAccelerationStructureOpaqueCaptureDescriptor
 
 VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *info)
 {
+    MvkEncoder *e = mvk_call_begin(MVK_OP_SIGNAL_SEMAPHORE);
+    if (!e)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    mvk_put_VkSemaphoreSignalInfo(e, info);
+    VkResult result = mvk_call_result(e);
+    if (result != VK_SUCCESS)
+        return result;
     AcquireSRWLockExclusive(&g_mirror_lock);
     int slot = find_mirror((uint64_t)info->semaphore);
     if (slot >= 0 && info->value > g_mirrors[slot].signaled)
-        g_mirrors[slot].signaled = info->value;
+        __atomic_store_n(&g_mirrors[slot].signaled, info->value, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&g_mirror_lock);
-    MvkEncoder *e = mvk_call_begin(MVK_OP_SIGNAL_SEMAPHORE);
-    mvk_put_VkSemaphoreSignalInfo(e, info);
-    mvk_call_end(e);
     return VK_SUCCESS;
 }
 

@@ -65,6 +65,7 @@ struct MvkConnection {
     pthread_cond_t job_done;
     volatile uint32_t jobs_finished;
     uint32_t jobs_seen;
+    struct MvkShaderCache *shader_cache;
 
     /* command buffers recorded asynchronously since the last submission, newest first; see vulkan.c. */
     struct MvkRecord *records;
@@ -153,6 +154,7 @@ uint64_t mvk_dispatch_id(const void *object);
 
 /* host-owned OpenGL connection: its instance followed by a caller-created device. */
 bool mvk_internal_instance(MvkConnection *c, uint32_t api);
+VkPhysicalDevice mvk_boot_physical(MvkConnection *c, uint32_t index);
 void mvk_internal_device(MvkConnection *c, VkPhysicalDevice physical, VkDevice device, uint32_t family);
 
 /* budget.c: device local memory is refused once it would leave the desktop less than its margin. */
@@ -169,7 +171,8 @@ bool mvk_wsi_device_extension(const char *name);
 void mvk_wsi_create_swapchain(MvkCall *call);
 void mvk_wsi_destroy_swapchain(MvkCall *call);
 void mvk_wsi_acquire(MvkCall *call);
-void mvk_wsi_present(MvkCall *call);
+void mvk_wsi_present(MvkCall *call, uint32_t d12_slot);
+void mvk_d12_submit_failed(MvkConnection *c, uint32_t slot, VkResult result);
 void mvk_wsi_hdr_metadata(MvkCall *call);
 /* where a present shows: the guest window it was made for, in the host window of its top level window. */
 typedef struct MvkTarget {

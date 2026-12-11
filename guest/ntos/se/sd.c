@@ -486,7 +486,7 @@ static NTSTATUS assign(const SD_BLOB *parent, const SD_BLOB *creator, SD_MAPPING
         flags |= SEF_SACL_AUTO_INHERIT;
 
     NTSTATUS status = STATUS_SUCCESS;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     if (mode == UserMode && c) {
         /* refused: an owner the caller may not give, a sacl without the security privilege, a label above its own. */
         PSID owner = nullptr;
@@ -527,7 +527,7 @@ static NTSTATUS assign(const SD_BLOB *parent, const SD_BLOB *creator, SD_MAPPING
                                   container, flags, (const GENERIC_MAPPING *)mapping, &defaults);
     }
     ULONG rid = SepIntegrityRid(effective);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     ObDereferenceObject(effective);
     ObDereferenceObject(primary);
     if (!NT_SUCCESS(status))
@@ -556,6 +556,12 @@ NTSTATUS SeSdForToken(PTOKEN token, SD_MAPPING mapping, SD_BLOB **out)
 }
 
 /* the same with a descriptor offered by its maker, checked with the token as the subject. */
+NTSTATUS SeSdAssignForSubject(const SD_BLOB *parent, const SD_BLOB *creator, SD_MAPPING mapping, BOOLEAN container,
+                              KPROCESSOR_MODE mode, PTOKEN token, SD_BLOB **out)
+{
+    return assign(parent, creator, mapping, container, mode, token, out);
+}
+
 NTSTATUS SeSdAssignForToken(const SD_BLOB *creator, SD_MAPPING mapping, KPROCESSOR_MODE mode, PTOKEN token, SD_BLOB **out)
 {
     return assign(nullptr, creator, mapping, FALSE, mode, token, out);
@@ -636,14 +642,14 @@ BOOLEAN SeSdSubjectIsDefault(void)
     PTOKEN session = SepReferenceSessionToken();
     BOOLEAN same = FALSE;
     if (t) {
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         same = t->Groups[t->OwnerIndex].Sid[1] == session->Groups[session->OwnerIndex].Sid[1] &&
                SepSidEqual(t->Groups[t->OwnerIndex].Sid, session->Groups[session->OwnerIndex].Sid) &&
                SepSidEqual(t->PrimaryGroup, session->PrimaryGroup) &&
                t->DefaultDaclSize == session->DefaultDaclSize &&
                (!t->DefaultDaclSize || !memcmp(t->DefaultDacl, session->DefaultDacl, t->DefaultDaclSize)) &&
                SepIntegrityRid(t) >= 0x2000;
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         ObDereferenceObject(t);
     }
     ObDereferenceObject(session);
@@ -792,7 +798,7 @@ NTSTATUS SeSdSet(ULONG info, const SD_BLOB *modification, const SD_BLOB *old, SD
         PTOKEN t = SepReferenceEffectiveToken(PsCurrentThread());
         if (!t)
             return STATUS_NO_TOKEN;
-        ExAcquireFastMutex(&SeLock);
+        SepLockTokens();
         if ((parts & OWNER_SECURITY_INFORMATION) && !owner_allowed(t, modification->Data + m->Owner))
             status = STATUS_INVALID_OWNER;
         if (NT_SUCCESS(status) && (parts & LABEL_SECURITY_INFORMATION)) {
@@ -808,7 +814,7 @@ NTSTATUS SeSdSet(ULONG info, const SD_BLOB *modification, const SD_BLOB *old, SD
             else if (identify || (wanted > SepIntegrityRid(t) && !privilege_held(t, 32)))
                 status = STATUS_INVALID_LABEL;
         }
-        ExReleaseFastMutex(&SeLock);
+        SepUnlockTokens();
         ObDereferenceObject(t);
         if (!NT_SUCCESS(status))
             return status;

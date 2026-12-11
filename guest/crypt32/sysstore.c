@@ -7,6 +7,10 @@
  * physical stores windows predefines for its location and name.
  */
 #include "crypt32_private.h"
+#include <mime/root_store.h>
+#include <mime/ntrtlsec.h>
+
+WINBASEAPI LSTATUS WINAPI RegGetKeySecurity(HKEY key, DWORD info, PSECURITY_DESCRIPTOR sd, LPDWORD size);
 
 LONG CrRegGeneration;
 
@@ -177,7 +181,14 @@ static LSTATUS open_key(HKEY root, PCWSTR path, DWORD flags, HKEY *out)
         REGSAM access = (flags & CERT_STORE_READONLY_FLAG) ? KEY_READ : KEY_READ | KEY_WRITE;
         return RegOpenKeyExW(root, path, 0, access, out);
     }
-    return RegCreateKeyExW(root, path, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, out, nullptr);
+    DWORD disposition;
+    LSTATUS error = RegCreateKeyExW(root, path, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, out, &disposition);
+    if (!error && (flags & CERT_STORE_CREATE_NEW_FLAG) && disposition == REG_OPENED_EXISTING_KEY) {
+        RegCloseKey(*out);
+        *out = nullptr;
+        return ERROR_FILE_EXISTS;
+    }
+    return error;
 }
 
 static void thumbprint(PCCERT_CONTEXT cert, WCHAR *out)
@@ -206,61 +217,176 @@ static LSTATUS query_dword(HKEY key, PCWSTR name, DWORD *value)
 }
 
 /* the Blob value of a key, or the Blob values of its Blob0, Blob1... subkeys when it was too big for one. */
-static BYTE *read_blob(HKEY key, DWORD *size)
+typedef struct {
+    DWORD elements, remaining;
+    const BYTE *hashes;
+    DWORD count;
+} root_budget;
+
+static LSTATUS open_element_key(HKEY parent, PCWSTR name, BOOL physical, HKEY *key)
 {
-    DWORD type = 0, n = 0;
-    LSTATUS error = RegQueryValueExW(key, L"Blob", nullptr, &type, nullptr, &n);
-    if ((!error || error == ERROR_MORE_DATA) && n) {
-        if (type != REG_BINARY || n > BLOB_MAX)
-            return nullptr;
-        BYTE *data = CrAlloc(n);
-        if (data && !RegQueryValueExW(key, L"Blob", nullptr, &type, data, &n)) {
-            *size = n;
-            return data;
+    LSTATUS error = RegOpenKeyExW(parent, name, physical ? REG_OPTION_OPEN_LINK : 0, KEY_READ, key);
+    if (!error && physical) {
+        DWORD type, bytes = 0;
+        LSTATUS link = RegQueryValueExW(*key, L"SymbolicLinkValue", nullptr, &type, nullptr, &bytes);
+        if (link != ERROR_FILE_NOT_FOUND && (link || type == REG_LINK)) {
+            RegCloseKey(*key);
+            *key = nullptr;
+            return link ? link : ERROR_INVALID_DATA;
         }
-        CrFree(data);
-        return nullptr;
     }
+    return error;
+}
+
+static LSTATUS read_blob(HKEY key, BYTE **out, DWORD *size, const root_budget *budget)
+{
+    DWORD type, n = 0;
+    LSTATUS error = RegQueryValueExW(key, L"Blob", nullptr, &type, nullptr, &n);
+    if (!error || error == ERROR_MORE_DATA) {
+        if (type != REG_BINARY || !n || n > BLOB_MAX)
+            return ERROR_INVALID_DATA;
+        if (budget && n > budget->remaining)
+            return ERROR_BUFFER_OVERFLOW;
+        BYTE *data = CrAlloc(n);
+        if (!data)
+            return ERROR_OUTOFMEMORY;
+        DWORD actual = n;
+        error = RegQueryValueExW(key, L"Blob", nullptr, &type, data, &actual);
+        if (!error && (type != REG_BINARY || actual != n))
+            error = ERROR_INVALID_DATA;
+        if (error)
+            CrFree(data);
+        else {
+            *out = data;
+            *size = n;
+        }
+        return error;
+    }
+    if (error != ERROR_FILE_NOT_FOUND)
+        return error;
+
     DWORD count = 0, length = 0;
-    if (query_dword(key, L"BlobCount", &count) || query_dword(key, L"BlobLength", &length) || !count || !length ||
-        length > BLOBS_MAX)
-        return nullptr;
+    error = query_dword(key, L"BlobCount", &count);
+    if (!error)
+        error = query_dword(key, L"BlobLength", &length);
+    if (error)
+        return error;
+    if (!count || count > length || length > BLOBS_MAX)
+        return ERROR_INVALID_DATA;
+    if (budget && length > budget->remaining)
+        return ERROR_BUFFER_OVERFLOW;
     BYTE *data = CrAlloc(length);
     if (!data)
-        return nullptr;
+        return ERROR_OUTOFMEMORY;
     DWORD used = 0;
     for (DWORD i = 0; i < count; i++) {
         WCHAR name[16];
         _snwprintf(name, RTL_NUMBER_OF(name), L"Blob%u", i);
+        DWORD bytes = length - used;
+        if (!bytes) {
+            error = ERROR_INVALID_DATA;
+            break;
+        }
         HKEY part;
-        if (RegOpenKeyExW(key, name, 0, KEY_READ, &part))
+        error = open_element_key(key, name, budget != nullptr, &part);
+        if (!error) {
+            error = RegQueryValueExW(part, L"Blob", nullptr, &type, data + used, &bytes);
+            RegCloseKey(part);
+            if (!error && type != REG_BINARY)
+                error = ERROR_INVALID_DATA;
+        }
+        if (error)
             break;
-        n = length - used;
-        error = n ? RegQueryValueExW(part, L"Blob", nullptr, &type, data + used, &n) : ERROR_INVALID_DATA;
-        RegCloseKey(part);
-        if (error || type != REG_BINARY)
+        if (!bytes || bytes > length - used) {
+            error = ERROR_INVALID_DATA;
             break;
-        used += n;
+        }
+        used += bytes;
     }
-    if (used != length) {
+    if (!error && used != length)
+        error = ERROR_INVALID_DATA;
+    if (error)
         CrFree(data);
-        return nullptr;
+    else {
+        *out = data;
+        *size = length;
     }
-    *size = length;
-    return data;
+    return error;
 }
 
-/* adds the certificate or list of an element, which crypt32 accepts only under the key its sha-1 names. */
-static void load_element(cr_store *store, PCWSTR name, const BYTE *data, DWORD size)
+/* Registry certificate blobs contain exactly one encoded context, optionally
+ * preceded by properties. Validate the entire frame before parsing a snapshot. */
+static BOOL one_certificate(const BYTE *data, DWORD size)
 {
+    DWORD offset = 0;
+    while (size - offset >= 12) {
+        DWORD id, length;
+        memcpy(&id, data + offset, 4);
+        memcpy(&length, data + offset + 8, 4);
+        offset += 12;
+        if (!id || id == CERT_CRL_PROP_ID || length > size - offset)
+            return FALSE;
+        offset += length;
+        if (id == CERT_CERT_PROP_ID)
+            return length && offset == size;
+    }
+    return FALSE;
+}
+
+static BOOL catalog_has_hash(const root_budget *budget, const BYTE hash[20])
+{
+    DWORD low = 0, high = budget->count;
+    while (low < high) {
+        DWORD mid = low + (high - low) / 2;
+        int compare = memcmp(budget->hashes + mid * 20, hash, 20);
+        if (!compare)
+            return TRUE;
+        if (compare < 0)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    return FALSE;
+}
+
+/* Serialized input may have already produced a context when a later element fails. */
+static DWORD load_element(cr_store *store, PCWSTR name, const BYTE *data, DWORD size, root_budget *budget)
+{
+    if (budget) {
+        if (!budget->elements || size > budget->remaining)
+            return ERROR_BUFFER_OVERFLOW;
+        budget->elements--;
+        budget->remaining -= size;
+        if (!one_certificate(data, size))
+            return ERROR_INVALID_DATA;
+    }
     PCCERT_CONTEXT cert = nullptr;
-    if (CrAddElements(nullptr, data, size, CERT_STORE_ADD_ALWAYS, &cert) || !cert)
-        return;
-    WCHAR hash[41];
-    thumbprint(cert, hash);
-    if (!name || !_wcsicmp(name, hash))
-        CrAddContext(store, CrCert(cert)->kind, cert, CERT_STORE_ADD_ALWAYS, nullptr);
-    CertFreeCertificateContext(cert);
+    DWORD error = CrAddElements(nullptr, data, size, CERT_STORE_ADD_ALWAYS, &cert);
+    if (!error && !cert)
+        return ERROR_INVALID_DATA;
+    if (!error) {
+        WCHAR hash[41];
+        if (budget)
+            CrRemoveProp(CrCert(cert), CERT_SHA1_HASH_PROP_ID);
+        thumbprint(cert, hash);
+        if (name && _wcsicmp(name, hash))
+            error = ERROR_INVALID_DATA;
+        else {
+            BOOL include = TRUE;
+            if (budget && budget->hashes) {
+                BYTE digest[20];
+                if (!CrHash(CALG_SHA1, cert->pbCertEncoded, cert->cbCertEncoded, digest))
+                    error = GetLastError();
+                else
+                    include = catalog_has_hash(budget, digest);
+            }
+            if (!error && include && !CrAddContext(store, CrCert(cert)->kind, cert, CERT_STORE_ADD_ALWAYS, nullptr))
+                error = GetLastError();
+        }
+    }
+    if (cert)
+        CertFreeCertificateContext(cert);
+    return error;
 }
 
 /* what changes when certificates come and go: the time and counts of the Certificates key. */
@@ -283,54 +409,192 @@ static ULONGLONG registry_stamp(HKEY key)
 }
 
 /* reads the elements under one kind's key: its subkeys, and values left there by old versions. */
-static void load_kind(cr_store *store, PCWSTR kind)
+static DWORD load_kind(cr_store *store, PCWSTR kind, root_budget *budget)
 {
     cr_reg *reg = store->reg;
     HKEY certs;
-    if (RegOpenKeyExW(reg->key, kind, 0, KEY_READ, &certs))
-        return;
+    DWORD error = open_element_key(reg->key, kind, budget != nullptr, &certs);
+    if (error)
+        return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+    DWORD first_error = ERROR_SUCCESS;
     reg->loading = TRUE;
     WCHAR name[256];
     for (DWORD i = 0;; i++) {
         DWORD chars = RTL_NUMBER_OF(name), type, size = 0;
-        LSTATUS error = RegEnumValueW(certs, i, name, &chars, nullptr, &type, nullptr, &size);
+        error = RegEnumValueW(certs, i, name, &chars, nullptr, &type, nullptr, &size);
         if (error == ERROR_NO_MORE_ITEMS)
             break;
-        if (error || type != REG_BINARY || !size || size > BLOB_MAX)
-            continue;
-        BYTE *data = CrAlloc(size);
-        chars = RTL_NUMBER_OF(name);
-        if (data && !RegEnumValueW(certs, i, name, &chars, nullptr, &type, data, &size))
-            load_element(store, nullptr, data, size);
+        if (!error && type != REG_BINARY) {
+            if (!budget)
+                continue;
+            error = ERROR_INVALID_DATA;
+        }
+        if (budget && !error && (!budget->elements || size > budget->remaining))
+            error = ERROR_BUFFER_OVERFLOW;
+        if (!error && (!size || size > BLOB_MAX))
+            error = ERROR_INVALID_DATA;
+        BYTE *data = nullptr;
+        if (!error) {
+            data = CrAlloc(size);
+            DWORD actual = size;
+            error = data ? RegQueryValueExW(certs, name, nullptr, &type, data, &actual) : ERROR_OUTOFMEMORY;
+            if (!error)
+                error = type == REG_BINARY && actual == size ? load_element(store, nullptr, data, size, budget)
+                                                             : ERROR_INVALID_DATA;
+        } else if (error != ERROR_MORE_DATA && error != ERROR_INVALID_DATA) {
+            if (!first_error)
+                first_error = error;
+            break;
+        }
         CrFree(data);
+        if (!first_error)
+            first_error = error;
+        if (budget && error)
+            break;
     }
-    for (DWORD i = 0;; i++) {
+    for (DWORD i = 0; !budget || !first_error; i++) {
         DWORD chars = RTL_NUMBER_OF(name);
-        LSTATUS error = RegEnumKeyExW(certs, i, name, &chars, nullptr, nullptr, nullptr, nullptr);
+        error = RegEnumKeyExW(certs, i, name, &chars, nullptr, nullptr, nullptr, nullptr);
         if (error == ERROR_NO_MORE_ITEMS)
             break;
+        if (error && error != ERROR_MORE_DATA) {
+            if (!first_error)
+                first_error = error;
+            break;
+        }
         HKEY key;
-        if (error || RegOpenKeyExW(certs, name, 0, KEY_READ, &key))
-            continue;
-        DWORD size = 0;
-        BYTE *data = read_blob(key, &size);
-        RegCloseKey(key);
-        if (data)
-            load_element(store, name, data, size);
-        CrFree(data);
+        if (!error)
+            error = open_element_key(certs, name, budget != nullptr, &key);
+        if (!error) {
+            DWORD size = 0;
+            BYTE *data = nullptr;
+            error = read_blob(key, &data, &size, budget);
+            RegCloseKey(key);
+            if (!error)
+                error = load_element(store, name, data, size, budget);
+            CrFree(data);
+        }
+        if (!first_error)
+            first_error = error;
+        if (budget && error)
+            break;
     }
     reg->loading = FALSE;
     RegCloseKey(certs);
+    return first_error;
 }
 
-static void load_registry(cr_store *store)
+/* Service-private, synchronous enumeration relative to the held parent.
+ * The registry watch on that exact parent stays armed until publication. */
+HCERTSTORE CrCapturePhysicalRoot(HKEY parent)
+{
+    if (!parent) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    cr_store *staged = CrOpenMemoryStore(0);
+    if (!staged)
+        return nullptr;
+    cr_reg reader = {.key = parent};
+    root_budget budget = {.elements = 4096, .remaining = 32u * 1024 * 1024};
+    staged->reg = &reader;
+    DWORD error = load_kind(staged, L"Certificates", &budget);
+    staged->reg = nullptr;
+    if (error) {
+        CertCloseStore(staged, 0);
+        SetLastError(error);
+        return nullptr;
+    }
+    staged->flags |= CERT_STORE_READONLY_FLAG;
+    return staged;
+}
+
+static DWORD validate_catalog_key(HKEY key)
+{
+    static const struct {
+        BYTE revision, count, authority[6];
+        ULONG subauthority[6];
+    } service = {1, 6, {0, 0, 0, 0, 0, 5}, {80, 242729624u, 280608522u, 2219052887u, 3187409060u, 2225943459u}};
+    static const BYTE high_label[] = {1, 1, 0, 0, 0, 0, 0, 16, 0, 0x30, 0, 0};
+    union { ULONG_PTR align; BYTE bytes[512]; } descriptor;
+    DWORD size = sizeof(descriptor);
+    PSECURITY_DESCRIPTOR sd = (void *)descriptor.bytes;
+    /* Read the descriptor on the same handle that supplies the catalog. */
+    DWORD error = RegGetKeySecurity(key, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                                    LABEL_SECURITY_INFORMATION, sd, &size);
+    if (error)
+        return error;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    DWORD revision;
+    PSID owner;
+    PACL dacl, sacl;
+    BOOLEAN present, defaulted;
+    ACCESS_ALLOWED_ACE *admin, *reader, *label;
+    if (RtlGetControlSecurityDescriptor(sd, &control, &revision) ||
+        (control & (SE_DACL_PROTECTED | SE_SACL_PROTECTED)) != (SE_DACL_PROTECTED | SE_SACL_PROTECTED) ||
+        RtlGetOwnerSecurityDescriptor(sd, &owner, &defaulted) || !owner || !RtlEqualSid(owner, (PSID)&service) ||
+        RtlGetDaclSecurityDescriptor(sd, &present, &dacl, &defaulted) || !present || !dacl || dacl->AceCount != 2 ||
+        RtlGetAce(dacl, 0, (void **)&admin) || RtlGetAce(dacl, 1, (void **)&reader) ||
+        admin->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || admin->Header.AceFlags || admin->Mask != KEY_ALL_ACCESS ||
+        !RtlEqualSid(&admin->SidStart, (PSID)&service) ||
+        reader->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || reader->Header.AceFlags || reader->Mask != KEY_READ ||
+        RtlGetSaclSecurityDescriptor(sd, &present, &sacl, &defaulted) || !present || !sacl || sacl->AceCount != 1 ||
+        RtlGetAce(sacl, 0, (void **)&label) || label->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
+        label->Header.AceFlags || label->Mask != SYSTEM_MANDATORY_LABEL_NO_WRITE_UP ||
+        !RtlEqualSid(&label->SidStart, (PSID)high_label))
+        return ERROR_ACCESS_DENIED;
+    return ERROR_SUCCESS;
+}
+
+static DWORD load_protected_roots(cr_store *store)
+{
+    HKEY catalog = store->reg->catalog;
+    DWORD type, size = 0;
+    DWORD error = validate_catalog_key(catalog);
+    if (!error)
+        error = RegQueryValueExW(catalog, L"Certificates", nullptr, &type, nullptr, &size);
+    if (error)
+        return error;
+    if (type != REG_BINARY || size < 24 || size > MIME_ROOT_CATALOG_MAX)
+        return ERROR_INVALID_DATA;
+    BYTE *data = CrAlloc(size);
+    if (!data)
+        return ERROR_OUTOFMEMORY;
+    DWORD actual = size;
+    error = RegQueryValueExW(catalog, L"Certificates", nullptr, &type, data, &actual);
+    if (!error) {
+        DWORD header[6];
+        memcpy(header, data, sizeof(header));
+        root_budget budget = {.elements = 4096, .remaining = 32u * 1024 * 1024,
+                              .hashes = data + sizeof(header), .count = header[4]};
+        if (type != REG_BINARY || actual != size || header[0] != sizeof(header) || header[1] != 1 ||
+            header[5] != sizeof(header) || budget.count > 4096 || size != sizeof(header) + budget.count * 20)
+            error = ERROR_INVALID_DATA;
+        for (DWORD i = 1; !error && i < budget.count; i++)
+            if (memcmp(budget.hashes + (i - 1) * 20, budget.hashes + i * 20, 20) >= 0)
+                error = ERROR_INVALID_DATA;
+        if (!error)
+            error = load_kind(store, L"Certificates", &budget);
+    }
+    CrFree(data);
+    return error;
+}
+
+static BOOL load_registry(cr_store *store)
 {
     store->reg->stamp = registry_stamp(store->reg->key);
-    load_kind(store, L"Certificates");
-    load_kind(store, L"CRLs");
+    if (store->reg->catalog) {
+        store->reg->catalog_stamp = registry_stamp(store->reg->catalog);
+        DWORD error = load_protected_roots(store);
+        return !error || CrFail(error);
+    }
+    DWORD cert_error = load_kind(store, L"Certificates", nullptr);
+    DWORD crl_error = load_kind(store, L"CRLs", nullptr);
+    return (!cert_error && !crl_error) || CrFail(cert_error ? cert_error : crl_error);
 }
 
-static HCERTSTORE open_registry(DWORD flags, const sys_name *n)
+/* The caller owns the catalog until a store is returned. */
+static HCERTSTORE open_registry_catalog(DWORD flags, const sys_name *n, HKEY catalog)
 {
     if ((flags & (CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG | 0x8)) ||
         ((flags & CERT_STORE_UNSAFE_PHYSICAL_FLAG) && (flags & CERT_SYSTEM_STORE_RELOCATE_FLAG))) {
@@ -361,6 +625,7 @@ static HCERTSTORE open_registry(DWORD flags, const sys_name *n)
         return nullptr;
     }
     reg->key = key;
+    reg->catalog = catalog;
     store->reg = reg;
     store->system = TRUE;
     /* windows makes the three context keys of a writable store as it opens it. */
@@ -372,8 +637,19 @@ static HCERTSTORE open_registry(DWORD flags, const sys_name *n)
                 RegCloseKey(sub);
         }
     }
-    load_registry(store);
+    if (!load_registry(store) && (catalog || (n->base && (flags & CERT_STORE_READONLY_FLAG)))) {
+        DWORD error = GetLastError();
+        reg->catalog = nullptr;
+        CertCloseStore(store, 0);
+        SetLastError(error);
+        return nullptr;
+    }
     return store;
+}
+
+static HCERTSTORE open_registry(DWORD flags, const sys_name *n)
+{
+    return open_registry_catalog(flags, n, nullptr);
 }
 
 BOOL CrRegCanWrite(cr_store *store)
@@ -390,6 +666,8 @@ void CrRegClose(cr_store *store)
     free_change(store->reg);
     if (store->reg->internal)
         CloseHandle(store->reg->internal);
+    if (store->reg->catalog)
+        RegCloseKey(store->reg->catalog);
     RegCloseKey(store->reg->key);
     CrFree(store->reg);
     store->reg = nullptr;
@@ -508,14 +786,61 @@ BOOL CrRegDeleteCert(cr_store *store, PCCERT_CONTEXT cert)
     return TRUE;
 }
 
+/* Move a private snapshot's contexts without reallocating. Deleted contexts
+ * still referenced by callers keep their place in the destination's list. */
+static void adopt_contexts(cr_store *dst, cr_store *src, cr_cert **head, cr_cert **tail,
+                          cr_cert **src_head, cr_cert **src_tail)
+{
+    cr_cert *first = *src_head;
+    if (!first)
+        return;
+    for (cr_cert *cert = first; cert; cert = cert->next) {
+        InterlockedIncrement(&dst->refs);
+        cert->store = dst;
+        cert->context.hCertStore = dst;
+        CrReleaseStore(src);
+    }
+    first->prev = *tail;
+    if (*tail)
+        (*tail)->next = first;
+    else
+        *head = first;
+    *tail = *src_tail;
+    *src_head = *src_tail = nullptr;
+}
+
+static BOOL reload_registry(cr_store *store)
+{
+    cr_store *staged = CrOpenMemoryStore(0);
+    if (!staged)
+        return FALSE;
+    cr_reg reader = {.key = store->reg->key, .catalog = store->reg->catalog};
+    staged->reg = &reader;
+    CrLock();
+    BOOL ok = load_registry(staged);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    staged->reg = nullptr;
+    if (!ok && store->reg->catalog)
+        CrEmptyStore(store);
+    if (ok) {
+        CrEmptyStore(store);
+        adopt_contexts(store, staged, &store->head, &store->tail, &staged->head, &staged->tail);
+        adopt_contexts(store, staged, &store->crl_head, &store->crl_tail, &staged->crl_head, &staged->crl_tail);
+        store->reg->stamp = reader.stamp;
+        store->reg->catalog_stamp = reader.catalog_stamp;
+    }
+    CrUnlock();
+    CertCloseStore(staged, 0);
+    return ok || CrFail(error);
+}
+
 BOOL CrResyncStore(cr_store *store)
 {
-    if (store->reg) {
-        CrEmptyStore(store);
-        load_registry(store);
-    }
+    if (store->reg && !reload_registry(store))
+        return FALSE;
     for (DWORD i = 0; store->collection && i < store->child_count; i++)
-        CrResyncStore(store->children[i]);
+        if (!CrResyncStore(store->children[i]))
+            return FALSE;
     return TRUE;
 }
 
@@ -532,6 +857,7 @@ WINBASEAPI void WINAPI CloseThreadpoolWait(PTP_WAIT wait);
 #define CANCEL_REQUEST 0x80000000
 /* thread agnostic, the whole subtree, names and values, as crypt32 watches a store's key. */
 #define WATCH_FILTER 0x10000005
+#define WATCH_SECURITY 8
 
 /* a program's event waiting for the next change, and the handle it is signaled through. */
 typedef struct {
@@ -545,17 +871,10 @@ struct cr_change {
     PTP_WAIT wait;
     cr_listener *listeners;
     DWORD count;
+    HKEY key;
+    DWORD filter, error;
+    BOOL stopping;
 };
-
-static BOOL watch_key(HKEY key, HANDLE event)
-{
-    LSTATUS error = RegNotifyChangeKeyValue(key, TRUE, WATCH_FILTER, event, TRUE);
-    if (error && error != ERROR_KEY_DELETED) {
-        SetLastError(error);
-        return FALSE;
-    }
-    return TRUE;
-}
 
 static void signal_listeners(cr_listener *list, DWORD count)
 {
@@ -573,18 +892,21 @@ static void signal_listeners(cr_listener *list, DWORD count)
 /* the registry changed: it is watched again first, then every event waiting is signaled, once. */
 static void WINAPI change_callback(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WAIT wait, ULONG result)
 {
-    cr_reg *reg = context;
-    cr_change *change = reg->change;
-    BOOL armed = watch_key(reg->key, change->event);
+    cr_change *change = context;
     AcquireSRWLockExclusive(&change->lock);
+    if (change->stopping) {
+        ReleaseSRWLockExclusive(&change->lock);
+        return;
+    }
+    change->error = RegNotifyChangeKeyValue(change->key, TRUE, change->filter, change->event, TRUE);
     cr_listener *list = change->listeners;
     DWORD count = change->count;
     change->listeners = nullptr;
     change->count = 0;
+    if (!change->error)
+        SetThreadpoolWait(wait, change->event, nullptr);
     ReleaseSRWLockExclusive(&change->lock);
     signal_listeners(list, count);
-    if (armed)
-        SetThreadpoolWait(wait, change->event, nullptr);
 }
 
 static void free_change(cr_reg *reg)
@@ -592,11 +914,15 @@ static void free_change(cr_reg *reg)
     cr_change *change = reg->change;
     if (!change)
         return;
-    reg->change = nullptr;
     if (change->wait) {
+        AcquireSRWLockExclusive(&change->lock);
+        change->stopping = TRUE;
+        SetThreadpoolWait(change->wait, nullptr, nullptr);
+        ReleaseSRWLockExclusive(&change->lock);
         WaitForThreadpoolWaitCallbacks(change->wait, TRUE);
         CloseThreadpoolWait(change->wait);
     }
+    reg->change = nullptr;
     if (change->event)
         CloseHandle(change->event);
     /* closing the store tells those still waiting. */
@@ -616,14 +942,18 @@ static cr_change *start_change(cr_reg *reg)
     InitializeSRWLock(&change->lock);
     change->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     reg->change = change;
-    if (change->event && watch_key(reg->key, change->event)) {
-        change->wait = CreateThreadpoolWait(change_callback, reg, nullptr);
-        if (change->wait) {
+    change->key = reg->key;
+    change->filter = WATCH_FILTER | (reg->catalog ? WATCH_SECURITY : 0);
+    DWORD error = change->event ? ERROR_SUCCESS : GetLastError();
+    if (!error) {
+        change->wait = CreateThreadpoolWait(change_callback, change, nullptr);
+        error = change->wait ? RegNotifyChangeKeyValue(reg->key, TRUE, change->filter, change->event, TRUE)
+                             : GetLastError();
+        if (!error) {
             SetThreadpoolWait(change->wait, change->event, nullptr);
             return change;
         }
     }
-    DWORD error = GetLastError();
     free_change(reg);
     SetLastError(error);
     return nullptr;
@@ -636,6 +966,11 @@ static BOOL listen(cr_reg *reg, HANDLE event, DWORD flags)
     if (!change)
         return FALSE;
     AcquireSRWLockExclusive(&change->lock);
+    if (change->error && !(flags & CANCEL_REQUEST)) {
+        DWORD error = change->error;
+        ReleaseSRWLockExclusive(&change->lock);
+        return CrFail(error);
+    }
     for (DWORD i = 0; i < change->count; i++) {
         if (change->listeners[i].event != event)
             continue;
@@ -688,14 +1023,23 @@ static BOOL resync_registry(cr_store *store, HANDLE event, DWORD flags)
     if (event && !listen(reg, event, flags))
         return FALSE;
     if (reg->internal) {
-        if (WaitForSingleObject(reg->internal, 0) == WAIT_TIMEOUT)
+        DWORD wait = WaitForSingleObject(reg->internal, 0);
+        if (wait == WAIT_TIMEOUT)
             return TRUE;
-        if (!listen(reg, reg->internal, CERT_STORE_CTRL_INHIBIT_DUPLICATE_HANDLE_FLAG))
+        if (wait != WAIT_OBJECT_0)
             return FALSE;
+        if (!listen(reg, reg->internal, CERT_STORE_CTRL_INHIBIT_DUPLICATE_HANDLE_FLAG)) {
+            DWORD error = GetLastError();
+            SetEvent(reg->internal);
+            return CrFail(error);
+        }
     }
-    CrEmptyStore(store);
-    load_registry(store);
-    return TRUE;
+    if (reload_registry(store))
+        return TRUE;
+    DWORD error = GetLastError();
+    if (reg->internal)
+        SetEvent(reg->internal);
+    return CrFail(error);
 }
 
 /* CERT_STORE_CTRL_NOTIFY_CHANGE and CERT_STORE_CTRL_CANCEL_NOTIFY. */
@@ -770,7 +1114,8 @@ void CrAutoResync(cr_store *store)
 
 BOOL CrStoreChanged(cr_store *store)
 {
-    if (store->reg && registry_stamp(store->reg->key) != store->reg->stamp)
+    if (store->reg && (registry_stamp(store->reg->key) != store->reg->stamp ||
+                       (store->reg->catalog && registry_stamp(store->reg->catalog) != store->reg->catalog_stamp)))
         return TRUE;
     for (DWORD i = 0; store->collection && i < store->child_count; i++)
         if (CrStoreChanged(store->children[i]))
@@ -836,7 +1181,6 @@ static DWORD physical_mask(DWORD location, PCWSTR name)
         named(name, L"TestSignRoot") || named(name, L"SmartCardRoot"))
         return 1 << PHYS_DEFAULT;
     if (named(name, L"Root")) {
-        /* the protected root list and the flight and test signing roots are off, as on a stock machine. */
         if (location == LOC_CURRENT_USER)
             return 1 << PHYS_DEFAULT | 1 << PHYS_LOCAL_MACHINE | 1 << PHYS_SMART_CARD;
         if (location == LOC_LOCAL_MACHINE)
@@ -907,6 +1251,16 @@ static BOOL describe_physical(const sys_name *logical, DWORD bit, physical *out)
     return TRUE;
 }
 
+static DWORD open_user_root_catalog(HKEY *catalog)
+{
+    static const WCHAR path[] = L"Software\\Microsoft\\SystemCertificates\\Root\\ProtectedRoots";
+    DWORD access = KEY_QUERY_VALUE | READ_CONTROL;
+    DWORD error = RegOpenKeyExW(HKEY_CURRENT_USER, path, REG_OPTION_OPEN_LINK, access, catalog);
+    /* Starting protection changes the user's trust policy. Opening a store
+     * uses the current policy, and CryptSvc handles explicit initialization. */
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+}
+
 static HCERTSTORE open_logical(DWORD flags, sys_name *n);
 
 /* opens one physical store with what the logical store passes on; a missing one is not an error. */
@@ -918,8 +1272,11 @@ static BOOL open_physical(HCERTSTORE collection, DWORD flags, physical *p, BOOL 
         DWORD error = GetLastError();
         return error == ERROR_FILE_NOT_FOUND || error == ERROR_PROC_NOT_FOUND || error == ERROR_GEN_FAILURE;
     }
-    CertAddStoreToCollection(collection, store, p->add_flags, 0);
+    BOOL added = CertAddStoreToCollection(collection, store, p->add_flags, 0);
+    DWORD error = GetLastError();
     CertCloseStore(store, 0);
+    if (!added)
+        return CrFail(error);
     *opened = TRUE;
     return TRUE;
 }
@@ -956,11 +1313,41 @@ static HCERTSTORE open_logical(DWORD flags, sys_name *n)
     collection->system = TRUE;
     DWORD mask = physical_mask(n->location, n->name);
     BOOL opened = FALSE;
+    HKEY catalog = nullptr;
+    if (n->location == LOC_CURRENT_USER && !n->base && named(n->name, L"Root")) {
+        DWORD error = open_user_root_catalog(&catalog);
+        if (error) {
+            CertCloseStore(collection, 0);
+            SetLastError(error);
+            return nullptr;
+        }
+    }
     for (DWORD bit = 0; bit < PHYS_COUNT; bit++) {
         physical p;
         if (!(mask & (1 << bit)) || !describe_physical(n, bit, &p))
             continue;
-        if (!open_physical(collection, flags, &p, &opened)) {
+        if (catalog && bit == PHYS_DEFAULT) {
+            DWORD protected_flags = p.open_flags | (flags & PHYSICAL_INHERITED_FLAGS) |
+                                    CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG;
+            HCERTSTORE protected = open_registry_catalog(protected_flags, &p.name, catalog);
+            if (protected) {
+                opened = CertAddStoreToCollection(collection, protected, 0, 0);
+                if (opened) {
+                    CertCloseStore(protected, 0);
+                    continue;
+                }
+                DWORD error = GetLastError();
+                CertCloseStore(protected, 0);
+                SetLastError(error);
+            } else {
+                DWORD error = GetLastError();
+                RegCloseKey(catalog);
+                SetLastError(error);
+            }
+        } else if (open_physical(collection, flags, &p, &opened)) {
+            continue;
+        }
+        {
             DWORD error = GetLastError();
             CertCloseStore(collection, 0);
             SetLastError(error);

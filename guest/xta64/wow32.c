@@ -741,21 +741,7 @@ static void redirect_image32(RTL_USER_PROCESS_PARAMETERS *pp, WCHAR *nt, SIZE_T 
     pp->ImagePathName.MaximumLength = (USHORT)(name.MaximumLength - 4 * sizeof(WCHAR));
 }
 
-/* a 64-bit image cannot be mapped into a 32-bit process, the loader is told it is not an image of this kind of program. */
-static NTSTATUS too_high32(HANDLE process, PVOID base)
-{
-    NTSTATUS status = STATUS_NO_MEMORY;
-    if (process == NtCurrentProcess()) {
-        const IMAGE_DOS_HEADER *dos = base;
-        if (dos->e_magic == 0x5A4D && dos->e_lfanew > 0 && dos->e_lfanew < 0x1000) {
-            const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)((PUCHAR)base + dos->e_lfanew);
-            if (nt->Signature == 0x00004550 && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-                status = STATUS_INVALID_IMAGE_FORMAT;
-        }
-    }
-    NtUnmapViewOfSection(process, base);
-    return status;
-}
+NTSTATUS NTAPI MimeMapViewOfSection32(BOOLEAN extended, const ULONG *arguments);
 
 NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
 {
@@ -768,6 +754,9 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
     if ((number >> 12) == 1)
         return (NTSTATUS)Mx32Win32kCall(number, a);
     switch (number) {
+#define KTM_SYSCALL(name, symbol, bytes) case MIME_SVC_##name: return Mx32KtmCall(number, a, bytes);
+#include "x86/ktm_syscalls.inc"
+#undef KTM_SYSCALL
     case MIME_SVC_NtTerminateProcess:
         return NtTerminateProcess(handle32(a[0]), a[1]);
     case MIME_SVC_NtTerminateThread:
@@ -820,6 +809,8 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
     case MIME_SVC_NtTestAlert:
         return NtTestAlert();
     case MIME_SVC_NtDisplayString:
+        if (!a[0])
+            return NtDisplayString(nullptr);
         name = string32(a[0]);
         return NtDisplayString(&name);
 
@@ -1158,6 +1149,32 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         return Mx32SetInformationJobObject(a);
 
     /* synchronization objects. */
+    case MIME_SVC_NtCreateKeyedEvent:
+    case MIME_SVC_NtOpenKeyedEvent: {
+        if (!a[0])
+            return STATUS_ACCESS_VIOLATION;
+        if (a[2] && ((const MIME_OBJECT_ATTRIBUTES32 *)pointer32(a[2]))->Length != sizeof(MIME_OBJECT_ATTRIBUTES32))
+            return STATUS_INVALID_PARAMETER;
+        oa = attributes32(a[2], &name);
+        /* SeSdCapture reads absolute descriptors in the caller's x86 layout. */
+        if (number == MIME_SVC_NtCreateKeyedEvent)
+            status = NtCreateKeyedEvent(&handle, a[1], a[2] ? &oa : nullptr, a[3]);
+        else
+            status = NtOpenKeyedEvent(&handle, a[1], a[2] ? &oa : nullptr);
+        if (NT_SUCCESS(status)) {
+            ULONG value = (ULONG)(ULONG_PTR)handle;
+            NTSTATUS copied = NtWriteVirtualMemory(NtCurrentProcess(), pointer32(a[0]), &value, sizeof(value), nullptr);
+            if (!NT_SUCCESS(copied)) {
+                NtClose(handle);
+                return copied;
+            }
+        }
+        return status;
+    }
+    case MIME_SVC_NtReleaseKeyedEvent:
+        return NtReleaseKeyedEvent(handle32(a[0]), pointer32(a[1]), (BOOLEAN)a[2], pointer32(a[3]));
+    case MIME_SVC_NtWaitForKeyedEvent:
+        return NtWaitForKeyedEvent(handle32(a[0]), pointer32(a[1]), (BOOLEAN)a[2], pointer32(a[3]));
     case MIME_SVC_NtCreateEvent:
         oa = attributes32(a[2], &name);
         status = NtCreateEvent(&handle, a[1], a[2] ? &oa : nullptr, a[3], a[4]);
@@ -1415,6 +1432,8 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         status = NtCancelIoFileEx(handle32(a[0]), pointer32(a[1]), &io);
         store_iosb32(a[2], &io);
         return status;
+    case MIME_SVC_NtCancelSynchronousIoFile:
+        return NtCancelSynchronousIoFile(handle32(a[0]), pointer32(a[1]), a[2] ? pointer32(a[2] | 1) : nullptr);
     case MIME_SVC_NtQueryDirectoryFile:
     case MIME_SVC_NtQueryDirectoryFileEx:
         /* the kernel answers before returning, even on an asynchronous handle, whose event it then sets. no apc runs. */
@@ -1464,44 +1483,9 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         oa = attributes32(a[2], &name);
         status = NtCreateSection(&handle, a[1], a[2] ? &oa : nullptr, pointer32(a[3]), a[4], a[5], handle32(a[6]));
         return handle_out(status, a[0], handle);
-    case MIME_SVC_NtMapViewOfSection: {
-        PVOID base = pointer32(*(PULONG)pointer32(a[2]));
-        SIZE_T size = *(PULONG)pointer32(a[6]);
-        if ((ULONG_PTR)base + size > Mx32AddressLimit())
-            return STATUS_NO_MEMORY;
-        status = NtMapViewOfSection(handle32(a[0]), handle32(a[1]), &base, a[3], a[4], pointer32(a[5]), &size,
-                                    a[7], a[8], a[9]);
-        if (NT_SUCCESS(status) && (ULONG_PTR)base + size > Mx32AddressLimit())
-            return too_high32(handle32(a[1]), base);
-        if (NT_SUCCESS(status)) {
-            store32(a[2], (ULONG_PTR)base);
-            store32(a[6], size);
-        }
-        return status;
-    }
-    case MIME_SVC_NtMapViewOfSectionEx: {
-        PVOID base = pointer32(*(PULONG)pointer32(a[2]));
-        SIZE_T size = *(PULONG)pointer32(a[4]);
-        PMEM_EXTENDED_PARAMETER ext;
-        PVOID block;
-        status = extended32(a[7], a[8], &ext, &block);
-        if (!NT_SUCCESS(status))
-            return status;
-        if ((ULONG_PTR)base + size > Mx32AddressLimit()) {
-            Mx32FreeScratch(block);
-            return STATUS_NO_MEMORY;
-        }
-        status = NtMapViewOfSectionEx(handle32(a[0]), handle32(a[1]), &base, pointer32(a[3]), &size, a[5], a[6], ext,
-                                      a[8]);
-        Mx32FreeScratch(block);
-        if (NT_SUCCESS(status) && (ULONG_PTR)base + size > Mx32AddressLimit())
-            return too_high32(handle32(a[1]), base);
-        if (NT_SUCCESS(status)) {
-            store32(a[2], (ULONG_PTR)base);
-            store32(a[4], size);
-        }
-        return status;
-    }
+    case MIME_SVC_NtMapViewOfSection:
+    case MIME_SVC_NtMapViewOfSectionEx:
+        return MimeMapViewOfSection32(number == MIME_SVC_NtMapViewOfSectionEx, a);
     case MIME_SVC_NtUnmapViewOfSection:
         return NtUnmapViewOfSection(handle32(a[0]), pointer32(a[1]));
     case MIME_SVC_NtUnmapViewOfSectionEx:
@@ -1655,6 +1639,8 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         return Mx32QuerySystemInformationEx(a);
     case MIME_SVC_NtQuerySystemInformation:
         return Mx32QuerySystemInformation(a);
+    case MIME_SVC_NtSystemDebugControl:
+        return NtSystemDebugControl(a[0], pointer32(a[1]), a[2], pointer32(a[3]), a[4], pointer32(a[5]));
     case MIME_SVC_NtSetSystemInformation:
         /* a shutdown request is four 32-bit numbers, the same in both word sizes. */
         return NtSetSystemInformation((SYSTEM_INFORMATION_CLASS)a[0], pointer32(a[1]), a[2]);

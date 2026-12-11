@@ -13,6 +13,8 @@
  */
 #include "../ntos.h"
 #include "../se/se.h"
+#include <mime/local_rpc_pipe.h>
+#include <mime/ntse.h>
 
 #define STATUS_PIPE_NOT_AVAILABLE ((NTSTATUS)0xC00000ACL)
 #define STATUS_INVALID_PIPE_STATE ((NTSTATUS)0xC00000ADL)
@@ -62,6 +64,7 @@ typedef struct NP_DATA {
     ULONG Length;
     ULONG Offset; /* bytes of the message already read. */
     struct _TOKEN *Token;
+    BOOLEAN FromOpener;
     UCHAR Data[];
 } NP_DATA;
 
@@ -100,8 +103,14 @@ typedef struct NP_INSTANCE {
     ULONG ReadMode[2];       /* by end: server, client. */
     ULONG CompletionMode[2];
     ULONG Authority; /* kernel-attested creator: 1 SCM, 2 LSASS; never supplied by a client. */
+    ULONG RpcProtection;
+    BOOLEAN PrivateRpc;
+    BOOLEAN SystemLocalRpc;
+    BOOLEAN RpcStaticIdentity;
     ULONG ProcessId[2];      /* the process that opened each end. */
     ULONG SessionId[2];
+    ULONG64 ProcessSequence[2];
+    BOOLEAN ReadFromOpener;
     struct _TOKEN *ClientToken; /* the identity the client end acts with, referenced. */
     ULONG ClientLevel;          /* the impersonation level the client opened with. */
     BOOLEAN ClientEffectiveOnly;
@@ -179,12 +188,90 @@ static void free_data(NP_DATA *d)
 
 static void read_identity(NP_INSTANCE *in, NP_QUEUE *q, const NP_DATA *d)
 {
+    if (q == &in->ToServer) {
+        in->ReadFromOpener = d->FromOpener && d->Token;
+    }
     if (q == &in->ToServer && d->Token) {
         ObReferenceObject(d->Token);
         if (in->ClientToken)
             ObDereferenceObject(in->ClientToken);
         in->ClientToken = d->Token;
     }
+}
+
+static BOOLEAN pipe_process_is_peer(const NP_INSTANCE *in, ULONG end, PEPROCESS process)
+{
+    return in->ProcessId[end] == (ULONG)(ULONG_PTR)process->UniqueProcessId &&
+           in->ProcessSequence[end] == process->SequenceNumber;
+}
+
+static BOOLEAN pipe_peer(const NP_INSTANCE *in, ULONG end)
+{
+    return pipe_process_is_peer(in, end, PsCurrentProcess());
+}
+
+static BOOLEAN rpc_peer_bound(const NP_INSTANCE *in)
+{
+    return in->PrivateRpc || in->RpcProtection >= MIME_PIPE_RPC_INTEGRITY;
+}
+
+static BOOLEAN rpc_readers_are_peers(const NP_INSTANCE *in, ULONG end, const NP_QUEUE *queue)
+{
+    const LIST_ENTRY *head = &queue->Readers;
+    for (const LIST_ENTRY *link = head->Flink; link != head; link = link->Flink) {
+        const NP_REQUEST *reader = CONTAINING_RECORD(link, NP_REQUEST, Links);
+        if (!pipe_process_is_peer(in, end, reader->Process))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static void set_writer(NP_INSTANCE *in, NP_DATA *d, BOOLEAN server)
+{
+    d->FromOpener = !server && pipe_peer(in, 1);
+    if (server) {
+        d->Token = nullptr;
+    } else if (in->RpcStaticIdentity) {
+        d->Token = in->ClientToken;
+        ObReferenceObject(d->Token);
+    } else if (rpc_peer_bound(in)) {
+        /* Snapshot the effective token and its actual thread impersonation level together. */
+        SECURITY_SUBJECT_CONTEXT subject;
+        SeCaptureSubjectContext(&subject);
+        d->Token = SeQuerySubjectContextToken(&subject);
+        if (d->Token)
+            ObReferenceObject(d->Token);
+        if (subject.ClientToken && subject.ImpersonationLevel < SecurityImpersonation)
+            d->FromOpener = FALSE;
+        SeReleaseSubjectContext(&subject);
+    } else {
+        d->Token = SepReferenceEffectiveToken(PsCurrentThread());
+    }
+}
+
+static BOOLEAN rpc_message_channel(const NP_INSTANCE *in)
+{
+    return SeAccessEnforced && !in->Host && in->ServerOpen && in->ClientOpen &&
+           in->State == FILE_PIPE_CONNECTED_STATE && in->ReadMode[0] == FILE_PIPE_MESSAGE_MODE &&
+           in->ReadMode[1] == FILE_PIPE_MESSAGE_MODE && in->ClientLevel >= SecurityImpersonation;
+}
+
+/* Capture the effective identity used to open this association. */
+static NTSTATUS pin_rpc_identity(NP_INSTANCE *in)
+{
+    SECURITY_SUBJECT_CONTEXT subject;
+    SeCaptureSubjectContext(&subject);
+    BOOLEAN allowed = SeQuerySubjectContextToken(&subject) == in->ClientToken &&
+                      (!subject.ClientToken || subject.ImpersonationLevel >= SecurityImpersonation);
+    SeReleaseSubjectContext(&subject);
+    if (!allowed)
+        return STATUS_ACCESS_DENIED;
+    PTOKEN copy = SepDuplicateForPipe(in->ClientToken, in->ClientLevel, in->ClientEffectiveOnly);
+    if (!copy)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ObDereferenceObject(in->ClientToken);
+    in->ClientToken = copy;
+    return STATUS_SUCCESS;
 }
 
 static void flush_queue(NP_QUEUE *q)
@@ -567,6 +654,46 @@ static NTSTATUS check_pipe(PIO_STACK_LOCATION stack, NP_PIPE *p, ACCESS_MASK ask
     return status;
 }
 
+static BOOLEAN security_rpc_pipe(const UNICODE_STRING *name)
+{
+    static const UNICODE_STRING endpoints[] = {
+        RTL_CONSTANT_STRING(L"lrpc-" MIME_LSA_RPC_ENDPOINT),
+        RTL_CONSTANT_STRING(L"lrpc-" MIME_SAM_RPC_ENDPOINT),
+        RTL_CONSTANT_STRING(L"lrpc-" MIME_SSP_RPC_ENDPOINT)
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(endpoints); i++)
+        if (RtlEqualUnicodeString(name, &endpoints[i], TRUE))
+            return TRUE;
+    return FALSE;
+}
+
+static BOOLEAN system_local_rpc_pipe(const UNICODE_STRING *name)
+{
+    static const UNICODE_STRING prefix = RTL_CONSTANT_STRING(L"lrpc-");
+    static const UNICODE_STRING restricted[] = {
+        RTL_CONSTANT_STRING(L"lrpc-keysvc"),
+        RTL_CONSTANT_STRING(L"lrpc-Vault"),
+        RTL_CONSTANT_STRING(L"lrpc-protected_storage"),
+    };
+    UNICODE_STRING name_prefix = {prefix.Length, prefix.Length, name->Buffer};
+    if (name->Length <= prefix.Length || !RtlEqualUnicodeString(&prefix, &name_prefix, TRUE) || security_rpc_pipe(name))
+        return FALSE;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(restricted); ++i)
+        if (RtlEqualUnicodeString(name, &restricted[i], TRUE))
+            return FALSE;
+    return TRUE;
+}
+
+static BOOLEAN runs_rom_scm(PEPROCESS process)
+{
+    static const WCHAR path[] = L"\\Windows\\System32\\services.exe";
+    PSECTION image = process->ImageSection;
+    if (!image || !image->RomUserImage || !image->File)
+        return FALSE;
+    const MimeRomEntry *rom = IoGetRomFile(image->File);
+    return rom && rom == HalRomFind(path, RTL_NUMBER_OF(path) - 1);
+}
+
 static NTSTATUS create_server(PFILE_OBJECT file, const NP_CREATE *c, SD_BLOB *creator, PIO_STACK_LOCATION stack)
 {
     UNICODE_STRING name;
@@ -643,6 +770,7 @@ static NTSTATUS create_server(PFILE_OBJECT file, const NP_CREATE *c, SD_BLOB *cr
     in->ProcessId[0] = (ULONG)(ULONG_PTR)PsCurrentProcess()->UniqueProcessId;
     in->SessionId[0] = PsCurrentProcess()->SessionId;
     PEPROCESS authority_process = PsCurrentProcess();
+    in->ProcessSequence[0] = authority_process->SequenceNumber;
     PTOKEN primary = SepReferencePrimaryToken(authority_process);
     if (primary && SepIsSystemToken(primary)) {
         UNICODE_STRING scm = RTL_CONSTANT_STRING(L"C:\\Windows\\System32\\services.exe");
@@ -651,9 +779,13 @@ static NTSTATUS create_server(PFILE_OBJECT file, const NP_CREATE *c, SD_BLOB *cr
             in->Authority = 1;
         else if (RtlEqualUnicodeString(&authority_process->ImagePath, &lsa, TRUE))
             in->Authority = 2;
+        in->SystemLocalRpc = p->Sd && p->Type == FILE_PIPE_MESSAGE_TYPE && system_local_rpc_pipe(&p->Name);
     }
     if (primary)
         ObDereferenceObject(primary);
+    /* Bind reads, writes and message controls to the two peers from instance creation. */
+    in->PrivateRpc = in->Authority == 1 && p->Sd && p->Type == FILE_PIPE_MESSAGE_TYPE &&
+                     security_rpc_pipe(&p->Name) && runs_rom_scm(authority_process);
     InsertTailList(&p->InstanceList, &in->Links);
     p->Instances++;
     wake_pipe_waiters();
@@ -757,6 +889,7 @@ static void host_pump(NP_INSTANCE *in)
         }
         memcpy(d->Data, g_host_buffer, got);
         d->Token = nullptr;
+        d->FromOpener = FALSE;
         d->Length = (ULONG)got;
         d->Offset = 0;
         InsertTailList(&back->Data, &d->Links);
@@ -871,6 +1004,10 @@ static NTSTATUS open_client(PFILE_OBJECT file, PIO_STACK_LOCATION stack)
     in->CompletionMode[1] = FILE_PIPE_QUEUE_OPERATION;
     in->ProcessId[1] = (ULONG)(ULONG_PTR)PsCurrentProcess()->UniqueProcessId;
     in->SessionId[1] = PsCurrentProcess()->SessionId;
+    in->ProcessSequence[1] = PsCurrentProcess()->SequenceNumber;
+    in->ReadFromOpener = FALSE;
+    in->RpcProtection = 0;
+    in->RpcStaticIdentity = FALSE;
     /* a server impersonates the identity the client opened with, at the level it allowed. */
     PETHREAD client = PsCurrentThread();
     in->ClientToken = SepReferenceEffectiveToken(client);
@@ -1092,9 +1229,13 @@ static NTSTATUS NTAPI np_set(PDEVICE_OBJECT device, PIRP irp)
         FILE_PIPE_INFORMATION *p = irp->AssociatedIrp.SystemBuffer;
         if (!in) {
             status = STATUS_PIPE_DISCONNECTED;
+        } else if (rpc_peer_bound(in) && !pipe_peer(in, end_index(file))) {
+            status = STATUS_ACCESS_DENIED;
         } else if (stack->Parameters.SetFile.Length < sizeof(*p)) {
             status = STATUS_INFO_LENGTH_MISMATCH;
         } else if (p->ReadMode == FILE_PIPE_MESSAGE_MODE && in->Pipe->Type != FILE_PIPE_MESSAGE_TYPE) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (in->RpcProtection && p->ReadMode != FILE_PIPE_MESSAGE_MODE) {
             status = STATUS_INVALID_PARAMETER;
         } else {
             in->ReadMode[end_index(file)] = p->ReadMode;
@@ -1205,7 +1346,7 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
         copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(NP_DATA) + length, KI_TAG('N', 'p', 'D', 't'));
         if (!copy)
             return call_done(&call, STATUS_INSUFFICIENT_RESOURCES, 0);
-        status = KiCopyFromUser(copy + sizeof(NP_DATA), buffer, length);
+        status = KiCopyFromUser(((NP_DATA *)copy)->Data, buffer, length);
         if (!NT_SUCCESS(status)) {
             ExFreePool(copy);
             return call_done(&call, status, 0);
@@ -1220,6 +1361,12 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
         return call_done(&call, in ? STATUS_INVALID_PARAMETER : STATUS_PIPE_DISCONNECTED, 0);
     }
     BOOLEAN server = file->FsContext2 == END_SERVER;
+    if (rpc_peer_bound(in) && !pipe_peer(in, end_index(file))) {
+        unlock();
+        if (copy)
+            ExFreePool(copy);
+        return call_done(&call, STATUS_ACCESS_DENIED, 0);
+    }
     if (write) {
         NTSTATUS st = STATUS_SUCCESS;
         if (in->State == FILE_PIPE_LISTENING_STATE)
@@ -1243,7 +1390,7 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
                 unlock();
                 return call_done(&call, STATUS_INSUFFICIENT_RESOURCES, 0);
             }
-            d->Token = server ? nullptr : SepReferenceEffectiveToken(PsCurrentThread());
+            set_writer(in, d, server);
             d->Length = length;
             d->Offset = 0;
             InsertTailList(&q->Data, &d->Links);
@@ -1334,7 +1481,6 @@ static NTSTATUS peek(NP_REQUEST *r, NP_INSTANCE *in, PFILE_OBJECT file, PVOID ou
             n = room - done;
         if (!NT_SUCCESS(copy_to_process(r->Process, dst + done, d->Data + d->Offset, n)))
             return immediate(r, STATUS_ACCESS_VIOLATION, 0);
-        read_identity(in, q, d);
         done += n;
         if (in->Pipe->Type == FILE_PIPE_MESSAGE_TYPE)
             break;
@@ -1369,7 +1515,7 @@ static NTSTATUS transceive(NP_REQUEST *r, NP_INSTANCE *in, PFILE_OBJECT file, PV
         free_data(d);
         return immediate(r, status, 0);
     }
-    d->Token = server ? nullptr : SepReferenceEffectiveToken(PsCurrentThread());
+    set_writer(in, d, server);
     d->Length = in_len;
     d->Offset = 0;
     NP_QUEUE *wq = write_queue(in, file);
@@ -1473,6 +1619,10 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
         unlock();
         return immediate(r, in ? STATUS_INVALID_PARAMETER : STATUS_PIPE_DISCONNECTED, 0);
     }
+    if (rpc_peer_bound(in) && !pipe_peer(in, end_index(file))) {
+        unlock();
+        return immediate(r, STATUS_ACCESS_DENIED, 0);
+    }
     switch (code) {
     case FSCTL_PIPE_LISTEN:
         if (file->FsContext2 != END_SERVER)
@@ -1502,6 +1652,7 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
             fail_all(&in->ToServer.Readers, STATUS_PIPE_DISCONNECTED);
             flush_queue(&in->ToClient);
             flush_queue(&in->ToServer);
+            in->ToClient.Consumed = FALSE;
             in->ToServer.Consumed = FALSE;
             if (in->ClientToken) {
                 ObDereferenceObject(in->ClientToken);
@@ -1548,6 +1699,32 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
                 unlock();
             return status;
         }
+    case MIME_PIPE_SET_RPC_PROTECTION: {
+        ULONG request;
+        if (file->FsContext2 != END_CLIENT || !pipe_peer(in, 1) || !rpc_message_channel(in) || in->RpcProtection ||
+            !in->ClientToken || in->ToServer.Consumed || in->ToServer.Messages) {
+            status = STATUS_ACCESS_DENIED;
+        } else if (!in->PrivateRpc && (!in->SystemLocalRpc || in->ToClient.Consumed || in->ToClient.Messages ||
+                   !rpc_readers_are_peers(in, 0, &in->ToServer) || !rpc_readers_are_peers(in, 1, &in->ToClient))) {
+            /* Before binding a general local RPC connection, verify queued reads and both message directions. */
+            status = STATUS_ACCESS_DENIED;
+        } else {
+            status = in_len == sizeof(request) ? KiCopyFromUser(&request, input, sizeof(request)) : STATUS_INVALID_PARAMETER;
+            if (NT_SUCCESS(status)) {
+                ULONG level = request & ~MIME_PIPE_RPC_STATIC_IDENTITY;
+                BOOLEAN fixed = (request & MIME_PIPE_RPC_STATIC_IDENTITY) != 0;
+                if ((fixed && in->PrivateRpc) || (level != MIME_PIPE_RPC_INTEGRITY && level != MIME_PIPE_RPC_PRIVACY &&
+                    (level != MIME_PIPE_RPC_CONNECT || !in->PrivateRpc))) {
+                    status = STATUS_INVALID_PARAMETER;
+                } else if (!fixed || NT_SUCCESS(status = pin_rpc_identity(in))) {
+                    in->RpcProtection = level;
+                    in->RpcStaticIdentity = fixed;
+                }
+            }
+        }
+        unlock();
+        return immediate(r, status, 0);
+    }
     case FSCTL_PIPE_GET_PIPE_ATTRIBUTE:
     case FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: {
         /* the processes and sessions of the two ends, queried by name. */
@@ -1556,6 +1733,19 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
         status = in_len && in_len < sizeof(name) ? KiCopyFromUser(name, input, in_len) : STATUS_INVALID_PARAMETER;
         if (NT_SUCCESS(status) && name[in_len - 1])
             status = STATUS_INVALID_PARAMETER;
+        if (NT_SUCCESS(status) && !strcmp(name, "MimeClientMessage")) {
+            /* The second word identifies an ACL-enforced guest-only message
+             * channel whose latest writer still matches its original opener. */
+            ULONG64 identity[2] = {in->ClientToken ? in->ClientToken->TokenId : 0, 0};
+            if (SeAccessEnforced && !in->Host && in->State == FILE_PIPE_CONNECTED_STATE &&
+                in->Pipe->Type == FILE_PIPE_MESSAGE_TYPE && in->ToServer.Consumed && in->ReadFromOpener &&
+                in->ReadMode[0] == FILE_PIPE_MESSAGE_MODE && in->ClientLevel >= SecurityImpersonation)
+                identity[1] = in->ProcessId[1];
+            status = file->FsContext2 != END_SERVER ? STATUS_ACCESS_DENIED :
+                     out_len < sizeof(identity) ? STATUS_BUFFER_TOO_SMALL : KiCopyToUser(output, identity, sizeof(identity));
+            unlock();
+            return immediate(r, status, NT_SUCCESS(status) ? sizeof(identity) : 0);
+        }
         if (NT_SUCCESS(status) && !strcmp(name, "MimeClientTokenId")) {
             ULONG64 id = in->ClientToken ? in->ClientToken->TokenId : 0;
             status = file->FsContext2 != END_SERVER ? STATUS_ACCESS_DENIED :
@@ -1564,7 +1754,14 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
             return immediate(r, status, NT_SUCCESS(status) ? sizeof(id) : 0);
         }
         if (NT_SUCCESS(status)) {
-            if (!strcmp(name, "ClientProcessId"))
+            if (!strcmp(name, MIME_PIPE_RPC_PROTECTION_NAME)) {
+                /* The request selects a policy on this private channel. Each call needs a verified writer. */
+                if (code != MIME_PIPE_GET_RPC_PROTECTION || file->FsContext2 != END_SERVER ||
+                    !rpc_peer_bound(in) || !rpc_message_channel(in) || !in->ToServer.Consumed || !in->ReadFromOpener)
+                    status = STATUS_ACCESS_DENIED;
+                else
+                    value = in->RpcProtection;
+            } else if (!strcmp(name, "ClientProcessId"))
                 value = in->ProcessId[1];
             else if (!strcmp(name, "ServerProcessId"))
                 value = in->ProcessId[0];

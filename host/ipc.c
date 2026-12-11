@@ -1,6 +1,7 @@
 #include "ipc.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -62,11 +63,15 @@ bool mime_ipc_recv(int fd, MimeIpcHeader *header, void **payload)
     return true;
 }
 
-int mime_ipc_connect(const char *socket_path)
+static int connect_socket(const char *socket_path, bool nonblocking)
 {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
+    if (nonblocking && fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
     struct sockaddr_un addr = {};
     addr.sun_family = AF_UNIX;
     mime_strlcpy(addr.sun_path, socket_path, sizeof(addr.sun_path));
@@ -79,4 +84,14 @@ int mime_ipc_connect(const char *socket_path)
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     return fd;
+}
+
+int mime_ipc_connect(const char *socket_path)
+{
+    return connect_socket(socket_path, false);
+}
+
+int mime_ipc_connect_nowait(const char *socket_path)
+{
+    return connect_socket(socket_path, true);
 }

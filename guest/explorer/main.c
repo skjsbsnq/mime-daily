@@ -6,13 +6,18 @@
  */
 #include <mime/abi.h>
 #include <mime/ntuser.h>
+#include <mime/ntapi.h>
+#include <mime/ntrtl.h>
 #include <mime/win32/winbase.h>
 #include <mime/win32/shellapi.h>
 #include <mime/win32/winver.h>
+#include <mime/win32/appuribroker.h>
 #include <rtl.h>
 
 #define PATH_CHARS 520
-#define URL_CHARS 2084
+#define URL_CHARS RTL_NUMBER_OF(((MimeShellUrl *)0)->url)
+
+static_assert(MIME_APP_URI_URL_CHARS <= URL_CHARS);
 
 static const WCHAR *skip_program(const WCHAR *line)
 {
@@ -109,7 +114,7 @@ static void show(const WCHAR *path, BOOL select)
 }
 
 /* a web address is longer than a path, so it is read apart: the whole argument, in quotes or not. */
-static BOOL web_address(const WCHAR *line, WCHAR *url)
+static int web_address(const WCHAR *line, WCHAR *url, BOOL strict)
 {
     while (*line == L' ' || *line == L'\t')
         line++;
@@ -121,8 +126,16 @@ static BOOL web_address(const WCHAR *line, WCHAR *url)
     SIZE_T n = 0;
     for (; *line && (quoted ? *line != L'"' : *line != L' ' && *line != L'\t'); line++) {
         if (n + 1 >= URL_CHARS)
-            return FALSE;
+            return -1;
         url[n++] = *line;
+    }
+    if (strict) {
+        if (quoted && *line++ != L'"')
+            return -1;
+        while (*line == L' ' || *line == L'\t')
+            line++;
+        if (*line)
+            return -1;
     }
     url[n] = 0;
     return TRUE;
@@ -187,27 +200,46 @@ static void program_name(const uint16_t *program, uint16_t *out, SIZE_T chars)
 }
 
 /* a class is a protocol when it has the URL Protocol value, and is answered when it has a command to open. */
-static void add_protocols(MimeShellProtocols *list, HKEY root)
+static BOOL add_protocols(MimeShellProtocols *list, HKEY root)
 {
     HKEY classes;
-    if (RegOpenKeyExW(root, L"Software\\Classes", 0, KEY_READ, &classes))
-        return;
+    LSTATUS status = RegOpenKeyExW(root, L"Software\\Classes", 0, KEY_READ, &classes);
+    if (status)
+        return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+    BOOL complete = TRUE;
     for (DWORD i = 0;; i++) {
         WCHAR name[256], command[320];
         DWORD chars = RTL_NUMBER_OF(name);
-        LSTATUS status = RegEnumKeyExW(classes, i, name, &chars, nullptr, nullptr, nullptr, nullptr);
+        status = RegEnumKeyExW(classes, i, name, &chars, nullptr, nullptr, nullptr, nullptr);
         if (status == ERROR_NO_MORE_ITEMS)
             break;
-        if (status || !scheme_name(name) || !_wcsicmp(name, L"http") || !_wcsicmp(name, L"https"))
+        if (status == ERROR_MORE_DATA)
+            continue; /* too long to be a supported scheme */
+        if (status) {
+            complete = FALSE;
+            break;
+        }
+        if (!scheme_name(name) || !_wcsicmp(name, L"http") || !_wcsicmp(name, L"https"))
             continue;
         HKEY key;
-        if (RegOpenKeyExW(classes, name, 0, KEY_READ, &key))
-            continue;
-        BOOL protocol = !RegQueryValueExW(key, L"URL Protocol", nullptr, nullptr, nullptr, nullptr);
+        if (RegOpenKeyExW(classes, name, 0, KEY_READ, &key)) {
+            complete = FALSE;
+            break;
+        }
+        status = RegQueryValueExW(key, L"URL Protocol", nullptr, nullptr, nullptr, nullptr);
         RegCloseKey(key);
-        _snwprintf(command, RTL_NUMBER_OF(command), L"%ls\\shell\\open\\command", name);
-        if (!protocol || RegOpenKeyExW(classes, command, 0, KEY_READ, &key))
+        if (status == ERROR_FILE_NOT_FOUND)
             continue;
+        if (!status) {
+            _snwprintf(command, RTL_NUMBER_OF(command), L"%ls\\shell\\open\\command", name);
+            status = RegOpenKeyExW(classes, command, 0, KEY_READ, &key);
+        }
+        if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
+            continue;
+        if (status) {
+            complete = FALSE;
+            break;
+        }
         BOOL known = FALSE;
         for (DWORD k = 0; k < list->count && !known; k++)
             known = !_wcsicmp((const WCHAR *)list->scheme[k], name);
@@ -221,23 +253,44 @@ static void add_protocols(MimeShellProtocols *list, HKEY root)
         RegCloseKey(key);
     }
     RegCloseKey(classes);
+    return complete;
 }
 
 /*
  * the page that the browser shows may end by opening an address of a protocol that a program of the machine
  * registered, as a sign in does. the host is told of them first, so that it can bring such an address back.
  */
-static void open_web_address(const WCHAR *address)
+static DWORD open_web_address(const WCHAR *address, const WCHAR *progid)
 {
+    HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+        HMODULE module;
+        IMimeUriActivation *broker;
+        hr = MimeOpenUriActivation(&module, &broker);
+        if (hr == S_OK) {
+            hr = broker->lpVtbl->Activate(broker, address, progid);
+            broker->lpVtbl->Release(broker);
+            FreeLibrary(module);
+        }
+        RoUninitialize();
+    }
+    if (hr == S_OK)
+        return ERROR_SUCCESS;
+    if (hr != MIME_APP_URI_USE_BROWSER || progid)
+        return HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : ERROR_GEN_FAILURE;
+
     static MimeShellProtocols protocols;
     static MimeShellUrl url;
     protocols.op = MIME_SHELL_PROTOCOLS;
-    add_protocols(&protocols, HKEY_CURRENT_USER);
-    add_protocols(&protocols, HKEY_LOCAL_MACHINE);
-    NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&protocols, sizeof(protocols));
+    if (!add_protocols(&protocols, HKEY_CURRENT_USER) || !add_protocols(&protocols, HKEY_LOCAL_MACHINE))
+        return ERROR_GEN_FAILURE;
+    NTSTATUS registered = NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&protocols, sizeof(protocols));
+    /* Hosts without callback integration and users who disabled it can still browse. */
+    if (registered != STATUS_SUCCESS && registered != STATUS_NOT_SUPPORTED)
+        return RtlNtStatusToDosError(registered);
     url.op = MIME_SHELL_URL;
     memcpy(url.url, address, (wcslen(address) + 1) * sizeof(WCHAR));
-    NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&url, sizeof(url));
+    return RtlNtStatusToDosError(NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&url, sizeof(url)));
 }
 
 void entry(void)
@@ -245,10 +298,25 @@ void entry(void)
     WCHAR object[PATH_CHARS], full[PATH_CHARS];
     static WCHAR address[URL_CHARS];
     BOOL select;
-    if (web_address(skip_program(GetCommandLineW()), address)) {
-        open_web_address(address);
-        ExitProcess(1);
+    const WCHAR *line=skip_program(GetCommandLineW());
+    while (*line==L' ' || *line==L'\t') line++;
+    WCHAR id[128];
+    const WCHAR *progid=nullptr;
+    if (!_wcsnicmp(line,L"/appurihandler ",15)) {
+        line+=15;
+        SIZE_T length=0;
+        while (*line && *line!=L' ') {
+            if (length+1>=RTL_NUMBER_OF(id)) ExitProcess(1);
+            id[length++]=*line++;
+        }
+        id[length]=0;
+        if (!length) ExitProcess(1);
+        progid=id;
     }
+    int web = web_address(line, address, progid != nullptr);
+    if (progid && web<=0) ExitProcess(1);
+    if (web)
+        ExitProcess(web > 0 ? open_web_address(address, progid) : ERROR_INVALID_NAME);
     if (!parse(skip_program(GetCommandLineW()), object, &select)) {
         /* Windows' opens its home, the nearest here is the folder of the user. */
         DWORD n = GetEnvironmentVariableW(L"USERPROFILE", object, PATH_CHARS);

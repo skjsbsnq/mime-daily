@@ -19,16 +19,21 @@ uint64_t mime_ui_shell(void *command, size_t size, uint64_t *value)
     case MIME_SHELL_JUMPLIST:
         if (size < sizeof(MimeShellJumpList))
             return MIME_HC_STATUS_INVALID;
-        mime_desktop_jump_list(command);
-        return MIME_HC_STATUS_OK;
+        return mime_desktop_jump_list(command);
     case MIME_SHELL_DIALOG:
         return size >= sizeof(MimeShellDialog) ? mime_ui_dialog(command) : MIME_HC_STATUS_INVALID;
     case MIME_SHELL_FOLDER:
         return size >= sizeof(MimeShellFolder) ? mime_ui_folder(command) : MIME_HC_STATUS_INVALID;
     case MIME_SHELL_URL:
-        return size >= sizeof(MimeShellUrl) ? mime_ui_url(command) : MIME_HC_STATUS_INVALID;
+        return size == sizeof(MimeShellUrl)
+                   ? mime_ui_web_command(command, op, ((MimeShellUrl *)command)->process_id, size, value)
+                   : MIME_HC_STATUS_INVALID;
     case MIME_SHELL_PROTOCOLS:
-        return size >= sizeof(MimeShellProtocols) ? mime_ui_protocols(command) : MIME_HC_STATUS_INVALID;
+        return size == sizeof(MimeShellProtocols)
+                   ? mime_ui_web_command(command, op, ((MimeShellProtocols *)command)->process_id, size, value)
+                   : MIME_HC_STATUS_INVALID;
+    case MIME_SHELL_RESULT:
+        return size == sizeof(MimeShellResult) ? mime_ui_web_result(command, value) : MIME_HC_STATUS_INVALID;
     default:
         return toast_command(command, size, value);
     }

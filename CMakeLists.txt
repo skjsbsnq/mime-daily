@@ -463,6 +463,16 @@ endfunction()
 # ===================================== kernel =====================================
 
 set(ntos_options -DMIME_KERNEL=1)
+set(MIME_DRIVER_POLICY_HEADER "" CACHE FILEPATH
+    "Trusted kernel build input defining static const CI_DRIVER_AUTHORIZATION ci_boot_rules[]")
+if(MIME_DRIVER_POLICY_HEADER)
+    get_filename_component(driver_policy_header "${MIME_DRIVER_POLICY_HEADER}" ABSOLUTE)
+    if(NOT EXISTS "${driver_policy_header}" OR IS_DIRECTORY "${driver_policy_header}")
+        message(FATAL_ERROR "MIME_DRIVER_POLICY_HEADER must name a trusted policy header")
+    endif()
+    set_property(SOURCE guest/ntos/se/ci_policy.c APPEND PROPERTY COMPILE_DEFINITIONS
+        "MIME_DRIVER_POLICY_HEADER=\"${driver_policy_header}\"")
+endif()
 mime_glob(rtl_sources guest/rtl/*.c)
 mime_glob(crt_sources guest/crt/*.c)
 if(MIME_GUEST_ARCH STREQUAL "x64")
@@ -475,7 +485,9 @@ mime_glob(ntos_common guest/ntos/*.c guest/ntos/*/*.c)
 list(FILTER ntos_common EXCLUDE REGEX "/guest/ntos/arch/")
 mime_glob(ntos_arch guest/ntos/arch/${MIME_GUEST_ARCH}/*.c)
 
-mime_objects(kernel-ntos kernel SOURCES ${ntos_common} ${ntos_arch} ${ntos_asm} guest/lib/crypto/hash.c
+mime_glob(ktm_sources guest/tm/*.c guest/clfs/*.c)
+mime_objects(kernel-ntos kernel SOURCES ${ktm_sources} guest/tm/kernel/support.c guest/tm/kernel/services.c ${ntos_common} ${ntos_arch} ${ntos_asm} guest/lib/crypto/hash.c
+    guest/lib/crypto/bignum.c guest/lib/crypto/rsa.c
     OPTIONS ${ntos_options} INCLUDES guest/ntos guest/lib)
 mime_objects(kernel-rtl kernel SOURCES ${rtl_sources} OPTIONS ${ntos_options} INCLUDES guest/ntos)
 mime_objects(kernel-crt kernel SOURCES ${crt_sources} ${crt_kernel_asm} OPTIONS -fno-builtin)
@@ -489,6 +501,16 @@ mime_link(${MIME_SYSTEM32}/ntoskrnl.exe ${MIME_GUEST_ARCH}
         /def:${MIME_GEN}/${MIME_GUEST_ARCH}/ntoskrnl.def /map:${CMAKE_BINARY_DIR}/guest/ntoskrnl.map
     DEPENDS ${MIME_GEN}/${MIME_GUEST_ARCH}/ntoskrnl.def IMPLIB ${MIME_NTOSKRNL_LIB} RESOURCE ntoskrnl.exe
     ROM ${MIME_ROM}/ntoskrnl.exe GROUPS guest)
+
+set(MIME_KERNEL_LAYOUT_MANIFEST "" CACHE FILEPATH "Layout to check against the linked Mime kernel")
+if(MIME_KERNEL_LAYOUT_MANIFEST)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_custom_target(check-kernel-layout
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/scripts/image_layout_plan.py
+            ${MIME_KERNEL_LAYOUT_MANIFEST} --verify-pe ${MIME_SYSTEM32}/ntoskrnl.exe
+        DEPENDS ${MIME_SYSTEM32}/ntoskrnl.exe ${MIME_KERNEL_LAYOUT_MANIFEST}
+        VERBATIM)
+endif()
 
 mime_glob(win32k_sources guest/win32k/*.c guest/win32k/*/*.c guest/lib/ttf/*.c guest/lib/png/*.c guest/lib/msstyles/*.c)
 mime_objects(kernel-win32k kernel SOURCES ${win32k_sources} ${MIME_GEN}/win32k_services.c
@@ -506,6 +528,41 @@ mime_link(${MIME_SYSTEM32}/drivers/fltmgr.sys ${MIME_GUEST_ARCH} OBJECTS kernel-
         /map:${CMAKE_BINARY_DIR}/guest/fltmgr.map
     DEPENDS ${CMAKE_SOURCE_DIR}/guest/fltmgr/fltmgr.def ${MIME_NTOSKRNL_LIB} IMPLIB ${MIME_LIB}/fltmgr.lib
     ROM ${MIME_ROM}/windrivers/fltmgr.sys GROUPS guest)
+
+function(mime_kernel_library directory file)
+    cmake_parse_arguments(PARSE_ARGV 2 arg "DRIVER" "" "SOURCES;INCLUDES")
+    if(directory STREQUAL "tm" OR directory STREQUAL "clfs")
+        set(sources guest/${directory}/driver/entry.c)
+    else()
+        mime_glob(sources guest/${directory}/*.c)
+    endif()
+    mime_objects(kernel-${directory} kernel SOURCES ${sources} ${arg_SOURCES}
+        INCLUDES guest/${directory} guest/lib guest/rtl ${arg_INCLUDES})
+    set(place)
+    set(rom ${MIME_ROM})
+    if(arg_DRIVER)
+        set(place drivers/)
+        set(rom ${MIME_ROM}/windrivers)
+    endif()
+    set(def ${CMAKE_SOURCE_DIR}/guest/${directory}/${directory}.def)
+    mime_link(${MIME_SYSTEM32}/${place}${file} ${MIME_GUEST_ARCH} OBJECTS kernel-${directory} LIBS ${MIME_NTOSKRNL_LIB}
+        FLAGS /subsystem:native,10.0 /driver /entry:DriverEntry /def:${def}
+            /map:${CMAKE_BINARY_DIR}/guest/${directory}.map
+        DEPENDS ${def} ${MIME_NTOSKRNL_LIB} IMPLIB ${MIME_LIB}/${directory}.lib
+        ROM ${rom}/${file} GROUPS guest)
+endfunction()
+
+mime_kernel_library(symcryptk symcryptk.dll)
+mime_kernel_library(ci CI.dll)
+mime_kernel_library(cng cng.sys DRIVER SOURCES guest/lib/crypto/hash.c guest/lib/crypto/hmac.c
+    guest/lib/crypto/bignum.c guest/lib/crypto/rsa.c guest/lib/crypto/ec.c)
+mime_kernel_library(clfs CLFS.SYS DRIVER)
+mime_kernel_library(tm tm.sys DRIVER)
+mime_kernel_library(winaccel winaccel.sys DRIVER)
+# The kernel MES routines report decode errors through the x64 SEH unwinder.
+if(MIME_GUEST_ARCH STREQUAL "x64")
+    mime_kernel_library(msrpc msrpc.sys DRIVER)
+endif()
 
 # ===================================== user =====================================
 
@@ -641,6 +698,9 @@ function(mime_dll name arch)
                 RESOURCE ${arg_FILE} ${script} ROM ${MIME_ROM_x86}/${arg_FILE} GROUPS guest)
         endif()
     else()
+        if(NOT arg_DEF AND arch STREQUAL "x64" AND (name STREQUAL "gdi32" OR name STREQUAL "rpcrt4"))
+            set(arg_DEF ${MIME_GEN}/x64/${name}.def)
+        endif()
         if(NOT arg_DEF AND EXISTS ${CMAKE_SOURCE_DIR}/guest/${name}/${name}.def)
             set(arg_DEF ${CMAKE_SOURCE_DIR}/guest/${name}/${name}.def)
         endif()
@@ -975,7 +1035,9 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
         ${MIME_LIB_${arch}}/advapi32.lib)
     set(libs_comdlg32 ${MIME_LIB_${arch}}/comctl32.lib ${MIME_LIB_${arch}}/shell32.lib
         ${MIME_LIB_${arch}}/shlwapi.lib ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/uxtheme.lib)
-    set(libs_windows_storage ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/shell32.lib
+    set(libs_windows_storage ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/combase.lib ${MIME_LIB_${arch}}/winhttp.lib
+        ${MIME_LIB_${arch}}/shcore.lib ${MIME_LIB_${arch}}/bcrypt.lib ${MIME_LIB_${arch}}/xmllite.lib
+        ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/shell32.lib
         ${MIME_LIB_${arch}}/shlwapi.lib ${MIME_LIB_${arch}}/propsys.lib)
     set(libs_mfplat ${MIME_LIB_${arch}}/ole32.lib)
     set(libs_dxva2 ${MIME_LIB_${arch}}/ole32.lib)
@@ -1004,7 +1066,7 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
         ${MIME_LIB_${arch}}/crypt32.lib)
     set(libs_loadperf ${MIME_LIB_${arch}}/advapi32.lib)
     set(libs_webservices ${MIME_LIB_${arch}}/xmllite.lib ${MIME_LIB_${arch}}/shcore.lib)
-    set(libs_bthprops ${MIME_LIB_${arch}}/rpcrt4.lib ${MIME_LIB_${arch}}/ole32.lib)
+    set(libs_bthprops ${MIME_LIB_${arch}}/rpcrt4.lib ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/cfgmgr32.lib)
     set(libs_vssapi ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/ole32.lib)
     set(libs_activeds ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/netapi32.lib ${MIME_LIB_${arch}}/oleaut32.lib)
     set(includes_dxgi third_party/khronos)
@@ -1013,6 +1075,10 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(includes_dcomp ${MIME_GEN}/shaders guest/lib)
     set(objects_dcomp ${arch}-lib-winrt:guest/lib/winrt/event.c)
     set(libs_dcomp ${MIME_LIB_${arch}}/combase.lib)
+    list(APPEND libs_iphlpapi ${MIME_LIB_${arch}}/advapi32.lib)
+    foreach(rpc_client crypt32 ncrypt bthprops)
+        list(APPEND libs_${rpc_client} ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/rpcrt4.lib)
+    endforeach()
     foreach(entry IN LISTS MIME_EXTRA_DLLS)
         string(REPLACE ":" ";" entry ${entry})
         list(GET entry 0 name)
@@ -1051,6 +1117,30 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
         mime_dll(${name} ${arch} BASE ${base} FILE ${file} SOURCES ${sources} OBJECTS ${arch}-chkstk ${objects_${name}}
             INCLUDES ${includes_${name}} IMPORTS ntdll kernel32 user32 gdi32 win32u LIBS ${libs_${name}}
             DEPENDS ${depends_${name}} OPTIONS ${options_${name}})
+    endforeach()
+endforeach()
+
+# SCM service DLLs use the same wire interfaces on native and WOW64.
+set(service_imports_bthserv bthprops)
+set(service_imports_dhcpcore iphlpapi)
+set(service_imports_ngcsvc ncrypt bcrypt)
+set(service_imports_cryptsvc crypt32 msvcrt)
+foreach(arch IN LISTS MIME_USER_ARCHS ITEMS x86)
+    foreach(entry bthserv:0x7FEB10000000:0x49000000 dhcpcore:0x7FEAD0000000:0x49400000
+                  ngcsvc:0x7FEAE0000000:0x49800000 cryptsvc:0x7FEBA0000000:0x49C00000)
+        string(REPLACE ":" ";" parts ${entry})
+        list(GET parts 0 name)
+        list(GET parts 1 base)
+        if(arch STREQUAL "x86")
+            list(GET parts 2 base)
+        endif()
+        set(service_objects ${arch}-chkstk)
+        if(arch STREQUAL "x86" AND name STREQUAL "dhcpcore")
+            list(APPEND service_objects x86-div)
+        endif()
+        mime_sources(sources ${name} ${arch})
+        mime_dll(${name} ${arch} BASE ${base} SOURCES ${sources} OBJECTS ${service_objects}
+            IMPORTS ntdll kernel32 advapi32 rpcrt4 ${service_imports_${name}})
     endforeach()
 endforeach()
 
@@ -1256,13 +1346,14 @@ endforeach()
 
 if(MIME_GUEST_ARCH STREQUAL "x64")
 
-    mime_objects(x64-wow32 x64 SOURCES guest/xta64/wow32.c guest/xta64/wow32_query.c guest/xta64/wow32_ipc.c guest/xta64/wow32_win32k.c
+    mime_objects(x64-wow32 x64 SOURCES guest/xta64/wow32.c guest/xta64/wow32_query.c guest/xta64/wow32_ipc.c
+        guest/xta64/wow32_ktm.c guest/xta64/wow32_win32k.c
         guest/xta64/wow32_callback.c
         OPTIONS -fno-math-errno INCLUDES guest/xta64)
     mime_sources(sources wow64 x64)
-    mime_dll(wow64 x64 BASE 0x7FF420000000 SOURCES ${sources}
+    mime_dll(wow64 x64 BASE 0x7FF420000000 SOURCES ${sources} guest/xta64/wow32_section.S
         OBJECTS x64-chkstk x64-wow32:guest/xta64/wow32.c x64-wow32:guest/xta64/wow32_query.c x64-wow32:guest/xta64/wow32_ipc.c
-        INCLUDES guest/xta64 IMPORTS ntdll)
+        x64-wow32:guest/xta64/wow32_ktm.c INCLUDES guest/xta64 IMPORTS ntdll)
     mime_sources(sources wow64win x64)
     mime_dll(wow64win x64 BASE 0x7FF410000000 SOURCES ${sources}
         OBJECTS x64-chkstk x64-wow32:guest/xta64/wow32_win32k.c x64-wow32:guest/xta64/wow32_callback.c
@@ -1325,7 +1416,7 @@ foreach(arch ${MIME_GUEST_ARCH} x86)
         set(explorer_rom ${MIME_ROM_WINDOWS})
     endif()
     mime_objects(${arch}-explorer ${arch} SOURCES guest/explorer/main.c)
-    set(explorer_libs ${MIME_LIB_${arch}}/ntdll.lib ${MIME_LIB_${arch}}/kernel32.lib ${MIME_LIB_${arch}}/win32u.lib
+    set(explorer_libs ${MIME_LIB_${arch}}/combase.lib ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/ntdll.lib ${MIME_LIB_${arch}}/kernel32.lib ${MIME_LIB_${arch}}/win32u.lib
         ${MIME_LIB_${arch}}/shell32.lib ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/version.lib)
     set(explorer_flags /subsystem:windows,10.0 /entry:entry /base:0x7FF6C7000000 /highentropyva /dynamicbase
         /stack:0x100000,0x4000)
@@ -1428,9 +1519,9 @@ set(MIME_X86_DLLS
     dwmapi:0x6e000000:all_five prntvpt:0x6df80000:all_five psapi:0x6df00000:base lz32:0x6de80000:base wsock32:0x6de00000:http mswsock:0x6dd80000:base
     propsys:0x6dc00000:propsys_imports shcore:0x6db80000:shcore_imports powrprof:0x6db00000:all_five
     bcryptprimitives:0x6da80000:all_five pdh:0x6da00000:all_five wevtapi:0x6d980000:all_five tbs:0x6d900000:all_five
-    ncrypt:0x6d880000:all_five credui:0x6d800000:all_five cryptui:0x6d780000:all_five ndfapi:0x6d700000:all_five
+    ncrypt:0x6d880000:ncrypt_imports credui:0x6d800000:all_five cryptui:0x6d780000:all_five ndfapi:0x6d700000:all_five
     winusb:0x6d680000:all_five dhcpcsvc:0x6d600000:all_five esent:0x6d500000:all_five
-    uiautomationcore:0x6d380000:uia_imports iphlpapi:0x6d280000:base bcrypt:0x6d180000:all_five
+    uiautomationcore:0x6d380000:uia_imports iphlpapi:0x6d280000:iph_imports bcrypt:0x6d180000:all_five
     mfplat:0x6d080000:mfplat_imports mf:0x6d000000:mf_imports mfreadwrite:0x6cf80000:mfreadwrite_imports
     mfcaptureengine:0x6cf00000:mfce_imports
     schannel:0x6ce80000:base msctf:0x6cd80000:ctf_imports activeds:0x6cd00000:ads_imports advpack:0x6cc80000:advpack_imports
@@ -1439,6 +1530,7 @@ set(MIME_X86_DLLS
     onecorecommonproxystub:0x6c180000:proxy_imports onecoreuapcommonproxystub:0x6c100000:proxy_imports
     feclient:0x6c080000:base wkscli:0x6c000000:wkscli_imports zipfldr:0x6bf80000:explorerframe_imports mstask:0x6bf00000:mstask_imports msado15:0x6be80000:msado15_imports vbscript:0x6bd00000:vbscript_imports jscript:0x6bb80000:jscript_imports scrrun:0x6ba80000:scrrun_imports wshom:0x6b980000:wshom_imports avifil32:0x6b880000:avifil32_imports glu32:0x6b800000:base dbghelp:0x6b780000:base odbccp32:0x6b700000:base mscms:0x6b600000:mscms_imports mapi32:0x6b580000:mapi32_imports hlink:0x6b500000:hlink_imports atl:0x6b480000:base authz:0x6b400000:authz_imports wldap32:0x6b380000:base ntdsapi:0x6b300000:base mlang:0x6b280000:mlang_imports query:0x6b200000:all_five fontsub:0x6b180000:base tdh:0x6b100000:base windows.networking:0x6b080000:base dbgeng:0x6b000000:base wmvcore:0x6af80000:base atmlib:0x6af00000:base avicap32:0x6ae80000:all_five rstrtmgr:0x6ae00000:base wlanapi:0x6ad80000:wlanapi_imports snmpapi:0x6ad00000:base ktmw32:0x6ac80000:base httpapi:0x6ac00000:base wbemcore:0x6ab00000:wbem_imports loadperf:0x6aa80000:loadperf_imports xmllite:0x6aa00000:xmllite_imports security:0x6a980000:base sspicli:0x6a900000:base rsaenh:0x6a880000:mscms_imports msvfw32:0x6a800000:msvfw32_imports normaliz:0x6a780000:base cryptsp:0x6a700000:base shfolder:0x6a680000:base msdmo:0x6a600000:mstask_imports dxva2:0x6a580000:dxva2_imports srvcli:0x6a500000:base netutils:0x6a480000:base)
 set(base ntdll kernel32)
+set(objects_ktmw32 x86-div)
 set(samlib_imports ntdll kernel32 rpcrt4 msvcrt)
 list(APPEND MIME_X86_DLLS samlib:0x48200000:samlib_imports)
 set(netprofm_imports ntdll kernel32 advapi32 ole32 oleaut32)
@@ -1495,7 +1587,10 @@ set(objects_zipfldr x86-lib-png:guest/lib/png/inflate.c x86-div)
 set(avifil32_imports ntdll kernel32 user32 gdi32 win32u ole32 msacm32)
 set(objects_avifil32 x86-div)
 set(includes_zipfldr guest/lib)
-set(crypt32_imports ntdll kernel32 user32 gdi32 win32u rpcrt4 msvcrt)
+set(local_rpc_imports ${all_five} advapi32 rpcrt4)
+set(iph_imports ${all_five} advapi32)
+set(ncrypt_imports ${local_rpc_imports} msvcrt)
+set(crypt32_imports advapi32 ntdll kernel32 user32 gdi32 win32u rpcrt4 msvcrt)
 set(rpcrt4_imports ntdll kernel32 user32 gdi32 win32u msvcrt)
 set(ole32_imports ntdll kernel32 user32 gdi32 win32u rpcrt4 msvcrt)
 set(oleaut32_imports ntdll kernel32 user32 gdi32 win32u ole32 rpcrt4 msvcrt)
@@ -1513,7 +1608,7 @@ set(shell32_imports ntdll kernel32 user32 gdi32 win32u ole32 oleaut32 shlwapi)
 set(explorerframe_imports ntdll kernel32 user32 gdi32 win32u ole32 oleaut32 shell32 comctl32)
 set(ieframe_imports ntdll kernel32 user32 gdi32 win32u ole32 oleaut32 advapi32)
 set(dialog_imports ntdll kernel32 user32 gdi32 win32u comctl32 shell32 shlwapi ole32 advapi32 uxtheme)
-set(storage_imports ntdll kernel32 user32 gdi32 win32u ole32 shell32 shlwapi propsys)
+set(storage_imports ntdll kernel32 advapi32 user32 gdi32 win32u ole32 shell32 shlwapi propsys combase winhttp shcore bcrypt xmllite)
 set(comctl ntdll kernel32 user32 gdi32 win32u uxtheme)
 set(mfplat_imports ntdll kernel32 ole32)
 set(dxva2_imports ntdll kernel32 user32 ole32)
@@ -1603,8 +1698,9 @@ set(objects_d3dcompiler_47 x86-lib-dxbc:guest/lib/dxbc/container.c x86-lib-dxbc:
 mime_dll(vulkan-1 x86 BASE 0x69780000 SOURCES ${MIME_VULKAN_SOURCES} ${MIME_VULKAN_GEN_SOURCES}
     OBJECTS x86-chkstk OPTIONS ${MIME_VULKAN_OPTIONS} INCLUDES ${MIME_VULKAN_INCLUDES}
     IMPORTS ntdll kernel32 win32u user32)
+set(d3d10core_imports ntdll kernel32 win32u)
 list(APPEND MIME_X86_DLLS dxgi:0x69680000:all_five d3d11:0x68f00000:all_five
-    d3d10core:0x68e80000:base d3d10_1core:0x68e00000:base d3d10:0x68d00000:all_five d3d10_1:0x68c80000:all_five
+    d3d10core:0x68e80000:d3d10core_imports d3d10_1core:0x68e00000:d3d10core_imports d3d10:0x68d00000:all_five d3d10_1:0x68c80000:all_five
     d3d12:0x68580000:all_five d3d9:0x68300000:all_five dcomp:0x68100000:all_five)
 set(objects_dxgi x86-lib-privdata)
 set(objects_d3d11 x86-lib-privdata x86-lib-dxbc)
@@ -1746,7 +1842,7 @@ foreach(source IN LISTS keyboard_sources)
 endforeach()
 
 mime_sources(sources bthprops x86)
-mime_dll(bthprops x86 BASE 0x67c00000 FILE bthprops.cpl SOURCES ${sources} OBJECTS x86-chkstk IMPORTS ${all_five} rpcrt4 ole32)
+mime_dll(bthprops x86 BASE 0x67c00000 FILE bthprops.cpl SOURCES ${sources} OBJECTS x86-chkstk IMPORTS ${all_five} advapi32 rpcrt4 ole32 cfgmgr32 msvcrt)
 
 mime_sources(sources msvcrt x86)
 mime_objects(x86-msvcrt x86 SOURCES ${sources} INCLUDES guest/msvcrt)
@@ -2023,10 +2119,13 @@ get_property(rom_files GLOBAL PROPERTY MIME_ROM_FILES)
 # microsoft's originals of a few system files are fetched by the host at run time, never put in the build: the rom and
 # the host only know them by the manifest of the guest's windows, see host/genuine.c.
 set(genuine_manifest ${CMAKE_SOURCE_DIR}/data/genuine-${MIME_GUEST_ARCH}.manifest)
+# Keep the ROM input list out of argv: absolute paths in independent builds can exceed ARG_MAX.
+set(rom_inputs ${MIME_BUILD_GEN}/rom-inputs.list)
+file(GENERATE OUTPUT "${rom_inputs}" CONTENT "${rom_files}")
 add_custom_command(OUTPUT ${MIME_BUILD_GEN}/rom.S
-    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${MIME_BUILD_GEN}/rom.S -DSYSTEM=${CMAKE_SYSTEM_NAME} "-DFILES=${rom_files}"
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${MIME_BUILD_GEN}/rom.S -DSYSTEM=${CMAKE_SYSTEM_NAME} "-DFILES_LIST=${rom_inputs}"
         -DMANIFEST=${genuine_manifest} -P ${CMAKE_SOURCE_DIR}/scripts/rom.cmake
-    DEPENDS scripts/rom.cmake ${rom_files} ${genuine_manifest} VERBATIM)
+    DEPENDS scripts/rom.cmake ${rom_inputs} ${rom_files} ${genuine_manifest} VERBATIM)
 add_custom_target(rom DEPENDS ${MIME_BUILD_GEN}/rom.S)
 
 mime_group(guest ALL DEPENDS rom)
@@ -2075,7 +2174,7 @@ endif()
 mime_glob(vulkan_host_sources host/vulkan/*.c)
 set_source_files_properties(host/vulkan/gamma.c PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/glslang")
-set_source_files_properties(host/vulkan/vulkan.c host/vulkan/budget.c host/vulkan/vkshare.c host/vulkan/vkwsi.c
+set_source_files_properties(host/vulkan/vulkan.c host/vulkan/kmt.c host/vulkan/budget.c host/vulkan/vkshare.c host/vulkan/vkwsi.c
     host/vulkan/video.c host/vulkan/video_h264.c host/vulkan/video_h265.c host/vulkan/video_vp9.c
     host/vulkan/video_av1.c PROPERTIES
     COMPILE_OPTIONS -Wno-missing-field-initializers

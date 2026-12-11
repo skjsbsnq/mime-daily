@@ -1,6 +1,7 @@
 /*
  * Cocoa backend. each guest top level window becomes a borderless transparent NSWindow displaying guest pixels.
  */
+#include "web_url.h"
 #include "ui.h"
 #include "app_identity.h"
 #include "../vulkan/display.h"
@@ -1922,21 +1923,26 @@ static IOSurfaceRef create_surface(uint32_t width, uint32_t height)
     }
 }
 
-void mime_ui_window_present(uint32_t id_, const void *pixels, uint32_t width, uint32_t height, uint32_t stride,
+bool mime_ui_window_present(uint32_t id_, const void *pixels, uint32_t width, uint32_t height, uint32_t stride,
                             MimeRect dirty)
 {
     os_unfair_lock_lock(&g_windows_lock);
     UiWindow *w = find_window(id_);
     if (!w) {
         os_unfair_lock_unlock(&g_windows_lock);
-        return;
+        return false;
     }
     os_unfair_lock_lock(&w->lock);
     os_unfair_lock_unlock(&g_windows_lock);
     if (w->width != width || w->height != height || !w->surface) {
+        IOSurfaceRef replacement = create_surface(width, height);
+        if (!replacement) {
+            os_unfair_lock_unlock(&w->lock);
+            return false;
+        }
         if (w->surface)
             CFRelease(w->surface);
-        w->surface = create_surface(width, height);
+        w->surface = replacement;
         w->width = width;
         w->height = height;
         w->shadow_dirty = true;
@@ -1944,11 +1950,14 @@ void mime_ui_window_present(uint32_t id_, const void *pixels, uint32_t width, ui
     }
     if (!w->surface) {
         os_unfair_lock_unlock(&w->lock);
-        return;
+        return false;
     }
     int32_t left = MIME_MAX(dirty.left, 0), top = MIME_MAX(dirty.top, 0);
     int32_t right = MIME_MIN(dirty.right, (int32_t)width), bottom = MIME_MIN(dirty.bottom, (int32_t)height);
-    IOSurfaceLock(w->surface, 0, nullptr);
+    if (IOSurfaceLock(w->surface, 0, nullptr) != 0) {
+        os_unfair_lock_unlock(&w->lock);
+        return false;
+    }
     uint8_t *base = IOSurfaceGetBaseAddress(w->surface);
     size_t row = IOSurfaceGetBytesPerRow(w->surface);
     for (int32_t y = top; y < bottom && left < right; y++)
@@ -1963,6 +1972,7 @@ void mime_ui_window_present(uint32_t id_, const void *pixels, uint32_t width, ui
         on_main(^{
             present_main(id_);
         });
+    return left < right && top < bottom;
 }
 
 static NSCursor *wait_cursor(void)
@@ -2541,18 +2551,15 @@ static uint64_t show_folder(const MimeShellFolder *f)
 /* only a web address: a file or any other scheme would let a program of the machine run things of the host. */
 static uint64_t open_url(const MimeShellUrl *u)
 {
-    size_t chars = 0;
-    while (chars < sizeof(u->url) / sizeof(u->url[0]) && u->url[chars])
-        chars++;
-    NSString *text = [NSString stringWithCharacters:u->url length:chars];
-    NSURL *url = text ? [NSURL URLWithString:text] : nil;
-    NSString *scheme = url.scheme.lowercaseString;
-    if (!url || !([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]))
+    MimeShellUrl snapshot = *u;
+    size_t chars = mime_web_url_length(&snapshot);
+    if (!chars)
         return MIME_HC_STATUS_INVALID;
-    on_main(^{
-        [[NSWorkspace sharedWorkspace] openURL:url];
-    });
-    return MIME_HC_STATUS_OK;
+    NSString *text = [NSString stringWithCharacters:snapshot.url length:chars];
+    NSURL *url = text ? [NSURL URLWithString:text] : nil;
+    if (!url.host.length)
+        return MIME_HC_STATUS_INVALID;
+    return [[NSWorkspace sharedWorkspace] openURL:url] ? MIME_HC_STATUS_OK : MIME_HC_STATUS_IO_ERROR;
 }
 
 /* the dialogs, the folders and the web addresses: toasts, launcher entries and jump lists have no place here yet. */

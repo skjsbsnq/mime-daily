@@ -981,6 +981,23 @@ VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
     return cmd;
 }
 
+/* The rejected upload can have replaced an older retirement serial that
+ * still matters. Retain those resources through the last accepted batch. */
+void D12DescriptorsRejectUpload(D12Queue *queue)
+{
+    D12Device *device = queue->child.device;
+    UINT64 rejected = queue->next_serial;
+    AcquireSRWLockExclusive(&device->staged_lock);
+    int slot = queue->stage_slot;
+    for (D12DescriptorHeap *heap = device->staged; heap; heap = heap->next_staged)
+        if (heap->upload_serials[slot] == rejected)
+            heap->upload_serials[slot] = rejected - 1;
+    for (D12StagedGrave *grave = device->graves; grave; grave = grave->next)
+        if (grave->serials[slot] == rejected)
+            grave->serials[slot] = rejected - 1;
+    ReleaseSRWLockExclusive(&device->staged_lock);
+}
+
 void D12DescriptorsAddQueue(D12Queue *queue)
 {
     D12Device *device = queue->child.device;

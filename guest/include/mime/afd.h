@@ -33,6 +33,8 @@
 #define IOCTL_AFD_CONFIG MIME_AFD_IOCTL(0x811)        /* out MIME_AFD_CONFIG and its arrays */
 #define IOCTL_AFD_SOCKETS MIME_AFD_IOCTL(0x812)       /* out MIME_AFD_SOCKET_INFO list of every open socket */
 
+#define IOCTL_AFD_DHCP6 MIME_AFD_IOCTL(0x813)         /* out MimeDhcp6Snapshot */
+
 /* a Windows sockaddr_in or sockaddr_in6, the host's MimeNetAddr. */
 typedef struct MIME_AFD_ADDRESS {
     USHORT Family;

@@ -1,5 +1,8 @@
 /* executive: KUSER_SHARED_DATA, synchronization objects and waits. */
 #include "../ntos.h"
+#include "keyed.h"
+
+static void ExpInitializeKeyedObjectType(void);
 
 POBJECT_TYPE ExEventType;
 POBJECT_TYPE ExMutantType;
@@ -134,8 +137,11 @@ static void NTAPI mutant_delete(PVOID object)
 void ExInitialize(void)
 {
     init_shared_data();
+    ExpInitializeKeyedObjectType();
+    ExpInitializeCallbacks();
     ExpInitializeAtoms();
     ExpInitializeWnf();
+    ExpInitializeEtw();
     ExpInitializeFirmware();
     KeInitializeEvent(&MimeInputReadyEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&MimeGpuEvent, NotificationEvent, FALSE);
@@ -489,9 +495,12 @@ NTSTATUS NTAPI NtSetTimer(HANDLE handle, PLARGE_INTEGER due, PVOID apc, PVOID ap
     }
     KeSetTimerEx(&t->Timer, d, period, apc ? &t->Dpc : nullptr);
     ObDereferenceObject(t);
-    if (previous)
-        KiCopyToUser(previous, &state, sizeof(state));
-    return STATUS_SUCCESS;
+    if (previous) {
+        status = KiCopyToUser(previous, &state, sizeof(state));
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return resume ? STATUS_TIMER_RESUME_IGNORED : STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI NtCancelTimer(HANDLE handle, PBOOLEAN current)
@@ -634,4 +643,103 @@ NTSTATUS NTAPI NtCreateDebugObject(PHANDLE handle, ACCESS_MASK access, POBJECT_A
         return STATUS_INVALID_PARAMETER;
     return create_named(DbgkDebugObjectType, DbgkObjectSize, handle, access, attributes, nullptr,
                         init_debug_object, flags, 0);
+}
+
+#define EXP_KEYED_WAIT 0x0001
+#define EXP_KEYED_WAKE 0x0002
+#define EXP_KEYED_ALL  0x001F0003
+
+static POBJECT_TYPE g_keyed_event_type;
+static EXP_KEYED_EVENT g_default_keyed_event;
+
+static void ExpInitializeKeyedEvent(EXP_KEYED_EVENT *object)
+{
+    for (ULONG i = 0; i < KEYED_BUCKETS; ++i) {
+        InitializeListHead(&object->Queue[i][0]);
+        InitializeListHead(&object->Queue[i][1]);
+    }
+}
+
+static void ExpInitializeKeyedObjectType(void)
+{
+    OBJECT_TYPE_INITIALIZER init = {};
+    init.ValidAccessMask = EXP_KEYED_ALL;
+    ObSetGenericMapping(&init, 0x20001, 0x20002, 0x20000, EXP_KEYED_ALL);
+    g_keyed_event_type = ObCreateObjectType(L"KeyedEvent", &init);
+    ExpInitializeKeyedEvent(&g_default_keyed_event);
+}
+
+static void init_keyed(PVOID body, ULONG_PTR unused1, ULONG_PTR unused2)
+{
+    (void)unused1;
+    (void)unused2;
+    ExpInitializeKeyedEvent(body);
+}
+
+NTSTATUS NTAPI NtCreateKeyedEvent(PHANDLE result, ACCESS_MASK access, POBJECT_ATTRIBUTES attrs, ULONG flags)
+{
+    if (flags)
+        return STATUS_INVALID_PARAMETER_4;
+    if (!g_keyed_event_type)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    return create_named(g_keyed_event_type, sizeof(EXP_KEYED_EVENT), result, access, attrs,
+                        nullptr, init_keyed, 0, 0);
+}
+
+NTSTATUS NTAPI NtOpenKeyedEvent(PHANDLE result, ACCESS_MASK access, POBJECT_ATTRIBUTES attrs)
+{
+    if (!g_keyed_event_type)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    return open_named(g_keyed_event_type, result, access, attrs);
+}
+
+static NTSTATUS keyed_event_call(HANDLE handle, PVOID key, BOOLEAN alertable,
+                                 PLARGE_INTEGER timeout, BOOLEAN wants_wait)
+{
+    if ((ULONG_PTR)key & 1)
+        return STATUS_INVALID_PARAMETER_1;
+    if (!g_keyed_event_type)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    KPROCESSOR_MODE mode = KeGetPreviousMode();
+    LARGE_INTEGER captured;
+    if (timeout) {
+        if (mode == UserMode) {
+            NTSTATUS status = KiCopyFromUser(&captured, timeout, sizeof(captured));
+            if (!NT_SUCCESS(status))
+                return status;
+        } else {
+            captured = *timeout;
+        }
+    }
+
+    EXP_KEYED_EVENT *object = &g_default_keyed_event;
+    if (handle) {
+        ACCESS_MASK required = wants_wait ? EXP_KEYED_WAIT : EXP_KEYED_WAKE;
+        NTSTATUS status = ObReferenceHandleFor(handle, required, g_keyed_event_type, mode, (PVOID *)&object);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    PKPROCESS process = &PsCurrentProcess()->Pcb;
+    ULONG_PTR hash = ((ULONG_PTR)key >> 1) ^ ((ULONG_PTR)process >> 4);
+    hash ^= hash >> 16;
+    hash ^= hash >> 8;
+    EXP_KEYED_PARTICIPANT entry = {.Process = process, .Key = (ULONG_PTR)key, .WantsWait = wants_wait,
+                                   .Queues = object->Queue[hash % KEYED_BUCKETS]};
+    KeInitializeEvent(&entry.Event, SynchronizationEvent, FALSE);
+    NTSTATUS status = KiWaitForKeyedEvent(&entry, mode, alertable, timeout ? &captured : nullptr);
+    if (handle)
+        ObDereferenceObject(object);
+    return status;
+}
+
+NTSTATUS NTAPI NtWaitForKeyedEvent(HANDLE handle, PVOID key, BOOLEAN alertable, PLARGE_INTEGER timeout)
+{
+    return keyed_event_call(handle, key, alertable, timeout, TRUE);
+}
+
+NTSTATUS NTAPI NtReleaseKeyedEvent(HANDLE handle, PVOID key, BOOLEAN alertable, PLARGE_INTEGER timeout)
+{
+    return keyed_event_call(handle, key, alertable, timeout, FALSE);
 }

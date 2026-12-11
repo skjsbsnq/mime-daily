@@ -1142,7 +1142,7 @@ static void recompose_buttons(WND *w)
  * the visible 1 pixel border takes the color just inside it, so a dark program does not show the light
  * frame the caption color would give. runs before the present, after the program painted.
  */
-void FrameBleed(WND *w, RECT *dirty)
+static void frame_bleed(WND *w, RECT *dirty, BOOLEAN paint)
 {
     SURFACE *s = w->Surface;
     if (!s || !WndIsTopLevel(w) || (w->Style & WS_MAXIMIZE))
@@ -1171,6 +1171,8 @@ void FrameBleed(WND *w, RECT *dirty)
         if (touch_top)
             dirty->top = W32Min(dirty->top, vis.top);
     }
+    if (!paint)
+        return;
     LONG x0 = dirty ? W32Max(left, dirty->left) : left;
     LONG x1 = dirty ? W32Min(right, dirty->right - 1) : right;
     LONG y0 = dirty ? W32Max(vis.top, dirty->top) : vis.top;
@@ -1198,6 +1200,16 @@ void FrameBleed(WND *w, RECT *dirty)
             memcpy(row + x0, src + x0, (SIZE_T)(x1 - x0 + 1) * sizeof(ULONG));
         }
     }
+}
+
+void FrameBleedBounds(WND *w, RECT *dirty)
+{
+    frame_bleed(w, dirty, FALSE);
+}
+
+void FrameBleed(WND *w, RECT *dirty)
+{
+    frame_bleed(w, dirty, TRUE);
 }
 
 /* ------------------------------------------------------------------ mouse */

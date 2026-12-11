@@ -36,6 +36,7 @@ typedef struct MimeVkProfile {
     BOOL has_barycentrics, has_maintenance5, has_maintenance8, has_compute_derivatives, has_msaa_storage;
     /* float widths whose nans, infinities and signed zeros shaders can keep: 1 for 16, 2 for 32, 4 for 64 bits. */
     UINT inf_nan_widths;
+    BOOL has_float_controls2;
     /* when on, shader objects want a shading rate before every draw. */
     BOOL has_vrs;
     UINT vrs_tier, vrs_tile;
@@ -55,6 +56,7 @@ typedef struct MimeVkProfile {
     UINT queue_family;
     UINT queue_count;
     BOOL has_maintenance4;
+    BOOL windowed;
 } MimeVkProfile;
 
 /*
@@ -67,7 +69,7 @@ typedef struct MimeVkShared {
     const MimeVkProfile *profile;
 } MimeVkShared;
 
-HRESULT MimeVkAcquire(IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v, MimeVkShared *out);
+HRESULT MimeVkAcquire(IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v, BOOL windowed, MimeVkShared *out);
 void MimeVkRelease(MimeVkShared *shared);
 
 #endif

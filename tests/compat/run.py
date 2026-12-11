@@ -12,8 +12,20 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 CASES = {
+    "batch25-mapped-writeback": ["kernel32"],
+    "batch25-mapped-file-capacity": ["kernel32"],
+    "batch26b-wow64-ktm": ["kernel32", "ntdll", "ktmw32"],
+    "batch29-appuri": ["kernel32", "ntdll", "ole32", "combase", "shell32", "shcore", "xmllite", "bcrypt", "winhttp",
+                       "advapi32"],
     "contended-heap": ["kernel32"],
     "wsi-alpha-contract": ["kernel32", "user32", "vulkan-1"],
+    "batch28-wddm": ["kernel32", "user32", "gdi32", "dxgi", "msvcrt"],
+    "batch28-kmt": ["kernel32", "gdi32", "win32u", "msvcrt"],
+    "batch28-vulkan-owner": ["kernel32", "msvcrt"],
+    "batch28-dcomp": ["kernel32", "user32", "dxgi", "d3d11", "dcomp", "win32u", "msvcrt"],
+    "batch28-opaque-present": ["kernel32", "user32", "gdi32", "win32u", "msvcrt"],
+    "batch19-local-rpc": ["kernel32", "advapi32", "ntdll", "rpcrt4", "ncrypt", "bcrypt", "msvcrt"],
+    "keyed-event-rendezvous": ["kernel32", "ntdll"],
     "game-timer-contract": ["kernel32", "ntdll", "winmm", "msvcrt"],
     "wsi-mailbox-lifecycle": ["kernel32", "user32", "d3d11", "dxgi"],
     "batch17-nlm-contract": ["kernel32", "advapi32", "ole32", "oleaut32", "ws2_32", "iphlpapi", "user32", "msvcrt"],
@@ -123,6 +135,7 @@ CASES = {
     "batch9c-http-release": ["kernel32", "combase", "wininet", "msvcrt"],
     "batch9c-cache-zone-contract": ["kernel32", "combase", "ole32", "advapi32", "wininet", "msvcrt"],
     "batch10-hw-and-wer": ["kernel32", "advapi32", "wtsapi32", "ntdll"],
+    "batch26c-companions": ["kernel32", "ntdll"],
     "batch9a-async64-contract": ["kernel32", "combase", "ole32", "msvcrt"],
     "batch9b-typelib-snapshot": ["kernel32", "user32", "ole32", "oleaut32", "msvcrt"],
     "batch9d-msi-contract": ["kernel32", "user32", "advapi32", "ole32", "shell32", "msi", "msvcrt"],
@@ -164,6 +177,7 @@ CASES = {
     "batch13b-tcp-half-close": ["kernel32", "ws2_32", "ntdll"],
     "batch13-connect-and-send": ["kernel32", "ws2_32", "ntdll"],
     "quark-securityguard-wts": ["kernel32", "wtsapi32"],
+    "quark-startup-contract": ["kernel32", "ntdll"],
     "batch4-kernel": ["kernel32", "ntdll", "user32"],
     "batch7a-pages": ["kernel32"],
     "batch7b-abi": ["kernel32", "ntdll", "ws2_32"],
@@ -263,6 +277,7 @@ CASES = {
     "batch15-mf-codec-contract": ["kernel32", "ntdll", "mfplat", "ole32"],
     "rtl-get-version": ["kernel32", "ntdll"],
     "x86-large-va": ["kernel32"],
+    "section-image-mapping": ["kernel32"],
     "section-reserve-view": ["kernel32", "ntdll"],
     "winhttp-autoproxy-cache": ["kernel32", "ws2_32", "winhttp"],
     "rbutton-contextmenu": ["kernel32", "user32"],
@@ -273,7 +288,14 @@ CASES = {
 }
 
 
+NATIVE_CASES = {
+    "batch26b-journal": ["kernel32", "ntdll", "msvcrt"],
+}
+
+
 ADMIN_CASES = {
+    "odbc-sql-fallback",  # Temporary HKLM driver registration is part of this fixture.
+    "batch26c-companions",
     "batch17-nlm-contract",
     "batch17-dns-contract",
     "batch16-service-security",
@@ -324,12 +346,26 @@ def fixtures(output):
     return directory
 
 
+def build_image_trust_fixture(output):
+    source = HERE / "support" / "image-trust"
+    for arch, target in [("x64", "x86_64-pc-windows-msvc"), ("arm64", "aarch64-pc-windows-msvc")]:
+        with tempfile.TemporaryDirectory(prefix=f"image-trust-{arch}-", dir=output) as directory:
+            directory = Path(directory)
+            command([sys.executable, source / "make_vectors.py", directory / "vectors.h", "--arch", arch])
+            command(["clang", "--target=" + target, "-std=c23", "-ffreestanding", "-fno-stack-protector",
+                     "-DMIME_KERNEL=1", "-I", directory, "-I", ROOT / "include", "-I", ROOT / "guest/include",
+                     "-I", ROOT / "guest/ntos", "-I", ROOT / "guest/rtl", "-I", ROOT / "guest/lib",
+                     "-c", source / "contract.c", "-o", output / f"image-trust-{arch}.obj"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", required=True, type=Path, help="Existing Mime CMake build directory")
     parser.add_argument("--output", type=Path, help="Test output directory; defaults to BUILD/compat-tests")
     parser.add_argument("--run", action="store_true", help="Also run PE tests in an explicitly isolated environment")
     parser.add_argument("--mime", type=Path, help="Frozen Mime executable to use with --run")
+    parser.add_argument("--build-image-trust", action="store_true",
+                        help="Compile the isolated kernel CI fixture for x64 and ARM64 (requires Python cryptography)")
     args = parser.parse_args()
     build = args.build.resolve()
     output = (args.output or build / "compat-tests").resolve()
@@ -341,6 +377,8 @@ def main():
             parser.error("--run requires --mime")
         assert_isolated_runtime(args.mime.resolve())
     output.mkdir(parents=True, exist_ok=True)
+    if args.build_image_trust:
+        build_image_trust_fixture(output)
 
     # This host-only test does not start Mime or read a C: drive.
     host = output / "cfb-write"
@@ -352,14 +390,27 @@ def main():
     print((output / "cfb-write.log").read_text(), end="")
     command([sys.executable, HERE / "batch14-storage-host.py", output / "batch14-host"])
     command([sys.executable, HERE / "batch15-codec-host.py", output / "batch15-host"])
+    if sys.platform.startswith("linux"):
+        host = output / "batch27-host"
+        command(["clang", "-std=gnu23", "-g", "-O1", "-fsanitize=undefined", "-pthread",
+                 "-I", ROOT / "include", HERE / "batch27-host.c", "-o", host])
+        command([host], cwd=output, timeout=15)
     material = fixtures(output)
     windows_directory = "Z:" + str(material).replace("/", "\\") + "\\"
     rsa_define = "-DMIME_RSA_FIXTURE_DIR=L" + json.dumps(windows_directory)
 
     binaries = []
-    for arch, target in [("x64", "x86_64-pc-windows-msvc"), ("x86", "i686-pc-windows-msvc")]:
-        library_directory = build / "lib" / arch
-        for name, libraries in CASES.items():
+    targets = [("x64", "x86_64-pc-windows-msvc"), ("x86", "i686-pc-windows-msvc")]
+    native = "arm64" if (build / "lib" / "kernel32.lib").is_file() else "x64"
+    if native == "arm64":
+        targets.append(("arm64", "aarch64-pc-windows-msvc"))
+    for arch, target in targets:
+        library_directory = build / "lib" if arch == "arm64" else build / "lib" / arch
+        cases = ({name: CASES[name] for name in ("section-image-mapping", "section-reserve-view")}
+                 if arch == "arm64" else CASES)
+        if arch == native:
+            cases = {**cases, **NATIVE_CASES}
+        for name, libraries in cases.items():
             obj = output / (name + "-" + arch + ".obj")
             exe = output / (name + "-" + arch + ".exe")
             compile_args = ["clang", "--target=" + target, "-std=c23", "-ffreestanding", "-fasynchronous-unwind-tables",
@@ -367,14 +418,38 @@ def main():
                             "-I", ROOT / "include", "-I", ROOT / "guest/include", "-I", ROOT / "guest/rtl"]
             if name == "rsa-decode":
                 compile_args.append(rsa_define)
-            if name == "wsi-alpha-contract":
+            if name in ("wsi-alpha-contract", "batch28-vulkan-owner"):
                 compile_args += ["-I", ROOT / "third_party/khronos"]
             command(compile_args + ["-c", HERE / (name + ".c"), "-o", obj])
+            objects = [obj]
+            if name == "batch29-appuri":
+                for unit in ("appuri_manifest", "appuri_policy", "appuri_registration"):
+                    source = ROOT / "guest/windows_storage" / (unit + ".c")
+                    fixture_obj = output / (unit + "-" + arch + ".obj")
+                    command(compile_args + ["-c", source, "-o", fixture_obj])
+                    objects.append(fixture_obj)
             imports = [library_directory / (library + ".lib") for library in libraries]
             if not all(path.is_file() for path in imports):
                 raise SystemExit("Build Mime first; expected import libraries are missing")
-            command(["lld-link", "/entry:mainCRTStartup", "/subsystem:console", "/nodefaultlib",
-                     "/out:" + str(exe), obj, *imports])
+            if name == "batch28-vulkan-owner":
+                case_dir = output / (name + "-" + arch)
+                case_dir.mkdir(exist_ok=True)
+                exe = case_dir / exe.name
+                shadow = case_dir / "vulkan-1.obj"
+                command(compile_args + ["-c", HERE / "batch28-vulkan-shadow.c", "-o", shadow])
+                command(["lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:" + str(shadow.with_suffix(".dll")), shadow])
+            link = ["lld-link", "/entry:mainCRTStartup", "/subsystem:console", "/nodefaultlib"]
+            if name == "section-image-mapping" and arch == "x86":
+                command(link + ["/largeaddressaware:no", "/out:" + str(exe), *objects, *imports])
+                binaries.append(exe)
+                exe = exe.with_name(name + "-laa-x86.exe")
+                link.append("/largeaddressaware")
+            command(link + ["/out:" + str(exe), *objects, *imports])
+            if name == "quark-startup-contract":
+                fixture = exe.with_suffix(".dll")
+                fixture_obj = exe.with_suffix(".dll.obj")
+                command(compile_args + ["-DCOMPAT_UNSIGNED_DLL", "-c", HERE / (name + ".c"), "-o", fixture_obj])
+                command(["lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:" + str(fixture), fixture_obj])
             if name == "exit-critical-section":
                 fixture = exe.with_suffix(".dll")
                 fixture_obj = exe.with_suffix(".dll.obj")
@@ -402,6 +477,8 @@ def main():
         print(text, end="")
         if "FAIL" in text or "REGRESSION PASS" not in text:
             raise SystemExit("Regression did not report success: " + exe.name)
+        if case_name == "batch26c-companions" and "Batch 26C terminal output" not in text:
+            raise SystemExit("NtDisplayString did not reach the launching terminal: " + exe.name)
     print("All PE regressions passed. The test VM is left running; it was not stopped or restarted.")
 
 

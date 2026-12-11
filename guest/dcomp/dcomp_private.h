@@ -279,13 +279,16 @@ typedef struct DcOutput {
     ID3D11Device *device;
     IDXGISwapChain1 *swapchain;
     ID3D11Texture2D *back;
+    ID3D11Texture2D *staging;
     ID3D11RenderTargetView *rtv;
     /* what the cpu composes into when the tree's device has no gpu, put on the window by gdi. */
     HDC dc;
     HBITMAP bitmap, old_bitmap;
     BYTE *bits;
     UINT width, height;
-    BOOL composed;
+    BOOL composed, opaque_active, staging_pending, retry_native;
+    ULONG staging_window_generation, staging_monitor_generation;
+    ULONG opaque_window_generation, opaque_monitor_generation;
 } DcOutput;
 
 struct DcTarget {
@@ -295,12 +298,16 @@ struct DcTarget {
     BOOL topmost;
     DcVisual *root_pending, *root_committed;
     DcOutput output;
+    IMimeDXGICompositionDirect *direct;
+    BOOL direct_active;
     BOOL needs_compose;
     DcTarget *next_in_device;
     DcTarget *next_global;
 };
 
 HRESULT DcCreateTarget(DcDevice *device, HWND hwnd, BOOL topmost, IDCompositionTarget **out);
+BOOL DcTargetShared(const DcTarget *target);
+void DcTargetDropDirect(DcTarget *target);
 
 /* ------------------------------------------------------------------ content */
 
@@ -319,6 +326,9 @@ struct DcContent {
     void *identity;
     DcObject *object;
     IMimeDXGICompositionSource *source;
+    IDXGISwapChain1 *ordinary;
+    ID3D11Device *ordinary_device;
+    UINT64 sample_serial;
     /* the last view used and the texture it was made for. */
     IUnknown *texture;
     ID3D11ShaderResourceView *view;
@@ -338,7 +348,7 @@ typedef struct DcFrame {
     BOOL has_matrix;
 } DcFrame;
 
-BOOL DcContentFrame(DcContent *content, ID3D11Device *device, DcFrame *frame);
+HRESULT DcContentFrame(DcContent *content, ID3D11Device *device, UINT64 serial, DcFrame *frame);
 
 /* ------------------------------------------------------------------ surfaces */
 
@@ -404,6 +414,8 @@ struct DcDevice {
     DcObject *dirty;
     BOOL content_changed;
     DcTarget *targets;
+    UINT ordinary_count;
+    UINT64 sample_serial;
     DcContent *contents;
     DcGpu *gpu;
     /* made by the compositor for trees that show only solid colors. */
@@ -430,8 +442,7 @@ extern const IMimeDCompositionDeviceVtbl g_mime_vtbl;
 
 /* ------------------------------------------------------------------ the compositor */
 
-HRESULT DcCompose(DcTarget *target);
-void DcComposeAll(DcDevice *device, BOOL only_flagged);
+HRESULT DcComposeAll(DcDevice *device, BOOL changed);
 void DcOutputRelease(DcOutput *output);
 void DcGpuRelease(DcDevice *device);
 HRESULT DcReadTarget(DcTarget *target, const RECT *rect, void *pixels, UINT pitch);

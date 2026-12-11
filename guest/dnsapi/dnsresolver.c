@@ -22,14 +22,14 @@ void WINAPI MIDL_user_free(void *p)
         HeapFree(GetProcessHeap(), 0, p);
 }
 
-/* windows' dnsapi binds with the privacy level, which the service's interface asks for. */
+/* The resolver uses the authenticated local pipe. */
 static RPC_BINDING_HANDLE bind_service(void)
 {
     RPC_BINDING_HANDLE b = nullptr;
     if (RpcBindingFromStringBindingW((RPC_WSTR)L"ncalrpc:[DNSResolver]", &b) != RPC_S_OK)
         return nullptr;
     RPC_SECURITY_QOS qos = {RPC_C_SECURITY_QOS_VERSION, 0, RPC_C_QOS_IDENTITY_DYNAMIC_, RPC_C_IMP_LEVEL_IMPERSONATE};
-    if (RpcBindingSetAuthInfoExW(b, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_AUTHN_WINNT, nullptr,
+    if (RpcBindingSetAuthInfoExW(b, nullptr, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT, nullptr,
                                  RPC_C_AUTHZ_NONE, &qos) != RPC_S_OK) {
         RpcBindingFree(&b);
         return nullptr;

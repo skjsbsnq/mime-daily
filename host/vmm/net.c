@@ -1327,6 +1327,11 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
 {
     uint64_t value = 0, status = MIME_HC_STATUS_OK;
     /* reading the configuration may take a while and touches no socket, so it runs without the lock. */
+    if (nr == MIME_HC_NET_DHCP6) {
+        status = mime_net_dhcp6(vm, regs[1], regs[2], regs[3], &value);
+        regs[1] = value;
+        return status;
+    }
     if (nr == MIME_HC_NET_CONFIG) {
         status = mime_net_config(vm, regs[1], regs[2], &value);
         regs[1] = value;

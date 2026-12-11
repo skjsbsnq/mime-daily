@@ -78,6 +78,8 @@ typedef enum _POWER_PLATFORM_ROLE {
     PlatformRoleMaximum = 9,
 } POWER_PLATFORM_ROLE;
 
+#ifndef MIME_SYSTEM_POWER_STATE_DEFINED
+#define MIME_SYSTEM_POWER_STATE_DEFINED
 typedef enum _SYSTEM_POWER_STATE {
     PowerSystemUnspecified = 0,
     PowerSystemWorking = 1,
@@ -88,6 +90,7 @@ typedef enum _SYSTEM_POWER_STATE {
     PowerSystemShutdown = 6,
     PowerSystemMaximum = 7,
 } SYSTEM_POWER_STATE;
+#endif
 
 typedef struct BATTERY_REPORTING_SCALE {
     DWORD Granularity;

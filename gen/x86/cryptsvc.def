@@ -1,0 +1,3 @@
+LIBRARY cryptsvc.dll
+EXPORTS
+    CryptServiceMain=_CryptServiceMain@8 @1

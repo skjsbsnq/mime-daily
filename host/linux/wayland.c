@@ -2095,10 +2095,10 @@ static struct {
     uint32_t key, mask;
     bool down;
 } forwarded_modifiers[] = {
-    {KEY_LEFTCTRL, MIME_WL_MOD_CTRL}, {KEY_RIGHTCTRL, MIME_WL_MOD_CTRL},
-    {KEY_LEFTSHIFT, MIME_WL_MOD_SHIFT}, {KEY_RIGHTSHIFT, MIME_WL_MOD_SHIFT},
-    {KEY_LEFTALT, MIME_WL_MOD_ALT}, {KEY_RIGHTALT, MIME_WL_MOD_ALT},
-    {KEY_LEFTMETA, MIME_WL_MOD_LOGO}, {KEY_RIGHTMETA, MIME_WL_MOD_LOGO},
+    {KEY_LEFTCTRL, MIME_WL_MOD_CTRL, false}, {KEY_RIGHTCTRL, MIME_WL_MOD_CTRL, false},
+    {KEY_LEFTSHIFT, MIME_WL_MOD_SHIFT, false}, {KEY_RIGHTSHIFT, MIME_WL_MOD_SHIFT, false},
+    {KEY_LEFTALT, MIME_WL_MOD_ALT, false}, {KEY_RIGHTALT, MIME_WL_MOD_ALT, false},
+    {KEY_LEFTMETA, MIME_WL_MOD_LOGO, false}, {KEY_RIGHTMETA, MIME_WL_MOD_LOGO, false},
 };
 
 static void reconcile_modifiers(MimeWlWindow *w, struct wl_array *held, uint32_t released)

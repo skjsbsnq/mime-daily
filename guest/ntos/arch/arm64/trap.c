@@ -236,7 +236,7 @@ void KiKernelExceptionHandler(PKTRAP_FRAME frame)
 
 
 /* what drivers compare user pointers against, as windows exports it. */
-ULONG_PTR MmUserProbeAddress = 0x7FFFFFFF0000;
+const ULONG_PTR MmUserProbeAddress = 0x7FFFFFFF0000;
 
 /* the arm64 kernel has no seh, so a raise lands in the thread's fault recovery, as a fault on user memory does. */
 DECLSPEC_NORETURN void NTAPI ExRaiseStatus(NTSTATUS status)

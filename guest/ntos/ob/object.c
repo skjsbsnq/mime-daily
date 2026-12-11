@@ -167,6 +167,18 @@ LONG_PTR FASTCALL ObfReferenceObject(PVOID object)
     return __atomic_add_fetch(&OBJECT_TO_HEADER(object)->PointerCount, 1, __ATOMIC_RELAXED);
 }
 
+/* The caller protects the object header across this acquisition. */
+BOOLEAN NTAPI ObReferenceObjectSafe(PVOID object)
+{
+    OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
+    LONG_PTR count = __atomic_load_n(&h->PointerCount, __ATOMIC_RELAXED);
+    while (count > 0 && count < __INTPTR_MAX__)
+        if (__atomic_compare_exchange_n(&h->PointerCount, &count, count + 1, FALSE,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return TRUE;
+    return FALSE;
+}
+
 static void remove_from_directory(OBJECT_HEADER *h);
 
 static void delete_object(OBJECT_HEADER *h)
@@ -498,8 +510,8 @@ static NTSTATUS lookup_name(PUNICODE_STRING name, HANDLE root, ULONG attributes,
         UNICODE_STRING component = {(USHORT)((pos - start) * 2), (USHORT)((pos - start) * 2), path + start};
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_namespace_lock);
         PVOID next = directory_lookup((POBJECT_DIRECTORY)current, &component);
-        if (next)
-            ObReferenceObject(next);
+        if (next && !ObReferenceObjectSafe(next))
+            next = nullptr;
         KeReleaseSpinLock(&g_namespace_lock, irql);
         if (!next) {
             status = pos >= len ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_OBJECT_PATH_NOT_FOUND;

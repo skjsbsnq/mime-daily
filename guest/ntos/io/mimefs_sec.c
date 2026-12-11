@@ -26,7 +26,7 @@ static SD_MAPPING file_mapping(void)
     return IoFileObjectTypeObject->Init.GenericMapping;
 }
 
-static SD_BLOB *g_root, *g_system_directory, *g_installer_cache, *g_profile, *g_locallow, *g_rom_file;
+static SD_BLOB *g_registry_private, *g_root, *g_system_directory, *g_installer_cache, *g_profile, *g_locallow, *g_rom_file;
 /* the profiles of the system and of the two service accounts, which only the account and the administrators use. */
 static SD_BLOB *g_system_profile, *g_local_service_profile, *g_network_service_profile, *g_machine_keys;
 
@@ -54,6 +54,9 @@ static void build_seeds(void)
 {
     UCHAR user[28], none[28];
     user_sids(user, none);
+    SD_ACE private_files[] = {{0, FILE_ALL, SeSidSystem}};
+    SeSdBuild(SeSidSystem, SeSidSystem, SE_DACL_PROTECTED, private_files, 1, &g_registry_private);
+
     SD_ACE root[] = {{ACE_OI_CI, FILE_ALL, SeSidSystem},
                      {ACE_OI_CI, FILE_ALL, SeSidAdministrators},
                      {ACE_OI_CI, FILE_READ_EXECUTE, SeSidUsers},
@@ -184,6 +187,40 @@ static BOOLEAN component_is(const PATH *p, ULONG index, PCWSTR text)
         if (towupper(p->Start[index][i]) != towupper(text[i]))
             return FALSE;
     return TRUE;
+}
+
+BOOLEAN MimeFsRegistryPrivatePath(ULONG volume, PCUNICODE_STRING path, BOOLEAN ancestor)
+{
+    if (volume != MIME_FS_VOLUME_SYSTEM)
+        return FALSE;
+    PATH p = {};
+    ULONG chars = path->Length / sizeof(WCHAR);
+    for (ULONG i = 0; i < chars && path->Buffer[i];) {
+        ULONG start = i;
+        while (i < chars && path->Buffer[i] && path->Buffer[i] != L'\\' && path->Buffer[i] != L'/')
+            i++;
+        ULONG length = i - start;
+        const WCHAR *part = path->Buffer + start;
+        if (length == 2 && part[0] == L'.' && part[1] == L'.') {
+            if (p.Count)
+                p.Count--;
+        } else if (length && (length != 1 || part[0] != L'.')) {
+            if (p.Count < 4) {
+                p.Start[p.Count] = part;
+                p.Length[p.Count] = length;
+            }
+            p.Count++;
+        }
+        if (i < chars && path->Buffer[i])
+            i++;
+    }
+    if (p.Count < 1 || p.Count > 4 || !component_is(&p, 0, L"Windows") ||
+        (p.Count >= 2 && !component_is(&p, 1, L"System32")) ||
+        (p.Count >= 3 && !component_is(&p, 2, L"config")))
+        return FALSE;
+    return p.Count < 4 ? ancestor :
+           component_is(&p, 3, L"registry.journal") || component_is(&p, 3, L"registry.journal.new") ||
+           component_is(&p, 3, L"passport.wrap") || component_is(&p, 3, L"passport.wrap.new");
 }
 
 /* the fresh installation directory the path's first `depth` components name, or NULL. */
@@ -351,6 +388,12 @@ static NTSTATUS effective(ULONG volume, ULONG64 host, PCUNICODE_STRING path, ULO
     if (up > p.Count)
         return STATUS_OBJECT_PATH_NOT_FOUND;
     ULONG count = p.Count - up;
+    if (!up && MimeFsRegistryPrivatePath(volume, path, FALSE)) {
+        if (!g_registry_private)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        *out = SeSdReference(g_registry_private);
+        return STATUS_SUCCESS;
+    }
     SD_BLOB *stored;
     ULONG distance = 0;
     NTSTATUS status = stored_for(known, host, up, &stored, &distance);
@@ -487,6 +530,17 @@ NTSTATUS MimeFsCheckOpen(ULONG volume, ULONG64 host, PCUNICODE_STRING path, BOOL
     ACCESS_MASK result;
     NTSTATUS status;
     ready();
+    if (MimeFsRegistryPrivatePath(volume, path, FALSE)) {
+        /* No inherited, backup-intent or parent directory grants for these files. */
+        if (!g_registry_private)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        ACCESS_MASK want = desired;
+        if (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF)
+            want |= FILE_WRITE_DATA_;
+        if (disposition == FILE_SUPERSEDE || (options & FILE_DELETE_ON_CLOSE))
+            want |= DELETE_;
+        return SeCheckAccess(g_registry_private, mapping, want, 0, 0, granted);
+    }
     if (!SeThreadBypassesTraverse()) {
         status = check_traverse(volume, host, path, known, flags);
         if (!NT_SUCCESS(status))

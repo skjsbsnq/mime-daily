@@ -31,6 +31,7 @@ struct VkInstance_T {
 struct VkPhysicalDevice_T {
     MvkObject obj;
     VkInstance instance;
+    uint32_t boot_index;
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     uint32_t memory_known;
@@ -84,17 +85,19 @@ void mvk_free_id(uint64_t id);
 MvkEncoder *mvk_call_begin(uint32_t op);
 void mvk_call_end(MvkEncoder *e);
 MvkDecoder *mvk_call_wait(MvkEncoder *e);
+VkResult mvk_call_result(MvkEncoder *e);
 void mvk_call_done(MvkDecoder *d);
 uint64_t mvk_last_serial(void);
 void mvk_wait_serial(uint64_t serial);
 uint64_t mvk_events(void);
 /* header slots of mirrored timeline semaphores. */
 volatile uint64_t *mvk_mirrors(void);
+volatile uint64_t *mvk_mirror_wake(void);
 uint64_t mvk_done_serial(void);
 BOOL mvk_lost(void);
 /* the process allocated or freed device memory, so a budget read before is stale. */
 void mvk_memory_changed(void);
-BOOL mvk_wait_events(uint64_t seen, ULONG timeout_ms, BOOL spin);
+NTSTATUS mvk_wait_events(uint64_t seen, ULONG timeout_ms, BOOL spin, HANDLE interrupt);
 void *mvk_block_alloc(SIZE_T size, ULONG64 *pa);
 void mvk_block_free(void *base);
 void mvk_block_free_after(void *base, uint64_t serial);
@@ -125,7 +128,18 @@ extern const MvkProc mvk_video_procs[];
 /* share.c: memory and semaphores shared with other processes' devices. */
 extern const MvkProc mvk_share_procs[];
 extern const MvkProc mvk_wsi_procs[];
+VKAPI_ATTR VkResult VKAPI_CALL mvk_queue_bind_sparse_checked(VkQueue, uint32_t, const VkBindSparseInfo *, VkFence);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_queue_submit2_checked(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d3d11_wait_present_serial(VkDevice, const VkSemaphoreWaitInfo *, uint64_t);
+VKAPI_ATTR uint32_t VKAPI_CALL mvk_d12_reserve_slot(void);
+VKAPI_ATTR void VKAPI_CALL mvk_d12_release_slot(uint32_t slot);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_submit_status(uint32_t slot, VkBool32 drain);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_queue_submit2(VkQueue, uint32_t, const VkSubmitInfo2 *, uint32_t, VkBool32);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_present(VkQueue, const VkPresentInfoKHR *, uint32_t);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_wait_semaphores(VkDevice, const VkSemaphoreWaitInfo *, uint64_t, HANDLE);
 VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d11_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                                     const VkAllocationCallbacks *allocator, VkDevice *out);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d12_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                                      const VkAllocationCallbacks *allocator, VkDevice *out);
 
 /* generated entry points the hand written ones extend. */

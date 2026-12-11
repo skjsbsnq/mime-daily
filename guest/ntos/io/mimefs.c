@@ -7,6 +7,8 @@
  */
 #include "../ntos.h"
 
+#define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2L)
+
 #define MIMEFS_CHUNK (128 * 1024)
 #define STATUS_USER_MAPPED_FILE ((NTSTATUS)0xC0000243L)
 #define STATUS_CANNOT_DELETE ((NTSTATUS)0xC0000121L)
@@ -56,6 +58,7 @@ typedef struct MIMEFS_FCB {
     ULONG Volume;
     ULONG64 FileId;
     ULONG64 HostHandle;
+    SECTION_OBJECT_POINTERS SectionPointers;
     FS_WB Wb;            /* small writes buffered for the host, see io/fswrite.c. */
     BOOLEAN Buffered;    /* not opened for write through or unbuffered i/o, so it may buffer. */
     BOOLEAN NoAccessTime; /* reads leave the access time alone. */
@@ -157,15 +160,6 @@ static BOOLEAN share_allows(const SHARE_FILE *f, UCHAR bits)
         return FALSE;
     return !((f->Readers && !(bits & SHARE_LETS_READ)) || (f->Writers && !(bits & SHARE_LETS_WRITE)) ||
              (f->Deleters && !(bits & SHARE_LETS_DELETE)));
-}
-
-/* whether an open like this one would be let in, for an open that empties the file and cannot be taken back. */
-static BOOLEAN share_would_allow(ULONG volume, ULONG64 file_id, UCHAR bits)
-{
-    ExAcquireFastMutex(&g_share_lock);
-    BOOLEAN allowed = share_allows(*share_slot(volume, file_id), bits);
-    ExReleaseFastMutex(&g_share_lock);
-    return allowed;
 }
 
 /* whether an open of the file may write it. */
@@ -311,6 +305,8 @@ static NTSTATUS complete(PIRP irp, NTSTATUS status, ULONG_PTR info)
 }
 
 static PDRIVER_OBJECT g_driver;
+/* Identifies section pointers backed by MimeFS's existing caches. */
+static UCHAR g_native_cache_map;
 
 BOOLEAN MimeFsLockIdentity(PFILE_OBJECT file, PULONG volume, PULONG64 file_id)
 {
@@ -502,7 +498,8 @@ BOOLEAN IoFileIdentity(PFILE_OBJECT file, PULONG volume, PULONG64 file_id)
     return TRUE;
 }
 
-BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_size, PULONG64 pa, PULONG64 size, PVOID *ref)
+static BOOLEAN get_file_window(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_size, BOOLEAN warm, BOOLEAN image,
+                               PULONG64 pa, PULONG64 size, PVOID *ref)
 {
     *ref = nullptr;
     if (!file->DeviceObject || file->DeviceObject->DriverObject != g_driver || !file->FsContext)
@@ -542,11 +539,19 @@ BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_s
     memset(r, 0, sizeof(*r));
     r->Volume = fcb->Volume;
     r->FileId = fcb->FileId;
+    r->Image = image;
     /* counted first so concurrent writes go to the host, then what was buffered is flushed. */
-    FsWbMapped(r->Volume, r->FileId, 1);
-    FsWbSync(&fcb->Wb);
+    if (!FsWbPinMapping(r->Volume, r->FileId, image)) {
+        ExFreePool(r);
+        return FALSE;
+    }
+    if (!NT_SUCCESS(FsWbSync(&fcb->Wb))) {
+        FsWbUnpinMapping(r->Volume, r->FileId, image);
+        ExFreePool(r);
+        return FALSE;
+    }
     BOOLEAN done = FALSE;
-    if (!writable && fcb->Cache && FsCacheGetWindow(fcb->Cache, fcb->HostHandle, pa, size)) {
+    if (!writable && fcb->Cache && FsCacheGetWindow(fcb->Cache, fcb->HostHandle, warm, pa, size)) {
         r->Cache = fcb->Cache;
         done = TRUE;
     }
@@ -575,7 +580,7 @@ BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_s
             ExFreePool(info);
     }
     if (!done) {
-        FsWbMapped(r->Volume, r->FileId, -1);
+        FsWbUnpinMapping(r->Volume, r->FileId, image);
         ExFreePool(r);
         return FALSE;
     }
@@ -583,12 +588,18 @@ BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_s
     return TRUE;
 }
 
+BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_size, PULONG64 pa, PULONG64 size,
+                          PVOID *ref)
+{
+    return get_file_window(file, writable, minimum_size, TRUE, FALSE, pa, size, ref);
+}
+
 BOOLEAN IoGetFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref)
 {
     return IoGetFileWindowEx(file, FALSE, 0, pa, size, ref);
 }
 
-BOOLEAN IoGetImageFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref)
+BOOLEAN IoGetImageFileWindow(PFILE_OBJECT file, BOOLEAN warm, PULONG64 pa, PULONG64 size, PVOID *ref)
 {
     *ref = nullptr;
     /* an image maps the code mime runs, while reads and data sections see the genuine copy of the file. */
@@ -599,14 +610,7 @@ BOOLEAN IoGetImageFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOI
         *size = rom->size;
         return TRUE;
     }
-    if (!IoGetFileWindowEx(file, FALSE, 0, pa, size, ref))
-        return FALSE;
-    MIMEFS_WINDOW_REF *r = *ref;
-    if (r) {
-        r->Image = TRUE;
-        FsWbImageMapped(r->Volume, r->FileId, 1);
-    }
-    return TRUE;
+    return get_file_window(file, FALSE, 0, warm, TRUE, pa, size, ref);
 }
 
 void IoReleaseFileWindow(PVOID ref)
@@ -623,9 +627,7 @@ void IoReleaseFileWindow(PVOID ref)
         ExFreePool(r);
         return;
     }
-    if (r->Image)
-        FsWbImageMapped(r->Volume, r->FileId, -1);
-    FsWbMapped(r->Volume, r->FileId, -1);
+    FsWbUnpinMapping(r->Volume, r->FileId, r->Image);
     ExFreePool(r);
 }
 
@@ -739,25 +741,30 @@ static NTSTATUS ensure_host(MIMEFS_FCB *fcb, PFILE_OBJECT file)
 }
 
 /* the attributes of a deferred open, from its open while the name is unchanged, then by its name. */
-static BOOLEAN query_deferred(MIMEFS_FCB *fcb, MimeFsInfo *info)
+static NTSTATUS query_deferred(MIMEFS_FCB *fcb, MimeFsInfo *info)
 {
     PFILE_OBJECT file = fcb->OpenFile;
     if (fcb->OpenInfoWatched) {
         if ((LONGLONG)KeQueryInterruptTime() - fcb->OpenInfoTime <= OPEN_INFO_LIFE && !share_writers(fcb->Volume, fcb->FileId) &&
             FsAttrUnchanged(fcb->Volume, &file->FileName, fcb->OpenInfoToken)) {
             *info = fcb->OpenInfo;
-            return TRUE;
+            return STATUS_SUCCESS;
         }
         fcb->OpenInfoWatched = FALSE;
     }
     /* buffered writes of other handles count, as they do for a query with a handle. */
-    FsWbSyncPath(fcb->Volume, &file->FileName, fcb->Directory);
+    ULONG_PTR drained = 0;
+    NTSTATUS status = FsWbFlushRange(fcb->Volume, fcb->FileId, 0, ~0ull, &drained);
+    if (!NT_SUCCESS(status))
+        return status;
     BOOLEAN missing;
-    if (FsAttrLookup(fcb->Volume, &file->FileName, &missing, info, nullptr, nullptr))
-        return !missing && info->file_id == fcb->FileId;
+    if (!drained && FsAttrLookup(fcb->Volume, &file->FileName, &missing, info, nullptr, nullptr))
+        return !missing && info->file_id == fcb->FileId ? STATUS_SUCCESS : STATUS_MORE_PROCESSING_REQUIRED;
     ULONG chars = file->FileName.Length / sizeof(WCHAR);
-    return stat_name(fcb->Volume, file->FileName.Buffer, chars, info) && info->file_id == fcb->FileId &&
-           !(info->attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    if (stat_name(fcb->Volume, file->FileName.Buffer, chars, info) && info->file_id == fcb->FileId &&
+        !(info->attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return STATUS_SUCCESS;
+    return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
 static NTSTATUS query(MIMEFS_FCB *fcb, MimeFsInfo *info)
@@ -771,9 +778,10 @@ static NTSTATUS query(MIMEFS_FCB *fcb, MimeFsInfo *info)
         return STATUS_SUCCESS;
     }
     if (fcb->Deferred && !__atomic_load_n(&fcb->HostHandle, __ATOMIC_ACQUIRE)) {
-        if (query_deferred(fcb, info))
-            return STATUS_SUCCESS;
-        NTSTATUS status = ensure_host(fcb, fcb->OpenFile);
+        NTSTATUS status = query_deferred(fcb, info);
+        if (status != STATUS_MORE_PROCESSING_REQUIRED)
+            return status;
+        status = ensure_host(fcb, fcb->OpenFile);
         if (!NT_SUCCESS(status))
             return status;
     }
@@ -794,7 +802,9 @@ static NTSTATUS query(MIMEFS_FCB *fcb, MimeFsInfo *info)
      * other handles flush their buffers for the file first; this one's is counted in. what it holds is taken before
      * the host answers, as the flusher may send it meanwhile and the host's size then is the one it had before.
      */
-    FsWbSyncOthers(&fcb->Wb);
+    NTSTATUS synced = FsWbSyncOthers(&fcb->Wb);
+    if (!NT_SUCCESS(synced))
+        return synced;
     ULONG64 pending = FsWbPendingEnd(&fcb->Wb);
     NTSTATUS status = host_status(HalHypercallUnlocked(MIME_HC_FS_QUERY, fcb->HostHandle, HalPhysicalOf(info), 0, 0, 0, 0, nullptr), FALSE);
     if (NT_SUCCESS(status) && pending > info->size) {
@@ -1036,6 +1046,7 @@ static NTSTATUS NTAPI mimefs_create(PDEVICE_OBJECT device, PIRP irp)
                        !(file->Flags & FO_DELETE_ON_CLOSE);
     if (deferred)
         flags |= MIME_FS_OPEN_STAT_ONLY;
+    BOOLEAN overwrite = disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE;
     ULONG host_disposition;
     switch (disposition) {
     case FILE_SUPERSEDE: host_disposition = MIME_FS_DISP_SUPERSEDE; break;
@@ -1122,78 +1133,11 @@ static NTSTATUS NTAPI mimefs_create(PDEVICE_OBJECT device, PIRP irp)
     req->volume = vol->HostVolume;
     req->flags = flags;
     req->disposition = host_disposition;
-    /* buffered writes for this name are flushed before the host looks at its size, time, or truncates it. */
-    if (!by_id)
-        FsWbSyncPath(vol->HostVolume, &file->FileName, FALSE);
-    /*
-     * a file with a section in use is not truncated by an open, as it is not by a size change: a view would read
-     * what is gone, and when the pages are the host's that is a fault the host cannot take. the file is first looked
-     * up by name, without a handle, to identify it, and its cached pages are dropped before the host truncates it,
-     * not after, or a read in between would take pages gone from the window. an open that empties an existing file
-     * cannot be undone, so it is checked first: the host opens the name as is with a handle, which also returns the
-     * descriptor, and the real open follows once the descriptor allows it.
-     */
-    if (disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF) {
-        ULONG saved_flags = req->flags, saved_disposition = req->disposition;
-        if (check)
-            req->flags &= ~(ULONG)MIME_FS_OPEN_STAT_ONLY;
-        else
-            req->flags = MIME_FS_OPEN_STAT_ONLY;
-        req->disposition = MIME_FS_DISP_OPEN;
-        ULONG64 probe = HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0, 0, nullptr);
-        if (probe == MIME_HC_STATUS_REPARSE) {
-            /* a link on the way: the open goes on with the name it gives, and the host has replaced the path. */
-            ULONG tag = req->reparse_tag;
-            NTSTATUS status = follow_link(vol, file, req);
-            ExFreePool(req);
-            return complete(irp, status, status == STATUS_REPARSE ? tag : 0);
-        }
-        ULONG64 id = req->info_out.file_id;
-        if (probe == MIME_HC_STATUS_OK && check) {
-            MIMEFS_STORED known = {req->sd_status, req->sd_length, req->sd_distance, req->sd_data};
-            NTSTATUS allowed = MimeFsCheckOpen(vol->HostVolume, req->handle_out, &file->FileName,
-                                               (req->info_out.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0, access, options,
-                                               disposition, FALSE, &known, &granted);
-            if (req->handle_out)
-                HalHypercallUnlocked(MIME_HC_FS_CLOSE, req->handle_out, 0, 0, 0, 0, 0, nullptr);
-            if (!NT_SUCCESS(allowed)) {
-                SeTraceDenial("file", &file->FileName, access, allowed);
-                ExFreePool(req);
-                return complete(irp, allowed, 0);
-            }
-            checked = TRUE;
-        } else if (probe == MIME_HC_STATUS_OK && req->handle_out) {
-            HalHypercallUnlocked(MIME_HC_FS_CLOSE, req->handle_out, 0, 0, 0, 0, 0, nullptr);
-        }
-        req->flags = saved_flags;
-        req->disposition = saved_disposition;
-        req->handle_out = 0;
-        if (probe == MIME_HC_STATUS_OK && !(req->info_out.attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            /*
-             * like ntfs, a hidden or system file is emptied only by an open that names it hidden or system too. a
-             * name with a leading dot is hidden by the host's habit and not by an attribute, and is left out.
-             */
-            ULONG kept = req->info_out.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-            ULONG leaf = chars;
-            while (leaf && name[leaf - 1] != '\\')
-                leaf--;
-            if ((kept & ~(ULONG)stack->Parameters.Create.FileAttributes) && !(leaf < chars && name[leaf] == '.')) {
-                ExFreePool(req);
-                return complete(irp, STATUS_ACCESS_DENIED, 0);
-            }
-        }
-        if (probe == MIME_HC_STATUS_OK) {
-            if (!(req->info_out.attributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                !share_would_allow(vol->HostVolume, id, share_bits(access, stack->Parameters.Create.ShareAccess))) {
-                ExFreePool(req);
-                return complete(irp, STATUS_SHARING_VIOLATION, 0);
-            }
-            if (FsWbIsMapped(vol->HostVolume, id)) {
-                ExFreePool(req);
-                return complete(irp, STATUS_USER_MAPPED_FILE, 0);
-            }
-            FsCacheInvalidate(vol->HostVolume, id);
-        }
+    /* Obtain the handle first. The subsequent security, share and mapped-file checks
+       and the truncation all use the same open file description. */
+    if (overwrite) {
+        req->disposition = disposition == FILE_OVERWRITE ? MIME_FS_DISP_OPEN : MIME_FS_DISP_OPEN_IF;
+        req->flags |= MIME_FS_OPEN_WRITE;
     }
     /* taken before the host looks, so a change made meanwhile is seen. */
     info_watched = !by_id && !stat_only && !(req->flags & MIME_FS_OPEN_WRITE) &&
@@ -1276,6 +1220,39 @@ reopen:
     ExFreePool(req);
 
 have_opened:
+    /* Drain the file we actually resolved, including opens through a hard link or by ID.
+       Overwrite drains under its share reservation in FsWbSetSize. */
+    if (!directory && action == FILE_OPENED && !overwrite) {
+        ULONG_PTR drained = 0;
+        NTSTATUS synced = FsWbFlushRange(vol->HostVolume, opened.file_id, 0, ~0ull, &drained);
+        if (NT_SUCCESS(synced) && drained) {
+            info_watched = FALSE;
+            FsAttrChanged(vol->HostVolume, file->FileName.Buffer, chars, FALSE);
+            if (host) {
+                MimeFsInfo *fresh = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*fresh), KI_TAG('M', 'f', 'I', 'n'));
+                if (!fresh)
+                    synced = STATUS_INSUFFICIENT_RESOURCES;
+                else {
+                    synced = host_status(HalHypercallUnlocked(MIME_HC_FS_QUERY, host, HalPhysicalOf(fresh), 0, 0, 0, 0,
+                                                               nullptr), FALSE);
+                    if (NT_SUCCESS(synced))
+                        opened = *fresh;
+                    ExFreePool(fresh);
+                }
+            } else {
+                MimeFsInfo fresh;
+                if (!stat_name(vol->HostVolume, file->FileName.Buffer, chars, &fresh) || fresh.file_id != opened.file_id)
+                    synced = STATUS_OBJECT_NAME_NOT_FOUND;
+                else
+                    opened = fresh;
+            }
+        }
+        if (!NT_SUCCESS(synced)) {
+            if (host)
+                HalHypercallUnlocked(MIME_HC_FS_CLOSE, host, 0, 0, 0, 0, 0, nullptr);
+            return complete(irp, synced, 0);
+        }
+    }
     MIMEFS_FCB *fcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MIMEFS_FCB), KI_TAG('M', 'f', 'F', 'c'));
     if (!fcb) {
         if (host)
@@ -1296,7 +1273,13 @@ have_opened:
     /* a deferred open counts as a handle too: a file with a handle open is not replaced by a rename. */
     fcb->Deferred = deferred && !host;
     if ((host && !(req_flags & MIME_FS_OPEN_STAT_ONLY)) || fcb->Deferred) {
-        NTSTATUS shared = share_open(fcb, share_bits(access, stack->Parameters.Create.ShareAccess));
+        ACCESS_MASK share_access = access;
+        if (overwrite && action == FILE_OPENED && !directory) {
+            share_access |= FILE_WRITE_DATA; /* the host handle will truncate this file */
+            if (disposition == FILE_SUPERSEDE)
+                share_access |= DELETE;
+        }
+        NTSTATUS shared = share_open(fcb, share_bits(share_access, stack->Parameters.Create.ShareAccess));
         if (!NT_SUCCESS(shared)) {
             ExFreePool(fcb);
             if (host)
@@ -1321,8 +1304,24 @@ have_opened:
     fcb->Buffered = (req_flags & MIME_FS_OPEN_WRITE) && !(options & (FILE_WRITE_THROUGH | FILE_NO_INTERMEDIATE_BUFFERING));
     if (!fcb->Directory && !fcb->StatOnly && !fcb->Deferred && !fcb->Link)
         FsWbOpen(&fcb->Wb, vol->HostVolume, opened.file_id, host, &file->FileName);
-    if (!fcb->Directory && opened.links > 1)
-        FsWbNoteLinked(vol->HostVolume, opened.file_id);
+    if (overwrite && action == FILE_OPENED && !directory) {
+        ULONG kept = opened.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        ULONG leaf = chars;
+        while (leaf && name[leaf - 1] != L'\\')
+            leaf--;
+        NTSTATUS status = STATUS_ACCESS_DENIED;
+        if (!fcb->Link && (!(kept & ~(ULONG)stack->Parameters.Create.FileAttributes) || (leaf < chars && name[leaf] == '.')))
+            status = FsWbSetSize(&fcb->Wb, 0, FALSE);
+        if (!NT_SUCCESS(status)) {
+            share_close(fcb);
+            HalHypercallUnlocked(MIME_HC_FS_CLOSE, host, 0, 0, 0, 0, 0, nullptr);
+            ExFreePool(fcb);
+            return complete(irp, status, 0);
+        }
+        action = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
+        fcb->OpenInfo.size = opened.size = 0;
+        fcb->OpenInfo.allocation_size = opened.allocation_size = 0;
+    }
     if (!fcb->Directory && !fcb->StatOnly && !fcb->Deferred && !fcb->Link) {
         if (req_flags & MIME_FS_OPEN_WRITE || action != FILE_OPENED)
             FsCacheInvalidate(fcb->Volume, fcb->FileId);
@@ -1368,6 +1367,10 @@ have_opened:
     }
     if (fcb->Directory)
         file->Flags |= FO_DIRECTORY_FILE;
+    else if (!fcb->StatOnly && !fcb->Link) {
+        fcb->SectionPointers.SharedCacheMap = &g_native_cache_map;
+        file->SectionObjectPointer = &fcb->SectionPointers;
+    }
     file->FsContext = fcb;
     if (checked) {
         /* the handle gets what the descriptor granted, and the file object agrees. */
@@ -1393,18 +1396,20 @@ static NTSTATUS NTAPI mimefs_cleanup(PDEVICE_OBJECT device, PIRP irp)
     if (fcb && !fcb->Rom && fcb->Directory)
         FsNotifyCleanup(file);
     /* the last handle is closing: flush its buffer before anything can look at the file again. */
+    NTSTATUS status = STATUS_SUCCESS;
     if (fcb && !fcb->Rom && !fcb->Directory)
-        FsWbClose(&fcb->Wb);
+        status = FsWbSync(&fcb->Wb);
     /* and the open no longer stands in the way of others. */
     if (fcb && !fcb->Rom)
         share_close(fcb);
-    return complete(irp, STATUS_SUCCESS, 0);
+    return complete(irp, status, 0);
 }
 
 static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
 {
     PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
     MIMEFS_FCB *fcb = file->FsContext;
+    file->SectionObjectPointer = nullptr;
     if (fcb && fcb->Rom) {
         if (fcb->Genuine)
             HalHypercallUnlocked(MIME_HC_FS_CLOSE, fcb->Genuine, 0, 0, 0, 0, 0, nullptr);
@@ -1412,7 +1417,6 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
         file->FsContext = nullptr;
     } else if (fcb) {
         share_close(fcb);
-        FsWbClose(&fcb->Wb);
         if (fcb->Cache)
             FsCacheClose(fcb->Cache);
         /* like ntfs, whose MmFlushImageSection fails while an image of the file is in use, a mapped image or a
@@ -1427,12 +1431,14 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
                 FsNotifyReport(fcb->Volume, &file->FileName, FILE_ACTION_REMOVED,
                                fcb->Directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME);
         }
-        if (fcb->HostHandle)
-            HalHypercallUnlocked(MIME_HC_FS_CLOSE, fcb->HostHandle, 0, 0, 0, 0, 0, nullptr);
         if (fcb->Batch)
             ExFreePool(fcb->Batch);
-        ExFreePool(fcb);
         file->FsContext = nullptr;
+        if (!FsWbFinishClose(&fcb->Wb, fcb, &file->FileName)) {
+            if (fcb->HostHandle)
+                HalHypercallUnlocked(MIME_HC_FS_CLOSE, fcb->HostHandle, 0, 0, 0, 0, 0, nullptr);
+            ExFreePool(fcb);
+        }
     }
     return complete(irp, STATUS_SUCCESS, 0);
 }
@@ -1471,7 +1477,9 @@ static NTSTATUS mimefs_append(PIRP irp, PIO_STACK_LOCATION stack, MIMEFS_FCB *fc
     NTSTATUS status = FsWbSync(&fcb->Wb);
     if (!NT_SUCCESS(status))
         return complete(irp, status, 0);
-    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < MIMEFS_APPEND_MAX ? length : MIMEFS_APPEND_MAX, KI_TAG('M', 'f', 'B', 'n'));
+    ULONG capacity = length < MIMEFS_APPEND_MAX ? length : MIMEFS_APPEND_MAX;
+    ULONG count_offset = (capacity + 7) & ~7u;
+    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, count_offset + sizeof(ULONG64), KI_TAG('M', 'f', 'B', 'n'));
     if (!bounce)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     ULONG64 bounce_pa = HalPhysicalOf(bounce);
@@ -1481,18 +1489,30 @@ static NTSTATUS mimefs_append(PIRP irp, PIO_STACK_LOCATION stack, MIMEFS_FCB *fc
         ULONG n = length - done < MIMEFS_APPEND_MAX ? length - done : MIMEFS_APPEND_MAX;
         memcpy(bounce, user + done, n);
         ULONG64 start = 0;
-        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_APPEND, fcb->HostHandle, 0, bounce_pa, n, 0, 0, &start);
+        ULONG64 *written = (ULONG64 *)(bounce + count_offset);
+        *written = ~0ull; /* a successful counted append must fill this field */
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_APPEND, fcb->HostHandle, 0, bounce_pa, n,
+                                         HalPhysicalOf(written), 0, &start);
         if (hs != MIME_HC_STATUS_OK) {
             status = host_status(hs, FALSE);
             break;
         }
-        done += n;
-        end = start + n;
+        if (*written > n) {
+            status = STATUS_DATA_ERROR;
+            break;
+        }
+        done += (ULONG)*written;
+        if (*written)
+            end = start <= 0x7fffffffffffffffULL - *written ? start + *written : ~0ull;
+        if (*written < n) {
+            status = STATUS_DISK_FULL;
+            break;
+        }
     }
     ExFreePool(bounce);
     if (done) {
         PFILE_OBJECT file = stack->FileObject;
-        if (file->Flags & FO_SYNCHRONOUS_IO)
+        if ((file->Flags & FO_SYNCHRONOUS_IO) && end != ~0ull)
             file->CurrentByteOffset.QuadPart = (LONGLONG)end;
         FsNotifyReport(fcb->Volume, &file->FileName, FILE_ACTION_MODIFIED, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
     }
@@ -1694,24 +1714,86 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack, MIMEFS_VOLUME *vol
 
 static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp);
 
+/* With an I/O-manager bounce the host reads into that physical buffer.
+ * Other callers can supply arbitrary kernel buffers, so stage those reads. */
+static NTSTATUS read_genuine(MIMEFS_FCB *fcb, ULONG64 offset, PUCHAR output, ULONG length,
+                             BOOLEAN caller_bounce, PULONG read)
+{
+    *read = 0;
+    ULONG64 handle = ensure_genuine(fcb);
+    if (!handle)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (offset >= fcb->GenuineSize)
+        return STATUS_END_OF_FILE;
+    ULONG remaining = fcb->GenuineSize - offset < length ? (ULONG)(fcb->GenuineSize - offset) : length;
+    ULONG capacity = remaining < MIMEFS_CHUNK ? remaining : MIMEFS_CHUNK;
+    PUCHAR bounce = caller_bounce ? output :
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, KI_TAG('M', 'f', 'B', 'n'));
+    if (!bounce)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG64 physical = HalPhysicalOf(bounce);
+    ULONG done = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    while (done < remaining) {
+        ULONG count = remaining - done < capacity ? remaining - done : capacity;
+        ULONG64 got = 0;
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READ, handle, offset + done, physical, count, 0, 0, &got);
+        if (hs != MIME_HC_STATUS_OK || got > count) {
+            status = hs == MIME_HC_STATUS_OK ? STATUS_DATA_ERROR : host_status(hs, FALSE);
+            break;
+        }
+        if (!caller_bounce && got)
+            memcpy(output + done, bounce, got);
+        done += (ULONG)got;
+        if (got < count)
+            break;
+    }
+    if (!caller_bounce)
+        ExFreePool(bounce);
+    *read = done;
+    return NT_SUCCESS(status) && !done ? STATUS_END_OF_FILE : status;
+}
+
+/* The I/O manager holds the file and has checked byte-range locks. An
+ * attached filter must still see the request through the normal dispatch. */
+BOOLEAN MimeFsReadGenuineIntoBounce(PFILE_OBJECT file, ULONG64 offset, PUCHAR buffer, ULONG length,
+                                    PIO_STATUS_BLOCK io)
+{
+    if (length > MIMEFS_CHUNK || MmVerifyPool || !IopIsMimeFs(file))
+        return FALSE;
+    MIMEFS_FCB *fcb = file->FsContext;
+    if (!fcb || fcb->Directory || fcb->Link || !fcb->Rom || !fcb->Rom->genuine ||
+        __atomic_load_n(&file->DeviceObject->AttachedDevice, __ATOMIC_ACQUIRE))
+        return FALSE;
+    ULONG read;
+    io->Status = read_genuine(fcb, offset, buffer, length, TRUE, &read);
+    io->Information = read;
+    return TRUE;
+}
+
 /* a file with a section that copies it is read and written with what the views of the section hold, see mm/section.c. */
 static NTSTATUS NTAPI mimefs_read_write(PDEVICE_OBJECT device, PIRP irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    MIMEFS_FCB *fcb = stack->FileObject->FsContext;
-    if (!__atomic_load_n(&MmWriteBackSections, __ATOMIC_ACQUIRE) || !fcb || fcb->Rom || fcb->Directory || fcb->Link)
-        return read_write(device, irp);
-    /* the request is gone once it is completed. */
+    PFILE_OBJECT file = stack->FileObject;
+    MIMEFS_FCB *fcb = file->FsContext;
+    ULONG length = stack->Parameters.Read.Length;
+    ULONG64 offset = (ULONG64)stack->Parameters.Read.ByteOffset.QuadPart;
     BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
-    ULONG volume = fcb->Volume, length = stack->Parameters.Read.Length;
-    ULONG64 file_id = fcb->FileId, offset = (ULONG64)stack->Parameters.Read.ByteOffset.QuadPart;
-    const void *data = irp->UserBuffer;
-    BOOLEAN placed = length && offset != MIMEFS_WRITE_TO_END;
-    if (placed)
-        MmSyncMappedFile(volume, file_id, offset, length);
-    NTSTATUS status = read_write(device, irp);
-    if (placed && write && status == STATUS_SUCCESS)
-        MmMappedFileWritten(volume, file_id, offset, data, length);
+    BOOLEAN append = write && offset == MIMEFS_WRITE_TO_END;
+    FS_IO_RANGE range = {};
+    if (append || (irp->RequestorMode == UserMode && !(irp->Flags & IRP_PAGING_IO))) {
+        NTSTATUS checked = FsLocksBeginIo(&range, file, IoGetRequestorProcess(irp), write,
+                                          offset, length, stack->Parameters.Read.Key, append);
+        if (!NT_SUCCESS(checked))
+            return complete(irp, checked, 0);
+    }
+    NTSTATUS status = STATUS_SUCCESS;
+    if (length && !append && __atomic_load_n(&MmWriteBackSections, __ATOMIC_ACQUIRE) &&
+        fcb && !fcb->Rom && !fcb->Directory && !fcb->Link)
+        status = MmSyncMappedFile(fcb->Volume, fcb->FileId, offset, length);
+    status = NT_SUCCESS(status) ? read_write(device, irp) : complete(irp, status, 0);
+    FsLocksEndIo(&range);
     return status;
 }
 
@@ -1725,7 +1807,7 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
         if (!raw->Raw)
             return complete(irp, STATUS_INVALID_HANDLE, 0);
         if (write)
-            return complete(irp, STATUS_SUCCESS, stack->Parameters.Write.Length);
+            return complete(irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
         return disk_read(irp, stack, raw);
     }
     if (fcb->Directory)
@@ -1742,44 +1824,16 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
         if (write)
             return complete(irp, STATUS_ACCESS_DENIED, 0);
         /* microsoft's copy is open: reads of the file come from it, byte for byte, through the host handle. */
-        ULONG64 genuine = ensure_genuine(fcb);
-        if (genuine) {
-            if (offset >= fcb->GenuineSize)
-                return complete(irp, STATUS_END_OF_FILE, 0);
-            ULONG want = fcb->GenuineSize - offset < length ? (ULONG)(fcb->GenuineSize - offset) : length;
-            PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, want < MIMEFS_CHUNK ? want : MIMEFS_CHUNK,
-                                            KI_TAG('M', 'f', 'B', 'n'));
-            if (!bounce)
-                return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
-            ULONG64 bounce_pa = HalPhysicalOf(bounce);
-            ULONG done = 0;
-            NTSTATUS status = STATUS_SUCCESS;
-            while (done < want) {
-                ULONG n = want - done < MIMEFS_CHUNK ? want - done : MIMEFS_CHUNK;
-                ULONG64 got = 0;
-                ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READ, genuine, offset + done, bounce_pa, n, 0, 0, &got);
-                if (hs != MIME_HC_STATUS_OK) {
-                    status = host_status(hs, FALSE);
-                    break;
-                }
-                if (got)
-                    memcpy(user + done, bounce, got);
-                done += (ULONG)got;
-                if (got < n)
-                    break;
-            }
-            ExFreePool(bounce);
-            if (NT_SUCCESS(status) && done == 0)
-                status = STATUS_END_OF_FILE;
-            return complete(irp, status, done);
+        if (fcb->Rom->genuine) {
+            ULONG read;
+            NTSTATUS status = read_genuine(fcb, offset, user, length, FALSE, &read);
+            return complete(irp, status, read);
         }
-        if (fcb->Rom->genuine)
-            return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
         if (offset >= fcb->Rom->size)
             return complete(irp, STATUS_END_OF_FILE, 0);
-        ULONG n = fcb->Rom->size - offset < length ? (ULONG)(fcb->Rom->size - offset) : length;
-        memcpy(user, (PUCHAR)HalPhysmap(HalRomPhysical(fcb->Rom)) + offset, n);
-        return complete(irp, STATUS_SUCCESS, n);
+        ULONG read = fcb->Rom->size - offset < length ? (ULONG)(fcb->Rom->size - offset) : length;
+        memcpy(user, (const UCHAR *)HalPhysmap(HalRomPhysical(fcb->Rom)) + offset, read);
+        return complete(irp, STATUS_SUCCESS, read);
     }
     if (write && offset == MIMEFS_WRITE_TO_END)
         return mimefs_append(irp, stack, fcb, user, length);
@@ -1797,7 +1851,7 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
         touch_access(fcb);
     /* host reads and writes stay ordered with what handles buffered for the file. */
     NTSTATUS synced = FsWbSync(&fcb->Wb);
-    if (!NT_SUCCESS(synced) && write)
+    if (!NT_SUCCESS(synced))
         return complete(irp, synced, 0);
     ULONG cached;
     if (!write && fcb->Cache && FsCacheRead(fcb->Cache, fcb->HostHandle, offset, user, length, &cached))
@@ -1813,17 +1867,23 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
         if (write)
             memcpy(bounce, user + done, n);
         ULONG64 got = 0;
-        ULONG64 hs = HalHypercallUnlocked(write ? MIME_HC_FS_WRITE : MIME_HC_FS_READ, fcb->HostHandle, offset + done, bounce_pa,
-                                  n, 0, 0, &got);
-        if (hs != MIME_HC_STATUS_OK) {
-            status = host_status(hs, FALSE);
+        status = write ? MmWriteMappedFile(&fcb->Wb, offset + done, bounce, n, &got) :
+                         host_status(HalHypercallUnlocked(MIME_HC_FS_READ, fcb->HostHandle, offset + done, bounce_pa,
+                                                          n, 0, 0, &got), FALSE);
+        if (!NT_SUCCESS(status))
+            break;
+        if (got > n) {
+            status = STATUS_DATA_ERROR;
             break;
         }
         if (!write && got)
             memcpy(user + done, bounce, got);
         done += (ULONG)got;
-        if (got < n)
+        if (got < n) {
+            if (write)
+                status = STATUS_DISK_FULL;
             break;
+        }
     }
     ExFreePool(bounce);
     if (NT_SUCCESS(status) && !write && done == 0)
@@ -1841,6 +1901,22 @@ static void fill_basic(const MimeFsInfo *i, PFILE_BASIC_INFORMATION b)
     b->LastWriteTime.QuadPart = (LONGLONG)i->write_time;
     b->ChangeTime.QuadPart = (LONGLONG)i->change_time;
     b->FileAttributes = i->attributes ? i->attributes : FILE_ATTRIBUTE_NORMAL;
+}
+
+/* The caller already checked the handle's FILE_READ_ATTRIBUTES access. */
+BOOLEAN MimeFsQueryRomBasic(PFILE_OBJECT file, PFILE_BASIC_INFORMATION basic)
+{
+    if (MmVerifyPool || !IopIsMimeFs(file) ||
+        __atomic_load_n(&file->DeviceObject->AttachedDevice, __ATOMIC_ACQUIRE))
+        return FALSE;
+    MIMEFS_FCB *fcb = file->FsContext;
+    if (!fcb || !fcb->Rom)
+        return FALSE;
+    MimeFsInfo info;
+    rom_info(fcb->Rom, &info);
+    memset(basic, 0, sizeof(*basic));
+    fill_basic(&info, basic);
+    return TRUE;
 }
 
 /*
@@ -2195,6 +2271,25 @@ static BOOLEAN stat_name(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInf
     return found;
 }
 
+BOOLEAN MimeFsRegistryPrivatePath(ULONG volume, PCUNICODE_STRING path, BOOLEAN ancestor);
+
+static NTSTATUS protect_registry_names(PFILE_OBJECT file, PFILE_OBJECT dir, ULONG volume, const WCHAR *leaf,
+                                        ULONG leaf_chars, BOOLEAN directory)
+{
+    if (volume != MIME_FS_VOLUME_SYSTEM || KeGetPreviousMode() != UserMode || !SeAccessCheckRequired())
+        return STATUS_SUCCESS;
+    if (MimeFsRegistryPrivatePath(volume, &file->FileName, directory))
+        return STATUS_ACCESS_DENIED;
+    ULONG chars;
+    PWCHAR text = name_in_directory(file, dir, leaf, leaf_chars, &chars);
+    if (!text)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    UNICODE_STRING target = {(USHORT)(chars * sizeof(WCHAR)), (USHORT)(chars * sizeof(WCHAR)), text};
+    BOOLEAN blocked = MimeFsRegistryPrivatePath(volume, &target, directory);
+    ExFreePool(text);
+    return blocked ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+}
+
 /*
  * moves the file into the directory the i/o manager opened for it. the leaf is the part of the new name after its
  * last backslash, and the file object takes its new name in the directory.
@@ -2221,6 +2316,9 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
         if (c < ' ' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|' || c == '"' || c == ':')
             return STATUS_OBJECT_NAME_INVALID;
     }
+    NTSTATUS allowed = protect_registry_names(file, dir, fcb->Volume, name + start, leaf, fcb->Directory);
+    if (!NT_SUCCESS(allowed))
+        return allowed;
     PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, leaf * sizeof(WCHAR), KI_TAG('M', 'f', 'R', 'n'));
     if (!text)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2239,10 +2337,11 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
         }
     }
     /* buffered writes for the file, or for anything below a directory, are flushed before the name changes. */
-    if (fcb->Directory)
-        FsWbSyncPath(fcb->Volume, &file->FileName, TRUE);
-    else
-        FsWbSync(&fcb->Wb);
+    NTSTATUS synced = fcb->Directory ? FsWbSyncPath(fcb->Volume, &file->FileName, TRUE) : FsWbSync(&fcb->Wb);
+    if (!NT_SUCCESS(synced)) {
+        ExFreePool(text);
+        return synced;
+    }
     ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_RENAME, fcb->HostHandle, dfcb ? dfcb->HostHandle : 0, HalPhysicalOf(text), leaf,
                                       stack->Parameters.SetFile.ReplaceIfExists ? MIME_FS_RENAME_REPLACE : 0, 0, nullptr);
     NTSTATUS status = host_status(hs, FALSE);
@@ -2362,6 +2461,9 @@ static NTSTATUS link_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MIME
     }
     if (dots && leaf <= 2)
         return STATUS_OBJECT_NAME_INVALID;
+    NTSTATUS allowed = protect_registry_names(file, dir, fcb->Volume, name + start, leaf, FALSE);
+    if (!NT_SUCCESS(allowed))
+        return allowed;
     if (fcb->DeleteOnClose)
         return STATUS_DELETE_PENDING;
 
@@ -2375,7 +2477,11 @@ static NTSTATUS link_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MIME
     if (!text)
         return STATUS_INSUFFICIENT_RESOURCES;
     memcpy(text, name + start, leaf * sizeof(WCHAR));
-    FsWbSync(&fcb->Wb);
+    NTSTATUS synced = FsWbSync(&fcb->Wb);
+    if (!NT_SUCCESS(synced)) {
+        ExFreePool(text);
+        return synced;
+    }
     ULONG64 host_flags = ((flags & FILE_LINK_REPLACE_IF_EXISTS) ? MIME_FS_LINK_REPLACE : 0) |
                          ((flags & FILE_LINK_IGNORE_READONLY_ATTRIBUTE) ? MIME_FS_LINK_IGNORE_READONLY : 0);
     ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_LINK, fcb->HostHandle, dfcb ? dfcb->HostHandle : 0, HalPhysicalOf(text),
@@ -2385,7 +2491,6 @@ static NTSTATUS link_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MIME
         ULONG added_chars;
         PWCHAR added = name_in_directory(file, dir, text, leaf, &added_chars);
         MimeFsSecurityChanged();
-        FsWbNoteLinked(fcb->Volume, fcb->FileId);
         /* the other names of the file, and the one that was linked, have a count the programs have asked about. */
         FsAttrChanged(fcb->Volume, file->FileName.Buffer, file->FileName.Length / sizeof(WCHAR), FALSE);
         if (added) {
@@ -2416,25 +2521,12 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
         if (length < sizeof(LARGE_INTEGER))
             return complete(irp, STATUS_INFO_LENGTH_MISMATCH, 0);
         ULONG64 size = (ULONG64)((PFILE_END_OF_FILE_INFORMATION)in)->EndOfFile.QuadPart;
-        if (stack->Parameters.SetFile.FileInformationClass == FileAllocationInformation)
-            return complete(irp, STATUS_SUCCESS, 0);
-        /* like windows, a file with a section in use is not truncated: a view would read what is gone, and when
-           the pages are the host's that is a fault the host cannot take. */
-        if (FsWbIsMapped(fcb->Volume, fcb->FileId)) {
-            MimeFsInfo *current = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*current), KI_TAG('M', 'f', 'I', 'n'));
-            BOOLEAN shorter = current && NT_SUCCESS(query(fcb, current)) && size < current->size;
-            if (current)
-                ExFreePool(current);
-            if (shorter)
-                return complete(irp, STATUS_USER_MAPPED_FILE, 0);
-        }
-        FsCacheInvalidate(fcb->Volume, fcb->FileId);
-        FsWbSync(&fcb->Wb);
-        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_SET_SIZE, fcb->HostHandle, size, 0, 0, 0, 0, nullptr);
-        if (hs == MIME_HC_STATUS_OK)
+        NTSTATUS status = FsWbSetSize(&fcb->Wb, size,
+                                      stack->Parameters.SetFile.FileInformationClass == FileAllocationInformation);
+        if (NT_SUCCESS(status))
             FsNotifyReport(fcb->Volume, &stack->FileObject->FileName, FILE_ACTION_MODIFIED,
                            FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
-        return complete(irp, host_status(hs, FALSE), 0);
+        return complete(irp, status, 0);
     }
     case FileDispositionInformation:
     case FileDispositionInformationEx: {
@@ -2519,9 +2611,9 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
         NTSTATUS status = STATUS_SUCCESS;
         if ((change->mask || change->freeze || change->thaw) && !fcb->StatOnly) {
             /* buffered writes of this file go first, or the host would stamp the file with them afterwards. */
-            FsWbSyncOthers(&fcb->Wb);
-            FsWbSync(&fcb->Wb);
-            status = host_status(HalHypercallUnlocked(MIME_HC_FS_SET_BASIC, fcb->HostHandle, HalPhysicalOf(change), 0, 0, 0, 0,
+            status = FsWbSync(&fcb->Wb);
+            if (NT_SUCCESS(status))
+                status = host_status(HalHypercallUnlocked(MIME_HC_FS_SET_BASIC, fcb->HostHandle, HalPhysicalOf(change), 0, 0, 0, 0,
                                                        nullptr), FALSE);
             if (NT_SUCCESS(status) && change->mask) {
                 ULONG filter = FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES;
@@ -2684,7 +2776,9 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
         fcb->DotIndex = 0;
         fcb->DotsDone = fcb->IsRoot;
         /* the listing's sizes come from the host: flush buffered writes for files of this directory first. */
-        FsWbSyncPath(fcb->Volume, &stack->FileObject->FileName, TRUE);
+        NTSTATUS synced = FsWbSyncPath(fcb->Volume, &stack->FileObject->FileName, TRUE);
+        if (!NT_SUCCESS(synced))
+            return complete(irp, synced, 0);
     }
     PUNICODE_STRING pattern = stack->Parameters.QueryDirectory.FileName;
     if (pattern && pattern->Length) {
@@ -3472,10 +3566,11 @@ static NTSTATUS reparse_set(PIRP irp, PFILE_OBJECT file, MIMEFS_FCB *fcb, const 
     memcpy(r->names + sl / sizeof(WCHAR), base + path + po, pl);
     r->substitute_chars = sl / sizeof(WCHAR);
     r->print_chars = pl / sizeof(WCHAR);
-    if (fcb->Directory)
-        FsWbSyncPath(fcb->Volume, &file->FileName, TRUE);
-    else
-        FsWbSync(&fcb->Wb);
+    NTSTATUS synced = fcb->Directory ? FsWbSyncPath(fcb->Volume, &file->FileName, TRUE) : FsWbSync(&fcb->Wb);
+    if (!NT_SUCCESS(synced)) {
+        ExFreePool(r);
+        return synced;
+    }
     ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_SET_REPARSE, fcb->HostHandle, HalPhysicalOf(r), 0, 0, 0, 0, nullptr);
     ExFreePool(r);
     status = reparse_host_status(hs);
@@ -3649,7 +3744,6 @@ static NTSTATUS set_sparse(PIRP irp, PFILE_OBJECT file, MIMEFS_FCB *fcb, ULONG i
     if (fcb->Rom || fcb->StatOnly || !fcb->HostHandle)
         return STATUS_ACCESS_DENIED;
     BOOLEAN sparse = !in_length || *(const BOOLEAN *)irp->AssociatedIrp.SystemBuffer != FALSE;
-    FsWbSyncOthers(&fcb->Wb);
     NTSTATUS status = FsWbSync(&fcb->Wb);
     if (!NT_SUCCESS(status))
         return status;
@@ -3668,7 +3762,7 @@ static NTSTATUS set_zero_data(PIRP irp, PFILE_OBJECT file, MIMEFS_FCB *fcb, ULON
     const LARGE_INTEGER *z = irp->AssociatedIrp.SystemBuffer;
     if (z[0].QuadPart < 0 || z[1].QuadPart < z[0].QuadPart)
         return STATUS_INVALID_PARAMETER;
-    if (fcb->Directory)
+    if (fcb->Directory || fcb->Link)
         return STATUS_INVALID_PARAMETER;
     if (fcb->Rom || fcb->StatOnly || !fcb->HostHandle)
         return STATUS_ACCESS_DENIED;
@@ -3676,13 +3770,8 @@ static NTSTATUS set_zero_data(PIRP irp, PFILE_OBJECT file, MIMEFS_FCB *fcb, ULON
     NTSTATUS status = current_attributes(fcb, &attributes);
     if (!NT_SUCCESS(status))
         return status;
-    FsWbSyncOthers(&fcb->Wb);
-    status = FsWbSync(&fcb->Wb);
-    if (!NT_SUCCESS(status))
-        return status;
     ULONG64 op = attributes & FILE_ATTRIBUTE_SPARSE_FILE ? MIME_FS_SPARSE_PUNCH : MIME_FS_SPARSE_ZERO;
-    status = host_status(sparse_call(fcb, op, (ULONG64)z[0].QuadPart, (ULONG64)z[1].QuadPart, nullptr, 0, nullptr),
-                         FALSE);
+    status = MmZeroMappedFile(&fcb->Wb, op, (ULONG64)z[0].QuadPart, (ULONG64)z[1].QuadPart);
     if (NT_SUCCESS(status))
         FsNotifyReport(fcb->Volume, &file->FileName, FILE_ACTION_MODIFIED, FILE_NOTIFY_CHANGE_LAST_WRITE);
     return status;
@@ -3851,6 +3940,34 @@ static NTSTATUS NTAPI mimefs_fs_control(PDEVICE_OBJECT device, PIRP irp)
     }
 }
 
+static NTSTATUS flush_file_cache(MIMEFS_FCB *fcb, ULONG64 offset, ULONG64 length, PULONG_PTR written)
+{
+    if (!length || fcb->Directory || fcb->Link || fcb->StatOnly)
+        return STATUS_SUCCESS;
+    if (__atomic_load_n(&MmWriteBackSections, __ATOMIC_ACQUIRE)) {
+        NTSTATUS status = MmFlushMappedFile(fcb->Volume, fcb->FileId, offset, length, written);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return FsWbFlushRange(fcb->Volume, fcb->FileId, offset, length, written);
+}
+
+void NTAPI CcFlushCache(PSECTION_OBJECT_POINTERS pointers, PLARGE_INTEGER offset, ULONG length, PIO_STATUS_BLOCK iosb)
+{
+    IO_STATUS_BLOCK io = {};
+    if (offset && (offset->QuadPart < 0 ||
+                   (length && length - 1 > 0x7fffffffffffffffULL - (ULONG64)offset->QuadPart))) {
+        io.Status = STATUS_INVALID_PARAMETER;
+    } else if (pointers && pointers->SharedCacheMap == &g_native_cache_map) {
+        MIMEFS_FCB *fcb = CONTAINING_RECORD(pointers, MIMEFS_FCB, SectionPointers);
+        io.Status = flush_file_cache(fcb, offset ? (ULONG64)offset->QuadPart : 0, offset ? length : ~0ull, &io.Information);
+    } else if (pointers && pointers->SharedCacheMap) {
+        io.Status = STATUS_NOT_SUPPORTED;
+    }
+    if (iosb)
+        *iosb = io;
+}
+
 static NTSTATUS NTAPI mimefs_flush(PDEVICE_OBJECT device, PIRP irp)
 {
     PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
@@ -3858,13 +3975,19 @@ static NTSTATUS NTAPI mimefs_flush(PDEVICE_OBJECT device, PIRP irp)
     if (!fcb) {
         /* the volume itself: what every handle on it still buffers, then the host file system under it. */
         MIMEFS_VOLUME *vol = device->DeviceExtension;
-        FsWbFlushVolume(vol->HostVolume);
+        NTSTATUS kept = STATUS_SUCCESS;
+        if (__atomic_load_n(&MmWriteBackSections, __ATOMIC_ACQUIRE))
+            kept = MmFlushMappedVolume(vol->HostVolume);
+        if (NT_SUCCESS(kept))
+            kept = FsWbFlushVolume(vol->HostVolume);
+        if (!NT_SUCCESS(kept))
+            return complete(irp, kept, 0);
         return complete(irp, host_status(HalHypercallUnlocked(MIME_HC_FS_SYNC, vol->HostVolume, 0, 0, 0, 0, 0, nullptr),
                                          FALSE), 0);
     }
     if (fcb->Rom)
         return complete(irp, STATUS_SUCCESS, 0);
-    NTSTATUS kept = FsWbSync(&fcb->Wb);
+    NTSTATUS kept = flush_file_cache(fcb, 0, ~0ull, nullptr);
     if (!NT_SUCCESS(kept))
         return complete(irp, kept, 0);
     /* the host writes the file out, which takes milliseconds, so the kernel lock is not held meanwhile. */

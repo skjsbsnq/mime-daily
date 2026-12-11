@@ -260,9 +260,9 @@ static void brand_leaves(void)
 
 /*
  * the host's processor as kvm runs it for a guest: its vendor, family, model, brand and the features kvm passes. the
- * leaves kvm empties or fills its own way answer as the host answers them, and no hypervisor is told.
+ * leaves kvm empties or fills its own way answer as the host answers them.
  */
-static bool load_cpuid(MimeVm *vm)
+static bool load_cpuid(MimeVm *vm, bool filter_pv_msrs)
 {
     int n = 256;
     for (;;) {
@@ -287,7 +287,7 @@ static bool load_cpuid(MimeVm *vm)
     for (uint32_t i = 0; i < g_cpuid->nent; i++) {
         struct kvm_cpuid_entry2 *e = &g_cpuid->entries[i];
         /* kvm's own leaves go, and with them the hypervisor bit of leaf 1: the host shows neither. */
-        if (e->function >= 0x40000000 && e->function < 0x40010000)
+        if (filter_pv_msrs && e->function >= 0x40000000 && e->function < 0x40010000)
             continue;
         /* an intel processor has no amd-only leaves, bits or svm. */
         if (intel && (e->function == 0x8000000A || (e->function >= 0x8000001E && e->function <= 0x80000022)))
@@ -298,12 +298,18 @@ static bool load_cpuid(MimeVm *vm)
         }
         if (e->function == 1) {
             host_cpuid(1, 0, host);
-            e->ecx &= ~(1u << 31);
+            if (filter_pv_msrs)
+                e->ecx &= ~(1u << 31);
             e->ecx |= (1u << 21) | (1u << 24); /* x2apic, TSC deadline. */
             /* a multi-thread package keeps HTT and MONITOR as the host processor reports them; kvm's supported set
                clears both, which leaves an impossible single-thread multi-core cpu otherwise. */
             e->edx |= host[3] & (1u << 28);
             e->ecx |= host[2] & (1u << 3);
+        }
+        if (e->function == 6 && !e->index && (e->ecx & 1u)) {
+            /* KVM advertises hardware feedback only when it can serve the counter MSRs. */
+            host_cpuid(6, 0, host);
+            e->ecx &= ~1u | (host[2] & 1u);
         }
         if (e->function == 7) {
             /* kvm emulates features of its own, umip on this processor: the guest has none the host lacks. */
@@ -344,8 +350,8 @@ static bool load_cpuid(MimeVm *vm)
                 break;
         }
     brand_leaves();
-    mime_info("processor: %s (%s), no hypervisor", model ? model->cpu_name : "unknown",
-              model ? model->cpu_vendor : "unknown");
+    mime_info("processor: %s (%s), KVM paravirtual interfaces %s", model ? model->cpu_name : "unknown",
+              model ? model->cpu_vendor : "unknown", filter_pv_msrs ? "filtered" : "available");
     return true;
 }
 
@@ -440,7 +446,29 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
         mime_error("kvm cannot report the state of a triple fault: %s", strerror(errno));
     g_xapic = host_wants_xapic(vm->vcpu_count);
     g_mwaitx = guest_runs_mwaitx(vm);
-    if (!load_cpuid(vm))
+    bool filter_pv_msrs = false;
+#if defined(KVM_CAP_X86_MSR_FILTER) && defined(KVM_X86_SET_MSR_FILTER)
+    /* This CPUID profile suppresses the paravirtual interfaces. Use KVM's native
+     * #GP path for their MSRs when supported; no userspace MSR exits are enabled. */
+    if (ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_MSR_FILTER) > 0) {
+        static uint8_t denied[0x200 / 8];
+        struct kvm_msr_filter filter = {
+            .flags = KVM_MSR_FILTER_DEFAULT_ALLOW,
+            .ranges = {
+                {.flags = KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE, .base = 0x40000000u,
+                 .nmsrs = 0x200, .bitmap = denied},
+                {.flags = KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE, .base = 0x4b564d00u,
+                 .nmsrs = 0x10, .bitmap = denied},
+                {.flags = KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE, .base = 0x11u,
+                 .nmsrs = 2, .bitmap = denied},
+            },
+        };
+        filter_pv_msrs = ioctl(vm->vm_fd, KVM_X86_SET_MSR_FILTER, &filter) == 0;
+        if (!filter_pv_msrs)
+            mime_warn("KVM paravirtual MSR filter unavailable: %s", strerror(errno));
+    }
+#endif
+    if (!load_cpuid(vm, filter_pv_msrs))
         return false;
     if (!cpuid_has(0x80000001, 3, 26)) {
         mime_error("the processor has no 1 GiB pages, which the guest's file windows need");
@@ -536,6 +564,7 @@ void mime_vm_destroy(MimeVm *vm)
             pthread_join(vm->vcpus[i].thread, nullptr);
     }
     mime_fs_close_all(vm);
+    mime_bluetooth_close(vm);
     mime_net_close_all();
     mime_codec_close_all();
     for (uint32_t i = 0; i < vm->vcpu_count; i++) {
@@ -617,6 +646,19 @@ bool mime_wake_wait(MimeWake *wake, uint32_t milliseconds)
     struct pollfd wait = {.fd = wake->fd, .events = POLLIN};
     uint64_t count;
     return poll(&wait, 1, (int)milliseconds) > 0 && read(wake->fd, &count, sizeof(count)) == sizeof(count);
+}
+
+static void capture_stop_snapshot(MimeVcpu *vcpu)
+{
+    struct kvm_regs regs;
+    bool ok = ioctl(vcpu->fd, KVM_GET_REGS, &regs) == 0;
+    uint64_t pc = ok ? regs.rip : 0;
+    if (ok)
+        mime_info("force-stop vcpu=%u pc=%#llx exits=%llu", vcpu->index,
+                  (unsigned long long)pc, (unsigned long long)vcpu->exits_total);
+    else
+        mime_warn("force-stop vcpu=%u registers unavailable", vcpu->index);
+    __atomic_store_n(&vcpu->stop_snapshot, ok ? MIME_SNAPSHOT_COMPLETE : MIME_SNAPSHOT_FAILED, __ATOMIC_RELEASE);
 }
 
 void mime_vcpu_request_dump(MimeVm *vm)
@@ -829,7 +871,11 @@ static void *vcpu_main(void *arg)
 
     struct kvm_regs previous = vcpu->run->s.regs.regs;
     struct kvm_sregs previous_sregs = vcpu->run->s.regs.sregs;
-    while (!vm->stopping) {
+    for (;;) {
+        if (__atomic_load_n(&vcpu->stop_snapshot, __ATOMIC_ACQUIRE) == MIME_SNAPSHOT_REQUESTED)
+            capture_stop_snapshot(vcpu);
+        if (vm->stopping)
+            break;
         previous = vcpu->run->s.regs.regs;
         if (!vm->triple_event)
             previous_sregs = vcpu->run->s.regs.sregs;
@@ -969,10 +1015,12 @@ static sem_t g_profile_sem;
  * such pages.
  */
 static int g_prefault_fd = -1;
+static bool g_prefault_supported;
 
 void mime_kvm_prefault_open(MimeVm *vm)
 {
-    if (ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) <= 0)
+    g_prefault_supported = ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0;
+    if (!g_prefault_supported)
         return;
     g_prefault_fd = ioctl(vm->vm_fd, KVM_CREATE_VCPU, (unsigned long)vm->vcpu_count);
 }
@@ -988,6 +1036,22 @@ bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size)
             return false;
     }
     return true;
+}
+
+/* The vCPU serving the hypercall is outside KVM_RUN. */
+bool mime_kvm_prefault_vcpu(MimeVcpu *vcpu, uint64_t gpa, uint64_t size)
+{
+    if (!g_prefault_supported)
+        return false;
+    struct kvm_pre_fault_memory range = {.gpa = gpa, .size = size};
+    while (range.size && !vcpu->vm->stopping) {
+        uint64_t remaining = range.size;
+        if (ioctl(vcpu->fd, KVM_PRE_FAULT_MEMORY, &range) != 0 && errno != EINTR)
+            return false;
+        if (range.size >= remaining)
+            return false;
+    }
+    return !range.size;
 }
 
 bool mime_vm_start(MimeVm *vm)

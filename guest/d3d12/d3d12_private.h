@@ -51,6 +51,7 @@
     X(vkDestroyDevice)                                                                                                 \
     X(vkGetDeviceQueue)                                                                                                \
     X(vkDeviceWaitIdle)                                                                                                \
+    X(vkQueueWaitIdle)                                                                                                 \
     X(vkQueueSubmit2)                                                                                                  \
     X(vkCreateCommandPool)                                                                                             \
     X(vkDestroyCommandPool)                                                                                            \
@@ -225,6 +226,11 @@ typedef struct D12Vk {
     PFN_vkMxShareImportMemory vkMxShareImportMemory;
     PFN_vkMxShareExportSemaphore vkMxShareExportSemaphore;
     PFN_vkMxShareImportSemaphore vkMxShareImportSemaphore;
+    void (VKAPI_PTR *release_submit_slot)(uint32_t);
+    VkResult (VKAPI_PTR *submit_status)(uint32_t, VkBool32);
+    VkResult (VKAPI_PTR *submit2)(VkQueue, uint32_t, const VkSubmitInfo2 *, uint32_t, VkBool32);
+    VkResult (VKAPI_PTR *present)(VkQueue, const VkPresentInfoKHR *, uint32_t);
+    VkResult (VKAPI_PTR *wait_semaphores)(VkDevice, const VkSemaphoreWaitInfo *, uint64_t, HANDLE);
 } D12Vk;
 
 /* ------------------------------------------------------------------ objects */
@@ -673,6 +679,8 @@ typedef struct D12Fence {
     D12FenceWait *waits;
     UINT wait_count, wait_capacity;
     struct D12Fence *next_waiting;
+    struct D12Fence *next_completed; /* private to the single waiter */
+    UINT64 waiter_scan, waiter_value; /* one counter query per fence per waiter pass */
     /* the kernel object of a shared fence, once it has a handle or was opened from one. */
     MimeShare share;
     /* the process table entry holding the semaphore when other fences share it, see d3d11's share.c. */
@@ -714,6 +722,7 @@ typedef struct D12QueueOp D12QueueOp;
 
 HRESULT D12CreateQueue(D12Device *device, const D3D12_COMMAND_QUEUE_DESC *desc, D12Queue **out);
 /* a queue takes a slot among those staged descriptor heaps upload for, and gives it back once idle. */
+void D12DescriptorsRejectUpload(D12Queue *queue);
 void D12DescriptorsAddQueue(D12Queue *queue);
 void D12DescriptorsRemoveQueue(D12Queue *queue);
 /*
@@ -908,6 +917,7 @@ struct D12Device {
     D3D_FEATURE_LEVEL feature_level;
     MimePrivateData data;
     HRESULT removed;
+    uint32_t submit_slot;
 
     D12Vk vk;
     UINT api_version;
@@ -1000,9 +1010,9 @@ struct D12Device {
     /* fences waited on with events. the waiter thread serves them and waiter_wake wakes it. */
     SRWLOCK fence_lock;
     D12Fence *waiting_fences;
+    struct FenceGroup *waiting_groups;
     HANDLE waiter;
-    VkSemaphore waiter_wake;
-    volatile LONG64 waiter_wakes;
+    HANDLE waiter_wake;
     volatile LONG waiter_stop;
     DWORD waiter_id;
     BOOL *waiter_exit;
@@ -1068,6 +1078,10 @@ void D12CopyAccelerationStructure(D12Device *device, VkCommandBuffer cmd, D3D12_
 
 D12Device *D12DeviceFrom(ID3D12Device *iface);
 HRESULT D12CreateDevice(IDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, D12Device **out);
+HRESULT D12VkError(VkResult result);
+HRESULT D12DeviceFail(D12Device *device, HRESULT error);
+HRESULT D12DeviceStatus(D12Device *device, BOOL drain);
+HRESULT D12WaitTimeline(D12Device *device, VkSemaphore semaphore, UINT64 value);
 void D12Defer(D12Device *device, VkObjectType type, UINT64 handle);
 /* runs the device's own commands before the next submission of any queue. */
 VkCommandBuffer D12InitCommands(D12Device *device);

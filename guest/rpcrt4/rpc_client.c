@@ -6,6 +6,7 @@
  * once the reply is read. each interface is bound once per connection and named by a short number afterwards.
  */
 #include "rpcrt4_private.h"
+#include <mime/win32/ncrypt.h>
 
 const RPC_SYNTAX_IDENTIFIER g_ndr20_syntax = {{0x8A885D04, 0x1CEB, 0x11C9, {0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60}},
                                               {2, 0}};
@@ -30,10 +31,9 @@ typedef struct RPC_CONN {
     USHORT MaxXmit;
     USHORT MaxRecv;
     ULONG Tick;
+    BOOL unique_binding;
     ULONG Contexts;
     CONTEXT_ENTRY Context[MAX_CONTEXTS];
-    UCHAR AuthType;
-    UCHAR AuthLevel;
     unsigned char *Receive;
 } RPC_CONN;
 
@@ -142,6 +142,12 @@ RPC_STATUS RpcpThreadCancel(DWORD thread_id)
 void RpcpBindingKey(const BINDING *b, WCHAR *key, SIZE_T count)
 {
     key[0] = 0;
+    if (b->OptionValue[MIME_RPC_OPT_SERVER_PID] || b->AssociationId) {
+        RpcpAppendNumber(key, count, (ULONG)b->OptionValue[MIME_RPC_OPT_SERVER_PID]);
+        RpcpAppend(key, count, L"/");
+        RpcpAppendNumber(key, count, (ULONG)b->AssociationId);
+        RpcpAppend(key, count, L"|");
+    }
     RpcpAppend(key, count, b->Protseq ? b->Protseq : L"");
     RpcpAppend(key, count, L"|");
     RpcpAppend(key, count, b->Address ? b->Address : L"");
@@ -154,6 +160,8 @@ void RpcpBindingKey(const BINDING *b, WCHAR *key, SIZE_T count)
     RpcpAppend(key, count, L"|");
     RpcpAppendNumber(key, count, b->ImpersonationType);
     RpcpAppend(key, count, L"|");
+    if (b->LocalMutualAuth)
+        RpcpAppend(key, count, L"mutual|");
     RpcpAppend(key, count, b->Principal ? b->Principal : L"");
     HANDLE token = nullptr;
     BYTE statistics[64] = {};
@@ -188,7 +196,7 @@ static void pool_expire(ULONG now)
     RPC_CONN **at = &g_idle;
     while (*at) {
         RPC_CONN *c = *at;
-        if (now - c->Tick > IDLE_LIFETIME_MS || c->Stream.Broken) {
+        if ((!c->unique_binding && now - c->Tick > IDLE_LIFETIME_MS) || c->Stream.Broken) {
             *at = c->Next;
             conn_destroy(c);
         } else {
@@ -268,7 +276,7 @@ static void pdu_syntax(PDU_SYNTAX *out, const RPC_SYNTAX_IDENTIFIER *s)
  * the first interface on a connection is opened with a bind, the others with an alter context. the transfer syntaxes
  * offered are the interface's own. returns the number the interface is called by.
  */
-static RPC_STATUS conn_bind(RPC_CONN *c, const BINDING *b, const RPC_SYNTAX_IDENTIFIER *abstract,
+static RPC_STATUS conn_bind(RPC_CONN *c, const RPC_SYNTAX_IDENTIFIER *abstract,
                             const RPC_SYNTAX_IDENTIFIER *offered, ULONG offered_count, USHORT *context_id,
                             RPC_SYNTAX_IDENTIFIER *chosen)
 {
@@ -306,23 +314,6 @@ static RPC_STATUS conn_bind(RPC_CONN *c, const BINDING *b, const RPC_SYNTAX_IDEN
         pdu_syntax((PDU_SYNTAX *)p, &offered[i]);
         p += sizeof(PDU_SYNTAX);
     }
-    USHORT auth_length = 0;
-    if (b->HasAuth && b->AuthnLevel > RPC_C_AUTHN_LEVEL_NONE) {
-        /* the level and service travel in a trailer, with no token. */
-        while ((p - pdu) & 3)
-            *p++ = 0;
-        PDU_SEC_TRAILER *t = (PDU_SEC_TRAILER *)p;
-        t->AuthType = (UCHAR)(b->AuthnService == 0xFFFFFFFFu ? RPC_C_AUTHN_WINNT : b->AuthnService);
-        t->AuthLevel = (UCHAR)b->AuthnLevel;
-        t->ContextId = 0;
-        p += sizeof(*t);
-        memset(p, 0, 8);
-        p += 8;
-        auth_length = 8;
-        c->AuthType = t->AuthType;
-        c->AuthLevel = t->AuthLevel;
-    }
-    h->AuthLength = auth_length;
     h->FragLength = (USHORT)(p - pdu);
     RPC_STATUS status = RpcpStreamSend(&c->Stream, pdu, h->FragLength);
     if (status)
@@ -338,7 +329,8 @@ static RPC_STATUS conn_bind(RPC_CONN *c, const BINDING *b, const RPC_SYNTAX_IDEN
         return RPC_S_PROTOCOL_ERROR;
     if (h->Type == PDU_BIND_NAK)
         return RPC_S_PROTOCOL_ERROR;
-    if (h->Type != PDU_BIND_ACK && h->Type != PDU_ALTER_CONTEXT_RESP)
+    if (got < sizeof(*h) + 12 || h->AuthLength ||
+        (h->Type != PDU_BIND_ACK && h->Type != PDU_ALTER_CONTEXT_RESP))
         return RPC_S_PROTOCOL_ERROR;
     unsigned char *r = reply + sizeof(PDU_HEADER);
     if (!c->Contexts) {
@@ -348,6 +340,8 @@ static RPC_STATUS conn_bind(RPC_CONN *c, const BINDING *b, const RPC_SYNTAX_IDEN
     r += 8;
     /* the secondary address, then padding to four bytes from the pdu start. */
     USHORT sec_len = *(USHORT *)r;
+    if (sec_len > got - sizeof(*h) - 10)
+        return RPC_S_PROTOCOL_ERROR;
     r += 2 + sec_len;
     while ((r - reply) & 3)
         r++;
@@ -385,6 +379,7 @@ static RPC_STATUS conn_new(const BINDING *b, const WCHAR *key, RPC_CONN **out)
         HeapFree(GetProcessHeap(), 0, c);
         return status;
     }
+    c->unique_binding = b->AssociationId != 0;
     wcscpy(c->Key, key);
     c->MaxXmit = c->MaxRecv = RPC_MAX_FRAGMENT;
     *out = c;
@@ -436,7 +431,7 @@ static RPC_STATUS call_connect(BINDING *b, const RPC_CLIENT_INTERFACE *iface, RP
         }
         RPC_SYNTAX_IDENTIFIER chosen;
         USHORT id;
-        status = conn_bind(c, b, &iface->InterfaceId, offered, offered_count, &id, &chosen);
+        status = conn_bind(c, &iface->InterfaceId, offered, offered_count, &id, &chosen);
         if (status) {
             conn_destroy(c);
             /* the server closed this idle connection, retry on a new one. */
@@ -641,6 +636,31 @@ static RPC_STATUS read_reply(RPC_CONN *c, ULONG call_id, unsigned char **data, U
     return RPC_S_OK;
 }
 
+static BOOL passport_mutation(const BINDING *binding, const RPC_MESSAGE *message)
+{
+    static const UUID ngc = {0x0e3ae095, 0x8a23, 0x48f4, {0x97, 0x82, 0x03, 0xc1, 0x59, 0x4a, 0x89, 0x0e}};
+    const RPC_CLIENT_INTERFACE *iface = message->RpcInterfaceInformation;
+    USHORT opnum = (USHORT)message->ProcNum;
+    return iface && !memcmp(&iface->InterfaceId.SyntaxGUID, &ngc, sizeof(ngc)) &&
+           !_wcsicmp(binding->Protseq, L"ncalrpc") && !_wcsicmp(binding->Endpoint, L"NgcKsp") &&
+           (opnum == 11 || opnum == 14); /* FinalizeKey, DeleteKey */
+}
+
+static RPC_STATUS await_cancel_outcome(RPC_CONN *c, ULONG id, unsigned char **reply, ULONG *length)
+{
+    PDU_HEADER cancel = {.Version = RPC_PDU_VERSION, .Type = PDU_CO_CANCEL,
+                         .Flags = PFC_FIRST_FRAG | PFC_LAST_FRAG, .Drep = {0x10},
+                         .FragLength = sizeof(cancel), .CallId = id};
+    c->Stream.Broken = FALSE;
+    c->Stream.Timeout = 30000;
+    c->Stream.NonCancelable = TRUE;
+    RPC_STATUS status = RpcpStreamSend(&c->Stream, &cancel, sizeof(cancel));
+    if (!status)
+        status = read_reply(c, id, reply, length);
+    c->Stream.NonCancelable = FALSE;
+    return status;
+}
+
 RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcSendReceive(RPC_MESSAGE *message)
 {
     BINDING *b = RpcpBindingLookup(message->Handle);
@@ -651,11 +671,19 @@ RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcSendReceive(RPC_MESSAGE *message)
     ULONG id = ++c->CallId;
     c->Stream.Timeout = b->CallTimeout ? b->CallTimeout : 0;
 
+    BOOL mutation = passport_mutation(b, message);
     RPC_STATUS status = send_request(c, message, call, RpcpIsNil(&call->Object) ? nullptr : &call->Object, id);
     unsigned char *reply = nullptr;
     ULONG length = 0;
-    if (!status)
+    if (!status) {
         status = read_reply(c, id, &reply, &length);
+        if (mutation && status == RPC_S_CALL_CANCELLED && c->Stream.Broken)
+            status = await_cancel_outcome(c, id, &reply, &length);
+    }
+    if (mutation && status && (c->Stream.Broken || status == RPC_S_PROTOCOL_ERROR || status == RPC_S_OUT_OF_MEMORY)) {
+        c->Stream.Broken = TRUE;
+        status = (RPC_STATUS)MIME_NGC_E_COMMIT_UNKNOWN;
+    }
     RpcpBufferFree(message->Buffer);
     message->Buffer = nullptr;
     call->Conn = nullptr;

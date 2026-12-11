@@ -121,6 +121,12 @@ static SP_SLOT *find(ULONG_PTR user)
     return nullptr;
 }
 
+SIZE_T MiSpecialPoolCapacity(PVOID block)
+{
+    SP_SLOT *slot = find((ULONG_PTR)block);
+    return slot && slot->State == SP_LIVE ? slot->Size : 0;
+}
+
 static void hash_remove(SP_SLOT *s)
 {
     ULONG *link = &g_hash[hash_of(s->User)];

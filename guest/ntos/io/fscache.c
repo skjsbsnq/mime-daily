@@ -20,6 +20,8 @@
 #define CACHE_DRIVE_IDLE (2ull * 10000000) /* a window on a host drive is closed after two seconds. */
 #define CACHE_SMALL_READ 0x10000 /* smaller reads of an unmapped file go to the host directly... */
 #define CACHE_SMALL_READS 32     /* ... until the file has been read this often, then it is mapped. */
+#define CACHE_PREFAULT_READ (256u << 10)
+#define CACHE_PREFAULT_MAX (512u << 10)
 
 struct _MIMEFS_CACHE {
     struct _MIMEFS_CACHE *Next;
@@ -32,6 +34,7 @@ struct _MIMEFS_CACHE {
     ULONG64 Window; /* guest physical address, 0 until mapped. */
     ULONG SmallReads; /* reads that went to the host for lack of a window. */
     BOOLEAN Warmed;   /* the host was asked to map the window into the guest's tables. */
+    BOOLEAN ReadWarmRequested; /* only the first large read asks for synchronous prefaulting. */
     ULONG64 IdleSince; /* when the last reference went, in 100 ns. */
 };
 
@@ -220,10 +223,10 @@ void FsCacheInvalidate(ULONG volume, ULONG64 file_id)
 /* lock held. */
 static BOOLEAN map_window(MIMEFS_CACHE *c, ULONG64 host_handle)
 {
-    if (c->Window)
-        return TRUE;
     if (c->FileId == DETACHED)
         return FALSE;
+    if (c->Window)
+        return TRUE;
     for (int attempt = 0; attempt < 2; attempt++) {
         ULONG64 pa = 0;
         ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_MAP, host_handle, 0, 0, 0, 0, 0, &pa);
@@ -251,13 +254,20 @@ BOOLEAN FsCacheRead(MIMEFS_CACHE *c, ULONG64 host_handle, ULONG64 offset, PUCHAR
     ExAcquireFastMutex(&g_lock);
     BOOLEAN ok = c->FileId != DETACHED && map_window(c, host_handle);
     ULONG64 window = c->Window;
+    ULONG64 available = offset < c->Size ? c->Size - offset : 0;
+    if (length > available)
+        length = (ULONG)available;
+    BOOLEAN prefault = ok && length >= CACHE_PREFAULT_READ && length <= CACHE_PREFAULT_MAX && !c->Warmed &&
+                       !c->ReadWarmRequested;
+    if (prefault)
+        c->ReadWarmRequested = TRUE;
     ExReleaseFastMutex(&g_lock);
     if (!ok)
         return FALSE;
-    if (offset >= c->Size)
+    if (!length)
         return TRUE;
-    if (length > c->Size - offset)
-        length = (ULONG)(c->Size - offset);
+    if (prefault)
+        HalHypercallUnlocked(MIME_HC_FS_WARM, window + offset, length, 0, 0, 0, 0, nullptr);
     /*
      * the caller's open reference keeps the window mapped while it copies. the host reads the file as the window is
      * touched, which nobody waits for when the bytes go to pool memory.
@@ -271,7 +281,7 @@ BOOLEAN FsCacheRead(MIMEFS_CACHE *c, ULONG64 host_handle, ULONG64 offset, PUCHAR
 }
 
 /* takes a reference that FsCacheClose releases. */
-BOOLEAN FsCacheGetWindow(MIMEFS_CACHE *c, ULONG64 host_handle, PULONG64 pa, PULONG64 size)
+BOOLEAN FsCacheGetWindow(MIMEFS_CACHE *c, ULONG64 host_handle, BOOLEAN warm, PULONG64 pa, PULONG64 size)
 {
     ExAcquireFastMutex(&g_lock);
     BOOLEAN ok = map_window(c, host_handle);
@@ -280,7 +290,7 @@ BOOLEAN FsCacheGetWindow(MIMEFS_CACHE *c, ULONG64 host_handle, PULONG64 pa, PULO
         *pa = c->Window;
         *size = c->Size;
         /* a section touches pages as the program runs: the host maps them in the background, not at each first touch. */
-        if (!c->Warmed) {
+        if (warm && !c->Warmed) {
             c->Warmed = TRUE;
             HalHypercallUnlocked(MIME_HC_FS_WARM, c->Window, 0, 0, 0, 0, 0, nullptr);
         }

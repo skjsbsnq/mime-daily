@@ -189,7 +189,7 @@ static bool under(const char *path, const char *dir)
 }
 
 /* mounts that are part of the system rather than a drive of the user. */
-static bool system_mount(const char *mount, const MimePaths *paths)
+static bool system_mount(const char *mount, const char *drive_c)
 {
     static const char *const trees[] = {"/boot", "/efi",  "/usr",  "/var",      "/opt", "/srv", "/tmp",
                                         "/nix",  "/gnu",  "/snap", "/proc",     "/sys", "/dev", "/etc",
@@ -202,7 +202,7 @@ static bool system_mount(const char *mount, const MimePaths *paths)
     if (under(mount, "/run") && !under(mount, "/run/media"))
         return true;
     /* drive_c's own tree is C: already. */
-    return under(mount, paths->drive_c);
+    return under(mount, drive_c);
 }
 
 static size_t scan_host(const MimePaths *paths, Found *out, size_t max)
@@ -210,6 +210,7 @@ static size_t scan_host(const MimePaths *paths, Found *out, size_t max)
     FILE *f = fopen("/proc/self/mountinfo", "re");
     if (!f)
         return 0;
+    char *resolved_c = realpath(paths->drive_c, nullptr);
     size_t count = 0;
     dev_t taken[64];
     size_t taken_count = 0;
@@ -235,7 +236,7 @@ static size_t scan_host(const MimePaths *paths, Found *out, size_t max)
         unescape_octal(mount);
         unescape_octal(source);
         /* a bind mount or a btrfs subvolume shows part of a file system, not a drive. */
-        if (strcmp(root, "/") || strncmp(source, "/dev/", 5) || system_mount(mount, paths))
+        if (strcmp(root, "/") || strncmp(source, "/dev/", 5) || system_mount(mount, resolved_c ? resolved_c : paths->drive_c))
             continue;
         if (strlen(mount) >= sizeof(out->drive.root))
             continue;
@@ -270,6 +271,7 @@ static size_t scan_host(const MimePaths *paths, Found *out, size_t max)
         if (!strcmp(options, "ro") || !strncmp(options, "ro,", 3))
             d->drive.flags |= MIME_FS_DRIVE_READ_ONLY;
     }
+    free(resolved_c);
     fclose(f);
     return count;
 }

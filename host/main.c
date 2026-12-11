@@ -18,6 +18,10 @@ static void usage(void)
     printf("  hw-capture                   capture this machine's ACPI/SMBIOS/EDID and 4 KiB PCI snapshot as root\n");
     printf("                               and store it for subsequent non-root starts\n");
     printf("  down [--force]               shut the machine down, letting programs close first unless --force\n");
+#ifdef __linux__
+    printf("  remove-desktop-aliases       remove generated compatibility IDs before rolling back Mime\n");
+    printf("  relocate-drive [--restore]   relocate the stopped C drive outside the MIME database or restore its location\n");
+#endif
     printf("  status                       show the machine's state\n");
     printf("  run [--admin] <target> [args]\n");
     printf("                               open a program, document, shortcut or url, or an app by its id or name,\n");
@@ -86,6 +90,12 @@ int main(int argc, char **argv)
         return mime_cmd_uninstall(&paths, argc - 2, argv + 2);
     if (strcmp(cmd, "features") == 0)
         return mime_cmd_features(&paths, argc - 2, argv + 2);
+#ifdef __linux__
+    if (strcmp(cmd, "remove-desktop-aliases") == 0)
+        return mime_cmd_remove_desktop_aliases(&paths, argc - 2, argv + 2);
+    if (strcmp(cmd, "relocate-drive") == 0)
+        return mime_cmd_relocate_drive(&paths, argc - 2, argv + 2);
+#endif
     if (strcmp(cmd, "setup") == 0)
         return mime_cmd_setup(&paths, argc - 2, argv + 2);
     if (strcmp(cmd, "down") == 0)

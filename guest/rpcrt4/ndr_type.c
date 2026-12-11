@@ -477,8 +477,10 @@ static void struct_conformant(NDRC *c, uchar **pm, PFORMAT_STRING f, ULONG flags
     uchar *mem;
     if (f[0] == FC_CVSTRUCT) {
         uchar *fixed_wire;
-        mem = copy_whole(c, pm, fixed, fixed + (NDR_WIRE_READ(c->Pass) ? count * elem : 0), flags, FALSE, nullptr,
-                         &fixed_wire);
+        ULONG tail_size = NDR_WIRE_READ(c->Pass) ? NdrpCheckedProduct(count, elem) : 0;
+        if (tail_size > 0xffffffffu - fixed)
+            NDR_RAISE(RPC_S_INVALID_BOUND);
+        mem = copy_whole(c, pm, fixed, fixed + tail_size, flags, FALSE, nullptr, &fixed_wire);
         uchar *saved = m->Memory;
         m->Memory = mem;
         uchar *am = mem ? mem + fixed : nullptr;
@@ -699,7 +701,7 @@ static void array_conformant_varying(NDRC *c, uchar **pm, PFORMAT_STRING f, ULON
         offset = NdrpU32(c, 0);
         actual = NdrpU32(c, 0);
     }
-    if (offset > max || actual > max || offset + actual > max || offset + actual < offset)
+    if (offset > max || actual > max - offset)
         NDR_RAISE(RPC_S_INVALID_BOUND);
     ULONG bytes = NdrpCheckedProduct(actual, elem);
     uchar *wire = nullptr;
@@ -768,7 +770,7 @@ static void array_fixed_varying(NDRC *c, uchar **pm, PFORMAT_STRING f, ULONG fla
         offset = NdrpU32(c, 0);
         actual = NdrpU32(c, 0);
     }
-    if (offset > elements || actual > elements || offset + actual > elements)
+    if (offset > elements || actual > elements - offset)
         NDR_RAISE(RPC_S_INVALID_BOUND);
     ULONG bytes = NdrpCheckedProduct(actual, elem);
     uchar *wire = nullptr;
@@ -843,7 +845,7 @@ static void array_bogus_body(NDRC *c, uchar **pm, PFORMAT_STRING f, ULONG flags)
             offset = NdrpU32(c, 0);
             actual = NdrpU32(c, 0);
         }
-        if (offset > count || actual > count || offset + actual > count)
+        if (offset > count || actual > count - offset)
             NDR_RAISE(RPC_S_INVALID_BOUND);
     }
 
@@ -868,7 +870,7 @@ static void array_bogus_body(NDRC *c, uchar **pm, PFORMAT_STRING f, ULONG flags)
     uchar *base;
     if (NDR_WIRE_READ(c->Pass)) {
         /* every element takes at least a byte, so a count beyond what is left is a lie that would cost a lot of memory. */
-        if (m->BufferEnd && actual > (ULONG)(m->BufferEnd - m->Buffer) + 0u && conformant)
+        if (conformant && m->BufferEnd && (m->Buffer > m->BufferEnd || actual > (SIZE_T)(m->BufferEnd - m->Buffer)))
             NDR_RAISE(RPC_X_BAD_STUB_DATA);
         NdrpAllocObject(c, pm, NdrpCheckedProduct(count, elem_size), flags);
         base = c->Pass == NDR_UNMARSHAL ? *pm : NDR_DUMMY;

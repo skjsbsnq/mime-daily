@@ -245,6 +245,21 @@ void CmpNotifyChange(CM_NODE *node, ULONG filter)
     }
 }
 
+/* The caller holds CmpLock. A matched mutation removes the post from its
+ * arms before the asynchronous event is signalled. */
+BOOLEAN CmpRootWatchPending(CM_KEY_BODY *body)
+{
+    CM_NOTIFY *n = body->Notify;
+    if (!n || !n->WatchTree || n->Filter != REG_NOTIFY_FILTERS)
+        return FALSE;
+    for (PLIST_ENTRY e = n->Arms.Flink; e != &n->Arms; e = e->Flink) {
+        CM_ARM *arm = CONTAINING_RECORD(e, CM_ARM, Links);
+        if (arm == &arm->Post->Arm[0] && arm->Post->Agnostic)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* waiters end with STATUS_NOTIFY_CLEANUP and the key's handles drop their block. */
 void CmpNotifyKeyDeleted(CM_NODE *node)
 {

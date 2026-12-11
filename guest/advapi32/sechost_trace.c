@@ -1,14 +1,14 @@
 /*
- * event tracing sessions: start, control, enable and read them. windows runs the loggers in the kernel; here sessions
- * are rows of a table the processes share, described in mime/etwshare.h, and the providers of ntdll write to the
- * sessions that enable them. real time sessions are read from their ring, file sessions from their log file, which holds the same
- * records, not the format of windows event trace logs. the kernel loggers and the sessions of other machines are not
- * available. the checks of the arguments, the modes and the errors were read from sechost.dll, build 26300.
+ * User providers publish to the shared ETW session table. The controller also
+ * reads registered kernel-provider events from its own mapping and writes
+ * both streams in the MIMEETL2 format. Public argument and mode checks follow
+ * sechost.dll build 26300.
  */
 #define MIME_BUILD_ADVAPI32 1
 #include "advapi32_private.h"
 #include <mime/ntapi.h>
 #include <mime/etwshare.h>
+#include <mime/etwkm.h>
 
 #define ERROR_WMI_GUID_NOT_FOUND_ 4200
 #define ERROR_WMI_INSTANCE_NOT_FOUND_ 4201
@@ -109,6 +109,204 @@ static BOOL may_control(void)
             return TRUE;
     }
     return FALSE;
+}
+
+/* Kept in the StartTrace controller's address space. ETWS_TABLE only provides
+ * the public session ID/epoch for local lookup, never a channel or output file. */
+typedef struct {
+    ULONG Epoch, Mode, FlushTimer;
+    ULONGLONG Serial, BatchStart;
+    GUID Source;
+    WCHAR Name[128];
+    HANDLE File;
+    ULONG BufferSize;
+    ULONGLONG FileLimit, FileCursor, Flushed;
+    ETWKM_CONNECTION Connection;
+} KERNEL_TRACE;
+
+static KERNEL_TRACE g_kernel_traces[ETWS_MAX_SESSIONS];
+static ULONGLONG g_kernel_serial;
+
+static KERNEL_TRACE *kernel_trace(ULONG id, ULONG epoch)
+{
+    ULONG index = id - ETWS_FIRST_ID;
+    if (!epoch || index >= RTL_NUMBER_OF(g_kernel_traces))
+        return nullptr;
+    KERNEL_TRACE *log = &g_kernel_traces[index];
+    return log->Epoch == epoch ? log : nullptr;
+}
+
+static const ETWKM_VIEW *kernel_view(const KERNEL_TRACE *log)
+{
+    return (const ETWKM_VIEW *)(ULONG_PTR)log->Connection.View;
+}
+
+static NTSTATUS kernel_stop(KERNEL_TRACE *log)
+{
+    if (!log->Connection.Channel)
+        return STATUS_SUCCESS;
+    ETWKM_REQUEST r = {.Channel = log->Connection.Channel, .Control = ETWKM_STOP};
+    NTSTATUS status = NtTraceControl(ETWKM_CONTROL, &r, sizeof(r), nullptr, 0, nullptr);
+    if (NT_SUCCESS(status))
+        log->Connection.Channel = 0;
+    return status;
+}
+
+static void kernel_dispose(KERNEL_TRACE *log)
+{
+    if (log->Connection.View)
+        NtUnmapViewOfSection(NtCurrentProcess(), (PVOID)(ULONG_PTR)log->Connection.View);
+    if (log->File)
+        NtClose(log->File);
+    memset(log, 0, sizeof(*log));
+}
+
+static BOOL kernel_file_mode(ULONG mode)
+{
+    return !(mode & (MODE_PRIVATE_LOGGER | MODE_BUFFERING | MODE_CIRCULAR | MODE_NEWFILE | MODE_RELOG));
+}
+
+/* Copy only a completed slot. A writer can overwrite a slot at any time,
+ * so the sequence is checked again after copying the entire record. */
+static ULONG kernel_record(const ETWKM_VIEW *view, ULONGLONG limit, ULONGLONG *cursor, PVOID buffer)
+{
+    ULONGLONG published = __atomic_load_n(&view->Published, __ATOMIC_ACQUIRE);
+    ULONGLONG oldest = published > ETWKM_SLOTS ? published - ETWKM_SLOTS : 0;
+    if (*cursor < oldest)
+        *cursor = oldest < limit ? oldest : limit;
+    if (*cursor >= limit)
+        return 0;
+
+    ULONGLONG seq = ++*cursor;
+    const ETWKM_SLOT *slot = &view->Slots[(seq - 1) % ETWKM_SLOTS];
+    if (__atomic_load_n(&slot->Sequence, __ATOMIC_ACQUIRE) != seq)
+        return 0;
+    ULONG length = __atomic_load_n(&slot->Record.Length, __ATOMIC_RELAXED);
+    if (length < sizeof(ETWS_RECORD) || length > ETWKM_MAX_RECORD || (length & 7))
+        return 0;
+
+    memcpy(buffer, (const BYTE *)slot + offsetof(ETWKM_SLOT, Record), length);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&slot->Sequence, __ATOMIC_ACQUIRE) != seq)
+        return 0;
+    const ETWS_RECORD *record = buffer;
+    if (record->Length != length || record->Kind != 1 || record->PayloadSize > length - sizeof(*record))
+        return 0;
+    return length;
+}
+
+/* Both producer streams use the same MIMEETL2 block format and append under the
+ * ETWS_TABLE lock. Kernel payloads go only to the controller's original file
+ * handle, which is kept from StartTrace rather than reopened by a shared name. */
+static NTSTATUS kernel_flush(KERNEL_TRACE *log, ETWS_SESSION *s)
+{
+    if (!log || !log->Connection.View)
+        return STATUS_SUCCESS;
+    const ETWKM_VIEW *view = kernel_view(log);
+    log->Flushed = __atomic_load_n(&view->Published, __ATOMIC_ACQUIRE);
+    log->BatchStart = 0;
+    if (!log->File || log->FileCursor >= log->Flushed)
+        return STATUS_SUCCESS;
+
+    if (log->BufferSize < 4 || log->BufferSize > 1024)
+        return STATUS_DATA_ERROR;
+    ULONG bytes = log->BufferSize * 1024;
+    BYTE *block = AdvAlloc(bytes);
+    if (!block)
+        return STATUS_NO_MEMORY;
+
+    FILE_STANDARD_INFORMATION info;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status = NtQueryInformationFile(log->File, &io, &info, sizeof(info), FileStandardInformation);
+    ULONGLONG offset = NT_SUCCESS(status) ? info.EndOfFile.QuadPart : 0;
+    if (NT_SUCCESS(status) && (offset < bytes || offset % bytes || offset / bytes >= 0xffffffffu))
+        status = STATUS_DATA_ERROR;
+
+    BYTE scratch[ETWKM_MAX_RECORD] __attribute__((aligned(8)));
+    while (NT_SUCCESS(status) && log->FileCursor < log->Flushed) {
+        ETWS_BLOCK_HDR *header = (ETWS_BLOCK_HDR *)block;
+        ULONG used = sizeof(*header), lost = 0;
+        ULONGLONG cursor = log->FileCursor;
+        while (cursor < log->Flushed) {
+            ULONGLONG before = cursor;
+            ULONG length = kernel_record(view, log->Flushed, &cursor, scratch);
+            if (!length) {
+                lost += (ULONG)(cursor - before);
+                continue;
+            }
+            if (length > bytes - used) {
+                cursor = before;
+                break;
+            }
+            lost += (ULONG)(cursor - before - 1);
+            memcpy(block + used, scratch, length);
+            used += length;
+        }
+        if (used == sizeof(*header)) {
+            s->EventsLost += lost;
+            if (log->FileCursor == cursor)
+                break;
+            log->FileCursor = cursor;
+            continue;
+        }
+        if (offset / bytes >= 0xffffffffu) {
+            status = STATUS_INTEGER_OVERFLOW;
+            break;
+        }
+        if (log->FileLimit && offset >= log->FileLimit) {
+            s->EventsLost += (ULONG)(log->Flushed - log->FileCursor);
+            log->FileCursor = log->Flushed;
+            break;
+        }
+        *header = (ETWS_BLOCK_HDR){ETWS_BLOCK_MAGIC, used};
+        memset(block + used, 0xff, bytes - used);
+        LARGE_INTEGER at = {.QuadPart = (LONGLONG)offset};
+        status = NtWriteFile(log->File, nullptr, nullptr, nullptr, &io, block, bytes, &at, nullptr);
+        if (NT_SUCCESS(status) && io.Information != bytes)
+            status = STATUS_UNSUCCESSFUL;
+        if (NT_SUCCESS(status)) {
+            log->FileCursor = cursor;
+            offset += bytes;
+            s->FileOffset = offset;
+            s->FileBuffers = s->BuffersWritten = (ULONG)(offset / bytes);
+            s->EventsLost += lost;
+        }
+    }
+    AdvFree(block);
+    return status;
+}
+
+static NTSTATUS finish_trace_file(KERNEL_TRACE *log, ETWS_SESSION *s)
+{
+    BOOL pinned = log && log->File && log->Connection.View;
+    if (!pinned && !s->CurrentFile[0])
+        return STATUS_SUCCESS;
+    LARGE_INTEGER now;
+    NtQuerySystemTime(&now);
+    if (pinned) {
+        NTSTATUS status = etws_write_file_header_handle_nt(s, log->File, log->BufferSize, now.QuadPart);
+        IO_STATUS_BLOCK io;
+        return NT_SUCCESS(status) ? NtFlushBuffersFile(log->File, &io) : status;
+    }
+    etws_write_file_header_nt(s, FALSE, now.QuadPart);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS kernel_enable(KERNEL_TRACE *log, const ETWS_PROVIDER *provider, ULONG control)
+{
+    if (!log || etwkm_reserved_provider(&provider->Guid) ||
+        (!log->Connection.Channel && control != ETWKM_ENABLE))
+        return STATUS_SUCCESS;
+    if (!log->Connection.Channel && log->Connection.View)
+        return STATUS_INVALID_DEVICE_STATE;
+    ETWKM_REQUEST r = {.Channel = log->Connection.Channel, .Control = control,
+                        .Source = log->Source, .Provider = *provider};
+    ETWKM_CONNECTION reply;
+    NTSTATUS status = NtTraceControl(ETWKM_CONTROL, &r, sizeof(r), r.Channel ? nullptr : &reply,
+                                      r.Channel ? 0 : sizeof(reply), nullptr);
+    if (NT_SUCCESS(status) && !r.Channel)
+        log->Connection = reply;
+    return status;
 }
 
 /* ------------------------------------------------------------------ properties, in and out of the table */
@@ -294,6 +492,14 @@ static ULONG start_trace(PULONGLONG handle_out, PCWSTR name, EVENT_TRACE_PROPERT
     }
     if (!error) {
         ULONG index = (ULONG)(s - table->Sessions);
+        KERNEL_TRACE *log = &g_kernel_traces[index];
+        NTSTATUS status = kernel_stop(log);
+        if (!NT_SUCCESS(status)) {
+            etws_unlock(table);
+            return RtlNtStatusToDosError(status);
+        }
+        kernel_dispose(log);
+        BOOL bridge = kernel_file_mode(p->LogFileMode);
         ULONG next_epoch = s->Epoch + 1;
         if (!next_epoch)
             next_epoch = 1;
@@ -329,10 +535,23 @@ static ULONG start_trace(PULONGLONG handle_out, PCWSTR name, EVENT_TRACE_PROPERT
         LARGE_INTEGER now;
         NtQuerySystemTime(&now);
         s->StartTime = now.QuadPart;
-        NTSTATUS fstatus = full[0] ? etws_open_log_file_nt(s) : STATUS_SUCCESS;
+        HANDLE kernel_file = nullptr;
+        NTSTATUS fstatus = full[0] ? etws_open_log_file_handle_nt(s, bridge ? full : nullptr,
+                                                                 bridge ? &kernel_file : nullptr) : STATUS_SUCCESS;
         if (!NT_SUCCESS(fstatus)) {
             error = RtlNtStatusToDosError(fstatus);
         } else {
+            if (bridge) {
+                log->Epoch = next_epoch;
+                log->Serial = ++g_kernel_serial;
+                log->Mode = mode;
+                log->FlushTimer = p->FlushTimer;
+                log->Source = p->Wnode.Guid;
+                wcscpy(log->Name, name);
+                log->File = kernel_file;
+                log->BufferSize = s->BufferSize;
+                log->FileLimit = (ULONGLONG)p->MaximumFileSize << ((mode & MODE_KBYTES) ? 10 : 20);
+            }
             s->Used = 1;
             etws_changed(table);
             fill_properties(s, p);
@@ -437,10 +656,13 @@ static ULONG control_trace(ULONGLONG handle, PCWSTR name, EVENT_TRACE_PROPERTIES
         return ERROR_WMI_INSTANCE_NOT_FOUND_;
     etws_lock(table);
     ETWS_SESSION *s = handle ? session_by_handle(table, handle) : session_by_name(table, name);
+    KERNEL_TRACE *log = s ? kernel_trace((ULONG)(s - table->Sessions) + ETWS_FIRST_ID, s->Epoch) : nullptr;
+    if (log && !handle && _wcsicmp(log->Name, name))
+        log = nullptr;
     if (!s) {
         error = ERROR_WMI_INSTANCE_NOT_FOUND_;
     } else if (code != CONTROL_QUERY &&
-               !((s->LogFileMode & MODE_PRIVATE_LOGGER) && s->ProcessId == GetCurrentProcessId()) &&
+               (log || !((s->LogFileMode & MODE_PRIVATE_LOGGER) && s->ProcessId == GetCurrentProcessId())) &&
                !may_control()) {
         error = ERROR_ACCESS_DENIED;
     } else {
@@ -455,8 +677,11 @@ static ULONG control_trace(ULONGLONG handle, PCWSTR name, EVENT_TRACE_PROPERTIES
         } else {
             switch (code) {
             case CONTROL_UPDATE:
-                if (p->FlushTimer)
+                if (p->FlushTimer) {
                     s->FlushTimer = p->FlushTimer;
+                    if (log)
+                        log->FlushTimer = p->FlushTimer;
+                }
                 if (p->MaximumBuffers >= s->MinimumBuffers)
                     s->MaximumBuffers = p->MaximumBuffers;
                 if (p->EnableFlags)
@@ -476,34 +701,76 @@ static ULONG control_trace(ULONGLONG handle, PCWSTR name, EVENT_TRACE_PROPERTIES
                         error = ERROR_FILENAME_EXCED_RANGE;
                         break;
                     }
-                    if (s->CurrentFile[0]) {
-                        LARGE_INTEGER now = {};
-                        NtQuerySystemTime(&now);
+                    if (s->CurrentFile[0])
                         etws_flush_file_blocks_nt(s, s->Write, FALSE);
-                        etws_write_file_header_nt(s, FALSE, now.QuadPart);
+                    NTSTATUS status = kernel_flush(log, s);
+                    if (!NT_SUCCESS(status)) {
+                        error = RtlNtStatusToDosError(status);
+                        break;
+                    }
+                    status = finish_trace_file(log, s);
+                    if (!NT_SUCCESS(status)) {
+                        error = RtlNtStatusToDosError(status);
+                        break;
                     }
                     wcscpy(s->File, full);
                     s->FileCounter = 1;
                     s->SwitchPending = 0;
-                    NTSTATUS fstatus = etws_open_log_file_nt(s);
-                    if (!NT_SUCCESS(fstatus)) {
-                        error = RtlNtStatusToDosError(fstatus);
+                    HANDLE file = nullptr;
+                    status = etws_open_log_file_handle_nt(s, log ? full : nullptr, log ? &file : nullptr);
+                    if (!NT_SUCCESS(status)) {
+                        error = RtlNtStatusToDosError(status);
                         break;
+                    }
+                    if (log) {
+                        if (log->File)
+                            NtClose(log->File);
+                        log->File = file;
+                        log->BufferSize = s->BufferSize;
                     }
                 }
                 error = fill_properties(s, p);
                 break;
             case CONTROL_FLUSH:
+            case CONTROL_STOP: {
+                BOOL stopping = code == CONTROL_STOP;
+                NTSTATUS status = stopping && log ? kernel_stop(log) : STATUS_SUCCESS;
+                if (!NT_SUCCESS(status)) {
+                    error = RtlNtStatusToDosError(status);
+                    break;
+                }
+                if (s->CurrentFile[0])
+                    etws_flush_file_blocks_nt(s, s->Write, stopping);
+                status = kernel_flush(log, s);
+                if (!NT_SUCCESS(status)) {
+                    error = RtlNtStatusToDosError(status);
+                    break;
+                }
                 s->FlushedWrite = s->Write;
                 s->PendingFirstTime = 0;
-                if (s->CurrentFile[0]) {
-                    LARGE_INTEGER now = {};
-                    NtQuerySystemTime(&now);
-                    etws_flush_file_blocks_nt(s, s->Write, FALSE);
-                    etws_write_file_header_nt(s, FALSE, now.QuadPart);
+                if (s->CurrentFile[0] || (log && log->File)) {
+                    status = finish_trace_file(log, s);
+                    if (!NT_SUCCESS(status)) {
+                        error = RtlNtStatusToDosError(status);
+                        break;
+                    }
+                    if (stopping && s->SwitchPending)
+                        etws_switch_log_file_nt(s);
                 }
                 error = fill_properties(s, p);
+                if (stopping) {
+                    s->Stopped = 1;
+                    s->Used = 0;
+                    if (log && !(log->Mode & MODE_REAL_TIME))
+                        kernel_dispose(log);
+                    else if (log && log->File) {
+                        NtClose(log->File);
+                        log->File = nullptr;
+                    }
+                    etws_changed(table);
+                }
                 break;
+            }
             case CONTROL_INCREMENT_FILE:
                 if (!(s->LogFileMode & MODE_NEWFILE)) {
                     error = ERROR_INVALID_PARAMETER;
@@ -518,22 +785,6 @@ static ULONG control_trace(ULONGLONG handle, PCWSTR name, EVENT_TRACE_PROPERTIES
                     }
                 }
                 error = fill_properties(s, p);
-                break;
-            case CONTROL_STOP:
-                s->Stopped = 1;
-                s->FlushedWrite = s->Write;
-                s->PendingFirstTime = 0;
-                if (s->CurrentFile[0]) {
-                    LARGE_INTEGER now = {};
-                    NtQuerySystemTime(&now);
-                    etws_flush_file_blocks_nt(s, s->Write, TRUE);
-                    etws_write_file_header_nt(s, FALSE, now.QuadPart);
-                    if (s->SwitchPending)
-                        etws_switch_log_file_nt(s);
-                }
-                error = fill_properties(s, p);
-                s->Used = 0;
-                etws_changed(table);
                 break;
             default:
                 error = fill_properties(s, p);
@@ -815,44 +1066,45 @@ ADVAPI ULONG WINAPI EnableTraceEx2(ULONGLONG handle, const GUID *provider, ULONG
             error = ERROR_INVALID_HANDLE;
         } else if (!((s->LogFileMode & MODE_PRIVATE_LOGGER) && s->ProcessId == GetCurrentProcessId()) && !may_control()) {
             error = ERROR_ACCESS_DENIED;
-        } else if (code == CONTROL_CAPTURE) {
-            for (ULONG i = 0; i < ETWS_MAX_PROVIDERS; i++) {
-                if (s->Providers[i].Used && !memcmp(&s->Providers[i].Guid, provider, sizeof(GUID)))
-                    s->Providers[i].CaptureSeq++;
-            }
-            etws_changed(table);
         } else {
+            ETWS_PROVIDER requested = {
+                .Guid = *provider, .Level = level, .MatchAny = any, .MatchAll = all, .Property = property,
+                .PidCount = filters.PidCount, .HasPackageFilter = filters.HasPackageFilter,
+                .EventIds = filters.EventIds, .Used = TRUE,
+            };
+            memcpy(requested.Pids, filters.Pids, sizeof(requested.Pids));
+            memcpy(requested.Executables, filters.Executables, sizeof(requested.Executables));
             ETWS_PROVIDER *slot = nullptr, *free_slot = nullptr;
             for (ULONG i = 0; i < ETWS_MAX_PROVIDERS; i++) {
-                if (s->Providers[i].Used && !memcmp(&s->Providers[i].Guid, provider, sizeof(GUID)))
+                if (s->Providers[i].Used && !memcmp(&s->Providers[i].Guid, &requested.Guid, sizeof(GUID)))
                     slot = &s->Providers[i];
                 else if (!s->Providers[i].Used && !free_slot)
                     free_slot = &s->Providers[i];
             }
-            if (code == CONTROL_DISABLE) {
-                if (slot)
-                    slot->Used = 0;
-            } else if (slot || free_slot) {
-                if (!slot) {
-                    slot = free_slot;
-                    memset(slot, 0, sizeof(*slot));
-                    slot->Guid = *provider;
-                }
-                slot->Level = level;
-                slot->MatchAny = any;
-                slot->MatchAll = all;
-                slot->Property = property;
-                slot->PidCount = filters.PidCount;
-                slot->HasPackageFilter = filters.HasPackageFilter;
-                memcpy(slot->Pids, filters.Pids, sizeof(slot->Pids));
-                memcpy(slot->Executables, filters.Executables, sizeof(slot->Executables));
-                slot->EventIds = filters.EventIds;
-                slot->Used = 1;
-            } else {
+            if (code == CONTROL_ENABLE && !slot && !free_slot) {
                 error = ERROR_NO_SYSTEM_RESOURCES;
+            } else {
+                KERNEL_TRACE *log = kernel_trace((ULONG)(s - table->Sessions) + ETWS_FIRST_ID, s->Epoch);
+                NTSTATUS status = kernel_enable(log, &requested, code);
+                /* The old user-only control path also works with older kernels,
+                 * reserved kernel providers and callers without channel access. */
+                if (!NT_SUCCESS(status) && status != STATUS_NOT_SUPPORTED &&
+                    (status != STATUS_ACCESS_DENIED || (log && log->Connection.Channel)))
+                    error = RtlNtStatusToDosError(status);
+                if (!error) {
+                    if (code == CONTROL_CAPTURE) {
+                        if (slot)
+                            slot->CaptureSeq++;
+                    } else if (code == CONTROL_DISABLE) {
+                        if (slot)
+                            slot->Used = 0;
+                    } else {
+                        requested.CaptureSeq = slot ? slot->CaptureSeq : 0;
+                        *(slot ? slot : free_slot) = requested;
+                    }
+                    etws_changed(table);
+                }
             }
-            if (!error)
-                etws_changed(table);
         }
         etws_unlock(table);
     }
@@ -1504,6 +1756,7 @@ typedef struct CONSUMER {
     BOOL Processing;
     BOOL Done;
     BOOL RealTime;
+    BOOL PreferKernel;
     ULONG Mode;
     WCHAR Logger[128];
     WCHAR File[260];
@@ -1514,6 +1767,7 @@ typedef struct CONSUMER {
     ULONG Session;
     ULONG Epoch;
     ULONGLONG Cursor;
+    ULONGLONG KernelSerial, KernelCursor;
     ULONGLONG Start;
     LONGLONG LastTime;
     HANDLE FileHandle;
@@ -1552,7 +1806,7 @@ static ULONGLONG open_trace(EVENT_TRACE_LOGFILEW_ *logfile)
         return open_failed(ERROR_INVALID_PARAMETER);
     ULONG session = 0;
     ULONG epoch = 0;
-    ULONGLONG cursor = 0;
+    ULONGLONG cursor = 0, kernel_serial = 0, kernel_cursor = 0;
     HANDLE file = INVALID_HANDLE_VALUE;
     ETWS_ETL_HEADER etl_hdr = {};
     if (real_time) {
@@ -1562,9 +1816,15 @@ static ULONGLONG open_trace(EVENT_TRACE_LOGFILEW_ *logfile)
         etws_lock(table);
         ETWS_SESSION *s = session_by_name(table, logfile->LoggerName);
         if (s) {
-            session = s->Id;
+            session = (ULONG)(s - table->Sessions) + ETWS_FIRST_ID;
             epoch = s->Epoch;
             cursor = s->Write;
+            KERNEL_TRACE *log = kernel_trace(session, epoch);
+            if (log && (log->Mode & MODE_REAL_TIME) && !_wcsicmp(log->Name, logfile->LoggerName) && may_control()) {
+                kernel_serial = log->Serial;
+                if (log->Connection.View)
+                    kernel_cursor = __atomic_load_n(&kernel_view(log)->Published, __ATOMIC_ACQUIRE);
+            }
         }
         etws_unlock(table);
         if (!s)
@@ -1607,6 +1867,8 @@ static ULONGLONG open_trace(EVENT_TRACE_LOGFILEW_ *logfile)
     c->Session = session;
     c->Epoch = epoch;
     c->Cursor = cursor;
+    c->KernelSerial = kernel_serial;
+    c->KernelCursor = kernel_cursor;
     c->FileHandle = file;
     c->FileBlockSize = real_time ? 0 : etl_hdr.BufferSize * 1024;
     c->FileBlockIndex = 1;
@@ -1651,10 +1913,48 @@ ADVAPI ULONGLONG WINAPI OpenTraceA(EVENT_TRACE_LOGFILEW_ *logfile)
     return handle;
 }
 
-typedef struct READ_RECORD {
-    BOOL Have;
-    BYTE *Data;
-} READ_RECORD;
+static BOOL next_kernel_event(CONSUMER *c, BYTE **buffer, ULONG *capacity, BOOL *finished)
+{
+    KERNEL_TRACE *log = kernel_trace(c->Session, c->Epoch);
+    if (!log || log->Serial != c->KernelSerial || !log->Connection.View)
+        return FALSE;
+    const ETWKM_VIEW *view = kernel_view(log);
+    ULONGLONG published = __atomic_load_n(&view->Published, __ATOMIC_ACQUIRE);
+    if (c->KernelCursor >= published)
+        return FALSE;
+    ULONGLONG limit = published;
+    if (!*finished && log->FlushTimer) {
+        if (published > log->Flushed) {
+            ULONGLONG now = GetTickCount64();
+            if (!log->BatchStart)
+                log->BatchStart = now + 1;
+            if (now + 1 - log->BatchStart >= (ULONGLONG)log->FlushTimer * 2000) {
+                log->Flushed = published;
+                log->BatchStart = 0;
+            }
+        }
+        limit = log->Flushed;
+    }
+    if (c->KernelCursor >= limit)
+        return FALSE;
+    if (*capacity < ETWKM_MAX_RECORD) {
+        BYTE *memory = AdvAlloc(ETWKM_MAX_RECORD);
+        if (!memory) {
+            c->KernelCursor = limit;
+            return FALSE;
+        }
+        AdvFree(*buffer);
+        *buffer = memory;
+        *capacity = ETWKM_MAX_RECORD;
+    }
+    while (c->KernelCursor < limit) {
+        if (kernel_record(view, limit, &c->KernelCursor, *buffer)) {
+            *finished = FALSE;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
 
 /* takes the next event of a consumer into a buffer of the caller's, or says there is none. */
 static BOOL next_event(CONSUMER *c, BYTE **buffer, ULONG *capacity, BOOL *finished)
@@ -1673,6 +1973,13 @@ static BOOL next_event(CONSUMER *c, BYTE **buffer, ULONG *capacity, BOOL *finish
         if (!s || s->Epoch != c->Epoch) {
             *finished = TRUE;
         } else {
+            if (c->KernelSerial && c->PreferKernel) {
+                c->PreferKernel = FALSE;
+                if (next_kernel_event(c, buffer, capacity, finished)) {
+                    etws_unlock(table);
+                    return TRUE;
+                }
+            }
             if (s->FlushTimer && !s->Stopped && s->PendingFirstTime) {
                 LARGE_INTEGER now = {};
                 NtQuerySystemTime(&now);
@@ -1712,6 +2019,12 @@ static BOOL next_event(CONSUMER *c, BYTE **buffer, ULONG *capacity, BOOL *finish
             }
             if (!got && !s->Used && c->Cursor >= s->Write)
                 *finished = TRUE;
+            if (c->KernelSerial) {
+                if (got)
+                    c->PreferKernel = TRUE;
+                else
+                    got = next_kernel_event(c, buffer, capacity, finished);
+            }
         }
         etws_unlock(table);
         return got;
@@ -1767,6 +2080,10 @@ static void deliver_event(CONSUMER *c, const ETWS_RECORD *r)
 {
     const BYTE *payload = (const BYTE *)r + sizeof(*r);
     if (c->RecordCallback) {
+        struct {
+            USHORT Reserved, Type, Linkage, Size;
+            ULONGLONG Address;
+        } related = {.Type = 1, .Size = sizeof(GUID), .Address = (ULONG_PTR)&r->Related};
         EVENT_RECORD_ event = {};
         event.Size = 80; /* sizeof(EVENT_HEADER), not sizeof(EVENT_RECORD) */
         event.Flags = r->Reserved == 0x20 || r->Reserved == 0x40 ? (USHORT)r->Reserved
@@ -1784,6 +2101,11 @@ static void deliver_event(CONSUMER *c, const ETWS_RECORD *r)
         event.Keyword = r->Keyword;
         event.ActivityId = r->Activity;
         event.LoggerId = (USHORT)c->Session;
+        if (r->Reserved == ETWKM_RECORD_RELATED) {
+            event.Flags = 0x41; /* EVENT_HEADER_FLAG_64_BIT_HEADER | EVENT_HEADER_FLAG_EXTENDED_INFO */
+            event.ExtendedDataCount = 1;
+            event.ExtendedData = &related;
+        }
         event.UserDataLength = (USHORT)r->PayloadSize;
         event.UserData = (PVOID)payload;
         event.UserContext = c->Context;

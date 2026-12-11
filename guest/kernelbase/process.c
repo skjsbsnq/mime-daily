@@ -2054,16 +2054,18 @@ BOOL WINAPI SetProcessMitigationPolicy(PROCESS_MITIGATION_POLICY policy, PVOID b
  * the options a program can ask for, in the same two words as the creation flags, with 3 in each field Windows takes.
  * The words are built here, not by the kernel.
  */
-static void mitigation_options_mask(ULONG64 *mask, SIZE_T length)
+static void mitigation_options_mask(void *buffer, SIZE_T length)
 {
-    static const ULONG64 template[2] = {0x3333333333333307ull, 0x0333333333333330ull};
-    memset(mask, 0, length);
-    SIZE_T fields = length * 8 / 4;
-    for (SIZE_T i = 0; i < fields; i++) {
-        SIZE_T word = i * 4 / 64, shift = i * 4 % 64;
-        if (word < 2 && ((template[word] >> shift) & 3))
-            mask[word] |= (ULONG64)(i < 40 ? 3 : 0) << shift;
-    }
+    /* Callers use this mask to choose optional creation mitigations. The kernel
+     * rejects CFG, strict CFG, and binary signature enforcement. */
+    static const ULONG64 mask[2] = {
+        0x3333333333333303ull & ~((3ull << 40) | (3ull << 44)),
+        0x0333333333333330ull & ~(3ull << 8),
+    };
+    SIZE_T copied = length < sizeof(mask) ? length : sizeof(mask);
+    memcpy(buffer, mask, copied);
+    if (length > copied)
+        memset((BYTE *)buffer + copied, 0, length - copied);
 }
 
 BOOL WINAPI GetProcessMitigationPolicy(HANDLE process, PROCESS_MITIGATION_POLICY policy, PVOID buffer, SIZE_T length)

@@ -783,20 +783,16 @@ HANDLE WINAPI DhcpOpenGlobalEvent(void)
 /* the generated duid of the dhcpv6 client is removed so the next one is made again. */
 DWORD WINAPI DhcpClient_Generalize(void)
 {
-    HMODULE module = LoadLibraryW(L"advapi32.dll");
-    typedef LONG(WINAPI * OPEN)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
-    typedef LONG(WINAPI * DELETE_VALUE)(HKEY, const WCHAR *);
-    typedef LONG(WINAPI * CLOSE)(HKEY);
-    OPEN open = module ? (OPEN)GetProcAddress(module, "RegOpenKeyExW") : nullptr;
-    DELETE_VALUE delete_value = module ? (DELETE_VALUE)GetProcAddress(module, "RegDeleteValueW") : nullptr;
-    CLOSE close = module ? (CLOSE)GetProcAddress(module, "RegCloseKey") : nullptr;
     HKEY key;
-    if (open && delete_value && close &&
-        !open(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services\\Tcpip6\\Parameters", 0, 0xF003F, &key)) {
-        delete_value(key, L"Dhcpv6DUID");
-        close(key);
+    LSTATUS error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services\\Tcpip6\\Parameters",
+                                  0, KEY_SET_VALUE, &key);
+    if (!error) {
+        error = RegDeleteValueW(key, L"Dhcpv6DUID");
+        RegCloseKey(key);
     }
-    return ERROR_SUCCESS;
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        return ERROR_SUCCESS;
+    return error;
 }
 
 /* ------------------------------------------------------------------ multicast address allocation */

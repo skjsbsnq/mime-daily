@@ -1480,10 +1480,7 @@ void SamStart(void)
     RPC_STATUS status = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
                                                (RPC_WSTR)L"samss lpc", endpoint_sd);
     if (!status)
-        status = RpcServerRegisterIf3(samr_s_ifspec, nullptr, nullptr,
-                                      RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY | RPC_IF_SEC_NO_CACHE,
-                                      RPC_C_LISTEN_MAX_CALLS_DEFAULT, SCM_MAX_MESSAGE, allow_local,
-                                      endpoint_sd);
+        status = I_RpcMimeRegisterLocalInterface(samr_s_ifspec, L"samss lpc", SCM_MAX_MESSAGE, allow_local);
     if (status)
         SvcLog("samr: the rpc server did not start: %u", status);
 }

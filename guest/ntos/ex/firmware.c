@@ -315,6 +315,9 @@ static PUCHAR nv_read_slot(PFILE_OBJECT file, ULONG64 file_size, ULONG slot, NV_
     return payload;
 }
 
+static BOOLEAN read_only(PCWSTR name, const GUID *guid);
+static BOOLEAN authenticated(PCWSTR name, const GUID *guid);
+
 static void nv_parse(const UCHAR *p, ULONG length)
 {
     ULONG at = 0;
@@ -330,12 +333,18 @@ static void nv_parse(const UCHAR *p, ULONG length)
         ULONG room = length - at - NV_RECORD_HEADER;
         if (name_bytes < 2 || name_bytes > (EFI_MAX_NAME_CHARS + 1) * sizeof(WCHAR) || (name_bytes & 1) ||
             align4(name_bytes) > room || data_size > room - align4(name_bytes) ||
+            align4(data_size) > room - align4(name_bytes) ||
             !(attributes & EFI_VARIABLE_NON_VOLATILE))
             break;
         const WCHAR *name = (const WCHAR *)(p + at + NV_RECORD_HEADER);
         ULONG chars = name_bytes / sizeof(WCHAR) - 1;
         if (name[chars] || wide_length(name) != chars)
             break;
+        if (read_only(name, &guid) || authenticated(name, &guid) ||
+            (attributes & (EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS | EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS))) {
+            at += NV_RECORD_HEADER + align4(name_bytes) + align4(data_size);
+            continue;
+        }
         EFI_VAR *var = variable_allocate(name, chars, &guid, attributes, data_size);
         if (!var)
             break;
@@ -381,14 +390,13 @@ static void nv_load(void)
 /* ------------------------------------------------------------------ the variable services */
 
 /*
- * the variables of the firmware setup: secure boot is on, its keys enrolled and the setup mode closed, as the uefi
- * configuration of a surface leaves it. the firmware owns them and refuses writes.
+ * The guest firmware has no enrolled platform key or authenticated boot chain.
  */
 static const struct {
     PCWSTR Name;
     UCHAR Value;
 } g_firmware_variables[] = {
-    {L"SecureBoot", 1}, {L"SetupMode", 0}, {L"AuditMode", 0}, {L"DeployedMode", 1}, {L"VendorKeys", 1},
+    {L"SecureBoot", 0}, {L"SetupMode", 1}, {L"AuditMode", 0}, {L"DeployedMode", 0}, {L"VendorKeys", 1},
 };
 
 static void store_populate(void)

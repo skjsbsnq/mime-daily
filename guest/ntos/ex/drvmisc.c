@@ -149,15 +149,20 @@ PVOID NTAPI PsGetProcessWow64Process(PEPROCESS process)
 /* the process stays until the release, or the acquisition fails when it is ending. */
 NTSTATUS NTAPI PsAcquireProcessExitSynchronization(PEPROCESS process)
 {
-    if (process->Exited)
+    KeEnterCriticalRegion();
+    if (!ExAcquireRundownProtection(&process->ExitRundown)) {
+        KeLeaveCriticalRegion();
         return STATUS_PROCESS_IS_TERMINATING;
+    }
     ObReferenceObject(process);
     return STATUS_SUCCESS;
 }
 
 void NTAPI PsReleaseProcessExitSynchronization(PEPROCESS process)
 {
+    ExReleaseRundownProtection(&process->ExitRundown);
     ObDereferenceObject(process);
+    KeLeaveCriticalRegion();
 }
 
 NTSTATUS NTAPI NtGetContextThread(HANDLE handle, PCONTEXT context);

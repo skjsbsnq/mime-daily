@@ -38,23 +38,37 @@ void mvk_log(const char *fmt, ...)
     OutputDebugStringA(text);
 }
 
+/* Win32k retains this process's ring until exit. Its producer must retain its
+ * lock, sequence and object-ID state for the same lifetime. */
+static BOOL runtime_pinned;
+
 BOOL mvk_connect(void)
 {
-    if (g_header)
+    if (__atomic_load_n(&g_header, __ATOMIC_ACQUIRE))
         return TRUE;
     AcquireSRWLockExclusive(&g_connect_lock);
     if (!g_header) {
-        PVOID base = nullptr;
-        if (NT_SUCCESS(NtGdiMimeVkOpen(&base)) && base) {
-            g_base = base;
-            g_ring = g_base + MVK_RING_OFFSET;
-            g_reply = g_base + MVK_REPLY_OFFSET;
-            g_tls = TlsAlloc();
-            __atomic_store_n(&g_header, (MvkHeader *)g_base, __ATOMIC_RELEASE);
+        HMODULE self;
+        if (!runtime_pinned)
+            runtime_pinned = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                                (LPCWSTR)(const void *)&runtime_pinned, &self);
+        DWORD tls = runtime_pinned ? TlsAlloc() : TLS_OUT_OF_INDEXES;
+        if (tls != TLS_OUT_OF_INDEXES) {
+            PVOID base = nullptr;
+            if (NT_SUCCESS(NtGdiMimeVkOpen(&base)) && base) {
+                g_tls = tls;
+                g_base = base;
+                g_ring = g_base + MVK_RING_OFFSET;
+                g_reply = g_base + MVK_REPLY_OFFSET;
+                __atomic_store_n(&g_header, (MvkHeader *)g_base, __ATOMIC_RELEASE);
+            } else {
+                TlsFree(tls);
+            }
         }
     }
+    BOOL connected = g_header != nullptr;
     ReleaseSRWLockExclusive(&g_connect_lock);
-    return g_header != nullptr;
+    return connected;
 }
 
 /* ------------------------------------------------------------------ ids */
@@ -119,13 +133,13 @@ void *mvk_block_alloc(SIZE_T size, ULONG64 *pa)
     return base;
 }
 
-static void release_deferred(BOOL all)
+static void release_deferred(void)
 {
     uint64_t done = g_header ? __atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) : ~0ull;
     AcquireSRWLockExclusive(&g_block_lock);
     for (Deferred **link = &g_deferred; *link;) {
         Deferred *d = *link;
-        if (all || d->serial <= done) {
+        if (d->serial <= done) {
             *link = d->next;
             NtGdiMimeVkFree(d->base);
             HeapFree(GetProcessHeap(), 0, d);
@@ -195,7 +209,12 @@ static Scratch *scratch(void)
             return nullptr;
         s->size = 64 << 10;
         s->buffer = HeapAlloc(GetProcessHeap(), 0, s->size);
-        TlsSetValue(g_tls, s);
+        if (!s->buffer || !TlsSetValue(g_tls, s)) {
+            if (s->buffer)
+                HeapFree(GetProcessHeap(), 0, s->buffer);
+            HeapFree(GetProcessHeap(), 0, s);
+            return nullptr;
+        }
     }
     return s;
 }
@@ -231,8 +250,10 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
     if (MVK_RING_SIZE - at < size)
         needed += MVK_RING_SIZE - at;
     while (put + needed - __atomic_load_n(&g_header->get, __ATOMIC_ACQUIRE) > MVK_RING_SIZE) {
-        if (g_header->lost)
-            break;
+        if (mvk_lost()) {
+            ReleaseSRWLockExclusive(&g_ring_lock);
+            return serial;
+        }
         if (__atomic_load_n(&g_header->host_idle, __ATOMIC_SEQ_CST))
             NtGdiMimeVkKick();
         YieldProcessor();
@@ -240,7 +261,7 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
     if (MVK_RING_SIZE - at < size) {
         /* pad the end of the ring with a nop when one fits. */
         if (MVK_RING_SIZE - at >= sizeof(MvkCallHeader)) {
-            MvkCallHeader nop = {MVK_OP_NOP, MVK_RING_SIZE - at, serial, MVK_NO_REPLY, 0};
+            MvkCallHeader nop = {MVK_OP_NOP, MVK_RING_SIZE - at, serial - 1, MVK_NO_REPLY, 0};
             memcpy(g_ring + at, &nop, sizeof(nop));
         }
         put += MVK_RING_SIZE - at;
@@ -264,7 +285,7 @@ void mvk_call_end(MvkEncoder *e)
     }
     submit(e, MVK_NO_REPLY, 0);
     if (g_deferred)
-        release_deferred(FALSE);
+        release_deferred();
 }
 
 uint64_t mvk_last_serial(void)
@@ -290,21 +311,91 @@ uint64_t mvk_events(void)
     return g_header ? __atomic_load_n(&g_header->events, __ATOMIC_ACQUIRE) : 0;
 }
 
-/* FALSE when no event ended the wait: the time ran out or the connection is lost. */
-BOOL mvk_wait_events(uint64_t seen, ULONG timeout_ms, BOOL spin)
+/* Wait for either GPU progress or the D3D12 waiter's local registration event. */
+NTSTATUS mvk_wait_events(uint64_t seen, ULONG timeout_ms, BOOL spin, HANDLE interrupt)
 {
     /* a short spin catches work about to finish without sleeping. */
     for (int i = 0; i < (spin ? 20000 : 1); i++) {
         if (g_header->lost)
-            return FALSE;
+            return STATUS_DEVICE_REMOVED;
         if (__atomic_load_n(&g_header->events, __ATOMIC_ACQUIRE) != seen)
-            return TRUE;
+            return STATUS_SUCCESS;
         YieldProcessor();
     }
-    return NtGdiMimeVkWait(MVK_WAIT_EVENTS | seen, timeout_ms) == STATUS_SUCCESS;
+    if (interrupt) {
+        MvkEventWait request = {seen, (ULONG_PTR)interrupt};
+        return NtGdiMimeVkWait(MVK_WAIT_WITH_EVENT | (ULONG_PTR)&request, timeout_ms);
+    }
+    return NtGdiMimeVkWait(MVK_WAIT_EVENTS | seen, timeout_ms);
 }
 
+#define RESULT_SLOTS 8
+#define RESULT_SIZE 16u
+#define MAIN_REPLY_SIZE (MVK_REPLY_SIZE - RESULT_SLOTS * RESULT_SIZE)
+
+static volatile LONG g_results;
 static MvkDecoder g_reply_decoder;
+static volatile LONG g_d12_slots;
+
+VKAPI_ATTR uint32_t VKAPI_CALL mvk_d12_reserve_slot(void)
+{
+    if (!g_header || mvk_lost())
+        return MVK_D12_NO_SLOT;
+    for (uint32_t i = 0; i < MVK_D12_SUBMIT_SLOTS; i++) {
+        LONG bit = (LONG)(1u << i);
+        if (!(InterlockedOr(&g_d12_slots, bit) & bit)) {
+            __atomic_store_n(&g_header->d12_submit_status[i], VK_SUCCESS, __ATOMIC_RELEASE);
+            return i;
+        }
+    }
+    return MVK_D12_NO_SLOT;
+}
+
+VKAPI_ATTR void VKAPI_CALL mvk_d12_release_slot(uint32_t slot)
+{
+    if (slot >= MVK_D12_SUBMIT_SLOTS)
+        return;
+    /* A later owner must never inherit an error from work still in the ring. */
+    mvk_wait_serial(mvk_last_serial());
+    InterlockedAnd(&g_d12_slots, (LONG)~(1u << slot));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_submit_status(uint32_t slot, VkBool32 drain)
+{
+    if (!g_header || mvk_lost() || slot >= MVK_D12_SUBMIT_SLOTS)
+        return VK_ERROR_DEVICE_LOST;
+    if (drain) {
+        mvk_wait_serial(mvk_last_serial());
+        if (mvk_lost())
+            return VK_ERROR_DEVICE_LOST;
+    }
+    return (VkResult)__atomic_load_n(&g_header->d12_submit_status[slot], __ATOMIC_ACQUIRE);
+}
+
+/* A fixed-size result can complete without owning the general query buffer. */
+VkResult mvk_call_result(MvkEncoder *e)
+{
+    if (!e)
+        return VK_ERROR_DEVICE_LOST;
+    if (e->overflow)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (unsigned i = 0; i < RESULT_SLOTS; i++) {
+        LONG bit = 1L << i;
+        if (InterlockedOr(&g_results, bit) & bit)
+            continue;
+        uint32_t offset = MAIN_REPLY_SIZE + i * RESULT_SIZE;
+        uint32_t *reply = (uint32_t *)(g_reply + offset);
+        reply[0] = 1;
+        mvk_wait_serial(submit(e, offset, RESULT_SIZE));
+        VkResult result = g_header->lost || reply[0] ? VK_ERROR_DEVICE_LOST : (VkResult)reply[2];
+        InterlockedAnd(&g_results, ~bit);
+        return result;
+    }
+    MvkDecoder *d = mvk_call_wait(e);
+    VkResult result = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
+    mvk_call_done(d);
+    return result;
+}
 
 /* there is one reply slot: a thread holds it from its query until it read the reply. */
 MvkDecoder *mvk_call_wait(MvkEncoder *e)
@@ -312,7 +403,7 @@ MvkDecoder *mvk_call_wait(MvkEncoder *e)
     if (!e || e->overflow)
         return nullptr;
     AcquireSRWLockExclusive(&g_reply_lock);
-    uint64_t serial = submit(e, 0, MVK_REPLY_SIZE);
+    uint64_t serial = submit(e, 0, MAIN_REPLY_SIZE);
     mvk_wait_serial(serial);
     uint32_t status = 1;
     memcpy(&status, g_reply, 4);
@@ -320,7 +411,7 @@ MvkDecoder *mvk_call_wait(MvkEncoder *e)
         ReleaseSRWLockExclusive(&g_reply_lock);
         return nullptr;
     }
-    g_reply_decoder = (MvkDecoder){g_reply, g_reply + 8, g_reply + MVK_REPLY_SIZE, 0, nullptr, nullptr, 0, 0};
+    g_reply_decoder = (MvkDecoder){g_reply, g_reply + 8, g_reply + MAIN_REPLY_SIZE, 0, nullptr, nullptr, 0, 0};
     return &g_reply_decoder;
 }
 
@@ -390,12 +481,21 @@ uint64_t mvk_get_handle(MvkDecoder *d, int dispatchable)
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
-    if (reason == DLL_PROCESS_DETACH && g_header)
-        release_deferred(TRUE);
+    /* Commands are copied into the ring. No submitted command retains the
+     * encoder's heap memory. The host owns GPU teardown in VkFreeProcess. */
+    if (reason == DLL_THREAD_DETACH && __atomic_load_n(&g_header, __ATOMIC_ACQUIRE)) {
+        Scratch *s = TlsGetValue(g_tls);
+        if (s) {
+            TlsSetValue(g_tls, nullptr);
+            HeapFree(GetProcessHeap(), 0, s->buffer);
+            HeapFree(GetProcessHeap(), 0, s);
+        }
+    }
     return TRUE;
 }
 
 volatile uint64_t *mvk_mirrors(void) { return g_header ? g_header->mirror : nullptr; }
+volatile uint64_t *mvk_mirror_wake(void) { return g_header ? g_header->mirror_wake : nullptr; }
 
 uint64_t mvk_done_serial(void)
 {

@@ -6,8 +6,14 @@
 #ifndef MIME_DXGI_MIME_H
 #define MIME_DXGI_MIME_H
 
+/* Private flag for a DComp HWND swap chain. */
+#define MIME_DXGI_PRESENT_COMPOSITOR 0x80000000u
+
 #include <mime/win32/winbase.h>
 #include <mime/win32/dxgi.h>
+
+/* Marks a command list whose submission result DComp needs before presenting. */
+MIME_DEFINE_GUID(MIME_D3D11_COMPOSITOR_COMMANDS, 0x2fcec508, 0x8f29, 0x47b4, 0xa6, 0xef, 0x8d, 0x58, 0x3d, 0xff, 0xcf, 0xf2);
 
 /* an adapter's vulkan objects: raw handles and vkGetInstanceProcAddr. */
 typedef struct MIME_DXGI_VULKAN {
@@ -114,6 +120,16 @@ typedef struct IMimeDXGICompositionSource IMimeDXGICompositionSource;
     void(STDMETHODCALLTYPE *RemoveListener)(T * This, void *context);
 MIME_COM_INTERFACE(IMimeDXGICompositionSource)
 MIME_DEFINE_GUID(IID_IMimeDXGICompositionSource, 0x9C4E1D07, 0x5B2A, 0x4F83, 0xA6, 0xD1, 0x2E, 0x70, 0x38, 0xB5, 0xC9, 0x1F);
+
+/* A single unchanged, full-client composition source can present the window itself.
+ * S_FALSE means the compositor should keep drawing until the source presents. */
+typedef struct IMimeDXGICompositionDirect IMimeDXGICompositionDirect;
+#define IMimeDXGICompositionDirect_METHODS(T) \
+    MIME_IUNKNOWN_METHODS(T) \
+    HRESULT(STDMETHODCALLTYPE *Attach)(T *This, HWND window, IUnknown *device); \
+    void(STDMETHODCALLTYPE *Detach)(T *This, HWND window);
+MIME_COM_INTERFACE(IMimeDXGICompositionDirect)
+MIME_DEFINE_GUID(IID_IMimeDXGICompositionDirect, 0x64359EF7, 0xC465, 0x45AC, 0xB7, 0x1E, 0x08, 0xDA, 0x10, 0x63, 0x04, 0x90);
 
 /*
  * implemented by the textures of the software device direct3d 11 gives for warp when the machine has no gpu: the

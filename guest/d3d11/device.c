@@ -4,6 +4,7 @@
  */
 #include "d3d11_private.h"
 #include "present_latency.h"
+#include <mime/mvk_wire.h>
 
 HRESULT D3dHeapInit(D3dDevice *device);
 void D3dHeapDestroy(D3dDevice *device);
@@ -55,14 +56,14 @@ HRESULT D3dCheckResult(D3dDevice *device, VkResult result)
     default:
         return E_FAIL;
     }
+    AcquireSRWLockExclusive(&device->removed_lock);
     if (InterlockedCompareExchange((volatile LONG *)&device->removed, DXGI_ERROR_DEVICE_REMOVED, S_OK) == S_OK) {
         D3dLog("d3d11: the device was lost");
-        AcquireSRWLockShared(&device->removed_lock);
         for (UINT i = 0; i < D3D_REMOVED_EVENTS; i++)
             if (device->removed_events[i].event)
                 SetEvent(device->removed_events[i].event);
-        ReleaseSRWLockShared(&device->removed_lock);
     }
+    ReleaseSRWLockExclusive(&device->removed_lock);
     return DXGI_ERROR_DEVICE_REMOVED;
 }
 
@@ -79,7 +80,7 @@ UINT64 D3dCompleted(D3dDevice *device)
     return device->completed;
 }
 
-void D3dWaitSerial(D3dDevice *device, UINT64 serial)
+static void wait_serial(D3dDevice *device, UINT64 serial, PFN_vkWaitSemaphores wait_semaphores)
 {
     if (serial >= device->next_serial)
         serial = device->next_serial - 1;
@@ -89,7 +90,7 @@ void D3dWaitSerial(D3dDevice *device, UINT64 serial)
     wait.semaphoreCount = 1;
     wait.pSemaphores = &device->timeline;
     wait.pValues = &serial;
-    VkResult r = device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
+    VkResult r = wait_semaphores(device->vk.device, &wait, UINT64_MAX);
     if (r == VK_SUCCESS && serial > device->completed) {
         device->completed = serial;
         D3dCollectGarbage(device);
@@ -98,9 +99,20 @@ void D3dWaitSerial(D3dDevice *device, UINT64 serial)
     }
 }
 
+void D3dWaitSerial(D3dDevice *device, UINT64 serial)
+{
+    wait_serial(device, serial, device->vk.vkWaitSemaphores);
+}
+
+void D3dWaitPresentSerial(D3dDevice *device, UINT64 serial)
+{
+    PFN_vkWaitSemaphores wait = device->vk.wait_present_serial;
+    wait_serial(device, serial, wait ? wait : device->vk.vkWaitSemaphores);
+}
+
 /* submits the init commands, then cmd if any. returns the serial the submission signals. */
 UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
-                 const VkSemaphoreSubmitInfo *signal)
+                 const VkSemaphoreSubmitInfo *signal, BOOL checked)
 {
     VkCommandBuffer init = D3dTakeInitCommands(device);
     AcquireSRWLockExclusive(device->queue_lock);
@@ -141,10 +153,17 @@ UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmit
     submit.pCommandBufferInfos = buffers;
     submit.signalSemaphoreInfoCount = signal ? 2 : 1;
     submit.pSignalSemaphoreInfos = signals;
-    VkResult submitted = device->vk.vkQueueSubmit2(device->queue, 1, &submit, VK_NULL_HANDLE);
+    PFN_vkQueueSubmit2 send = device->vk.vkQueueSubmit2;
+    if (checked)
+        send = (PFN_vkQueueSubmit2)device->vk.vkGetDeviceProcAddr(device->vk.device, MVK_CHECKED_SUBMIT2);
+    VkResult submitted = send ? send(device->queue, 1, &submit, VK_NULL_HANDLE) : VK_ERROR_DEVICE_LOST;
     if (submitted != VK_SUCCESS) {
         D3dLog("d3d11: vkQueueSubmit2 failed (%d)", (int)submitted);
-        D3dCheckResult(device, submitted);
+        D3dCheckResult(device, VK_ERROR_DEVICE_LOST);
+        ReleaseSRWLockExclusive(device->queue_lock);
+        if (init)
+            D3dInitDone(device);
+        return 0;
     }
     device->next_serial = serial + 1;
     device->renames = 0;
@@ -165,7 +184,7 @@ void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value)
             return;
         }
         ReleaseSRWLockExclusive(device->queue_lock);
-        D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr);
+        D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr, FALSE);
     }
 }
 
@@ -231,10 +250,10 @@ void D3dBarrier(VkCommandBuffer cmd, D3dDevice *device)
  * the host serves one vulkan device per process, so a process's direct3d 11 and 12 devices share it and take turns
  * on its queues. the first to ask creates it, see vkprofile.h, and the last one releases it.
  */
-static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v)
+static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v, BOOL windowed)
 {
     MimeVkShared shared;
-    HRESULT hr = MimeVkAcquire(adapter, v, &shared);
+    HRESULT hr = MimeVkAcquire(adapter, v, windowed, &shared);
     if (FAILED(hr))
         return hr;
     const MimeVkProfile *p = shared.profile;
@@ -255,6 +274,7 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
         (PFN_vkMxShareExportSemaphore)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportSemaphore");
     vk->vkMxShareImportSemaphore =
         (PFN_vkMxShareImportSemaphore)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareImportSemaphore");
+    vk->wait_present_serial = (PFN_vkWaitSemaphores)vk->vkGetDeviceProcAddr(vk->device, MVK_D3D11_WAIT_PRESENT_SERIAL);
     /* direct3d 11 submits on the first queue, whose lock the process's other devices also take. */
     device->queue = (VkQueue)shared.vk->Queues[0];
     device->queue_lock = &shared.vk->QueueLocks[0];
@@ -280,6 +300,7 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
     COPY(has_conservative);
     COPY(has_mesh);
 #undef COPY
+    device->fast_math = p->has_float_controls2;
     /* direct3d 11 has no depth bounds, and the device may enable them for direct3d 12. */
     device->has_depth_bounds = FALSE;
     if (device->has_video) {
@@ -295,7 +316,7 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
 
 static void release_vulkan_device(D3dDevice *device) { MimeVkRelease(&device->shared); }
 
-static HRESULT init_device(D3dDevice *device, IDXGIAdapter *adapter)
+static HRESULT init_device(D3dDevice *device, IDXGIAdapter *adapter, BOOL windowed)
 {
     IMimeDXGIAdapter *mime = nullptr;
     if (FAILED(adapter->lpVtbl->QueryInterface(adapter, &IID_IMimeDXGIAdapter, (void **)&mime)))
@@ -320,7 +341,7 @@ static HRESULT init_device(D3dDevice *device, IDXGIAdapter *adapter)
     device->properties = props.properties;
     vk->vkGetPhysicalDeviceMemoryProperties(vk->physical, &device->memory);
 
-    HRESULT hr = acquire_vulkan_device(device, adapter, &v);
+    HRESULT hr = acquire_vulkan_device(device, adapter, &v, windowed);
     if (FAILED(hr))
         return hr;
 
@@ -410,6 +431,8 @@ static HRESULT STDMETHODCALLTYPE device_query(ID3D11Device5 *iface, REFIID riid,
         *out = &device->presenter;
     else if (IsEqualGUID(riid, &IID_IMimeD3D11Device))
         *out = &device->mime;
+    else if (IsEqualGUID(riid, &IID_IMimeD3D11CompositionDevice))
+        *out = &device->composition_device;
     else if (IsEqualGUID(riid, &IID_ID3D11Multithread))
         *out = (device->flags & D3D11_CREATE_DEVICE_SINGLETHREADED) ? nullptr : &device->multithread;
     else if ((*out = D3dVideoDeviceInterface(device, riid)) != nullptr)
@@ -896,9 +919,13 @@ static HRESULT STDMETHODCALLTYPE device_create_deferred_context(ID3D11Device5 *i
     if (!context)
         return S_FALSE;
     D3dContext *c;
-    HRESULT hr = D3dCreateContext(impl(iface), D3D11_DEVICE_CONTEXT_DEFERRED, &c);
-    if (SUCCEEDED(hr))
+    D3dDevice *device = impl(iface);
+    HRESULT hr = D3dCreateContext(device, D3D11_DEVICE_CONTEXT_DEFERRED, &c);
+    if (SUCCEEDED(hr)) {
+        /* Public command lists can retain concrete back-buffer handles across Present. */
+        D3dDisableDirectSwapchains(device);
         *context = (ID3D11DeviceContext *)&c->iface;
+    }
     return hr;
 }
 
@@ -1246,6 +1273,8 @@ static HRESULT STDMETHODCALLTYPE device_open_shared_resource_by_name(ID3D11Devic
     if (!name || !resource)
         return E_INVALIDARG;
     *resource = nullptr;
+    if (access != (MIME_SHARED_READ | MIME_SHARED_WRITE))
+        return E_ACCESSDENIED;
     HANDLE handle;
     HRESULT hr = MimeShareOpenName(name, MIME_GFXSHARE_RESOURCE, &handle);
     if (FAILED(hr))
@@ -1294,22 +1323,23 @@ static HRESULT STDMETHODCALLTYPE device_register_device_removed_event(ID3D11Devi
     if (!event || !cookie)
         return E_INVALIDARG;
     HANDLE copy;
-    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
-        return E_INVALIDARG;
-    HRESULT hr = E_OUTOFMEMORY;
+    HRESULT hr = MimeFenceReferenceEvent(event, &copy);
+    if (FAILED(hr))
+        return hr;
+    hr = E_OUTOFMEMORY;
     AcquireSRWLockExclusive(&device->removed_lock);
     for (UINT i = 0; i < D3D_REMOVED_EVENTS; i++)
         if (!device->removed_events[i].event) {
             device->removed_events[i].event = copy;
             device->removed_events[i].cookie = *cookie = (DWORD)InterlockedIncrement(&next);
+            if (device->removed != S_OK)
+                SetEvent(copy);
             hr = S_OK;
             break;
         }
     ReleaseSRWLockExclusive(&device->removed_lock);
     if (FAILED(hr))
         CloseHandle(copy);
-    else if (device->removed != S_OK)
-        SetEvent(copy);
     return hr;
 }
 
@@ -1539,7 +1569,7 @@ static void STDMETHODCALLTYPE dxgi_trim(IDXGIDevice4 *iface)
     /* what was released waits for the next submission, which may not come for a while. */
     EnterCriticalSection(&device->immediate->lock);
     D3dContextFlush(device->immediate);
-    UINT64 serial = D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr);
+    UINT64 serial = D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr, FALSE);
     LeaveCriticalSection(&device->immediate->lock);
     D3dWaitSerial(device, serial);
     D3dMemorySweep(device, TRUE);
@@ -1679,6 +1709,48 @@ static const IMimeD3D11DeviceVtbl mime_vtbl = {
     mime_clear_depth_stencil,
 };
 
+static D3dDevice *composition_impl(IMimeD3D11CompositionDevice *iface)
+{
+    return CONTAINING_RECORD(iface, D3dDevice, composition_device);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_query(IMimeD3D11CompositionDevice *iface, REFIID riid, void **out)
+{
+    return device_query(&composition_impl(iface)->iface, riid, out);
+}
+
+static ULONG STDMETHODCALLTYPE composition_add_ref(IMimeD3D11CompositionDevice *iface)
+{
+    return device_add_ref(&composition_impl(iface)->iface);
+}
+
+static ULONG STDMETHODCALLTYPE composition_release(IMimeD3D11CompositionDevice *iface)
+{
+    return device_release(&composition_impl(iface)->iface);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_context(IMimeD3D11CompositionDevice *iface, ID3D11DeviceContext **context)
+{
+    if (!context)
+        return E_POINTER;
+    D3dDevice *device = composition_impl(iface);
+    D3D_DEVICE_SYNC(device);
+    D3dContext *c;
+    HRESULT hr = D3dCreateContext(device, D3D11_DEVICE_CONTEXT_DEFERRED, &c);
+    *context = SUCCEEDED(hr) ? (ID3D11DeviceContext *)&c->iface : nullptr;
+    return hr;
+}
+
+static void STDMETHODCALLTYPE composition_pin_texture(IMimeD3D11CompositionDevice *iface, ID3D11Resource *texture)
+{
+    if (texture)
+        D3dPinSwapchainBacking(D3dResourceFrom(texture));
+}
+
+static const IMimeD3D11CompositionDeviceVtbl composition_vtbl = {
+    composition_query, composition_add_ref, composition_release, composition_context, composition_pin_texture,
+};
+
 /* ------------------------------------------------------------------ ID3D11Multithread */
 
 static D3dDevice *mt_impl(ID3D11Multithread *iface) { return CONTAINING_RECORD(iface, D3dDevice, multithread); }
@@ -1735,7 +1807,7 @@ static HRESULT choose_level(const D3D_FEATURE_LEVEL *levels, UINT count, D3D_FEA
 }
 
 HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count,
-                        D3dDevice **out)
+                        BOOL windowed, D3dDevice **out)
 {
     D3D_FEATURE_LEVEL level;
     HRESULT hr = choose_level(levels, count, &level);
@@ -1748,6 +1820,7 @@ HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEV
     device->dxgi.lpVtbl = &dxgi_vtbl;
     device->presenter.lpVtbl = &presenter_vtbl;
     device->mime.lpVtbl = &mime_vtbl;
+    device->composition_device.lpVtbl = &composition_vtbl;
     device->multithread.lpVtbl = &mt_vtbl;
     device->refs = 1;
     device->feature_level = level;
@@ -1762,13 +1835,15 @@ HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEV
         /* The ordinary FIFO Present path rechecks completed work by default.
          * A process can restore the event-only wait for comparison or rollback. */
         device->recheck_present_serial = !(length == 1 && value[0] == '0');
+        length = GetEnvironmentVariableA("MIME_D3D11_LAZY_SHADER_STAGES", value, sizeof(value));
+        device->lazy_shader_stages = length == 1 && value[0] == '1';
         SetLastError(error);
     }
     device->adapter = adapter;
     adapter->lpVtbl->AddRef(adapter);
     InitializeCriticalSection(&device->init_lock);
     InitializeCriticalSection(&device->state_lock);
-    hr = init_device(device, adapter);
+    hr = init_device(device, adapter, windowed);
     if (FAILED(hr)) {
         D3dLog("d3d11: device creation failed with %08x", hr);
         destroy_device(device);

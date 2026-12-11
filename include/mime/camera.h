@@ -16,6 +16,13 @@
 #define MIME_CAMERA_HEADER_SIZE 4096u
 #define MIME_CAMERA_MAX_FORMATS 512
 
+enum {
+    MIME_CAMERA_POWER_READ,
+    MIME_CAMERA_POWER_ON,
+    MIME_CAMERA_POWER_OFF,
+    MIME_CAMERA_POWER_QUERY_OFF,
+};
+
 /*
  * formats use the first 32 bits of their Media Foundation subtype, matching DirectX FOURCCs in little-endian
  * order.
@@ -32,6 +39,9 @@ enum {
     MIME_CAMERA_FLAG_FAKE = 1,   /* synthetic host camera. */
     MIME_CAMERA_FLAG_USB = 2,    /* vendor and product are a USB device's. */
 };
+
+/* Kernel WMI query GUID. Each video interface instance returns one MimeCameraInfo. */
+#define MIME_CAMERA_INFO_GUID {0x6b283714, 0xbf65, 0x4473, {0xab, 0x7f, 0x61, 0x08, 0x1f, 0x7b, 0xdf, 0x8c}}
 
 typedef struct MimeCameraInfo {
     uint32_t id;      /* the host's number of the camera, for as long as it stays plugged. */

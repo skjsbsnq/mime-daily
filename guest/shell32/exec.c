@@ -8,6 +8,7 @@
  */
 #include "shell32_private.h"
 #include <mime/feature.h>
+#include <mime/win32/appuribroker.h>
 
 /* ShellExecute's success value, as on windows. */
 #define SE_SUCCESS 42
@@ -160,7 +161,27 @@ static BOOL verb_type(LPCWSTR dot, LPCWSTR verb, LPWSTR type, DWORD chars)
 static LPWSTR build_command(LPCWSTR template, LPCWSTR file, LPCWSTR parameters)
 {
     SIZE_T size = wcslen(template) + 1, file_length = wcslen(file), parameter_length = wcslen(parameters);
-    size += 4 * (file_length + parameter_length) + 4;
+    BOOL has_file = FALSE;
+    for (LPCWSTR p = template; *p; p++) {
+        if (*p != L'%' || !p[1])
+            continue;
+        WCHAR c = *++p;
+        SIZE_T extra = 0;
+        if (c == L'1' || c == L'l' || c == L'L') {
+            extra = file_length;
+            has_file = TRUE;
+        } else if (c == L'*') {
+            extra = parameter_length;
+        }
+        if (extra > SIZE_MAX / sizeof(WCHAR) - size)
+            return nullptr;
+        size += extra;
+    }
+    if (!has_file) {
+        if (file_length + 3 > SIZE_MAX / sizeof(WCHAR) - size)
+            return nullptr;
+        size += file_length + 3;
+    }
     LPWSTR command = ShAlloc(size * sizeof(WCHAR));
     if (!command)
         return nullptr;
@@ -278,6 +299,52 @@ static void *ole_proc(const char *name)
 {
     HMODULE ole = LoadLibraryW(L"ole32.dll");
     return ole ? (void *)GetProcAddress(ole, name) : nullptr;
+}
+
+static BOOL run_url_association(SHELLEXECUTEINFOW *info, PCWSTR scheme, PCWSTR verb, PCWSTR url, PCWSTR parameters)
+{
+    static const WCHAR prefix[] = MIME_APP_URI_PROGID_PREFIX;
+    PCWSTR progid = (info->fMask & SEE_MASK_CLASSKEY) == SEE_MASK_CLASSNAME ? info->lpClass : nullptr;
+    if (!progid || _wcsnicmp(progid, prefix, RTL_NUMBER_OF(prefix) - 1))
+        return run_association(info, scheme, verb, url, parameters);
+
+    PCWSTR digest = progid + RTL_NUMBER_OF(prefix) - 1;
+    if (_wcsicmp(verb, L"open") || (_wcsicmp(scheme, L"http") && _wcsicmp(scheme, L"https")) ||
+        wcsnlen(digest, 65) != 64)
+        return fail(info, ERROR_NO_ASSOCIATION);
+    for (PCWSTR c = digest; *c; c++)
+        if (!(*c >= L'0' && *c <= L'9') && !((*c | 0x20) >= L'a' && (*c | 0x20) <= L'f'))
+            return fail(info, ERROR_NO_ASSOCIATION);
+    if (wcslen(url) >= MIME_APP_URI_URL_CHARS || wcschr(url, L'"'))
+        return fail(info, ERROR_INVALID_NAME);
+
+    HMODULE ole = MimeLoadUriSystemDll(L"ole32.dll");
+    if (!ole)
+        return fail(info, GetLastError());
+    CO_INIT init = (CO_INIT)GetProcAddress(ole, "CoInitializeEx");
+    CO_UNINIT uninit = (CO_UNINIT)GetProcAddress(ole, "CoUninitialize");
+    HRESULT init_hr = init && uninit ? init(nullptr, COINIT_MULTITHREADED) : E_NOINTERFACE;
+    HRESULT hr = init_hr;
+    if (SUCCEEDED(init_hr) || init_hr == RPC_E_CHANGED_MODE) {
+        HMODULE module;
+        IMimeUriActivation *broker;
+        hr = MimeOpenUriActivation(&module, &broker);
+        if (hr == S_OK) {
+            HANDLE *process = (info->fMask & SEE_MASK_NOCLOSEPROCESS) ? &info->hProcess : nullptr;
+            hr = broker->lpVtbl->ActivateWithProcess(broker, url, progid, process);
+            broker->lpVtbl->Release(broker);
+            FreeLibrary(module);
+        }
+    }
+    if (SUCCEEDED(init_hr))
+        uninit();
+    FreeLibrary(ole);
+    if (hr != S_OK) {
+        DWORD error = HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : ERROR_GEN_FAILURE;
+        return fail(info, error);
+    }
+    info->hInstApp = (HINSTANCE)SE_SUCCESS;
+    return TRUE;
 }
 
 typedef struct SHORTCUT {
@@ -439,8 +506,8 @@ static BOOL run_long_url(SHELLEXECUTEINFOW *info)
         memcpy(target, info->lpFile, (length + 1) * sizeof(WCHAR));
     }
     BOOL ok = is_url(target, scheme, RTL_NUMBER_OF(scheme))
-                  ? run_association(info, scheme, info->lpVerb && info->lpVerb[0] ? info->lpVerb : L"open", target,
-                                    info->lpParameters ? info->lpParameters : L"")
+                  ? run_url_association(info, scheme, info->lpVerb && info->lpVerb[0] ? info->lpVerb : L"open", target,
+                                        info->lpParameters ? info->lpParameters : L"")
                   : fail(info, ERROR_INVALID_NAME);
     DWORD error = GetLastError();
     ShFree(target);
@@ -476,7 +543,7 @@ SHSTDAPI BOOL WINAPI ShellExecuteExW(SHELLEXECUTEINFOW *info)
     LPCWSTR parameters = info->lpParameters ? info->lpParameters : L"";
 
     if (is_url(target, scheme, RTL_NUMBER_OF(scheme)))
-        return run_association(info, scheme, verb, target, parameters);
+        return run_url_association(info, scheme, verb, target, parameters);
 
     /* a file: relative to the given directory, else searched like a program name. */
     WCHAR path[MAX_PATH];

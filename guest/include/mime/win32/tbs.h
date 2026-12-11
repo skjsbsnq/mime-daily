@@ -21,6 +21,7 @@ typedef UINT32 TBS_COMMAND_PRIORITY;
 #define TBS_E_INVALID_CONTEXT 0x80284004u
 #define TBS_E_INSUFFICIENT_BUFFER 0x80284005u
 #define TBS_E_INVALID_CONTEXT_PARAM 0x80284007u
+#define TBS_E_COMMAND_CANCELED 0x8028400Du
 #define TBS_E_BUFFER_TOO_LARGE 0x8028400Eu
 #define TBS_E_TPM_NOT_FOUND 0x8028400Fu
 #define TBS_E_NO_EVENT_LOG 0x80284011u
@@ -45,6 +46,8 @@ typedef struct _TPM_DEVICE_INFO {
     UINT32 tpmImpRevision;
 } TPM_DEVICE_INFO, *PTPM_DEVICE_INFO;
 
+TBSAPI ULONG WINAPI Tbsi_ShaHash(const WCHAR *algorithm, PUCHAR secret, ULONG secret_size, PUCHAR input, ULONG input_size,
+                                  PUCHAR output, ULONG output_size, PULONG digest_size);
 TBSAPI BOOL WINAPI Tbsi_Is_Tpm_Present(void);
 TBSAPI TBS_RESULT WINAPI Tbsi_GetDeviceInfo(UINT32 size, PVOID info);
 TBSAPI TBS_RESULT WINAPI Tbsip_Cancel_Commands(TBS_HCONTEXT context);

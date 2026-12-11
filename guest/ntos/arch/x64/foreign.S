@@ -18,6 +18,10 @@ KiForeignCall:
     movl    %gs:KPCR_NUMBER, %r10d
     cmpl    %r10d, KiKernelLock+LOCK_OWNER(%rip)
     jne     KiForeignCallLocked
+    movl    KiForeignKeptOffset(%rip), %r10d
+    addq    %gs:KPCR_CURRENT_THREAD, %r10
+    cmpb    $0, (%r10)
+    jne     KiForeignCallLocked
 1:  jmpq    *(%r11)
 
 /*
@@ -44,7 +48,10 @@ KiForeignCallLocked:
     movdqu  %xmm3, 0xF0(%rsp)
     leaq    0x20(%rsp), %rcx
     leaq    0x140(%rsp), %rdx           /* the caller's fifth argument, past the return address and its home space */
+    movq    %rbx, %r8
     call    KiForeignEnter
+    cmpq    $-1, %rax
+    je      .Lbad_stack
     movq    %rax, 0x100(%rsp)
     movq    0xA0(%rsp), %rcx
     movq    0xA8(%rsp), %rdx
@@ -63,7 +70,11 @@ KiForeignReturn:
     call    KiForeignLeave
     movq    0xA0(%rsp), %rax
     movdqu  0xC0(%rsp), %xmm0
+.Lforeign_exit:
     addq    $0x110, %rsp
     popq    %rbx
     ret
+.Lbad_stack:
+    movl    $0xc0000005, %eax       /* STATUS_ACCESS_VIOLATION for fixed NTSTATUS routines */
+    jmp     .Lforeign_exit
     .seh_endproc

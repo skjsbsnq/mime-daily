@@ -1,4 +1,5 @@
 #include "trust_private.h"
+#include <crypto/authenticode.h>
 
 static WORD word(const BYTE *p)
 {
@@ -66,30 +67,8 @@ static LONG verify_views(HANDLE mapping, const BYTE *bytes, DWORD head, DWORD si
         certificate < headers || certificate > size || certificate_size != size - certificate ||
         certificate_size < 8 || certificate_size > TABLE_LIMIT)
         return TRUST_E_SUBJECT_FORM_UNKNOWN;
-    struct { DWORD offset, size; } sorted[96];
-    DWORD n = 0;
-    for (DWORD i = 0; i < sections; i++) {
-        const BYTE *section = bytes + table + i * 40;
-        DWORD length = dword(section + 16), offset = dword(section + 20);
-        if (!length)
-            continue;
-        if (offset < headers || offset > certificate || length > certificate - offset)
-            return TRUST_E_SUBJECT_FORM_UNKNOWN;
-        DWORD at = n++;
-        while (at && sorted[at - 1].offset > offset) {
-            sorted[at] = sorted[at - 1];
-            at--;
-        }
-        sorted[at].offset = offset;
-        sorted[at].size = length;
-    }
-    DWORD end = headers;
-    for (DWORD i = 0; i < n; i++) {
-        /* noncontiguous layouts need the general section hashing provider. */
-        if (sorted[i].offset != end)
-            return TRUST_E_SUBJECT_FORM_UNKNOWN;
-        end += sorted[i].size;
-    }
+    if (!mime_pe_contiguous_sections(bytes + table, sections, headers, certificate))
+        return TRUST_E_SUBJECT_FORM_UNKNOWN;
     /* the table is mapped from an allocation boundary, which comes before it. */
     SYSTEM_INFO info;
     GetSystemInfo(&info);

@@ -608,6 +608,7 @@ typedef struct HlProfile {
 
 struct HlProgram {
     HlProfile profile;
+    bool has_precise;
     HlFunc **funcs;
     uint32_t func_count, func_capacity;
     HlVar **globals;

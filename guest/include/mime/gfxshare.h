@@ -35,6 +35,8 @@
 #define MIME_GFXSHARE_KEYED_MUTEX 0x2   /* create, and what open says: the resource is a keyed mutex too */
 #define MIME_GFXSHARE_LEGACY 0x4        /* create: also reachable through a legacy shared handle, returned in legacy */
 
+#define MIME_GFXSHARE_VALIDATE_EVENT 9 /* require a user event with modify-state access */
+
 typedef struct MimeGfxShare {
     ULONG64 Handle;  /* in for open, acquire and release; out for create and open_name */
     ULONG64 Id;      /* out: the id the host knows the object by */
@@ -48,5 +50,55 @@ typedef struct MimeGfxShare {
     ULONG Timeout;   /* milliseconds, 0xFFFFFFFF forever */
     ULONG Reserved;
 } MimeGfxShare;
+
+/* shared resource description: fixed width fields, so 32-bit, 64-bit, direct3d 11 and 12 all read it the same. */
+#define MIME_SHARE_MAGIC 0x52485347u /* GSHR */
+
+enum {
+    MIME_SHARE_TEXTURE = 1,
+    MIME_SHARE_BUFFER = 2,
+    MIME_SHARE_FENCE = 3,
+};
+
+/* bind capabilities, mapped to both direct3d 12 resource flags and direct3d 11 bind flags. */
+enum {
+    MIME_SHARE_CAN_RENDER = 0x1,
+    MIME_SHARE_CAN_DEPTH = 0x2,
+    MIME_SHARE_CAN_WRITE = 0x4,    /* unordered access. */
+    MIME_SHARE_CAN_READ = 0x8,     /* shader resource, absent when denied. */
+    MIME_SHARE_CUBE = 0x10,
+    MIME_SHARE_ORIGIN_D3D12 = 0x20,
+    MIME_SHARE_NT_HANDLE = 0x40,
+};
+
+typedef struct MimeShareBlob {
+    UINT32 magic;
+    UINT32 kind;
+    UINT32 caps;          /* MIME_SHARE_* above. */
+    UINT32 dimension;     /* 1, 2 or 3. */
+    UINT32 format;        /* DXGI_FORMAT. */
+    UINT32 width;
+    UINT32 height;
+    UINT32 depth;         /* array size for 1d and 2d. */
+    UINT32 mips;
+    UINT32 samples;
+    UINT32 quality;
+    UINT32 d3d11_bind;    /* reported back by a direct3d 11 opener. */
+    UINT32 d3d11_misc;
+    UINT32 d3d12_flags;
+    UINT32 d3d12_heap_flags;
+    UINT32 vk_format;     /* the VkImageCreateInfo the exporter used. */
+    UINT32 vk_usage;
+    UINT32 vk_flags;
+    UINT32 vk_layers;
+    UINT32 type_index;    /* the importer allocates with the exporter's memory type and size. */
+    UINT64 memory_size;
+    UINT64 size;          /* buffers only. */
+    LUID adapter;
+    UINT32 fence_flags;   /* D3D12_FENCE_FLAGS. */
+    UINT32 reserved[3];
+} MimeShareBlob;
+
+_Static_assert(sizeof(MimeShareBlob) <= MIME_GFXSHARE_MAX_DATA, "the description fits the kernel object");
 
 #endif

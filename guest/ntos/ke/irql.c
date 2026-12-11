@@ -157,120 +157,120 @@ void NTAPI KeReleaseGuardedMutex(PKGUARDED_MUTEX mutex)
     KeLeaveGuardedRegion();
 }
 
-/* push locks and eresources, exclusive with direct waiter handoff. */
+/* A contended word points at the oldest waiter. The head holds the number
+ * of remaining shared owners and the FIFO tail until they hand off. */
 typedef struct _EX_PUSH_LOCK_WAIT_BLOCK {
-    struct _EX_PUSH_LOCK_WAIT_BLOCK *Next;
+    struct _EX_PUSH_LOCK_WAIT_BLOCK *Next, *Tail;
+    ULONG_PTR Readers;
+    BOOLEAN Shared;
     KEVENT Event;
 } __attribute__((aligned(16))) EX_PUSH_LOCK_WAIT_BLOCK;
 
-static KSPIN_LOCK g_push_lock_spin;
+#define PUSH_WAITING 2
+#define PUSH_SHARED_INC ((ULONG_PTR)16)
 
 void NTAPI ExInitializePushLock(PEX_PUSH_LOCK lock)
 {
     lock->Value = 0;
 }
 
-void FASTCALL ExfAcquirePushLockExclusive(PEX_PUSH_LOCK lock)
+static BOOLEAN try_push(PEX_PUSH_LOCK lock, BOOLEAN shared, ULONG_PTR *value)
 {
-    ULONG_PTR expected = 0;
-    if (__atomic_compare_exchange_n(&lock->Value, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    for (;;) {
+        if (*value && (!shared || (*value & PUSH_WAITING) || *value == 1))
+            return FALSE;
+        ULONG_PTR next = shared ? (*value | 1) + PUSH_SHARED_INC : 1;
+        if (__atomic_compare_exchange_n(&lock->Value, value, next, FALSE, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return TRUE;
+    }
+}
+
+static void acquire_push(PEX_PUSH_LOCK lock, BOOLEAN shared)
+{
+    ULONG_PTR value = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
+    if (try_push(lock, shared, &value))
         return;
-    EX_PUSH_LOCK_WAIT_BLOCK wb;
-    KIRQL old;
-    KeAcquireSpinLock(&g_push_lock_spin, &old);
-    ULONG_PTR v = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
-    if (v == 0) {
-        __atomic_store_n(&lock->Value, 1, __ATOMIC_RELEASE);
-        KeReleaseSpinLock(&g_push_lock_spin, old);
+    EX_PUSH_LOCK_WAIT_BLOCK waiter = {.Shared = shared};
+    waiter.Tail = &waiter;
+    KeInitializeEvent(&waiter.Event, SynchronizationEvent, FALSE);
+    ULONG64 state = KiAcquireDispatcherLock();
+    value = __atomic_load_n(&lock->Value, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (try_push(lock, shared, &value)) {
+            KiReleaseDispatcherLock(state);
+            return;
+        }
+        if (value & PUSH_WAITING) {
+            EX_PUSH_LOCK_WAIT_BLOCK *head = (PVOID)(value & ~(ULONG_PTR)15);
+            head->Tail->Next = &waiter;
+            head->Tail = &waiter;
+            break;
+        }
+        waiter.Readers = value >> 4;
+        if (__atomic_compare_exchange_n(&lock->Value, &value, (ULONG_PTR)&waiter | 3, FALSE,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            break;
+    }
+    KiReleaseDispatcherLock(state);
+    KeWaitForSingleObject(&waiter.Event, Executive, KernelMode, FALSE, nullptr);
+}
+
+static void release_push(PEX_PUSH_LOCK lock, BOOLEAN shared)
+{
+    ULONG_PTR value = __atomic_load_n(&lock->Value, __ATOMIC_ACQUIRE);
+    while (!(value & PUSH_WAITING)) {
+        ULONG_PTR next = shared && value > (PUSH_SHARED_INC | 1) ? value - PUSH_SHARED_INC : 0;
+        if (__atomic_compare_exchange_n(&lock->Value, &value, next, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return;
+    }
+    ULONG64 state = KiAcquireDispatcherLock();
+    value = __atomic_load_n(&lock->Value, __ATOMIC_ACQUIRE);
+    EX_PUSH_LOCK_WAIT_BLOCK *head = (PVOID)(value & ~(ULONG_PTR)15);
+    if (shared && --head->Readers) {
+        KiReleaseDispatcherLock(state);
         return;
     }
-    KeInitializeEvent(&wb.Event, SynchronizationEvent, FALSE);
-    wb.Next = (EX_PUSH_LOCK_WAIT_BLOCK *)(v & ~(ULONG_PTR)3);
-    __atomic_store_n(&lock->Value, (ULONG_PTR)&wb | 3, __ATOMIC_RELEASE);
-    KeReleaseSpinLock(&g_push_lock_spin, old);
-    KeWaitForSingleObject(&wb.Event, Executive, KernelMode, FALSE, nullptr);
+    EX_PUSH_LOCK_WAIT_BLOCK *rest = head->Next;
+    ULONG_PTR readers = 0;
+    if (head->Shared) {
+        readers = 1;
+        while (rest && rest->Shared) {
+            ++readers;
+            rest = rest->Next;
+        }
+    }
+    ULONG_PTR next = readers * PUSH_SHARED_INC + 1;
+    if (rest) {
+        rest->Readers = readers;
+        rest->Tail = head->Tail;
+        next = (ULONG_PTR)rest | 3;
+    }
+    __atomic_store_n(&lock->Value, next, __ATOMIC_RELEASE);
+    while (head != rest) {
+        EX_PUSH_LOCK_WAIT_BLOCK *woken = head;
+        head = head->Next;
+        woken->Event.Header.SignalState = 1;
+        KiSignalWaiters(&woken->Event.Header, 0);
+    }
+    KiReleaseDispatcherLock(state);
+}
+
+void FASTCALL ExfAcquirePushLockExclusive(PEX_PUSH_LOCK lock)
+{
+    acquire_push(lock, FALSE);
 }
 
 void FASTCALL ExfReleasePushLockExclusive(PEX_PUSH_LOCK lock)
 {
-    ULONG_PTR expected = 1;
-    if (__atomic_compare_exchange_n(&lock->Value, &expected, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-        return;
-    KIRQL old;
-    KeAcquireSpinLock(&g_push_lock_spin, &old);
-    ULONG_PTR v = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
-    EX_PUSH_LOCK_WAIT_BLOCK *head = (EX_PUSH_LOCK_WAIT_BLOCK *)(v & ~(ULONG_PTR)3);
-    if (!head) {
-        __atomic_store_n(&lock->Value, 0, __ATOMIC_RELEASE);
-        KeReleaseSpinLock(&g_push_lock_spin, old);
-        return;
-    }
-    /* wake the oldest waiter (FIFO) and hand ownership of the lock bit directly to it. */
-    EX_PUSH_LOCK_WAIT_BLOCK **prev = &head;
-    while ((*prev)->Next)
-        prev = &(*prev)->Next;
-    EX_PUSH_LOCK_WAIT_BLOCK *woken = *prev;
-    *prev = nullptr;
-    __atomic_store_n(&lock->Value, head ? ((ULONG_PTR)head | 3) : 1, __ATOMIC_RELEASE);
-    KeReleaseSpinLock(&g_push_lock_spin, old);
-    KeSetEvent(&woken->Event, IO_NO_INCREMENT, FALSE);
+    release_push(lock, FALSE);
 }
 
 void FASTCALL ExfAcquirePushLockShared(PEX_PUSH_LOCK lock)
 {
-    ExfAcquirePushLockExclusive(lock);
+    acquire_push(lock, TRUE);
 }
 
 void FASTCALL ExfReleasePushLockShared(PEX_PUSH_LOCK lock)
 {
-    ExfReleasePushLockExclusive(lock);
-}
-
-NTSTATUS NTAPI ExInitializeResourceLite(PERESOURCE resource)
-{
-    memset(resource, 0, sizeof(*resource));
-    resource->ExclusiveWaiters = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KEVENT), KI_TAG('E', 'r', 'e', 's'));
-    if (!resource->ExclusiveWaiters)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    KeInitializeEvent(resource->ExclusiveWaiters, SynchronizationEvent, TRUE);
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS NTAPI ExDeleteResourceLite(PERESOURCE resource)
-{
-    ExFreePool(resource->ExclusiveWaiters);
-    resource->ExclusiveWaiters = nullptr;
-    return STATUS_SUCCESS;
-}
-
-BOOLEAN NTAPI ExAcquireResourceExclusiveLite(PERESOURCE resource, BOOLEAN wait)
-{
-    PKTHREAD self = KiCurrentThread();
-    if (resource->Address == self) {
-        resource->ActiveCount++;
-        return TRUE;
-    }
-    if (!wait) {
-        LARGE_INTEGER zero = {};
-        if (KeWaitForSingleObject(resource->ExclusiveWaiters, Executive, KernelMode, FALSE, &zero) != STATUS_SUCCESS)
-            return FALSE;
-    } else {
-        KeWaitForSingleObject(resource->ExclusiveWaiters, Executive, KernelMode, FALSE, nullptr);
-    }
-    resource->Address = self;
-    resource->ActiveCount = 1;
-    return TRUE;
-}
-
-BOOLEAN NTAPI ExAcquireResourceSharedLite(PERESOURCE resource, BOOLEAN wait)
-{
-    return ExAcquireResourceExclusiveLite(resource, wait);
-}
-
-void FASTCALL ExReleaseResourceLite(PERESOURCE resource)
-{
-    if (--resource->ActiveCount == 0) {
-        resource->Address = nullptr;
-        KeSetEvent(resource->ExclusiveWaiters, 0, FALSE);
-    }
+    release_push(lock, TRUE);
 }

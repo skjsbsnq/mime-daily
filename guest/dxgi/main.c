@@ -4,6 +4,9 @@
  */
 #include "dxgi_private.h"
 #include <mime/gpu_identity.h>
+#include <mime/display_config.h>
+#include <mime/mvk_wire.h>
+#include <mime/ntuser.h>
 
 int _fltused = 0x9875;
 
@@ -78,7 +81,7 @@ static void describe(DxgiGpu *gpu, UINT index)
     if (GlobalMemoryStatusEx(&status))
         desc->SharedSystemMemory = (SIZE_T)(status.ullTotalPhys / 2);
     /* adapters keep their luid across processes: shared resources name them by it. */
-    desc->AdapterLuid.LowPart = 0x0000D3D0 + index;
+    desc->AdapterLuid.LowPart = MIME_DISPLAY_ADAPTER_LUID + index;
     desc->Flags = DXGI_ADAPTER_FLAG3_SUPPORT_MONITORED_FENCES | DXGI_ADAPTER_FLAG3_SUPPORT_NON_MONITORED_FENCES |
                   DXGI_ADAPTER_FLAG3_KEYED_MUTEX_CONFORMANCE;
     desc->GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_PIXEL_BOUNDARY;
@@ -106,25 +109,31 @@ static void find_gpus(DxgiVulkan *vk)
      * Chromium's embedded browsers with an empty driver list, would have it found first by name, leaving no adapters.
      */
     WCHAR path[MAX_PATH + 16];
+#if defined(__i386__)
+    UINT length = GetSystemWow64DirectoryW(path, MAX_PATH);
+#else
     UINT length = GetSystemDirectoryW(path, MAX_PATH);
-    HMODULE module = nullptr;
-    if (length && length < MAX_PATH) {
-        lstrcpyW(path + length, L"\\vulkan-1.dll");
-        module = LoadLibraryW(path);
-    }
+#endif
+    if (!length || length >= MAX_PATH)
+        return;
+    lstrcpyW(path + length, L"\\vulkan-1.dll");
+    HMODULE module = LoadLibraryW(path);
     if (!module)
         return;
+    WCHAR actual[RTL_NUMBER_OF(path)];
+    DWORD chars = GetModuleFileNameW(module, actual, RTL_NUMBER_OF(actual));
+    if (!chars || chars >= RTL_NUMBER_OF(actual) || lstrcmpiW(path, actual))
+        goto failed;
     vk->get_instance_proc = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(module, "vkGetInstanceProcAddr");
-    if (!vk->get_instance_proc)
-        return;
+    PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)(void *)GetProcAddress(module, "vkDestroyInstance");
+    if (!vk->get_instance_proc || !destroy)
+        goto failed;
     PFN_vkEnumerateInstanceVersion enumerate_version =
         (PFN_vkEnumerateInstanceVersion)vk->get_instance_proc(nullptr, "vkEnumerateInstanceVersion");
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)vk->get_instance_proc(nullptr, "vkCreateInstance");
     uint32_t version = VK_API_VERSION_1_0;
-    if (!enumerate_version || !create || enumerate_version(&version) != VK_SUCCESS ||
-        version < VK_API_VERSION_1_3)
-        return;
-    vk->api_version = version;
+    if (!enumerate_version || !create || enumerate_version(&version) != VK_SUCCESS || version < VK_API_VERSION_1_3)
+        goto failed;
     static const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "dxgi";
@@ -134,17 +143,28 @@ static void find_gpus(DxgiVulkan *vk)
     info.pApplicationInfo = &app;
     info.enabledExtensionCount = RTL_NUMBER_OF(extensions);
     info.ppEnabledExtensionNames = extensions;
-    if (create(&info, nullptr, &vk->instance) != VK_SUCCESS)
-        return;
+    VkResult created = create(&info, nullptr, &vk->instance);
+    if (created == VK_ERROR_INCOMPATIBLE_DRIVER && app.apiVersion > VK_API_VERSION_1_3) {
+        /* An ICD caller may already own a 1.3 host instance on this ring. */
+        app.apiVersion = VK_API_VERSION_1_3;
+        created = create(&info, nullptr, &vk->instance);
+    }
+    if (created != VK_SUCCESS || !vk->instance)
+        goto failed;
+    vk->api_version = app.apiVersion;
 
 #define PROC(name) ((PFN_##name)vk->get_instance_proc(vk->instance, #name))
     PFN_vkEnumeratePhysicalDevices enumerate = PROC(vkEnumeratePhysicalDevices);
     PFN_vkGetPhysicalDeviceProperties properties = PROC(vkGetPhysicalDeviceProperties);
     PFN_vkGetPhysicalDeviceMemoryProperties memory = PROC(vkGetPhysicalDeviceMemoryProperties);
     vk->get_memory2 = PROC(vkGetPhysicalDeviceMemoryProperties2);
+    uint32_t (VKAPI_PTR *boot_index)(VkPhysicalDevice) =
+        (void *)vk->get_instance_proc(vk->instance, MVK_BOOT_ADAPTER_INDEX);
 #undef PROC
     VkPhysicalDevice physical[RTL_NUMBER_OF(vk->gpus)];
     uint32_t count = RTL_NUMBER_OF(physical);
+    if (!enumerate || !properties || !memory || !vk->get_memory2)
+        goto destroy_instance;
     VkResult r = enumerate(vk->instance, &count, physical);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE)
         count = 0;
@@ -164,8 +184,25 @@ static void find_gpus(DxgiVulkan *vk)
         vk->gpus[at] = gpu;
         vk->count++;
     }
-    for (UINT i = 0; i < vk->count; i++)
-        describe(&vk->gpus[i], i);
+    /* Factories, devices, and shared queues borrow this singleton. Keep its
+     * owner loaded until process teardown, including across DXGI reloads. */
+    HMODULE self;
+    if (!vk->count || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                         (LPCWSTR)(const void *)&g_vulkan, &self))
+        goto destroy_instance;
+    for (UINT i = 0; i < vk->count; i++) {
+        uint32_t index = boot_index ? boot_index(vk->gpus[i].physical) : UINT32_MAX;
+        describe(&vk->gpus[i], index < RTL_NUMBER_OF(vk->gpus) ? index : 16 + i);
+    }
+    /* The published instance owns this reference while any caller can borrow its dispatch table. */
+    vk->module = module;
+    return;
+
+destroy_instance:
+    destroy(vk->instance, nullptr);
+failed:
+    memset(vk, 0, sizeof(*vk));
+    FreeLibrary(module);
 }
 
 /*
@@ -231,12 +268,22 @@ static BOOL CALLBACK init_vulkan(INIT_ONCE *once, void *param, void **context)
     DxgiVulkan *vk = &g_vulkan;
     find_gpus(vk);
     /* adapters keep their luid across processes, the kernel tells the same ones in the directx key. */
-    UINT luid = 0x0000D3D0 + RTL_NUMBER_OF(vk->gpus);
+    UINT luid = MIME_DISPLAY_ADAPTER_LUID + RTL_NUMBER_OF(vk->gpus);
     describe_warp(vk, &vk->warp, luid, DXGI_ADAPTER_FLAG3_SOFTWARE);
     describe_warp(vk, &vk->basic, luid + 1, 0);
     describe_warp(vk, &vk->indirect, luid + 2, 0);
     BOOL indirect, gpus;
-    if (basic_display(&indirect, &gpus)) {
+    BOOL basic = basic_display(&indirect, &gpus);
+    ULONG display = (ULONG)NtUserCallTwoParam(0, 0, MIME_TWOPARAM_DISPLAYADAPTERLUID);
+    BOOL found = display == luid;
+    for (UINT i = 0; (!basic || gpus) && i < vk->count; i++)
+        found |= vk->gpus[i].desc.AdapterLuid.LowPart == display;
+    /* The virtual desktop still has an adapter when its boot GPU is unavailable to this process. */
+    if (!found && display) {
+        vk->basic.desc.AdapterLuid.LowPart = display;
+        vk->basic.physical = VK_NULL_HANDLE;
+    }
+    if (basic) {
         vk->list[vk->listed++] = &vk->basic;
         vk->list[vk->listed++] = &vk->warp;
         if (indirect)
@@ -247,6 +294,8 @@ static BOOL CALLBACK init_vulkan(INIT_ONCE *once, void *param, void **context)
         for (UINT i = 0; i < vk->count; i++)
             vk->list[vk->listed++] = &vk->gpus[i];
         vk->list[vk->listed++] = &vk->warp;
+        if (!found && display)
+            vk->list[vk->listed++] = &vk->basic;
     }
     return TRUE;
 }

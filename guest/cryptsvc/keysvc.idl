@@ -1,0 +1,8 @@
+[uuid(0d72a7d4-6148-11d1-b4aa-00c04fb66ea0), version(1.0), pointer_default(unique)]
+interface keysvc
+{
+    unsigned long SSCertProtectFunction(
+        [in] handle_t binding, [in] unsigned long id, [in] unsigned long flags,
+        [in, string] wchar_t *name, [in, size_is(bytes)] byte *input, [in] unsigned long bytes,
+        [out, size_is(,*output_size)] byte **output, [out] unsigned long *output_size);
+}

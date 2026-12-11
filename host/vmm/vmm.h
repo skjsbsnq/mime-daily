@@ -35,6 +35,10 @@ typedef struct MimePciBus MimePciBus;
 bool mime_host_time_zone(char *out, size_t size);
 const char *mime_windows_time_zone(const char *iana);
 
+enum MimeStopSnapshot {
+    MIME_SNAPSHOT_IDLE, MIME_SNAPSHOT_REQUESTED, MIME_SNAPSHOT_COMPLETE, MIME_SNAPSHOT_FAILED
+};
+
 typedef struct MimeVcpu {
     MimeVm *vm;
     uint32_t index;
@@ -59,6 +63,7 @@ typedef struct MimeVcpu {
     uint64_t hv_assist_page, hv_reference_tsc, hv_crash_ctl, hv_crash[5];
     /* the last kernel lock wait and where it resumed, printed with a triple fault. */
     uint64_t wait_rip, wait_rsp;
+    enum MimeStopSnapshot stop_snapshot;
     /* exit statistics, printed with the SIGUSR1 state dump. */
     uint64_t exits_total;
     uint64_t exits_vtimer;
@@ -278,6 +283,9 @@ void mime_vcpu_toggle_profile(void);
 bool mime_vcpu_start_secondary(MimeVm *vm, uint32_t index, uint64_t pc, uint64_t x0, uint64_t sp);
 
 /* hcall.c */
+uint64_t mime_bluetooth(MimeVm *vm, uint64_t op, uint64_t pa, uint64_t size);
+void mime_bluetooth_close(MimeVm *vm);
+uint64_t mime_tpm_property(uint64_t property, uint64_t owner, uint64_t request, uint64_t *value);
 void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8]);
 void mime_hv_dispatch(MimeVcpu *vcpu, bool legacy, uint64_t regs[18]);
 #ifndef __linux__
@@ -387,6 +395,7 @@ uint64_t mime_window_unmap(MimeVm *vm, uint64_t ipa);
 void mime_window_unmap_all(MimeVm *vm);
 #ifdef __linux__
 void mime_window_warm(MimeVm *vm, uint64_t ipa);
+uint64_t mime_window_prefault_read(MimeVcpu *vcpu, uint64_t ipa, uint64_t size);
 /* reports pages lost to host file changes before releasing them. */
 uint64_t mime_window_lost(MimeVm *vm, uint64_t pa);
 /* the fatal signal handler, for a bus error on a window: the page is replaced by zeros and true is returned. */
@@ -396,6 +405,7 @@ bool mime_window_bus_fault(void *address);
 /* net.c */
 uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8]);
 uint64_t mime_net_config(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *value);
+uint64_t mime_net_dhcp6(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t index, uint64_t *value);
 void mime_net_close_all(void);
 /* offline, the guest reaches loopback alone and its connections to other hosts are aborted. */
 void mime_net_set_offline(bool offline);
@@ -411,5 +421,6 @@ void mime_lazy_free(MimeLazyRegion *r);
 /* daemon.c, events emitted by the guest. */
 void mime_daemon_guest_event(MimeVm *vm, const MimeCtrlHeader *msg);
 void mime_daemon_guest_halted(MimeVm *vm, int exit_code);
+void mime_daemon_shutdown_failed(void);
 
 #endif

@@ -1,0 +1,20 @@
+LIBRARY cng.sys
+EXPORTS
+    BCryptCloseAlgorithmProvider
+    BCryptCreateHash
+    BCryptDestroyHash
+    BCryptDestroyKey
+    BCryptDuplicateHash
+    BCryptExportKey
+    BCryptFinishHash
+    BCryptGenRandom
+    BCryptGetProperty
+    BCryptHash
+    BCryptHashData
+    BCryptImportKeyPair
+    BCryptOpenAlgorithmProvider
+    BCryptSetProperty
+    BCryptVerifySignature
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    SystemPrng

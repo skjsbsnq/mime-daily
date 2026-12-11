@@ -117,6 +117,7 @@ void entry(void)
         table[i].lpServiceName = (WCHAR *)g_services[i].name;
         table[i].lpServiceProc = service_main;
     }
-    StartServiceCtrlDispatcherW(table);
+    if (!StartServiceCtrlDispatcherW(table))
+        ExitProcess(GetLastError());
     ExitProcess(0);
 }

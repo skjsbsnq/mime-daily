@@ -6,6 +6,7 @@
 #define STACK_ARGS(n) ((n) > REGISTER_ARGS ? (n) - REGISTER_ARGS : 0)
 #include "mime_svc_nt.h"
 
+void MimeMapViewOfSection32(void);
 void NtAlpcCreatePort(void);
 void NtAlpcConnectPort(void);
 void NtAlpcConnectPortEx(void);
@@ -39,6 +40,7 @@ void NtWaitForWorkViaWorkerFactory(void);
 void KiRegisterService(unsigned int number, void *routine, unsigned char stack_args);
 void NtAccessCheck(void);
 void NtLoadDriver(void);
+void NtInitializeRegistry(void);
 void NtUnloadDriver(void);
 void NtAddAtom(void);
 void NtAddAtomEx(void);
@@ -61,11 +63,16 @@ void NtAssignProcessToJobObject(void);
 void NtCallbackReturn(void);
 void NtCancelIoFile(void);
 void NtCancelIoFileEx(void);
+void NtCancelSynchronousIoFile(void);
 void NtCancelTimer(void);
 void NtClearEvent(void);
 void NtClose(void);
 void NtContinue(void);
 void NtCreateDirectoryObject(void);
+void NtCreateKeyedEvent(void);
+void NtOpenKeyedEvent(void);
+void NtReleaseKeyedEvent(void);
+void NtWaitForKeyedEvent(void);
 void NtCreateEvent(void);
 void NtCreateFile(void);
 void NtCreateIoCompletion(void);
@@ -114,6 +121,8 @@ void NtFlushVirtualMemory(void);
 void NtFreeVirtualMemory(void);
 void NtFsControlFile(void);
 void NtGetCompleteWnfStateSubscription(void);
+void NtGetCachedSigningLevel(void);
+void NtSetCachedSigningLevel(void);
 void NtGetContextThread(void);
 void NtGetCurrentProcessorNumber(void);
 void NtGetTickCount(void);
@@ -222,6 +231,7 @@ void NtSetIoCompletion(void);
 void NtSetIoCompletionEx(void);
 void NtSetSecurityObject(void);
 void NtSetSystemInformation(void);
+void NtSystemDebugControl(void);
 void NtSetTimer(void);
 void NtSetTimerResolution(void);
 void NtSetValueKey(void);
@@ -319,6 +329,9 @@ void KiInitializeSystemServices(void)
 #ifdef MIME_SVC_NtCancelIoFileEx
     KiRegisterService(MIME_SVC_NtCancelIoFileEx, (void *)NtCancelIoFileEx, STACK_ARGS(3));
 #endif
+#ifdef MIME_SVC_NtCancelSynchronousIoFile
+    KiRegisterService(MIME_SVC_NtCancelSynchronousIoFile, (void *)NtCancelSynchronousIoFile, STACK_ARGS(3));
+#endif
 #ifdef MIME_SVC_NtCancelTimer
     KiRegisterService(MIME_SVC_NtCancelTimer, (void *)NtCancelTimer, STACK_ARGS(2));
 #endif
@@ -334,8 +347,15 @@ void KiInitializeSystemServices(void)
 #ifdef MIME_SVC_NtCreateDirectoryObject
     KiRegisterService(MIME_SVC_NtCreateDirectoryObject, (void *)NtCreateDirectoryObject, STACK_ARGS(3));
 #endif
+    KiRegisterService(MIME_SVC_NtCreateKeyedEvent, (void *)NtCreateKeyedEvent, STACK_ARGS(4));
+    KiRegisterService(MIME_SVC_NtOpenKeyedEvent, (void *)NtOpenKeyedEvent, STACK_ARGS(3));
+    KiRegisterService(MIME_SVC_NtReleaseKeyedEvent, (void *)NtReleaseKeyedEvent, STACK_ARGS(4));
+    KiRegisterService(MIME_SVC_NtWaitForKeyedEvent, (void *)NtWaitForKeyedEvent, STACK_ARGS(4));
 #ifdef MIME_SVC_NtCreateEvent
     KiRegisterService(MIME_SVC_NtCreateEvent, (void *)NtCreateEvent, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtInitializeRegistry
+    KiRegisterService(MIME_SVC_NtInitializeRegistry, (void *)NtInitializeRegistry, STACK_ARGS(1));
 #endif
 #ifdef MIME_SVC_NtLoadDriver
     KiRegisterService(MIME_SVC_NtLoadDriver, (void *)NtLoadDriver, STACK_ARGS(1));
@@ -484,6 +504,8 @@ void KiInitializeSystemServices(void)
 #ifdef MIME_SVC_NtGetCompleteWnfStateSubscription
     KiRegisterService(MIME_SVC_NtGetCompleteWnfStateSubscription, (void *)NtGetCompleteWnfStateSubscription, STACK_ARGS(6));
 #endif
+    KiRegisterService(MIME_SVC_NtGetCachedSigningLevel, (void *)NtGetCachedSigningLevel, STACK_ARGS(6));
+    KiRegisterService(MIME_SVC_NtSetCachedSigningLevel, (void *)NtSetCachedSigningLevel, STACK_ARGS(5));
 #ifdef MIME_SVC_NtGetContextThread
     KiRegisterService(MIME_SVC_NtGetContextThread, (void *)NtGetContextThread, STACK_ARGS(2));
 #endif
@@ -801,6 +823,9 @@ void KiInitializeSystemServices(void)
 #ifdef MIME_SVC_NtSetSystemInformation
     KiRegisterService(MIME_SVC_NtSetSystemInformation, (void *)NtSetSystemInformation, STACK_ARGS(3));
 #endif
+#ifdef MIME_SVC_NtSystemDebugControl
+    KiRegisterService(MIME_SVC_NtSystemDebugControl, (void *)NtSystemDebugControl, STACK_ARGS(6));
+#endif
 #ifdef MIME_SVC_NtSetTimer
     KiRegisterService(MIME_SVC_NtSetTimer, (void *)NtSetTimer, STACK_ARGS(7));
 #endif
@@ -917,4 +942,5 @@ void KiInitializeSystemServices(void)
     KiRegisterService(MIME_SVC_NtWorkerFactoryWorkerReady, (void *)NtWorkerFactoryWorkerReady, STACK_ARGS(1));
     KiRegisterService(MIME_SVC_NtWaitForWorkViaWorkerFactory, (void *)NtWaitForWorkViaWorkerFactory, STACK_ARGS(5));
     KiRegisterService(MIME_SVC_NtSetInformationKey, (void *)NtSetInformationKey, STACK_ARGS(4));
+    KiRegisterService(MIME_SVC_MimeMapViewOfSection32, (void *)MimeMapViewOfSection32, STACK_ARGS(2));
 }

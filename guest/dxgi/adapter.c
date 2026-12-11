@@ -1,9 +1,9 @@
 /*
- * adapters, one per gpu and the basic render driver, and their outputs. the
- * first adapter drives the monitor, like the gpu a windows pc's display hangs
- * off. the others have no outputs.
+ * Adapters and their outputs. Only the adapter Win32k uses for the desktop
+ * owns the monitor outputs.
  */
 #include "dxgi_private.h"
+#include <mime/ntuser.h>
 
 static DxgiAdapter *impl(IDXGIAdapter4 *iface) { return CONTAINING_RECORD(iface, DxgiAdapter, iface); }
 
@@ -96,7 +96,8 @@ static HRESULT STDMETHODCALLTYPE adapter_enum_outputs(IDXGIAdapter4 *iface, UINT
         return DXGI_ERROR_INVALID_CALL;
     *output = nullptr;
     DxgiAdapter *adapter = impl(iface);
-    if (adapter->gpu != DxgiGpuAt(0))
+    LUID luid = adapter->gpu->desc.AdapterLuid;
+    if (luid.HighPart || luid.LowPart != NtUserCallTwoParam(0, 0, MIME_TWOPARAM_DISPLAYADAPTERLUID))
         return DXGI_ERROR_NOT_FOUND;
     FIND_MONITOR find = {index, nullptr};
     EnumDisplayMonitors(nullptr, nullptr, find_monitor, (LPARAM)&find);

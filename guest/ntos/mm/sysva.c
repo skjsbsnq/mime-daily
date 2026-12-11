@@ -143,8 +143,14 @@ PVOID MmMapPagesInSystem(const ULONG64 *pages, SIZE_T count, ULONG64 attrs)
     PUCHAR va = MmAllocateSystemVa(count);
     if (!va)
         return nullptr;
-    for (SIZE_T i = 0; i < count; i++)
-        MiMapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, pages[i], attrs);
+    for (SIZE_T i = 0; i < count; i++) {
+        if (!MiMapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, pages[i], attrs)) {
+            while (i)
+                MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + --i * PAGE_SIZE, 0);
+            MmFreeSystemVa(va, count);
+            return nullptr;
+        }
+    }
     return va;
 }
 

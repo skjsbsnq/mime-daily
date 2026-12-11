@@ -33,6 +33,10 @@ typedef struct CLASS_TABLE {
 } CLASS_TABLE;
 
 #define CLASS_TABLE_MAGIC 0x4d434c54
+/* The width uses reserved bits of Flags so older processes can still read the same table. */
+#define CLASS_WIDTH_32 0x40000000u
+#define CLASS_WIDTH_64 0x80000000u
+#define CLASS_WIDTH_MASK (CLASS_WIDTH_32 | CLASS_WIDTH_64)
 
 static CLASS_TABLE *g_table;
 static HANDLE g_mutex;
@@ -49,16 +53,24 @@ typedef struct LOCAL_CLASS {
 static LOCAL_CLASS *g_local;
 static SRWLOCK g_local_lock = SRWLOCK_INIT;
 
-static ULONG64 creation_time(DWORD pid, BOOL *denied)
+static ULONG64 process_created(HANDLE process)
+{
+    FILETIME created, exited, kernel, user;
+    return GetProcessTimes(process, &created, &exited, &kernel, &user) ?
+               ((ULONG64)created.dwHighDateTime << 32) | created.dwLowDateTime : 0;
+}
+
+static ULONG64 process_info(DWORD pid, BOOL *denied, DWORD *bits)
 {
     if (denied)
         *denied = FALSE;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    FILETIME created, exited, kernel, user;
     ULONG64 value = 0;
     if (process) {
-        if (GetProcessTimes(process, &created, &exited, &kernel, &user))
-            value = ((ULONG64)created.dwHighDateTime << 32) | created.dwLowDateTime;
+        value = process_created(process);
+        BOOL wow64;
+        if (bits && IsWow64Process(process, &wow64))
+            *bits = wow64 ? 32 : 64;
         CloseHandle(process);
     } else if (denied && GetLastError() == ERROR_ACCESS_DENIED) {
         *denied = TRUE;
@@ -67,12 +79,12 @@ static ULONG64 creation_time(DWORD pid, BOOL *denied)
 }
 
 /* registrations of processes that are gone do not count. */
-static BOOL alive(const CLASS_ENTRY_SHARED *e)
+static BOOL alive(const CLASS_ENTRY_SHARED *e, DWORD *bits)
 {
     if (!e->Created)
         return FALSE;
     BOOL denied = FALSE;
-    return creation_time(e->Pid, &denied) == e->Created || denied;
+    return process_info(e->Pid, &denied, bits) == e->Created || denied;
 }
 
 static HRESULT table_open(void)
@@ -156,20 +168,20 @@ HRESULT OrpcClassPublish(REFCLSID clsid, IUnknown *factory, DWORD flags, DWORD c
     CLASS_ENTRY_SHARED *slot = nullptr;
     for (ULONG i = 0; i < CLASS_TABLE_ENTRIES; i++) {
         CLASS_ENTRY_SHARED *e = &g_table->Entries[i];
-        if (e->Used && !alive(e))
+        if (e->Used && !alive(e, nullptr))
             e->Used = 0;
         if (!e->Used && !slot)
             slot = e;
     }
     if (slot) {
-        slot->Used = 1;
         slot->Clsid = *clsid;
         slot->Pid = GetCurrentProcessId();
-        slot->Created = creation_time(slot->Pid, nullptr);
+        slot->Created = process_created(GetCurrentProcess());
         slot->Cookie = cookie;
-        slot->Flags = flags;
+        slot->Flags = (flags & ~CLASS_WIDTH_MASK) | (sizeof(void *) == 4 ? CLASS_WIDTH_32 : CLASS_WIDTH_64);
         slot->ObjrefSize = size;
         memcpy(slot->Objref, local->Objref, size);
+        slot->Used = 1;
         g_table->Serial++;
     }
     table_unlock();
@@ -230,10 +242,10 @@ void OrpcClassRevoke(DWORD cookie)
 /* ------------------------------------------------------------------ asking for a class */
 
 /* the class's local server command line, with -Embedding appended. */
-static BOOL local_server_command(REFCLSID clsid, WCHAR *out, DWORD chars)
+static BOOL local_server_command(REFCLSID clsid, REGSAM access, WCHAR *out, DWORD chars)
 {
     HKEY key = nullptr;
-    if (OleOpenClassKey(clsid, L"LocalServer32", KEY_READ, &key))
+    if (OleOpenClassKey(clsid, L"LocalServer32", access, &key))
         return FALSE;
     WCHAR raw[MAX_PATH + 64];
     DWORD type, size = sizeof(raw) - sizeof(WCHAR);
@@ -254,10 +266,10 @@ static BOOL local_server_command(REFCLSID clsid, WCHAR *out, DWORD chars)
 }
 
 /* a value of a key below HKCR, in the text a program can compare, false when it is not a string. */
-static BOOL class_text(LPCWSTR key_path, LPCWSTR name, WCHAR *out, DWORD chars)
+static BOOL class_text(LPCWSTR key_path, LPCWSTR name, REGSAM access, WCHAR *out, DWORD chars)
 {
     HKEY key;
-    if (OleOpenClassesKey(key_path, KEY_READ, &key))
+    if (OleOpenClassesKey(key_path, access, &key))
         return FALSE;
     DWORD type, bytes = (chars - 1) * sizeof(WCHAR);
     LSTATUS status = RegQueryValueExW(key, name, nullptr, &type, (BYTE *)out, &bytes);
@@ -269,16 +281,16 @@ static BOOL class_text(LPCWSTR key_path, LPCWSTR name, WCHAR *out, DWORD chars)
 }
 
 /* the AppID of the class says RunAs, and what it says is the user who is logged on. */
-static BOOL runs_as_interactive_user(REFCLSID clsid)
+static BOOL runs_as_interactive_user(REFCLSID clsid, REGSAM access)
 {
     WCHAR path[96], appid[64], runas[48];
     wcscpy(path, L"CLSID\\");
     OleFormatGuid(clsid, path + 6);
-    if (!class_text(path, L"AppID", appid, RTL_NUMBER_OF(appid)) || wcslen(appid) > 38)
+    if (!class_text(path, L"AppID", access, appid, RTL_NUMBER_OF(appid)) || wcslen(appid) > 38)
         return FALSE;
     wcscpy(path, L"AppID\\");
     wcscat(path, appid);
-    return class_text(path, L"RunAs", runas, RTL_NUMBER_OF(runas)) && !_wcsicmp(runas, L"Interactive User");
+    return class_text(path, L"RunAs", access, runas, RTL_NUMBER_OF(runas)) && !_wcsicmp(runas, L"Interactive User");
 }
 
 typedef struct CLASS_LAUNCH {
@@ -286,6 +298,7 @@ typedef struct CLASS_LAUNCH {
     GUID AppId;
     BOOL Surrogate;
     BOOL Interactive;
+    BOOL NativeSurrogate;
 } CLASS_LAUNCH;
 
 static void class_key_path(REFCLSID clsid, WCHAR *path, DWORD chars)
@@ -300,21 +313,22 @@ static void class_key_path(REFCLSID clsid, WCHAR *path, DWORD chars)
  * the dllhost of the view of the class when the value is empty, told the AppID by /Processid, otherwise the program
  * the value names, told the class and -Embedding. LocalServer32 still wins for a class that has both.
  */
-static BOOL launch_info(REFCLSID clsid, DWORD context, CLASS_LAUNCH *launch)
+static BOOL launch_info(REFCLSID clsid, DWORD bits, CLASS_LAUNCH *launch)
 {
     memset(launch, 0, sizeof(*launch));
-    if (local_server_command(clsid, launch->Command, RTL_NUMBER_OF(launch->Command))) {
-        launch->Interactive = runs_as_interactive_user(clsid);
+    REGSAM access = KEY_READ | (bits == 32 ? KEY_WOW64_32KEY : bits == 64 ? KEY_WOW64_64KEY : 0);
+    if (local_server_command(clsid, access, launch->Command, RTL_NUMBER_OF(launch->Command))) {
+        launch->Interactive = runs_as_interactive_user(clsid, access);
         return TRUE;
     }
     WCHAR path[128], appid[64], app_path[96], raw[MAX_PATH], command[MAX_PATH + 128];
     class_key_path(clsid, path, RTL_NUMBER_OF(path));
-    if (!class_text(path, L"AppID", appid, RTL_NUMBER_OF(appid)) || appid[0] != L'{' || wcslen(appid) > 38)
+    if (!class_text(path, L"AppID", access, appid, RTL_NUMBER_OF(appid)) || appid[0] != L'{' || wcslen(appid) > 38)
         return FALSE;
     wcscpy(app_path, L"AppID\\");
     wcscat(app_path, appid);
     HKEY aliases;
-    if (OleOpenClassesKey(app_path, KEY_READ, &aliases))
+    if (OleOpenClassesKey(app_path, access, &aliases))
         return FALSE;
     DWORD type, bytes = sizeof(raw) - sizeof(WCHAR);
     LSTATUS status = RegQueryValueExW(aliases, L"DllSurrogate", nullptr, &type, (BYTE *)raw, &bytes);
@@ -325,7 +339,7 @@ static BOOL launch_info(REFCLSID clsid, DWORD context, CLASS_LAUNCH *launch)
     /* the surrogate hosts an in process server, not a class that names a program of its own. */
     wcscat(path, L"\\InprocServer32");
     HKEY inproc;
-    if (OleOpenClassesKey(path, KEY_READ, &inproc))
+    if (OleOpenClassesKey(path, access, &inproc))
         return FALSE;
     RegCloseKey(inproc);
     WCHAR expanded[MAX_PATH];
@@ -338,17 +352,16 @@ static BOOL launch_info(REFCLSID clsid, DWORD context, CLASS_LAUNCH *launch)
     launch->Surrogate = TRUE;
     if (!OleParseGuid(appid, &launch->AppId))
         return FALSE;
-    launch->Interactive = class_text(app_path, L"RunAs", command, 48) && !_wcsicmp(command, L"Interactive User");
+    launch->Interactive = class_text(app_path, L"RunAs", access, command, 48) && !_wcsicmp(command, L"Interactive User");
     if (custom[0]) {
         WCHAR class_text_value[64];
         OleFormatGuid(clsid, class_text_value);
         _snwprintf(launch->Command, RTL_NUMBER_OF(launch->Command), L"%ls %ls -Embedding", custom,
                    class_text_value);
     } else {
-        /* combase puts the asked width in the activation context; without one the caller's view is used. */
-        BOOL wow = (context & CLSCTX_ACTIVATE_32_BIT_SERVER) != 0;
-        if (!wow && !(context & CLSCTX_ACTIVATE_64_BIT_SERVER))
-            wow = sizeof(void *) == 4;
+        /* Without an explicit width, the default surrogate follows the caller. */
+        BOOL wow = bits ? bits == 32 : sizeof(void *) == 4;
+        launch->NativeSurrogate = !wow;
         _snwprintf(launch->Command, RTL_NUMBER_OF(launch->Command), L"%%SystemRoot%%\\%ls\\DllHost.exe /Processid:%ls",
                    wow ? L"SysWOW64" : L"System32", appid);
     }
@@ -378,11 +391,19 @@ static BOOL start_server(CLASS_LAUNCH *launch, PROCESS_INFORMATION *info)
         if (broker && broker(nullptr, launch->Command, nullptr, 0, &startup, info, &elevation) == ERROR_SUCCESS)
             return TRUE;
     }
-    return CreateProcessW(nullptr, launch->Command, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, info);
+    /* The launch broker is native. A direct launch from WOW64 must also resolve native System32. */
+    BOOL unredirected = launch->NativeSurrogate && sizeof(void *) == 4;
+    void *redirection;
+    if (unredirected && !Wow64DisableWow64FsRedirection(&redirection))
+        return FALSE;
+    BOOL started = CreateProcessW(nullptr, launch->Command, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, info);
+    if (unredirected)
+        Wow64RevertWow64FsRedirection(redirection);
+    return started;
 }
 
 /* copies a served class's reference out of the table, false if the class is not served. */
-static BOOL find_class(REFCLSID clsid, BYTE *objref, ULONG *size)
+static BOOL find_class(REFCLSID clsid, DWORD bits, BYTE *objref, ULONG *size)
 {
     BOOL found = FALSE;
     table_lock();
@@ -390,10 +411,15 @@ static BOOL find_class(REFCLSID clsid, BYTE *objref, ULONG *size)
         CLASS_ENTRY_SHARED *e = &g_table->Entries[i];
         if (!e->Used || !IsEqualCLSID(&e->Clsid, clsid))
             continue;
-        if (!alive(e)) {
+        DWORD width = e->Flags & CLASS_WIDTH_MASK;
+        DWORD server_bits = width == CLASS_WIDTH_32 ? 32 : width == CLASS_WIDTH_64 ? 64 : 0;
+        /* A registration from an older publisher has no recorded width. */
+        if (!alive(e, bits && !server_bits ? &server_bits : nullptr)) {
             e->Used = 0;
             continue;
         }
+        if (bits && bits != server_bits)
+            continue;
         memcpy(objref, e->Objref, e->ObjrefSize);
         *size = e->ObjrefSize;
         if (e->Flags & REGCLS_SINGLEUSE)
@@ -412,13 +438,15 @@ HRESULT OrpcClassGet(REFCLSID clsid, DWORD context, REFIID iid, void **object)
     BYTE objref[CLASS_OBJREF_MAX];
     ULONG size = 0;
     HANDLE process = nullptr;
-    if (!find_class(clsid, objref, &size)) {
+    DWORD bits = (context & CLSCTX_ACTIVATE_32_BIT_SERVER) ? 32 :
+                 (context & CLSCTX_ACTIVATE_64_BIT_SERVER) ? 64 : 0;
+    if (!find_class(clsid, bits, objref, &size)) {
         CLASS_LAUNCH launch;
-        if (!launch_info(clsid, context, &launch))
+        if (!launch_info(clsid, bits, &launch))
             return REGDB_E_CLASSNOTREG;
         /*
-         * one surrogate is started for an AppID even when two of its classes are asked for at once. a second caller
-         * waits on the first launch and then finds the class the host registered.
+         * Serialize launches for each AppID. After taking the gate, reuse a registration
+         * for the requested width if another caller already started it.
          */
         WCHAR gate_name[96] = L"Global\\MimeClassLaunch-";
         SIZE_T gate_at = wcslen(gate_name);
@@ -429,7 +457,7 @@ HRESULT OrpcClassGet(REFCLSID clsid, DWORD context, REFIID iid, void **object)
         HANDLE gate = CreateMutexW(nullptr, FALSE, gate_name);
         if (gate)
             WaitForSingleObject(gate, INFINITE);
-        if (find_class(clsid, objref, &size)) {
+        if (find_class(clsid, bits, objref, &size)) {
             if (gate) {
                 ReleaseMutex(gate);
                 CloseHandle(gate);
@@ -448,7 +476,7 @@ HRESULT OrpcClassGet(REFCLSID clsid, DWORD context, REFIID iid, void **object)
         process = info.hProcess;
         ULONGLONG now = GetTickCount64(), deadline = now + CLASS_START_TIMEOUT_MS;
         BOOL exited = FALSE;
-        BOOL got = find_class(clsid, objref, &size);
+        BOOL got = find_class(clsid, bits, objref, &size);
         while (!got && now < deadline) {
             DWORD poll = (DWORD)min(CLASS_POLL_MS, deadline - now);
             if (exited) {
@@ -465,7 +493,7 @@ HRESULT OrpcClassGet(REFCLSID clsid, DWORD context, REFIID iid, void **object)
                 }
             }
             now = GetTickCount64();
-            got = find_class(clsid, objref, &size);
+            got = find_class(clsid, bits, objref, &size);
         }
         CloseHandle(process);
         if (gate) {
@@ -531,7 +559,7 @@ static ULONG register_appid_view(HKEY root, LPCWSTR classes_path, const WCHAR *a
             continue;
         WCHAR path[128], class_appid[64];
         class_key_path(&clsid, path, RTL_NUMBER_OF(path));
-        if (!class_text(path, L"AppID", class_appid, RTL_NUMBER_OF(class_appid)) || _wcsicmp(class_appid, appid))
+        if (!class_text(path, L"AppID", KEY_READ, class_appid, RTL_NUMBER_OF(class_appid)) || _wcsicmp(class_appid, appid))
             continue;
         HKEY inproc;
         if (OleOpenClassKey(&clsid, L"InprocServer32", KEY_READ, &inproc))

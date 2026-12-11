@@ -36,8 +36,11 @@ size_t strlen(const char *s);
 #define MVK_MAX_CALL (MVK_RING_SIZE / 2)
 
 #define MVK_MIRRORS 384
+#define MVK_MIRROR_WORDS ((MVK_MIRRORS + 63) / 64)
 /* set on the slot of MVK_OP_MIRROR_SEMAPHORE for internal queue fence timelines watched lazily. */
 #define MVK_MIRROR_LAZY 0x80000000u
+#define MVK_D12_SUBMIT_SLOTS 32u
+#define MVK_D12_NO_SLOT UINT32_MAX
 
 typedef struct MvkHeader {
     /* written by the guest. */
@@ -53,12 +56,22 @@ typedef struct MvkHeader {
     uint64_t host_pad[4];
     /* mirrored timeline values advance with the host and never run ahead. */
     volatile uint64_t mirror[MVK_MIRRORS];
+    /* One first-failure result per D3D12 device, written before acknowledging a submission. */
+    volatile int32_t d12_submit_status[MVK_D12_SUBMIT_SLOTS];
+    /* One-shot requests for an event on the next advance of a selected mirror. */
+    volatile uint64_t mirror_wake[MVK_MIRROR_WORDS];
 } MvkHeader;
 
 _Static_assert(sizeof(MvkHeader) <= MVK_HEADER_SIZE, "the header fits its page");
 
 /* NtGdiMimeVkWait with this serial bit waits for events to differ from the remaining bits. */
 #define MVK_WAIT_EVENTS (1ull << 63)
+/* Both bits set pass a user pointer to MvkEventWait, with the same timeout argument. */
+#define MVK_WAIT_WITH_EVENT (MVK_WAIT_EVENTS | (1ull << 62))
+typedef struct MvkEventWait {
+    uint64_t seen;
+    uint64_t interrupt;
+} MvkEventWait;
 
 /*
  * calls contain a header followed by arguments. serial counts calls; reply_offset locates any expected result
@@ -71,6 +84,17 @@ typedef struct MvkCallHeader {
     uint32_t reply;     /* offset in the reply space, or MVK_NO_REPLY. */
     uint32_t reply_size;
 } MvkCallHeader;
+
+#define MVK_CHECKED_BIND_SPARSE "vkMimeQueueBindSparseChecked"
+#define MVK_CHECKED_SUBMIT2 "vkMimeQueueSubmit2Checked"
+#define MVK_D3D11_WAIT_PRESENT_SERIAL "vkMimeD3D11WaitPresentSerial"
+#define MVK_BOOT_ADAPTER_INDEX "vkMimeBootAdapterIndex"
+#define MVK_D12_RESERVE_SLOT "vkMimeD3D12ReserveSubmitSlot"
+#define MVK_D12_RELEASE_SLOT "vkMimeD3D12ReleaseSubmitSlot"
+#define MVK_D12_SUBMIT_STATUS "vkMimeD3D12SubmitStatus"
+#define MVK_D12_SUBMIT2 "vkMimeD3D12QueueSubmit2"
+#define MVK_D12_PRESENT "vkMimeD3D12QueuePresent"
+#define MVK_D12_WAIT_SEMAPHORES "vkMimeD3D12WaitSemaphores"
 
 #define MVK_NO_REPLY 0xFFFFFFFFu
 
@@ -136,6 +160,8 @@ enum {
     MVK_OP_SHARE_EXPORT_SEMAPHORE,  /* a timeline semaphore, kept for other processes. */
     MVK_OP_SHARE_IMPORT_SEMAPHORE,  /* shared semaphore payload imported into this device. */
     MVK_OP_HDR_METADATA,            /* the mastering display a swapchain's frames were made for. */
+    MVK_OP_D12_SUBMIT2,
+    MVK_OP_D12_PRESENT,
     MVK_OP_HAND_END,
 };
 

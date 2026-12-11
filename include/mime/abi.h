@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define MIME_ABI_VERSION 8
+#define MIME_ABI_VERSION 9
 
 /* guest physical layout. */
 #ifdef __x86_64__
@@ -178,6 +178,7 @@ enum {
     MIME_SHELL_FOLDER = 15,      /* MimeShellFolder: a folder shown in the file manager of the host. */
     MIME_SHELL_URL = 16,         /* MimeShellUrl: a web address opened in the browser of the host. */
     MIME_SHELL_PROTOCOLS = 17,   /* MimeShellProtocols: the url protocols that programs of the machine answer. */
+    MIME_SHELL_RESULT = 18,      /* MimeShellResult: collect an asynchronous desktop result. */
 };
 
 /*
@@ -216,6 +217,13 @@ typedef struct MimeShellProtocols {
     uint16_t program[MIME_PROTOCOLS][260];
     uint16_t name[MIME_PROTOCOLS][64];
 } MimeShellProtocols;
+
+/* URL and protocol commands return a nonzero receipt when queued. */
+typedef struct MimeShellResult {
+    uint32_t op;
+    uint32_t process_id;
+    uint64_t id;
+} MimeShellResult;
 
 /*
  * a MimeShellDialog asks a question, tells of a failure or of a result, or shows progress, outside any guest window.
@@ -681,11 +689,11 @@ enum {
     MIME_HC_MEM_ADVISE = 0x1D,  /* (pa, size, MIME_MEM_*) how the guest uses a range of RAM */
     MIME_HC_FS_GET_SD = 0x1E,   /* (handle, pa, capacity, up) -> distance << 32 | length of the nearest stored descriptor */
     MIME_HC_FS_SET_SD = 0x1F,   /* (handle, pa, length) stores a security descriptor, none for length 0 */
-    MIME_HC_FS_WARM = 0x61,     /* (pa) maps a file window into the guest's tables ahead of its first reads, without waiting for it */
+    MIME_HC_FS_WARM = 0x61,     /* (pa, size) prefetches a window asynchronously if size is zero, or prefaults a bounded read range */
     MIME_HC_FS_RENAME = 0x60,   /* (handle, directory handle, pa, chars, MIME_FS_RENAME_*) moves a file or directory to a name in a directory */
     MIME_HC_FS_SET_BASIC = 0x66, /* (handle, MimeFsBasic pa) sets the times and the read only attribute the mask names, see MimeFsBasic */
     MIME_HC_FS_LINK = 0x67,     /* handle, directory handle or 0 for the file's own, pa, chars and MIME_FS_LINK_* flags: makes a hard link to the file in a directory, returns the links the file has now. */
-    MIME_HC_FS_APPEND = 0x6C,   /* handle, unused, pa and len: writes at the end of the file in one step that no other writer can get in the middle of, host programs that append included; returns the offset it was written at, the whole length or nothing is written. */
+    MIME_HC_FS_APPEND = 0x6C,   /* (handle, unused, data pa, length, optional actual-count pa). Atomic append; returns starting offset. */
     /*
      * (index, MimeFsInfo pa) -> handle: the host's checked copy of entry index of data/genuine-<arch>.manifest, on the
      * MIME_FS_VOLUME_GENUINE volume, to read, query and map read only. NOT_FOUND past the last entry.
@@ -696,8 +704,12 @@ enum {
     MIME_HC_FS_SET_REPARSE = 0x69, /* handle and MimeFsReparse pa: makes the empty file or directory a symbolic link or a junction. */
     MIME_HC_FS_GET_REPARSE = 0x6A, /* handle and MimeFsReparse pa: what the link the handle was opened as says, MIME_HC_STATUS_NOT_REPARSE for any other. */
     MIME_HC_FS_DELETE_REPARSE = 0x6B, /* handle and the tag the guest expects: the link becomes the empty file or directory it was made from. */
-    MIME_HC_FS_SPARSE = 0x71,   /* handle, operation, start, end, output address and capacity; returns range count. */
+    MIME_HC_FS_SPARSE = 0x71,   /* handle, operation, start, end, output address and capacity; returns range count or bytes zeroed. */
     MIME_HC_FS_WINDOW_LOST = 0xA0, /* (pa of MimeWindowLost) the next range of window pages whose file lost them, after MIME_IRQ_WINDOW */
+    MIME_HC_BOOT_DRIVER = 0xAF,     /* (0, service identity) -> attempt; (1/2, attempt) done/failed; (3) SCM accepted boot; (4, status) shutdown drain failed */
+    MIME_HC_BLUETOOTH = 0xB0,       /* (MIME_BT operation, buffer pa or closing job ID, size), see mime/bluetooth.h */
+    MIME_HC_TPM_PROPERTY = 0xAE,    /* (property, owner, request) scalar result or cancellation, see mime/tpm.h */
+    MIME_HC_RANDOM_BYTES = 0xAD,    /* (ram pa, size <= one page) host cryptographic entropy */
     MIME_HC_CODEC = 0xA2,          /* (MIME_CODEC_OP_*, ...) host H.264 / AAC codec decode for Media Foundation MFTs */
 
     MIME_HC_WIN_CREATE = 0x20,  /* (window_id) */
@@ -753,6 +765,7 @@ enum {
      * tells whether the socket is there and returns no socket.
      */
     MIME_HC_NET_IPC = 0x57,
+    MIME_HC_NET_DHCP6 = 0x5A, /* (MimeDhcp6Snapshot pa, exact size) */
 
     /* the clipboard in every format the host and the guest can exchange, see MIME_CLIP_*. */
     MIME_HC_CLIP_OFFER = 0x48,   /* (MIME_CLIP_* mask) the guest owns the clipboard and can render these, none to withdraw */
@@ -791,6 +804,8 @@ enum {
     MIME_HC_CAMERA_START = 0x93,   /* (stream, running) */
     MIME_HC_CAMERA_CLOSE = 0x94,   /* (stream) returns once the host no longer uses the memory */
     MIME_HC_CAMERA_CONTROL = 0x95, /* (pa) a MimeCameraControl, answered in place */
+    MIME_HC_KMT = 0x96,        /* (owner, op, packet pa or handle, optional allocation handle) */
+    MIME_HC_CAMERA_POWER = 0x97, /* (camera, MIME_CAMERA_POWER_*) -> virtual endpoint state on READ */
 };
 
 /*
@@ -839,6 +854,9 @@ enum {
     MIME_HC_STATUS_REPARSE = 14,        /* a component of the path is a link, see the reparse fields of MimeFsOpen. */
     MIME_HC_STATUS_NOT_REPARSE = 15,    /* the file is not a link. */
     MIME_HC_STATUS_TAG_MISMATCH = 16,   /* the link has another tag than the one asked about. */
+    MIME_HC_STATUS_BUSY = 17,
+    MIME_HC_STATUS_TIMEOUT = 18,
+    MIME_HC_STATUS_CANCELLED = 19,
 };
 
 /*
@@ -1226,6 +1244,7 @@ typedef struct MimeWindowLost {
 #define MIME_FS_SPARSE_PUNCH 2u
 #define MIME_FS_SPARSE_RANGES 3u
 #define MIME_FS_SPARSE_CLEAR 4u
+#define MIME_FS_RESERVE_ALLOCATION 5u /* reserve space without extending EOF */
 #define MIME_FS_SPARSE_UNIT 65536ull
 #define MIME_FS_SPARSE_BATCH 64u
 

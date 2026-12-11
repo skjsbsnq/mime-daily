@@ -229,8 +229,11 @@ static void handle_shutdown(const MimeCtrlShutdown *request, ULONG size)
             timeout = request->timeout_ms;
     }
     /* a forced shutdown does not wait for the programs, and cuts short one that does. */
-    if (flags & MIME_SHUTDOWN_FORCE)
-        PsShutdownSystem(ShutdownPowerOff);
+    if (flags & MIME_SHUTDOWN_FORCE) {
+        NTSTATUS status = PsShutdownSystem(ShutdownPowerOff);
+        KiLogPrintf("forced shutdown request: %08x", status);
+        return;
+    }
     NTSTATUS status = MimeShutdownStart(EWX_SHUTDOWN | EWX_POWEROFF | EWX_FORCEIFHUNG, MX_SHUTDOWN_REASON_HOST, 0,
                                         MX_SHUTDOWN_RETRY_FORCED, timeout, FALSE, FALSE);
     if (!NT_SUCCESS(status))

@@ -9,7 +9,7 @@
  * mandatory label takes away what a lower integrity level may not do.
  */
 #include "se.h"
-#include <mime/ntrtlsec.h>
+#include <mime/ntse.h>
 
 #define STATUS_INVALID_SECURITY_DESCR ((NTSTATUS)0xC0000079L)
 #define STATUS_NO_IMPERSONATION_TOKEN ((NTSTATUS)0xC000005CL)
@@ -21,7 +21,6 @@
 #define SYNCHRONIZE_ 0x00100000
 #define GENERIC_BITS 0xF0000000u
 #define SE_TAKE_OWNERSHIP_PRIVILEGE 9
-#define SE_RELABEL_PRIVILEGE 32
 
 #define PRIVILEGE_SET_HEADER 8
 #define LUID_AND_ATTRIBUTES_SIZE 12
@@ -97,6 +96,12 @@ static void evaluate(const ACL *dacl, const UCHAR *owner, const IDENTITY *id, co
         if (!sid || (ace[1] & INHERIT_ONLY_ACE) || *(const USHORT *)(ace + 2) < 12)
             continue;
         BOOLEAN allow = is_allow(ace[0]);
+        /* Conditional/callback and object-specific allows require an evaluator
+         * and object type context. A matching deny remains conservative. */
+        if (allow && (ace[0] == ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+                      ace[0] == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
+                      (ace[0] == ACCESS_ALLOWED_OBJECT_ACE_TYPE && (*(const ULONG *)(ace + 8) & 1))))
+            continue;
         /* an owner rights ace applies to whoever owns the object. */
         BOOLEAN match = SepSidEqual(sid, g_owner_rights) ? owns : identity_has(id, sid, !allow);
         if (!match)
@@ -272,7 +277,7 @@ static void check_token(const PTOKEN token, const UCHAR *sd, const ULONG *mappin
     }
 
     /* the privileges for ownership and the system list. */
-    v->HasOwnership = (token->Present & token->Enabled & ((1ull << SE_TAKE_OWNERSHIP_PRIVILEGE) | (1ull << SE_RELABEL_PRIVILEGE))) != 0;
+    v->HasOwnership = (token->Present & token->Enabled & (1ull << SE_TAKE_OWNERSHIP_PRIVILEGE)) != 0;
     v->HasSecurity = (token->Present & token->Enabled & (1ull << SE_SECURITY_PRIVILEGE)) != 0;
     ACCESS_MASK by_privilege = 0;
     if (v->HasOwnership)
@@ -338,14 +343,14 @@ NTSTATUS NTAPI NtAccessCheck(PVOID descriptor, HANDLE token_handle, ACCESS_MASK 
         return status;
     }
     VERDICT v = {};
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     if (token->Type != TokenImpersonation)
         status = STATUS_NO_IMPERSONATION_TOKEN;
     else if (token->ImpersonationLevel < SecurityIdentification)
         status = STATUS_BAD_IMPERSONATION_LEVEL;
     else
         check_token(token, sd->Data, mapping, &v);
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     ObDereferenceObject(token);
     SeSdDereference(sd);
     if (!NT_SUCCESS(status))
@@ -449,6 +454,73 @@ static ACCESS_MASK map_generic(ACCESS_MASK mask, const ULONG *m)
     return mask;
 }
 
+BOOLEAN NTAPI SeAccessCheck(PSECURITY_DESCRIPTOR descriptor, PSECURITY_SUBJECT_CONTEXT subject,
+                            BOOLEAN locked, ACCESS_MASK desired, ACCESS_MASK previous,
+                            PPRIVILEGE_SET *privileges, PGENERIC_MAPPING mapping, KPROCESSOR_MODE mode,
+                            PACCESS_MASK granted, PNTSTATUS status)
+{
+    *granted = 0;
+    *status = STATUS_ACCESS_DENIED;
+    if (privileges)
+        *privileges = nullptr;
+    BOOLEAN maximum = (desired & MAXIMUM_ALLOWED) != 0;
+    ACCESS_MASK want = map_generic(desired & ~MAXIMUM_ALLOWED, (const ULONG *)mapping) & ~previous;
+    if (mode == KernelMode) {
+        *granted = previous | want | (maximum ? mapping->GenericAll : 0);
+        *status = STATUS_SUCCESS;
+        return TRUE;
+    }
+    PTOKEN token = SeQuerySubjectContextToken(subject);
+    if (!descriptor || !token)
+        return FALSE;
+    if (subject->ClientToken && subject->ImpersonationLevel < SecurityImpersonation) {
+        *status = STATUS_BAD_IMPERSONATION_LEVEL;
+        return FALSE;
+    }
+    SD_BLOB *sd;
+    *status = SeSdCapture(descriptor, KernelMode, &sd);
+    if (!NT_SUCCESS(*status))
+        return FALSE;
+    VERDICT v = {};
+    if (!locked)
+        SeLockSubjectContext(subject);
+    check_token(token, sd->Data, (const ULONG *)mapping, &v);
+    if (!locked)
+        SeUnlockSubjectContext(subject);
+    SeSdDereference(sd);
+    if (!v.HasSecurity)
+        v.Granted &= ~ACCESS_SYSTEM_SECURITY;
+    if ((want & ACCESS_SYSTEM_SECURITY) && !v.HasSecurity) {
+        *status = STATUS_PRIVILEGE_NOT_HELD;
+        return FALSE;
+    }
+    ACCESS_MASK result = previous | (maximum ? v.Granted : want);
+    if ((want & ~v.Granted) || !result) {
+        *status = STATUS_ACCESS_DENIED;
+        return FALSE;
+    }
+    ACCESS_MASK added = result & ~previous;
+    BOOLEAN ownership = (added & WRITE_OWNER_) && !(v.ByList & WRITE_OWNER_);
+    BOOLEAN security = (added & ACCESS_SYSTEM_SECURITY) != 0;
+    if (privileges && (ownership || security)) {
+        ULONG count = ownership + security;
+        PPRIVILEGE_SET used = ExAllocatePool2(POOL_FLAG_PAGED, offsetof(PRIVILEGE_SET, Privilege) +
+                                              count * sizeof(LUID_AND_ATTRIBUTES), KI_TAG('S', 'e', 'P', 'r'));
+        if (!used) {
+            *status = STATUS_INSUFFICIENT_RESOURCES;
+            return FALSE;
+        }
+        if (ownership)
+            used->Privilege[used->PrivilegeCount++] = (LUID_AND_ATTRIBUTES){{SE_TAKE_OWNERSHIP_PRIVILEGE, 0}, 0x80000002};
+        if (security)
+            used->Privilege[used->PrivilegeCount++] = (LUID_AND_ATTRIBUTES){{SE_SECURITY_PRIVILEGE, 0}, 0x80000002};
+        *privileges = used;
+    }
+    *granted = result;
+    *status = STATUS_SUCCESS;
+    return TRUE;
+}
+
 /* call with SeLock held. the thread's token when it impersonates, else the process's. */
 static PTOKEN subject_locked(ULONG flags, BOOLEAN *impersonating)
 {
@@ -472,20 +544,21 @@ BOOLEAN SeAccessCheckRequired(void)
     if (!SeAccessEnforced)
         return FALSE;
     BOOLEAN impersonating;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = subject_locked(0, &impersonating);
-    BOOLEAN required = t && !unrestricted_system(t);
-    ExReleaseFastMutex(&SeLock);
+    BOOLEAN required = !t || impersonating || !unrestricted_system(t);
+    SepUnlockTokens();
     return required;
 }
 
 BOOLEAN SeThreadHasPrivilege(ULONG luid)
 {
     BOOLEAN impersonating;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = subject_locked(0, &impersonating);
-    BOOLEAN held = !t || unrestricted_system(t) || (t->Present & t->Enabled & (1ull << luid)) != 0;
-    ExReleaseFastMutex(&SeLock);
+    BOOLEAN held = t && luid < 64 && (!impersonating || PsCurrentThread()->ImpersonationLevel >= SecurityImpersonation) &&
+                   ((!impersonating && unrestricted_system(t)) || (t->Present & t->Enabled & (1ull << luid)) != 0);
+    SepUnlockTokens();
     return held;
 }
 
@@ -497,10 +570,10 @@ BOOLEAN SeThreadBypassesTraverse(void)
 ULONG SeThreadIntegrityRid(void)
 {
     BOOLEAN impersonating;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = subject_locked(0, &impersonating);
     ULONG rid = t ? SepIntegrityRid(t) : 0x4000;
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     return rid;
 }
 
@@ -553,10 +626,10 @@ void SeTraceDenial(PCSTR what, const UNICODE_STRING *name, ACCESS_MASK desired, 
     }
     text[n] = 0;
     BOOLEAN impersonating;
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     PTOKEN t = subject_locked(0, &impersonating);
     ULONG rid = t ? SepIntegrityRid(t) : 0, restricted = t ? t->RestrictedCount : 0, flags = t ? t->Flags : 0;
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     KiLogPrintf("access denied %s '%s' access %08x status %08x, %s pid %u, integrity %x, restricting sids %u, token flags %x%s",
                 what, text, desired, status, PsCurrentProcess()->ImageFileName,
                 (ULONG)(ULONG_PTR)PsCurrentProcess()->UniqueProcessId, rid, restricted, flags,
@@ -571,15 +644,19 @@ NTSTATUS SeCheckAccess(const SD_BLOB *sd, SD_MAPPING mapping, ACCESS_MASK desire
     if (!sd || !SeAccessEnforced)
         goto everything;
 
-    ExAcquireFastMutex(&SeLock);
+    SepLockTokens();
     BOOLEAN impersonating;
     PTOKEN t = subject_locked(flags, &impersonating);
-    if (!t || unrestricted_system(t)) {
-        ExReleaseFastMutex(&SeLock);
+    if (!t) {
+        SepUnlockTokens();
+        return STATUS_ACCESS_DENIED;
+    }
+    if (!impersonating && unrestricted_system(t)) {
+        SepUnlockTokens();
         goto everything;
     }
-    if (impersonating && t->ImpersonationLevel < SecurityImpersonation) {
-        ExReleaseFastMutex(&SeLock);
+    if (impersonating && PsCurrentThread()->ImpersonationLevel < SecurityImpersonation) {
+        SepUnlockTokens();
         return STATUS_BAD_IMPERSONATION_LEVEL;
     }
     VERDICT v;
@@ -603,7 +680,7 @@ NTSTATUS SeCheckAccess(const SD_BLOB *sd, SD_MAPPING mapping, ACCESS_MASK desire
             have |= mapping[1] | 0x10000 | WRITE_DAC_ | WRITE_OWNER_ | ACCESS_SYSTEM_SECURITY | (mapping[3] & 0x40);
     }
     BOOLEAN has_security = v.HasSecurity;
-    ExReleaseFastMutex(&SeLock);
+    SepUnlockTokens();
     if (!want && !maximum && !previous)
         return STATUS_ACCESS_DENIED;
     /* only the privilege grants the system list. */

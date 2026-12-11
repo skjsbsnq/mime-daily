@@ -4,6 +4,7 @@
  * here.
  */
 #include "crypt32_private.h"
+#include <mime/root_store.h>
 
 #define SERIALIZED_MAGIC 0x54524543
 
@@ -960,6 +961,8 @@ static HCERTSTORE open_store(LPCSTR lpszStoreProvider, DWORD dwEncodingType, HCR
     if (IS_INTRESOURCE(lpszStoreProvider)) {
         provider = (ULONG_PTR)lpszStoreProvider;
     } else {
+        if (!strcmp(lpszStoreProvider, MIME_PHYSICAL_ROOT_PROVIDER) && dwFlags == CERT_STORE_READONLY_FLAG)
+            return CrCapturePhysicalRoot((HKEY)pvPara);
         static const struct {
             LPCSTR name;
             ULONG_PTR id;

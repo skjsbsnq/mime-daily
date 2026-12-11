@@ -123,6 +123,21 @@ typedef struct _TOKEN {
 extern POBJECT_TYPE SeTokenObjectType;
 extern FAST_MUTEX SeLock;
 
+/* A driver holding a subject lock can reenter token queries on this thread. */
+static inline void SepLockTokens(void)
+{
+    PETHREAD thread = PsCurrentThread();
+    if (!thread->SubjectLockDepth)
+        ExAcquireFastMutex(&SeLock);
+    thread->SubjectLockDepth++;
+}
+
+static inline void SepUnlockTokens(void)
+{
+    if (--PsCurrentThread()->SubjectLockDepth == 0)
+        ExReleaseFastMutex(&SeLock);
+}
+
 /* sids. */
 ULONG SepSidLength(const void *sid);
 BOOLEAN SepSidValid(const void *sid, SIZE_T available);
@@ -131,6 +146,8 @@ void SepMakeSid(void *sid, UCHAR authority, ULONG count, const ULONG *sub);
 BOOLEAN SepIsElevatedGroup(const SEP_GROUP *group);
 
 /* sd.c */
+NTSTATUS SeSdAssignForSubject(const SD_BLOB *parent, const SD_BLOB *creator, SD_MAPPING mapping, BOOLEAN container,
+                              KPROCESSOR_MODE mode, PTOKEN token, SD_BLOB **out);
 NTSTATUS SeSdAssignForToken(const SD_BLOB *creator, SD_MAPPING mapping, KPROCESSOR_MODE mode, PTOKEN token, SD_BLOB **out);
 NTSTATUS SeSdForToken(PTOKEN token, SD_MAPPING mapping, SD_BLOB **out);
 NTSTATUS SeSdEnsureLabel(SD_BLOB *sd, ULONG rid, SD_BLOB **out);

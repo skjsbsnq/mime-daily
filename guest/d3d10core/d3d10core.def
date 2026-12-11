@@ -1,13 +1,13 @@
 ; the ordinals of windows' d3d10core.dll.
 LIBRARY d3d10core.dll
 EXPORTS
-    D3DKMTCloseAdapter @1
+    D3DKMTCloseAdapter=gdi32.D3DKMTCloseAdapter @1
     D3DKMTDestroyAllocation @2
     D3DKMTDestroyContext @3
     D3DKMTDestroyDevice @4
     D3DKMTDestroySynchronizationObject @5
     D3DKMTPresent @6
-    D3DKMTQueryAdapterInfo @7
+    D3DKMTQueryAdapterInfo=gdi32.D3DKMTQueryAdapterInfo @7
     D3DKMTSetDisplayPrivateDriverFormat @8
     D3DKMTSignalSynchronizationObject @9
     D3DKMTUnlock @10
@@ -25,12 +25,12 @@ EXPORTS
     D3DKMTEscape @22
     D3DKMTGetContextSchedulingPriority @23
     D3DKMTGetDeviceState @24
-    D3DKMTGetDisplayModeList @25
+    D3DKMTGetDisplayModeList=gdi32.D3DKMTGetDisplayModeList @25
     D3DKMTGetMultisampleMethodList @26
     D3DKMTGetRuntimeData @27
     D3DKMTGetSharedPrimaryHandle @28
     D3DKMTLock @29
-    D3DKMTOpenAdapterFromHdc @30
+    D3DKMTOpenAdapterFromHdc=gdi32.D3DKMTOpenAdapterFromHdc @30
     D3DKMTOpenResource @31
     D3DKMTQueryAllocationResidency @32
     D3DKMTQueryResourceInfo @33

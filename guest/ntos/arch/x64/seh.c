@@ -9,6 +9,8 @@
 #define STATUS_SINGLE_STEP_ ((NTSTATUS)0x80000004L)
 #define STATUS_BREAKPOINT_ ((NTSTATUS)0x80000003L)
 #define STATUS_ILLEGAL_INSTRUCTION_ ((NTSTATUS)0xC000001DL)
+#define STATUS_PRIVILEGED_INSTRUCTION_ ((NTSTATUS)0xC0000096L)
+#define STATUS_ASSERTION_FAILURE_ ((NTSTATUS)0xC0000420L)
 
 /* the unwind data of KiTrapCommon in entry.S hardcodes where its machine frame is. */
 MIME_STATIC_ASSERT(KTRAP_ERROR + 0x20 == 0x1B0, "KiTrapCommon unwind data");
@@ -16,10 +18,10 @@ MIME_STATIC_ASSERT(KTRAP_RBX == 0x118 && KTRAP_RBP == 0x120 && KTRAP_RSI == 0x12
                        KTRAP_R12 == 0x158 && KTRAP_R15 == 0x170,
                    "KiTrapCommon unwind data");
 
-/* what drivers compare user pointers against, as windows exports them. */
-ULONG_PTR MmUserProbeAddress = 0x7FFFFFFF0000;
-PVOID MmHighestUserAddress = (PVOID)0x7FFFFFFEFFFF;
-PVOID MmSystemRangeStart = (PVOID)0xFFFF800000000000;
+/* what drivers compare user pointers against, as windows exports them, from its read only data. */
+const ULONG_PTR MmUserProbeAddress = 0x7FFFFFFF0000;
+const PVOID MmHighestUserAddress = (PVOID)0x7FFFFFFEFFFF;
+const PVOID MmSystemRangeStart = (PVOID)0xFFFF800000000000;
 
 void KiRestoreKernelContext(PCONTEXT context);
 void NTAPI RtlCaptureContext(PCONTEXT context);
@@ -47,7 +49,7 @@ static BOOLEAN frame_in_stack(ULONG64 frame)
     if (!thread || (frame & 7))
         return FALSE;
     ULONG64 top = (ULONG64)thread->InitialStack, limit = (ULONG64)thread->StackLimit;
-    return frame < top && frame >= limit - 0x100000;
+    return (frame < top && frame >= limit) || KiFaultStackBounds(frame, &top);
 }
 
 void NTAPI RtlRestoreContext(PCONTEXT context, PEXCEPTION_RECORD record)
@@ -180,6 +182,45 @@ static void context_to_frame(const CONTEXT *c, PKTRAP_FRAME frame)
     memcpy(frame->Xmm, &c->Xmm0, sizeof(frame->Xmm));
 }
 
+/* privileged instructions that windows KiOp_Priv reports as STATUS_PRIVILEGED_INSTRUCTION on #GP(0). */
+static BOOLEAN kernel_privileged_instruction(ULONG64 rip)
+{
+    if (!MmIsAddressValid((PVOID)rip))
+        return FALSE;
+    ULONG available = PAGE_SIZE - (rip & (PAGE_SIZE - 1));
+    if (available >= 15 || (rip <= ~0ull - 15 && MmIsAddressValid((PVOID)(rip + 14))))
+        available = 15;
+    const UCHAR *code = (const UCHAR *)rip;
+    ULONG i = 0;
+    for (; i < available; i++) {
+        UCHAR b = code[i];
+        BOOLEAN prefix = b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
+                         b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65 || (b & 0xF0) == 0x40;
+        if (!prefix)
+            break;
+    }
+    if (i >= available)
+        return FALSE;
+    UCHAR op = code[i];
+    if (op == 0xF4 || op == 0xFA || op == 0xFB || (op >= 0xE4 && op <= 0xE7) || (op >= 0xEC && op <= 0xEF) ||
+        (op >= 0x6C && op <= 0x6F))
+        return TRUE;
+    if (op != 0x0F || i + 1 >= available)
+        return FALSE;
+    op = code[i + 1];
+    if (op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 || (op >= 0x20 && op <= 0x23) || op == 0x30 || op == 0x32 ||
+        op == 0x33 || op == 0x35)
+        return TRUE;
+    if ((op != 0x00 && op != 0x01) || i + 2 >= available)
+        return FALSE;
+    UCHAR modrm = code[i + 2], reg = (modrm >> 3) & 7;
+    if (op == 0x00)
+        return reg == 2 || reg == 3;
+    if (modrm == 0xF8)
+        return TRUE;
+    return reg == 6 || ((modrm & 0xC0) != 0xC0 && (reg == 2 || reg == 3 || reg == 7));
+}
+
 /*
  * a fault in kernel mode that no fault recovery covers goes to the handlers of the frames it happened in, as on
  * windows. the code says whether a handler took it: an __except block never comes back here, it unwinds to itself.
@@ -215,6 +256,10 @@ BOOLEAN KiDispatchKernelTrap(PKTRAP_FRAME frame)
         record.ExceptionCode = STATUS_ILLEGAL_INSTRUCTION_;
         break;
     case 13:
+        if (frame->ErrorCode == 0 && kernel_privileged_instruction(frame->Rip)) {
+            record.ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION_;
+            break;
+        }
         record.ExceptionCode = STATUS_ACCESS_VIOLATION;
         record.NumberParameters = 2;
         record.ExceptionInformation[1] = (ULONG_PTR)-1;
@@ -231,6 +276,19 @@ BOOLEAN KiDispatchKernelTrap(PKTRAP_FRAME frame)
         break;
     case 17:
         record.ExceptionCode = STATUS_DATATYPE_MISALIGNMENT;
+        break;
+    case 0x2C:
+        /* an assertion is reported and resumed at its int 2c. */
+        frame->Rip -= 2;
+        record.ExceptionAddress = (PVOID)frame->Rip;
+        record.ExceptionCode = STATUS_ASSERTION_FAILURE_;
+        break;
+    case 0x2D:
+        /* a debug service no debugger takes: a breakpoint past the byte that follows, resumed on that byte. */
+        record.ExceptionAddress = (PVOID)(frame->Rip + 1);
+        record.ExceptionCode = STATUS_BREAKPOINT_;
+        record.NumberParameters = 1;
+        record.ExceptionInformation[0] = frame->Rax;
         break;
     default:
         return FALSE;

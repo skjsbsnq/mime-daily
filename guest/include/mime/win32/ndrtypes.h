@@ -195,6 +195,7 @@
 #define PA_IS_SIMPLE_REF 0x0100
 #define PA_DONT_CALL_FREE_INST 0x0200
 #define PA_SAVE_FOR_ASYNC_FINISH 0x0400
+#define PA_OUT_BUFFER_PRESENT 0x0800
 #define PA_SERVER_ALLOC_SHIFT 13
 
 /* oi2 procedure optimization flags. */

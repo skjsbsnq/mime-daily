@@ -2,6 +2,7 @@
 #include "../ntos.h"
 #include "../se/se.h"
 #include "firmware.h"
+#include <mime/etwkm.h>
 #include <mime/harderror.h>
 #ifdef __aarch64__
 #include "acpi_tables.h"
@@ -36,59 +37,118 @@ enum {
     TIMER_RESOLUTION_FINEST = 5000,
 };
 
-static ULONG current_resolution(void)
+static ULONG g_kernel_resolution;
+static ULONG64 g_kernel_resolution_count;
+
+static ULONG clamp_resolution(ULONG desired)
+{
+    if (desired < TIMER_RESOLUTION_FINEST)
+        return TIMER_RESOLUTION_FINEST;
+    if (desired > TIMER_RESOLUTION_COARSEST)
+        return TIMER_RESOLUTION_COARSEST;
+    return desired;
+}
+
+/* The dispatcher lock serializes query, publication, clearing on process exit and driver updates. */
+static ULONG g_current_resolution = KI_CLOCK_TICK_HNS;
+
+static ULONG recompute_resolution_locked(void)
 {
     ULONG best = KI_CLOCK_TICK_HNS;
-    ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
-        PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
-        if (p->TimerResolution && p->TimerResolution < best)
-            best = p->TimerResolution;
+    if (g_kernel_resolution_count && g_kernel_resolution < best)
+        best = g_kernel_resolution;
+
+    for (PLIST_ENTRY entry = PsActiveProcessHead.Flink; entry != &PsActiveProcessHead; entry = entry->Flink) {
+        PEPROCESS process = CONTAINING_RECORD(entry, EPROCESS, ActiveProcessLinks);
+        ULONG resolution = __atomic_load_n(&process->TimerResolution, __ATOMIC_RELAXED);
+        if (resolution && resolution < best)
+            best = resolution;
     }
-    KiReleaseDispatcherLock(s);
     return best;
+}
+
+/* Only withdrawing the finest request requires inspecting the other votes. */
+static void update_resolution_locked(ULONG old, ULONG next)
+{
+    if (next && next < g_current_resolution)
+        g_current_resolution = next;
+    else if (old == g_current_resolution && next != old)
+        g_current_resolution = recompute_resolution_locked();
 }
 
 void ExReleaseTimerResolution(PEPROCESS process)
 {
-    process->TimerResolution = 0;
+    ULONG64 lock = KiAcquireDispatcherLock();
+    ULONG old = __atomic_exchange_n(&process->TimerResolution, 0, __ATOMIC_RELAXED);
+    update_resolution_locked(old, 0);
+    KiReleaseDispatcherLock(lock);
+}
+
+void NTAPI ExQueryTimerResolution(PULONG maximum, PULONG minimum, PULONG current)
+{
+    ULONG64 lock = KiAcquireDispatcherLock();
+    ULONG resolution = g_current_resolution;
+    KiReleaseDispatcherLock(lock);
+    *maximum = TIMER_RESOLUTION_COARSEST;
+    *minimum = TIMER_RESOLUTION_FINEST;
+    *current = resolution;
 }
 
 NTSTATUS NTAPI NtQueryTimerResolution(PULONG maximum, PULONG minimum, PULONG current)
 {
-    ULONG max = TIMER_RESOLUTION_COARSEST, min = TIMER_RESOLUTION_FINEST, cur = current_resolution();
-    KiCopyToUser(maximum, &max, sizeof(max));
-    KiCopyToUser(minimum, &min, sizeof(min));
-    return KiCopyToUser(current, &cur, sizeof(cur));
+    ULONG max, min, resolution;
+    ExQueryTimerResolution(&max, &min, &resolution);
+    NTSTATUS status = KiCopyToUser(maximum, &max, sizeof(max));
+    if (NT_SUCCESS(status))
+        status = KiCopyToUser(minimum, &min, sizeof(min));
+    if (NT_SUCCESS(status))
+        status = KiCopyToUser(current, &resolution, sizeof(resolution));
+    return status;
 }
 
-/*
- * the request of the calling process, and the resolution of the machine it makes. it needs only the dispatcher lock,
- * so a game that asks for it every frame does it without the kernel lock too, see KiFastSystemService.
- */
-NTSTATUS ExSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current)
+/* Shared by the ordinary service and FAST_RESOLUTION. No kernel-lock dependency. */
+NTSTATUS ExpSetProcessTimerResolution(ULONG desired, BOOLEAN set, PULONG current)
 {
     PEPROCESS process = PsCurrentProcess();
-    if (set) {
-        if (desired > TIMER_RESOLUTION_COARSEST)
-            desired = TIMER_RESOLUTION_COARSEST;
-        if (desired < TIMER_RESOLUTION_FINEST)
-            desired = TIMER_RESOLUTION_FINEST;
-        process->TimerResolution = desired;
-    } else if (!process->TimerResolution) {
+    ULONG64 lock = KiAcquireDispatcherLock();
+    ULONG old = __atomic_load_n(&process->TimerResolution, __ATOMIC_RELAXED);
+    if (!set && !old) {
+        KiReleaseDispatcherLock(lock);
         return STATUS_TIMER_RESOLUTION_NOT_SET;
-    } else {
-        process->TimerResolution = 0;
     }
-    *current = current_resolution();
+    ULONG next = set ? clamp_resolution(desired) : 0;
+    __atomic_store_n(&process->TimerResolution, next, __ATOMIC_RELAXED);
+    update_resolution_locked(old, next);
+    *current = g_current_resolution;
+    KiReleaseDispatcherLock(lock);
     return STATUS_SUCCESS;
+}
+
+ULONG NTAPI ExSetTimerResolution(ULONG desired, BOOLEAN set)
+{
+    ULONG64 lock = KiAcquireDispatcherLock();
+    ULONG old = g_kernel_resolution;
+    if (set) {
+        desired = clamp_resolution(desired);
+        if (g_kernel_resolution_count != ~(ULONG64)0) {
+            if (!g_kernel_resolution_count || desired < g_kernel_resolution)
+                g_kernel_resolution = desired;
+            ++g_kernel_resolution_count;
+        }
+    } else if (g_kernel_resolution_count && --g_kernel_resolution_count == 0) {
+        g_kernel_resolution = 0;
+    }
+    update_resolution_locked(old, g_kernel_resolution);
+    ULONG current = g_current_resolution;
+    KiReleaseDispatcherLock(lock);
+    return current;
 }
 
 NTSTATUS NTAPI NtSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current)
 {
-    ULONG cur;
-    NTSTATUS status = ExSetTimerResolution(desired, set, &cur);
-    return NT_SUCCESS(status) ? KiCopyToUser(current, &cur, sizeof(cur)) : status;
+    ULONG resolution;
+    NTSTATUS status = ExpSetProcessTimerResolution(desired, set, &resolution);
+    return NT_SUCCESS(status) ? KiCopyToUser(current, &resolution, sizeof(resolution)) : status;
 }
 
 ULONG NTAPI NtGetTickCount(void)
@@ -1196,6 +1256,11 @@ static NTSTATUS query_process_id(PVOID info, ULONG length, PULONG returned)
     return status;
 }
 
+/* HAL logging is independent of KD. */
+static const struct {
+    BOOLEAN Allowed, Enabled, Present;
+} g_kernel_debugger = {FALSE, FALSE, FALSE};
+
 static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID info, ULONG length, PULONG returned)
 {
     switch ((ULONG)klass) {
@@ -1333,10 +1398,13 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         return copy_info(info, &pool, sizeof(pool), length, returned);
     }
     case SystemKernelDebuggerInformation: {
-        /* KdDebuggerEnabled then KdDebuggerNotPresent, which windows sets when it boots with no debugger. */
-        BOOLEAN dbg[2] = {FALSE, TRUE};
+        BOOLEAN dbg[2] = {g_kernel_debugger.Enabled, !g_kernel_debugger.Present};
         return copy_info(info, dbg, sizeof(dbg), length, returned);
     }
+    case SystemKernelDebuggerInformationEx:
+        return copy_info(info, &g_kernel_debugger, sizeof(g_kernel_debugger), length, returned);
+    case SystemBootGraphicsInformation:
+        return STATUS_NOT_SUPPORTED;
     case SystemRangeStartInformation: {
         ULONG_PTR start = 0xFFFF800000000000ull;
         return copy_info(info, &start, sizeof(start), length, returned);
@@ -1369,8 +1437,9 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         return KiCopyToUser((PUCHAR)info + 0x18, &boot.BootFlags, sizeof(boot.BootFlags));
     }
     case SystemSecureBootInformation: {
-        UCHAR enabled = 1;
-        return copy_info(info, &enabled, sizeof(enabled), length, returned);
+        /* The guest firmware provides neither verified boot nor authenticated key enrollment. */
+        UCHAR secure_boot[2] = {FALSE, FALSE}; /* Enabled, Capable */
+        return copy_info(info, secure_boot, sizeof(secure_boot), length, returned);
     }
     case 44: /* SystemCurrentTimeZoneInformation */
         return ExQueryTimeZoneInformation(info, length, returned);
@@ -1379,7 +1448,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
     case 102: /* SystemDynamicTimeZoneInformation */
         return ExQueryDynamicTimeZoneInformation(info, length, returned);
     case 103: { /* SystemCodeIntegrityInformation */
-        /* like ci.dll: the caller sets the length, the options are code integrity on, no test or debug signing. */
+        /* The caller supplies the structure length. */
         ULONG ci[2];
         if (length != sizeof(ci))
             return STATUS_INFO_LENGTH_MISMATCH;
@@ -1388,7 +1457,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
             return status;
         if (ci[0] != sizeof(ci))
             return STATUS_INFO_LENGTH_MISMATCH;
-        ci[1] = 0x00000001; /* CODEINTEGRITY_OPTION_ENABLED */
+        ci[1] = SepImageIntegrityOptions();
         return copy_info(info, ci, sizeof(ci), length, returned);
     }
     case 164: {
@@ -1466,14 +1535,15 @@ ULONG NTAPI NtGetCurrentProcessorNumber(void)
 NTSTATUS NTAPI NtDisplayString(PUNICODE_STRING s)
 {
     UNICODE_STRING copy;
-    if (NT_SUCCESS(KiCaptureUnicodeString(&copy, s))) {
-        /* debug output of user programs also goes to the terminal that ran them. */
-        char text[512];
-        ULONG n = 0;
-        RtlUnicodeToUTF8N(text, sizeof(text), &n, copy.Buffer, copy.Length);
-        MimeSendDebugOutput(PsCurrentProcess(), text, n);
-        KiFreeCapturedString(&copy);
-    }
+    NTSTATUS status = KiCaptureUnicodeString(&copy, s);
+    if (!NT_SUCCESS(status))
+        return status;
+    /* Keep the launching terminal as the destination for user debug output. */
+    char text[512];
+    ULONG n = 0;
+    RtlUnicodeToUTF8N(text, sizeof(text), &n, copy.Buffer, copy.Length);
+    MimeSendDebugOutput(PsCurrentProcess(), text, n);
+    KiFreeCapturedString(&copy);
     return STATUS_SUCCESS;
 }
 
@@ -1661,12 +1731,26 @@ NTSTATUS NTAPI NtRaiseHardError(NTSTATUS status, ULONG count, ULONG string_mask,
 
 NTSTATUS NTAPI NtTraceEvent(HANDLE handle, ULONG flags, ULONG length, PVOID data)
 {
-    return STATUS_SUCCESS;
+    return STATUS_NOT_SUPPORTED;
 }
 
 NTSTATUS NTAPI NtTraceControl(ULONG code, PVOID in, ULONG in_len, PVOID out, ULONG out_len, PULONG returned)
 {
-    return STATUS_NOT_SUPPORTED;
+    if (code == ETWKM_CONTROL)
+        return returned ? STATUS_INVALID_PARAMETER : ExpEtwTraceControl(in, in_len, out, out_len);
+    /* The reference clock query is independent of session registration. */
+    if ((code & 0x7fffffffu) != 25)
+        return STATUS_NOT_SUPPORTED;
+    LARGE_INTEGER clocks[2];
+    if (out_len < sizeof(clocks))
+        return STATUS_INVALID_PARAMETER;
+    KeQuerySystemTime(&clocks[0]);
+    clocks[1] = KeQueryPerformanceCounter(nullptr);
+    ULONG size = sizeof(clocks);
+    NTSTATUS status = KiCopyToUser(out, clocks, size);
+    if (NT_SUCCESS(status) && returned)
+        status = KiCopyToUser(returned, &size, sizeof(size));
+    return status;
 }
 
 /*

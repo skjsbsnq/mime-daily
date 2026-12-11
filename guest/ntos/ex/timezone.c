@@ -43,7 +43,7 @@ static LONG64 days_from_civil(LONG64 year, ULONG month, ULONG day)
     return era * 146097 + (LONG64)doe - 719468 + 134774;
 }
 
-static ULONG year_of(LONG64 filetime)
+ULONG ExpCalendarDate(LONG64 filetime, PULONG month, PULONG day)
 {
     LONG64 days = filetime / DAY_HNS - 134774 + 719468;
     LONG64 era = (days >= 0 ? days : days - 146096) / 146097;
@@ -51,6 +51,10 @@ static ULONG year_of(LONG64 filetime)
     LONG64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     LONG64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     LONG64 mp = (5 * doy + 2) / 153;
+    if (month)
+        *month = (ULONG)(mp + (mp < 10 ? 3 : -9));
+    if (day)
+        *day = (ULONG)(doy - (153 * mp + 2) / 5 + 1);
     return (ULONG)(yoe + era * 400 + (mp >= 10 ? 1 : 0));
 }
 
@@ -127,7 +131,7 @@ static void evaluate(const TZ_RULES *r, LONG64 now, LONG *bias, ULONG *id, LONG6
         BOOLEAN daylight;
     } changes[6];
     ULONG count = 0;
-    ULONG year = year_of(now - (LONG64)(r->Bias + r->StandardBias) * MINUTE_HNS);
+    ULONG year = ExpCalendarDate(now - (LONG64)(r->Bias + r->StandardBias) * MINUTE_HNS, nullptr, nullptr);
     for (ULONG y = year - 1; y <= year + 1; y++) {
         LONG64 local;
         /* the change to daylight time is given in standard time, the change back in daylight time. */
@@ -182,7 +186,7 @@ static BOOLEAN refresh(BOOLEAN boot)
 {
     LARGE_INTEGER now;
     KeQuerySystemTime(&now);
-    ULONG year = year_of(now.QuadPart);
+    ULONG year = ExpCalendarDate(now.QuadPart, nullptr, nullptr);
     /* a zone that changed its rules uses those of the current year. */
     if (HalBootInfo->timezone_key[0] && year != g_rules_year) {
         if (!boot)

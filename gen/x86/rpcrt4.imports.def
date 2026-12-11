@@ -26,6 +26,8 @@ EXPORTS
     I_RpcGetBufferWithObject@8
     I_RpcGetCurrentCallHandle@0
     I_RpcMapWin32Status@4
+    I_RpcMimeBeginPublication@4
+    I_RpcMimeRegisterLocalInterface@16
     I_RpcMimeSetWaitFunction@12
     I_RpcNegotiateTransferSyntax@4
     I_RpcOpenClientProcess@12

@@ -5,6 +5,9 @@
 #include <mime/win32/wininet.h>
 #include <mime/win32/objbase.h>
 
+#include "batch9c-test-root.h"
+
+static const WCHAR *const fixture_roots[] = {L"server.der"};
 static unsigned failures;
 
 static void check(BOOL ok, const char *message)
@@ -442,6 +445,7 @@ static void test_wininet_h2_direct(void)
 
 void mainCRTStartup(void)
 {
+    run_root_helper(ARRAYSIZE(fixture_roots));
     RoInitialize(RO_INIT_MULTITHREADED);
 
     /* 1. Weak references and Windows interfaces */
@@ -484,23 +488,8 @@ void mainCRTStartup(void)
         rel(f_cn);
     }
 
-    /* Install controlled localhost server.der into ROOT for trusted HTTP/2 matrix */
-    WCHAR file[1024];
-    GetModuleFileNameW(nullptr, file, 1024);
-    WCHAR *p = file + lstrlenW(file);
-    while (p > file && p[-1] != L'\\')
-        p--;
-    lstrcpyW(p, L"server.der");
-    HANDLE hf = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    BYTE der[4096];
-    DWORD dlen = 0;
-    BOOL have_der = hf != INVALID_HANDLE_VALUE && ReadFile(hf, der, sizeof(der), &dlen, nullptr) && dlen > 0;
-    if (hf != INVALID_HANDLE_VALUE)
-        CloseHandle(hf);
-    HCERTSTORE root = have_der ? CertOpenSystemStoreW(0, L"ROOT") : nullptr;
-    PCCERT_CONTEXT added = nullptr;
-    check(root && CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, der, dlen, CERT_STORE_ADD_ALWAYS, &added),
-          "install controlled test root for HTTP/2 suite");
+    BOOL added = fixture_root(0, TRUE);
+    check(added, "install controlled test root for HTTP/2 suite");
 
     /* 3. Direct WinINet HTTP/2 contract */
     test_wininet_h2_direct();
@@ -577,10 +566,8 @@ void mainCRTStartup(void)
     rel(c1);
     rel(f1);
 
-    if (added)
-        CertDeleteCertificateFromStore(added);
-    if (root)
-        CertCloseStore(root, 0);
+    if (added && !fixture_root(0, FALSE))
+        failures++;
     RoUninitialize();
     check(!failures, "BATCH9C HTTP2 CONTRACT REGRESSION PASS");
     ExitProcess(failures ? 1 : 0);

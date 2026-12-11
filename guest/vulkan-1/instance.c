@@ -96,6 +96,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *info
     VkResult r = load_instance_extensions();
     if (r != VK_SUCCESS)
         return r;
+    uint32_t version = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0;
+    if (version && (VK_API_VERSION_VARIANT(version) ||
+        (version & ~0xfffu) > (g_host_api & ~0xfffu) || (version & ~0xfffu) > MVK_API_VERSION))
+        return VK_ERROR_INCOMPATIBLE_DRIVER;
     if (info->enabledLayerCount)
         return VK_ERROR_LAYER_NOT_PRESENT;
     for (uint32_t i = 0; i < info->enabledExtensionCount; i++)
@@ -114,6 +118,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *info
     r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_INITIALIZATION_FAILED;
     mvk_call_done(d);
     if (r != VK_SUCCESS) {
+        mvk_free_id(instance->obj.id);
         HeapFree(GetProcessHeap(), 0, instance);
         return r;
     }
@@ -128,8 +133,10 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance, const VkAlloca
     MvkEncoder *e = mvk_call_begin(MVK_OP_DESTROY_INSTANCE);
     mvk_put_u64(e, instance->obj.id);
     mvk_call_end(e);
-    for (uint32_t i = 0; i < instance->physical_count; i++)
+    mvk_free_id(instance->obj.id);
+    for (uint32_t i = 0; i < instance->physical_count; i++) {
         HeapFree(GetProcessHeap(), 0, instance->physical[i]);
+    }
     HeapFree(GetProcessHeap(), 0, instance);
 }
 
@@ -152,6 +159,9 @@ static VkResult load_physical_devices(VkInstance instance)
     uint32_t importable[16] = {};
     for (uint32_t i = 0; i < n && i < 16; i++)
         importable[i] = d ? mvk_get_u32(d) : 0;
+    uint32_t boot_indices[16];
+    for (uint32_t i = 0; i < n && i < 16; i++)
+        boot_indices[i] = d ? mvk_get_u32(d) : UINT32_MAX;
     mvk_call_done(d);
     if (r != VK_SUCCESS)
         return r;
@@ -162,6 +172,7 @@ static VkResult load_physical_devices(VkInstance instance)
         p->obj.loader_magic = MVK_LOADER_MAGIC;
         p->obj.id = ids[i];
         p->instance = instance;
+        p->boot_index = boot_indices[i];
         instance->physical[instance->physical_count++] = p;
         mvk_raw_vkGetPhysicalDeviceProperties(p, &p->properties);
         if (p->properties.apiVersion > MVK_API_VERSION)
@@ -360,10 +371,35 @@ VkResult mvk_device_extensions(VkPhysicalDevice physical, VkExtensionProperties 
 
 /* ------------------------------------------------------------------ entry points */
 
+static uint32_t VKAPI_CALL boot_adapter_index(VkPhysicalDevice physical)
+{
+    return physical->boot_index;
+}
+
 static PFN_vkVoidFunction find_proc(const char *name)
 {
     if (!name)
         return nullptr;
+    if (!strcmp(name, MVK_CHECKED_BIND_SPARSE))
+        return (PFN_vkVoidFunction)mvk_queue_bind_sparse_checked;
+    if (!strcmp(name, MVK_CHECKED_SUBMIT2))
+        return (PFN_vkVoidFunction)mvk_queue_submit2_checked;
+    if (!strcmp(name, MVK_D3D11_WAIT_PRESENT_SERIAL))
+        return (PFN_vkVoidFunction)mvk_d3d11_wait_present_serial;
+    if (!strcmp(name, MVK_D12_RESERVE_SLOT))
+        return (PFN_vkVoidFunction)mvk_d12_reserve_slot;
+    if (!strcmp(name, MVK_D12_RELEASE_SLOT))
+        return (PFN_vkVoidFunction)mvk_d12_release_slot;
+    if (!strcmp(name, MVK_D12_SUBMIT_STATUS))
+        return (PFN_vkVoidFunction)mvk_d12_submit_status;
+    if (!strcmp(name, MVK_D12_SUBMIT2))
+        return (PFN_vkVoidFunction)mvk_d12_queue_submit2;
+    if (!strcmp(name, MVK_D12_WAIT_SEMAPHORES))
+        return (PFN_vkVoidFunction)mvk_d12_wait_semaphores;
+    if (!strcmp(name, MVK_D12_PRESENT))
+        return (PFN_vkVoidFunction)mvk_d12_present;
+    if (!strcmp(name, MVK_BOOT_ADAPTER_INDEX))
+        return (PFN_vkVoidFunction)boot_adapter_index;
     for (const MvkProc *p = mvk_procs; p->name; p++)
         if (!strcmp(p->name, name))
             return p->fn;

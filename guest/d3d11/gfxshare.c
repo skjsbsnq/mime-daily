@@ -60,9 +60,29 @@ static BOOL full_name(LPCWSTR name, WCHAR *out, UINT chars)
 
 static NTSTATUS call(UINT op, MimeGfxShare *a) { return NtGdiMimeGfxShare(op, a); }
 
+/* The caller may close or reuse the original handle immediately after
+ * registration. Validate the private same-access duplicate, then transfer it
+ * to the waiter until completion or cancellation. */
+HRESULT MimeFenceReferenceEvent(HANDLE event, HANDLE *owned)
+{
+    HANDLE copy;
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return HRESULT_FROM_WIN32(GetLastError());
+    MimeGfxShare req = {.Handle = (ULONG_PTR)copy};
+    NTSTATUS status = call(MIME_GFXSHARE_VALIDATE_EVENT, &req);
+    if (!NT_SUCCESS(status)) {
+        CloseHandle(copy);
+        return MimeShareHResult(status);
+    }
+    *owned = copy;
+    return S_OK;
+}
+
 HRESULT MimeShareCreate(MimeShare *share, UINT kind, const void *data, UINT size, UINT flags, LPCWSTR name,
                         const SECURITY_ATTRIBUTES *attributes)
 {
+    if (attributes && (attributes->nLength != sizeof(*attributes) || attributes->lpSecurityDescriptor))
+        return E_INVALIDARG;
     WCHAR path[512];
     MimeGfxShare a = {};
     a.Kind = kind;
@@ -87,26 +107,33 @@ HRESULT MimeShareCreate(MimeShare *share, UINT kind, const void *data, UINT size
 
 HRESULT MimeShareHandle(const MimeShare *share, DWORD access, const SECURITY_ATTRIBUTES *attributes, HANDLE *out)
 {
+    *out = nullptr;
+    if (attributes && (attributes->nLength != sizeof(*attributes) || attributes->lpSecurityDescriptor))
+        return E_INVALIDARG;
     BOOL inherit = attributes && attributes->bInheritHandle;
-    if (!DuplicateHandle(GetCurrentProcess(), share->handle, GetCurrentProcess(), out, 0, inherit,
-                         DUPLICATE_SAME_ACCESS))
+    if (!access || (access & ~(MIME_SHARED_READ | MIME_SHARED_WRITE)) != 0)
+        return E_INVALIDARG;
+    DWORD rights = ((access & MIME_SHARED_READ) ? 1u : 0u) | ((access & MIME_SHARED_WRITE) ? 2u : 0u);
+    if (!DuplicateHandle(GetCurrentProcess(), share->handle, GetCurrentProcess(), out, rights, inherit, 0))
         return HRESULT_FROM_WIN32(GetLastError());
     return S_OK;
 }
 
 HRESULT MimeShareOpen(HANDLE handle, UINT kind, MimeShare *share, void *data, UINT capacity, UINT *size)
 {
+    HANDLE own;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return HRESULT_FROM_WIN32(GetLastError());
     MimeGfxShare a = {};
-    a.Handle = (ULONG_PTR)handle;
+    a.Handle = (ULONG_PTR)own;
     a.Kind = kind;
     a.Data = (ULONG_PTR)data;
     a.Size = capacity;
     NTSTATUS status = call(MIME_GFXSHARE_OPEN, &a);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        CloseHandle(own);
         return MimeShareHResult(status);
-    HANDLE own;
-    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS))
-        return HRESULT_FROM_WIN32(GetLastError());
+    }
     share->handle = own;
     share->id = a.Id;
     share->kind = a.Kind;

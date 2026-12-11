@@ -1,9 +1,7 @@
 /*
- * the parts of the bluetooth api that need the bluetooth support service or a radio, and the service record walkers.
- * the service is not running and there is no radio, so these fail as windows does on a machine without either.
+ * Service record walkers and Bluetooth operations on a radio.
  */
-#define BLUETOOTHAPI
-#include <mime/win32/bluetoothapis.h>
+#include "private.h"
 #include <mime/win32/rpc.h>
 #include <mime/win32/objbase.h>
 
@@ -12,10 +10,6 @@
 #define ERROR_BAD_UNIT_ 20L
 #define ERROR_CANCELLED_ 1223L
 #define IOCTL_BTH_DISCONNECT_DEVICE 0x0041000C
-#define IOCTL_BTH_AUTH_RESPONSE 0x00411004
-#define IOCTL_BTH_AUTHENTICATE 0x00411010
-#define IOCTL_BTH_GET_SERVICES 0x00411034
-#define IOCTL_BTH_SET_LOCAL_SERVICE 0x0041104C
 #define SERVICE_RECORD_SIZE (sizeof(void *) == 8 ? 1480 : 1404)
 #define PROTOCOL_ENTRY_SIZE (sizeof(void *) == 8 ? 32 : 28)
 
@@ -69,57 +63,27 @@ typedef struct {
 
 /* ------------------------------------------------------------------ the service and the radios */
 
-static const RPC_CLIENT_INTERFACE bthserv_interface = {
-    sizeof(RPC_CLIENT_INTERFACE),
-    {{0x2acb9d68, 0xb434, 0x4b3e, {0xb9, 0x66, 0xe0, 0x6b, 0x4b, 0x3a, 0x84, 0xcb}}, {1, 0}},
-    {{0x8a885d04, 0x1ceb, 0x11c9, {0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60}}, {2, 0}},
-    nullptr, 0, nullptr, 0, nullptr, 0};
-
-/* what opening the connection to the bluetooth support service gives. */
-DWORD service_error(void)
-{
-    RPC_WSTR string = nullptr;
-    RPC_BINDING_HANDLE binding = nullptr;
-    RPC_STATUS status = RpcStringBindingComposeW(nullptr, (RPC_WSTR)L"ncalrpc", nullptr, nullptr, nullptr, &string);
-    if (!status) {
-        status = RpcBindingFromStringBindingW(string, &binding);
-        if (!status)
-            status = RpcEpResolveBinding(binding, (RPC_IF_HANDLE)&bthserv_interface);
-    }
-    if (binding)
-        RpcBindingFree(&binding);
-    if (string)
-        RpcStringFreeW(&string);
-    return status ? status : RPC_S_SERVER_UNAVAILABLE;
-}
-
-/* a call on a radio handle: only a radio device could answer, and none exists. */
-static DWORD radio_call(HANDLE radio, DWORD code, void *in, DWORD in_size, void *out, DWORD out_size)
-{
-    DWORD returned = 0;
-    if (DeviceIoControl(radio, code, in, in_size, out, out_size, &returned, nullptr))
-        return ERROR_NOT_SUPPORTED;
-    return GetLastError();
-}
-
 DWORD WINAPI BluetoothDisconnectDevice(HANDLE radio, const BLUETOOTH_ADDRESS *address)
 {
-    if (radio)
-        return radio_call(radio, IOCTL_BTH_DISCONNECT_DEVICE, (void *)address, 8, nullptr, 0);
-    return ERROR_NOT_FOUND;
+    if (!address)
+        return ERROR_INVALID_PARAMETER;
+    if (!radio)
+        return ERROR_NOT_FOUND;
+    DWORD returned = 0;
+    if (!DeviceIoControl(radio, IOCTL_BTH_DISCONNECT_DEVICE, (void *)&address->ullLong, sizeof(address->ullLong),
+                         nullptr, 0, &returned, nullptr)) {
+        DWORD error = GetLastError();
+        return error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ? BthDisconnect(radio, address) : error;
+    }
+    return returned ? ERROR_INVALID_DATA : ERROR_SUCCESS;
 }
 
 DWORD WINAPI BluetoothEnumerateInstalledServices(HANDLE radio, const BLUETOOTH_DEVICE_INFO *device, DWORD *count,
                                                  GUID *services)
 {
-    if (!device)
+    if (!device || !count)
         return ERROR_INVALID_PARAMETER;
-    if (radio) {
-        BTH_ADDR address = device->Address.ullLong;
-        DWORD out = 0;
-        return radio_call(radio, IOCTL_BTH_GET_SERVICES, &address, 8, &out, 4);
-    }
-    return ERROR_NOT_FOUND;
+    return radio ? ERROR_NOT_SUPPORTED : ERROR_NOT_FOUND;
 }
 
 DWORD WINAPI BluetoothSetLocalServiceInfo(HANDLE radio, const GUID *class_id, ULONG instance,
@@ -129,61 +93,9 @@ DWORD WINAPI BluetoothSetLocalServiceInfo(HANDLE radio, const GUID *class_id, UL
         return ERROR_INVALID_PARAMETER;
     if (!radio)
         return ERROR_BAD_UNIT_;
-    /* the names are copied into 256 character buffers. */
-    if (lstrlenW(info->szName) >= 256 || lstrlenW(info->szDeviceString) >= 256)
+    if (wcsnlen(info->szName, 256) == 256 || wcsnlen(info->szDeviceString, 256) == 256)
         return 0x8007007A;
-    BYTE in[0x422] = {0};
-    memcpy(in, class_id, 16);
-    memcpy(in + 16, &instance, 4);
-    memcpy(in + 20, &info->Enabled, 4);
-    memcpy(in + 24, &info->btAddr, 8);
-    return radio_call(radio, IOCTL_BTH_SET_LOCAL_SERVICE, in, sizeof(in), nullptr, 0);
-}
-
-static DWORD send_response(HANDLE radio)
-{
-    if (radio) {
-        BYTE in[0x3D8] = {0}, out = 0;
-        return radio_call(radio, IOCTL_BTH_AUTH_RESPONSE, in, sizeof(in), &out, 1);
-    }
-    return ERROR_NO_MORE_ITEMS;
-}
-
-DWORD WINAPI BluetoothSendAuthenticationResponseEx(HANDLE radio, PVOID response)
-{
-    if (!response)
-        return ERROR_INVALID_PARAMETER;
-    return send_response(radio);
-}
-
-DWORD WINAPI BluetoothSendAuthenticationResponse(HANDLE radio, const BLUETOOTH_DEVICE_INFO *device, LPCWSTR passkey)
-{
-    int length = lstrlenW(passkey);
-    if (length < 1 || length > 16)
-        return ERROR_INVALID_PARAMETER;
-    return send_response(radio);
-}
-
-/* the registrations are made through the service, so no registration handle ever exists. */
-DWORD WINAPI BluetoothRegisterForAuthentication(const BLUETOOTH_DEVICE_INFO *device, PVOID *registration,
-                                                PVOID callback, PVOID param)
-{
-    if (!registration || !callback)
-        return ERROR_INVALID_PARAMETER;
-    *registration = nullptr;
-    return service_error();
-}
-
-DWORD WINAPI BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVICE_INFO *device, PVOID *registration,
-                                                  PVOID callback, PVOID param)
-{
-    return BluetoothRegisterForAuthentication(device, registration, callback, param);
-}
-
-BOOL WINAPI BluetoothUnregisterAuthentication(PVOID registration)
-{
-    SetLastError(ERROR_INVALID_HANDLE);
-    return FALSE;
+    return ERROR_NOT_SUPPORTED;
 }
 
 DWORD WINAPI BluetoothRemoveDevice(const BLUETOOTH_ADDRESS *address)
@@ -193,14 +105,16 @@ DWORD WINAPI BluetoothRemoveDevice(const BLUETOOTH_ADDRESS *address)
     return ERROR_NOT_FOUND;
 }
 
-/* the service cannot be reached, which windows takes for there being nothing to update. */
+/* Update the caller-authorized device record through the service. */
+DWORD BthCachedDevice(BLUETOOTH_DEVICE_INFO *info, BOOL write);
+
 DWORD WINAPI BluetoothUpdateDeviceRecord(const BLUETOOTH_DEVICE_INFO *device)
 {
     if (!device)
         return ERROR_INVALID_PARAMETER;
     if (device->dwSize != sizeof(*device))
         return ERROR_REVISION_MISMATCH_;
-    return ERROR_SUCCESS;
+    return BthCachedDevice((BLUETOOTH_DEVICE_INFO *)device, TRUE);
 }
 
 DWORD WINAPI BluetoothSetServiceState(HANDLE radio, const BLUETOOTH_DEVICE_INFO *device, const GUID *service,
@@ -233,12 +147,17 @@ PVOID WINAPI BluetoothFindFirstServiceEx(PVOID search, PVOID record, DWORD type)
     }
     /* the search names a radio, or goes through them all and finds none. */
     if (fields[1]) {
-        SetLastError(service_error());
+        SetLastError(ERROR_NOT_SUPPORTED);
         return nullptr;
     }
     BLUETOOTH_FIND_RADIO_PARAMS params = {sizeof(params)};
     HANDLE radio;
-    BluetoothFindFirstRadio(&params, &radio);
+    HBLUETOOTH_RADIO_FIND find = BluetoothFindFirstRadio(&params, &radio);
+    if (find) {
+        CloseHandle(radio);
+        BluetoothFindRadioClose(find);
+        SetLastError(ERROR_NOT_SUPPORTED);
+    }
     return nullptr;
 }
 
@@ -876,49 +795,6 @@ DWORD WINAPI BluetoothSdpGetString(LPBYTE record, ULONG length, const SDP_STRING
 }
 
 /* ------------------------------------------------------------------ the control panel part */
-
-static DWORD authenticate(HANDLE radio, DWORD count, BLUETOOTH_DEVICE_INFO *devices, PWSTR passkey, ULONG passkey_length)
-{
-    if ((passkey && passkey_length > 16) || (count && !devices))
-        return ERROR_INVALID_PARAMETER;
-    BOOL all = TRUE;
-    for (DWORD i = 0; i < count; i++) {
-        if (devices[i].dwSize != sizeof(*devices))
-            return ERROR_INVALID_PARAMETER;
-        if (!devices[i].fAuthenticated)
-            all = FALSE;
-    }
-    if (all)
-        return ERROR_NO_MORE_ITEMS;
-    DWORD result = 0;
-    for (DWORD i = 0; i < count; i++) {
-        devices[i].fRemembered = FALSE;
-        devices[i].fAuthenticated = FALSE;
-        /* the wizard asks the radio, which is the first one when none is given. */
-        DWORD error = radio ? radio_call(radio, IOCTL_BTH_AUTHENTICATE, nullptr, 0, nullptr, 0) : ERROR_NO_MORE_ITEMS;
-        if (!result)
-            result = error;
-    }
-    return result;
-}
-
-DWORD WINAPI BluetoothAuthenticateDevice(HWND parent, HANDLE radio, BLUETOOTH_DEVICE_INFO *device, PWSTR passkey,
-                                         ULONG passkey_length)
-{
-    return authenticate(radio, 1, device, passkey, passkey_length);
-}
-
-DWORD WINAPI BluetoothAuthenticateDeviceEx(HWND parent, HANDLE radio, BLUETOOTH_DEVICE_INFO *device, PVOID oob,
-                                           DWORD requirement)
-{
-    return authenticate(radio, 1, device, nullptr, 0);
-}
-
-DWORD WINAPI BluetoothAuthenticateMultipleDevices(HWND parent, HANDLE radio, DWORD count,
-                                                  BLUETOOTH_DEVICE_INFO *devices)
-{
-    return authenticate(radio, count, devices, nullptr, 0);
-}
 
 /* an export that returns at once, with whatever the register held. */
 DWORD WINAPI BluetoothAuthenticationAgent(PVOID a, PVOID b, PVOID c, PVOID d)

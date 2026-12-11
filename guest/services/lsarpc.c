@@ -350,9 +350,7 @@ void LsaPolicyStart(void)
     RPC_STATUS status = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
                                                (RPC_WSTR)L"LSARPC_ENDPOINT", endpoint_sd);
     if (!status)
-        status = RpcServerRegisterIf3(lsarpc_s_ifspec, nullptr, nullptr, RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY | RPC_IF_SEC_NO_CACHE,
-                                      RPC_C_LISTEN_MAX_CALLS_DEFAULT, SCM_MAX_MESSAGE, allow_local,
-                                      endpoint_sd);
+        status = I_RpcMimeRegisterLocalInterface(lsarpc_s_ifspec, L"LSARPC_ENDPOINT", SCM_MAX_MESSAGE, allow_local);
     if (status)
         SvcLog("lsarpc: the rpc server did not start: %u", status);
 }

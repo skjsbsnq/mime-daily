@@ -15,6 +15,7 @@ uint64_t mime_camera_list(MimeVm *vm, uint64_t pa, uint64_t capacity, uint64_t *
 uint64_t mime_camera_formats(MimeVm *vm, uint64_t camera, uint64_t pa, uint64_t capacity, uint64_t *count);
 uint64_t mime_camera_open(MimeVm *vm, uint64_t camera, uint64_t pa, uint64_t size, uint64_t *stream);
 uint64_t mime_camera_start(uint64_t stream, uint64_t running);
+uint64_t mime_camera_power(uint64_t camera, uint64_t operation, uint64_t *state);
 void mime_camera_close(uint64_t stream);
 uint64_t mime_camera_control(MimeVm *vm, uint64_t pa);
 void mime_camera_close_all(void);

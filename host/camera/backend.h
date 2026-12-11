@@ -10,6 +10,7 @@ typedef struct CameraBackend CameraBackend;
 
 typedef struct CameraSource {
     MimeCameraInfo info; /* id and generation belong to the service. */
+    bool suspended; /* guest endpoint has been quiesced */
     MimeCameraFormat *formats;
     uint32_t format_count;
     const CameraBackend *backend;

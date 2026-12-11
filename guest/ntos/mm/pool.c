@@ -202,6 +202,21 @@ SIZE_T ExQueryPoolUsage(void)
     return g_pool_bytes;
 }
 
+/* The caller owns the allocation while reading its capacity. The pool
+ * records large allocations only on their first physical page. */
+SIZE_T MiLargePoolCapacity(PVOID buffer)
+{
+    if (MmVerifyPool && MiSpecialPoolContains(buffer))
+        return MiSpecialPoolCapacity(buffer);
+    ULONG_PTR address = (ULONG_PTR)buffer;
+    if (address < MIME_KVA_PHYSMAP || BYTE_OFFSET(address))
+        return 0;
+    PMMPFN pfn = MiGetPfn(address - MIME_KVA_PHYSMAP);
+    if (!pfn || !(pfn->Flags & MM_PFN_POOL) || pfn->ShareCount != POOL_LARGE_MARK)
+        return 0;
+    return (SIZE_T)(ULONG_PTR)pfn->ListEntry.Flink * PAGE_SIZE;
+}
+
 PVOID MimeRtlAllocate(SIZE_T size)
 {
     return pool_alloc(size, KI_TAG('R', 't', 'l', ' '), TRUE);

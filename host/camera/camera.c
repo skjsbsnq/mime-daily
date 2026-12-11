@@ -15,6 +15,7 @@
 
 typedef struct Stream {
     bool used;
+    bool closing;
     bool running;
     uint32_t handle;
     uint32_t camera;
@@ -106,7 +107,7 @@ static Stream *find_stream(uint64_t handle)
     if (handle == 0 || handle > MAX_STREAMS)
         return nullptr;
     Stream *s = &g_streams[handle - 1];
-    return s->used ? s : nullptr;
+    return s->used && !s->closing ? s : nullptr;
 }
 
 /* ------------------------------------------------------------------ the cameras */
@@ -165,6 +166,7 @@ static bool rescan(unsigned dirty)
         if (old) {
             n->info.id = old->info.id;
             n->info.generation = old->info.generation;
+            n->suspended = old->suspended;
             if (!same_formats(old, n))
                 changed = true;
         } else {
@@ -191,7 +193,7 @@ static bool rescan(unsigned dirty)
     /* marks removed cameras' streams and wakes waiting readers. */
     for (int i = 0; i < MAX_STREAMS; i++) {
         Stream *s = &g_streams[i];
-        if (s->used && !find_source(s->camera)) {
+        if (s->used && !s->closing && !find_source(s->camera)) {
             __atomic_store_n(&s->hdr->error, MIME_CAMERA_ERROR_LOST, __ATOMIC_RELEASE);
             if (g_notify)
                 g_notify(MIME_CAMERA_EVENT_FRAME, s->handle);
@@ -356,6 +358,10 @@ uint64_t mime_camera_open(MimeVm *vm, uint64_t camera, uint64_t pa, uint64_t siz
     if (!src) {
         pthread_mutex_unlock(&g_lock);
         return MIME_HC_STATUS_NOT_FOUND;
+    }
+    if (src->suspended) {
+        pthread_mutex_unlock(&g_lock);
+        return MIME_HC_STATUS_BUSY;
     }
     bool offered = false;
     for (uint32_t i = 0; i < src->format_count && !offered; i++) {
@@ -534,6 +540,36 @@ uint64_t mime_camera_start(uint64_t handle, uint64_t running)
     return status;
 }
 
+/* With no open streams the capture backend has released its device. Gate
+ * further host I/O until the virtual camera is powered on again. */
+uint64_t mime_camera_power(uint64_t camera, uint64_t operation, uint64_t *state)
+{
+    if (camera > UINT32_MAX || operation > MIME_CAMERA_POWER_QUERY_OFF)
+        return MIME_HC_STATUS_INVALID;
+    uint64_t status = MIME_HC_STATUS_NOT_FOUND;
+    pthread_mutex_lock(&g_lock);
+    CameraSource *source = find_source((uint32_t)camera);
+    if (source) {
+        status = MIME_HC_STATUS_OK;
+        if (operation == MIME_CAMERA_POWER_OFF || operation == MIME_CAMERA_POWER_QUERY_OFF) {
+            for (size_t i = 0; i < MIME_ARRAY_COUNT(g_streams); i++) {
+                if (g_streams[i].used && g_streams[i].camera == camera) {
+                    status = MIME_HC_STATUS_BUSY;
+                    break;
+                }
+            }
+            if (status == MIME_HC_STATUS_OK && operation == MIME_CAMERA_POWER_OFF)
+                source->suspended = true;
+        } else if (operation == MIME_CAMERA_POWER_ON) {
+            source->suspended = false;
+        } else {
+            *state = source->suspended ? MIME_CAMERA_POWER_OFF : MIME_CAMERA_POWER_ON;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return status;
+}
+
 void mime_camera_close(uint64_t handle)
 {
     pthread_mutex_lock(&g_lock);
@@ -543,8 +579,9 @@ void mime_camera_close(uint64_t handle)
         return;
     }
     pthread_mutex_lock(&s->lock);
-    /* removes the stream from lookup and waits for its backend thread to stop. */
-    s->used = false;
+    /* Keep the slot occupied until the backend stops so power-off cannot
+     * race the last release. The backend can notify without the list lock. */
+    s->closing = true;
     pthread_mutex_unlock(&g_lock);
     if (s->running)
         s->source.backend->stop(s->backend_stream);
@@ -553,6 +590,10 @@ void mime_camera_close(uint64_t handle)
     camera_converter_free(&s->converter);
     s->hdr = nullptr;
     pthread_mutex_unlock(&s->lock);
+    pthread_mutex_lock(&g_lock);
+    s->used = false;
+    s->closing = false;
+    pthread_mutex_unlock(&g_lock);
 }
 
 void mime_camera_close_all(void)
@@ -570,17 +611,14 @@ uint64_t mime_camera_control(MimeVm *vm, uint64_t pa)
     req.status = MIME_HC_STATUS_NOT_FOUND;
     pthread_mutex_lock(&g_lock);
     CameraSource *src = find_source(req.id);
-    CameraSource copy = {};
-    if (src) {
-        copy = *src;
-        copy.formats = nullptr;
+    if (src && src->suspended) {
+        req.status = MIME_HC_STATUS_BUSY;
+    } else if (src) {
+        req.status = MIME_HC_STATUS_UNSUPPORTED;
+        if (src->backend->control)
+            src->backend->control(src, &req);
     }
     pthread_mutex_unlock(&g_lock);
-    if (src) {
-        req.status = MIME_HC_STATUS_UNSUPPORTED;
-        if (copy.backend->control)
-            copy.backend->control(&copy, &req);
-    }
     *c = req;
     return MIME_HC_STATUS_OK;
 }

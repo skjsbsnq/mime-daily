@@ -1,0 +1,5 @@
+LIBRARY winaccel.sys
+EXPORTS
+    AccelEnumAccelerators
+    DllInitialize PRIVATE
+    DllUnload PRIVATE

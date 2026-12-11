@@ -1814,12 +1814,12 @@ ADVAPI BOOL WINAPI GetServiceKeyNameA(SC_HANDLE manager, LPCSTR display, LPSTR n
 
 ADVAPI BOOL WINAPI NotifyBootConfigStatus(BOOL acceptable)
 {
-    (void)acceptable;
     DWORD error = scm_wait_until_ready();
     if (error)
         return fail(error);
     SCM_WRITER w;
     ScmWriterInit(&w, SCM_OP_BOOT_CONFIG_STATUS);
+    ScmPutU32(&w, acceptable != FALSE);
     error = call_simple(&w);
     return error ? fail(error) : TRUE;
 }

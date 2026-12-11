@@ -15,21 +15,11 @@ DWORD SecurityRpcCaller(HANDLE *token, DWORD *pid)
 {
     if (token)
         *token = nullptr;
-    unsigned int local = 0;
-    ULONG level = 0, service = 0, id = 0;
-    RPC_STATUS status = I_RpcBindingIsClientLocal(nullptr, &local);
-    if (!status && !local)
-        status = RPC_S_ACCESS_DENIED;
-    if (!status)
-        status = RpcBindingInqAuthClientW(nullptr, nullptr, nullptr, &level, &service, nullptr);
-    if (!status && (level < RPC_C_AUTHN_LEVEL_PKT_INTEGRITY || service == RPC_C_AUTHN_NONE))
-        status = RPC_S_ACCESS_DENIED;
-    if (!status)
-        status = I_RpcBindingInqLocalClientPID(nullptr, &id);
-    if (status) {
-        SvcLog("security-rpc: binding denied: local=%u level=%lu service=%lu status=%u", local, level, service, status);
+    unsigned int transport;
+    ULONG_PTR id = 0;
+    if (I_RpcBindingInqTransportType(nullptr, &transport) || transport != TRANSPORT_TYPE_LPC ||
+        RpcBindingInqOption(I_RpcGetCurrentCallHandle(), MIME_RPC_OPT_LOCAL_WRITER, &id) || !id)
         return ERROR_ACCESS_DENIED;
-    }
     if (pid)
         *pid = id;
     if (!token)
@@ -50,9 +40,19 @@ DWORD SecurityRpcCaller(HANDLE *token, DWORD *pid)
 RPC_STATUS RPC_ENTRY SecurityRpcAuthorize(RPC_IF_HANDLE interface, void *context)
 {
     (void)interface;
-    (void)context;
+    ULONG_PTR protection;
+    if (RpcBindingInqOption(context, MIME_RPC_OPT_LOCAL_PROTECTION, &protection))
+        return RPC_S_ACCESS_DENIED;
     HANDLE token = nullptr;
     DWORD error = SecurityRpcCaller(&token, nullptr);
+    if (!error) {
+        static const BYTE anonymous_sid[] = {1, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0};
+        BYTE user[256];
+        DWORD needed;
+        if (!GetTokenInformation(token, TokenUser, user, sizeof(user), &needed) ||
+            EqualSid(*(PSID *)user, (PSID)anonymous_sid))
+            error = ERROR_ACCESS_DENIED;
+    }
     if (token)
         CloseHandle(token);
     if (error)

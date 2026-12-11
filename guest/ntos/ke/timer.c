@@ -378,6 +378,10 @@ void KiClockInterrupt(PKTRAP_FRAME frame)
         t->TimerListEntry.Flink = nullptr;
         t->Header.SignalState = 1;
         KiSignalWaiters(&t->Header, 0);
+        if (t->Header.Type == KI_TIMER2_NOTIFICATION_OBJECT || t->Header.Type == KI_TIMER2_SYNCHRONIZATION_OBJECT) {
+            KiTimer2Expired(t, now);
+            continue;
+        }
         if (t->Dpc)
             KeInsertQueueDpc(t->Dpc, (PVOID)(ULONG_PTR)now, nullptr);
         if (t->Period > 0)

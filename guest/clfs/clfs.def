@@ -1,0 +1,34 @@
+LIBRARY clfs.sys
+EXPORTS
+    CLFS_LSN_INVALID=ntoskrnl.CLFS_LSN_INVALID DATA
+    CLFS_LSN_NULL=ntoskrnl.CLFS_LSN_NULL DATA
+    ClfsAddLogContainer=ntoskrnl.ClfsAddLogContainer
+    ClfsCloseLogFileObject=ntoskrnl.ClfsCloseLogFileObject
+    ClfsCreateLogFile=ntoskrnl.ClfsCreateLogFile
+    ClfsCreateMarshallingArea=ntoskrnl.ClfsCreateMarshallingArea
+    ClfsDeleteLogByPointer=ntoskrnl.ClfsDeleteLogByPointer
+    ClfsDeleteMarshallingArea=ntoskrnl.ClfsDeleteMarshallingArea
+    ClfsFlushToLsn=ntoskrnl.ClfsFlushToLsn
+    ClfsGetLogFileInformation=ntoskrnl.ClfsGetLogFileInformation
+    ClfsLsnBlockOffset=ntoskrnl.ClfsLsnBlockOffset
+    ClfsLsnContainer=ntoskrnl.ClfsLsnContainer
+    ClfsLsnCreate=ntoskrnl.ClfsLsnCreate
+    ClfsLsnDifference=ntoskrnl.ClfsLsnDifference
+    ClfsLsnEqual=ntoskrnl.ClfsLsnEqual
+    ClfsLsnGreater=ntoskrnl.ClfsLsnGreater
+    ClfsLsnInvalid=ntoskrnl.ClfsLsnInvalid
+    ClfsLsnLess=ntoskrnl.ClfsLsnLess
+    ClfsLsnNull=ntoskrnl.ClfsLsnNull
+    ClfsLsnRecordSequence=ntoskrnl.ClfsLsnRecordSequence
+    ClfsMgmtDeregisterManagedClient=ntoskrnl.ClfsMgmtDeregisterManagedClient
+    ClfsMgmtInstallPolicy=ntoskrnl.ClfsMgmtInstallPolicy
+    ClfsMgmtRegisterManagedClient=ntoskrnl.ClfsMgmtRegisterManagedClient
+    ClfsReadLogRecord=ntoskrnl.ClfsReadLogRecord
+    ClfsReadNextLogRecord=ntoskrnl.ClfsReadNextLogRecord
+    ClfsReadRestartArea=ntoskrnl.ClfsReadRestartArea
+    ClfsReserveAndAppendLog=ntoskrnl.ClfsReserveAndAppendLog
+    ClfsTerminateReadLog=ntoskrnl.ClfsTerminateReadLog
+    ClfsWriteRestartArea=ntoskrnl.ClfsWriteRestartArea
+    DllInitialize=ntoskrnl.ClfsDllInitialize PRIVATE
+    DllUnload=ntoskrnl.ClfsDllUnload PRIVATE
+    ClfsReserveAndAppendLogAligned=ntoskrnl.ClfsReserveAndAppendLogAligned

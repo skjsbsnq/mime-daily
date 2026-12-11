@@ -163,6 +163,12 @@ typedef struct DxbcCompileOptions {
     int dual_source;
     /* the float widths whose nans, infinities and signed zeros the gpu keeps when asked, see spv_keep_inf_nan. */
     uint32_t inf_nan_widths;
+    /*
+     * the gpu takes per instruction float controls (VK_KHR_shader_float_controls2): the arithmetic of a shader that
+     * allows refactoring may then assume no nans, infinities or signed zeros, as a direct3d driver may. see
+     * decorate_precise.
+     */
+    int fast_math;
 } DxbcCompileOptions;
 
 /* what a stage slot holds, as the shader declares it. */

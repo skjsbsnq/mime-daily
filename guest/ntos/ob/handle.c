@@ -1,6 +1,7 @@
 /* handle tables and handle based object services. */
 #include "../ntos.h"
 #include "../se/se.h"
+#include <mime/ntse.h>
 
 #define KERNEL_HANDLE_BIT 0xFFFFFFFF80000000ull
 #define OBJ_PROTECT_CLOSE 0x00000001 /* set by SetHandleInformation's HANDLE_FLAG_PROTECT_FROM_CLOSE. */
@@ -39,9 +40,14 @@ static NTSTATUS create_handle_seen(PEPROCESS process, PVOID object, ACCESS_MASK 
     if (!ObpObjectCallbacksPresent(object))
         return create_handle(process, object, access, attributes, handle);
     BOOLEAN kernel_handle = process == PsInitialSystemProcess && (attributes & OBJ_KERNEL_HANDLE);
-    access = ObpCallPreCallbacks(object, access, duplicate, kernel_handle, source, process);
-    NTSTATUS status = create_handle(process, object, access, attributes, handle);
-    ObpCallPostCallbacks(object, access, status, duplicate, kernel_handle);
+    struct OB_CALLS *calls;
+    NTSTATUS status = ObpCallPreCallbacks(object, &access, duplicate, kernel_handle, source, process, &calls);
+    if (!NT_SUCCESS(status))
+        return status;
+    ObReferenceObject(object);
+    status = create_handle(process, object, access, attributes, handle);
+    ObpCallPostCallbacks(calls, object, access, status, duplicate, kernel_handle);
+    ObDereferenceObject(object);
     return status;
 }
 
@@ -600,7 +606,7 @@ static NTSTATUS handle_flags(HANDLE handle, OBJECT_HANDLE_FLAGS *flags, BOOLEAN 
 NTSTATUS NTAPI NtSetInformationObject(HANDLE handle, ULONG klass, PVOID info, ULONG length)
 {
     if (klass != ObjectHandleFlagInformation)
-        return STATUS_SUCCESS;
+        return STATUS_INVALID_INFO_CLASS;
     OBJECT_HANDLE_FLAGS flags;
     if (length < sizeof(flags))
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -636,6 +642,65 @@ void ObKillProcessHandles(PEPROCESS process)
         ExFreePool(entries);
 }
 
+BOOLEAN NTAPI ObCheckObjectAccess(PVOID object, PACCESS_STATE state, BOOLEAN type_locked,
+                                  KPROCESSOR_MODE mode, PNTSTATUS access_status)
+{
+    SD_BLOB *sd = nullptr;
+    if (mode != KernelMode) {
+        *access_status = ObReferenceSecurity(object, &sd);
+        if (!NT_SUCCESS(*access_status))
+            return FALSE;
+        if (!sd) {
+            *access_status = STATUS_ACCESS_DENIED;
+            return FALSE;
+        }
+    }
+    GENERIC_MAPPING mapping;
+    memcpy(&mapping, OBJECT_TO_HEADER(object)->Type->Init.GenericMapping, sizeof(mapping));
+    ACCESS_MASK granted;
+    PPRIVILEGE_SET used = nullptr;
+    BOOLEAN allowed = SeAccessCheck(sd ? (PSECURITY_DESCRIPTOR)sd->Data : nullptr,
+                                    &state->SubjectSecurityContext, FALSE, state->RemainingDesiredAccess,
+                                    state->PreviouslyGrantedAccess, &used, &mapping, mode, &granted, access_status);
+    SeSdDereference(sd);
+    if (used) {
+        *access_status = SeAppendPrivileges(state, used);
+        SeFreePrivileges(used);
+        allowed = NT_SUCCESS(*access_status);
+    }
+    if (allowed) {
+        state->PreviouslyGrantedAccess = granted;
+        state->RemainingDesiredAccess = 0;
+    }
+    return allowed;
+}
+
+static NTSTATUS open_access(PVOID object, PVOID passed, ACCESS_MASK access, ULONG attributes,
+                            KPROCESSOR_MODE mode, ACCESS_MASK *granted)
+{
+    KPROCESSOR_MODE check_mode = attributes & OBJ_FORCE_ACCESS_CHECK ? UserMode : mode;
+    PACCESS_STATE state = passed;
+    if (!state && !(attributes & OBJ_FORCE_ACCESS_CHECK))
+        return ObCheckOpenAccess(object, access, check_mode, granted);
+
+    ACCESS_STATE local;
+    AUX_ACCESS_DATA aux;
+    NTSTATUS status;
+    if (!state) {
+        GENERIC_MAPPING mapping;
+        memcpy(&mapping, OBJECT_TO_HEADER(object)->Type->Init.GenericMapping, sizeof(mapping));
+        status = SeCreateAccessState(&local, &aux, access, &mapping);
+        if (!NT_SUCCESS(status))
+            return status;
+        state = &local;
+    }
+    if (ObCheckObjectAccess(object, state, FALSE, check_mode, &status))
+        *granted = state->PreviouslyGrantedAccess;
+    if (state == &local)
+        SeDeleteAccessState(state);
+    return status;
+}
+
 NTSTATUS NTAPI ObOpenObjectByName(POBJECT_ATTRIBUTES attributes, POBJECT_TYPE type, KPROCESSOR_MODE mode,
                                   PVOID access_state, ACCESS_MASK access, PVOID parse_context, PHANDLE handle)
 {
@@ -643,14 +708,15 @@ NTSTATUS NTAPI ObOpenObjectByName(POBJECT_ATTRIBUTES attributes, POBJECT_TYPE ty
         return STATUS_OBJECT_NAME_INVALID;
     PVOID object;
     NTSTATUS status = ObLookupObjectName(attributes->ObjectName, attributes->RootDirectory, attributes->Attributes,
-                                         type, mode, parse_context, &object);
+                                         type, attributes->Attributes & OBJ_FORCE_ACCESS_CHECK ? UserMode : mode,
+                                         parse_context, &object);
     if (!NT_SUCCESS(status))
         return status;
     ULONG attrs = attributes->Attributes;
     if (mode == UserMode)
         attrs &= ~OBJ_KERNEL_HANDLE;
     ACCESS_MASK granted;
-    status = ObCheckOpenAccess(object, access, mode, &granted);
+    status = open_access(object, access_state, access, attrs, mode, &granted);
     if (!NT_SUCCESS(status)) {
         ObDereferenceObject(object);
         return status;
@@ -663,10 +729,14 @@ NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes, PVOID acces
 {
     if (type && OBJECT_TO_HEADER(object)->Type != type)
         return STATUS_OBJECT_TYPE_MISMATCH;
+    ACCESS_MASK granted;
+    NTSTATUS status = open_access(object, access_state, access, attributes, mode, &granted);
+    if (!NT_SUCCESS(status))
+        return status;
     ObReferenceObject(object);
     if (mode == UserMode)
         attributes &= ~OBJ_KERNEL_HANDLE;
-    return ObInsertObject(object, access, attributes, handle);
+    return ObInsertObject(object, granted, attributes, handle);
 }
 
 #define DUPLICATE_CLOSE_SOURCE 0x00000001
@@ -776,9 +846,10 @@ NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HA
 
 /* -------------------------------------------------------- object apis */
 
-static NTSTATUS capture_attributes(POBJECT_ATTRIBUTES user, POBJECT_ATTRIBUTES copy, PUNICODE_STRING name)
+NTSTATUS ObCaptureObjectAttributesBuffered(POBJECT_ATTRIBUTES user, POBJECT_ATTRIBUTES copy, PUNICODE_STRING name,
+                                           PWSTR storage, SIZE_T bytes)
 {
-    name->Buffer = nullptr;
+    *name = (UNICODE_STRING){};
     if (!user) {
         memset(copy, 0, sizeof(*copy));
         return STATUS_SUCCESS;
@@ -790,12 +861,17 @@ static NTSTATUS capture_attributes(POBJECT_ATTRIBUTES user, POBJECT_ATTRIBUTES c
         *copy = *user;
     }
     if (copy->ObjectName) {
-        NTSTATUS status = KiCaptureUnicodeString(name, copy->ObjectName);
+        NTSTATUS status = KiCaptureUnicodeStringBuffered(name, copy->ObjectName, storage, bytes);
         if (!NT_SUCCESS(status))
             return status;
         copy->ObjectName = name;
     }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS capture_attributes(POBJECT_ATTRIBUTES user, POBJECT_ATTRIBUTES copy, PUNICODE_STRING name)
+{
+    return ObCaptureObjectAttributesBuffered(user, copy, name, nullptr, 0);
 }
 
 NTSTATUS ObCaptureObjectAttributes(POBJECT_ATTRIBUTES user, POBJECT_ATTRIBUTES copy, PUNICODE_STRING name)

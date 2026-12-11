@@ -1,0 +1,62 @@
+[uuid(0e3ae095-8a23-48f4-9782-03c1594a890e), version(1.0), pointer_default(unique)]
+interface NgcKsp
+{
+    typedef [context_handle] void *PROVIDER;
+    typedef [context_handle] void *KEY;
+    typedef [context_handle] void *ENUM_STATE;
+    typedef struct {
+        [string] wchar_t *name;
+        [string] wchar_t *algorithm;
+        unsigned long legacy_spec, flags;
+    } KEY_NAME;
+    typedef struct {
+        [string] wchar_t *name;
+        unsigned long size;
+        [size_is(size)] byte *data;
+    } FIDO_FACTOR;
+    typedef struct {
+        unsigned long count;
+        [size_is(count)] FIDO_FACTOR *factors;
+    } FIDO_INFO;
+    typedef struct {
+        [string] wchar_t *algorithm;
+        unsigned long salt;
+        [size_is(size)] byte *client_data;
+        unsigned long size;
+        FIDO_INFO fido;
+    } PADDING_INFO;
+
+    long OpenStorageProvider([in] handle_t h, [out] PROVIDER *provider);
+    long EnumKeys([in] handle_t h, [in] PROVIDER provider, [in, string, unique] wchar_t *scope,
+                  [out] KEY_NAME **name, [in, out] ENUM_STATE *state, [in] unsigned long flags);
+    void Reserved2([in] handle_t h);
+    long FreeProvider([in] handle_t h, [in, out] PROVIDER *provider);
+    long FreeKey([in] handle_t h, [in, out] KEY *key);
+    long OpenKey([in] handle_t h, [in] PROVIDER provider, [out] KEY *key, [in, string] wchar_t *name,
+                 [in] unsigned long legacy_spec, [in] unsigned long flags);
+    long CreatePersistedKey([in] handle_t h, [in] PROVIDER provider, [out] KEY *key,
+                            [in, string] wchar_t *algorithm, [in, string, unique] wchar_t *name,
+                            [in] unsigned long legacy_spec, [in] unsigned long flags);
+    long GetProviderProperty([in] handle_t h, [in] PROVIDER provider, [in, string] wchar_t *name,
+                             [in, out, unique, size_is(size)] byte *output, [in] unsigned long size,
+                             [out] unsigned long *used, [in] unsigned long flags);
+    long SetProviderProperty([in] handle_t h, [in] PROVIDER provider, [in, string] wchar_t *name,
+                             [in, size_is(size)] byte *input, [in] unsigned long size, [in] unsigned long flags);
+    long GetKeyProperty([in] handle_t h, [in] KEY key, [in, string] wchar_t *name,
+                        [in, out, unique, size_is(size)] byte *output, [in] unsigned long size,
+                        [out] unsigned long *used, [in] unsigned long flags);
+    long SetKeyProperty([in] handle_t h, [in] KEY key, [in, string] wchar_t *name,
+                        [in, size_is(size)] byte *input, [in] unsigned long size, [in] unsigned long flags);
+    // The async ABI's local state pointer is absent from the request and reply.
+    long FinalizeKey([in] handle_t h, [in] KEY key, [in] unsigned long flags);
+    void Reserved12([in] handle_t h);
+    long SignHash([in] handle_t h, [in] KEY key, [in, unique] PADDING_INFO *padding,
+                  [in, size_is(hash_size)] byte *hash, [in] unsigned long hash_size,
+                  [in, out, unique, size_is(size)] byte *signature, [in] unsigned long size,
+                  [out] unsigned long *used, [in] unsigned long flags);
+    long DeleteKey([in] handle_t h, [in, out] KEY *key, [in] unsigned long flags);
+    void Reserved15([in] handle_t h);
+    long ExportKey([in] handle_t h, [in] KEY key, [in, string] wchar_t *type,
+                   [in, out, unique, size_is(size)] byte *output, [in] unsigned long size,
+                   [out] unsigned long *used, [in] unsigned long flags);
+}
