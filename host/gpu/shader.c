@@ -992,11 +992,32 @@ static void init_glslang(void)
     glslang_initialize_process();
 }
 
+static bool splice_lines(char *text)
+{
+    char *out = text;
+    bool changed = false;
+    for (const char *p = text; *p; p++) {
+        if (*p == '\\' && p[1] == '\n') {
+            p++;
+            changed = true;
+        } else if (*p == '\\' && p[1] == '\r' && p[2] == '\n') {
+            p += 2;
+            changed = true;
+        } else {
+            *out++ = *p;
+        }
+    }
+    *out = '\0';
+    return changed;
+}
+
 /* Analyze compatibility built-ins after resolving the application's conditionals.
  * An inactive gl_Vertex reference must not create an input at location zero. */
 static char *preprocess_source(const char *source, size_t length, glslang_stage_t stage)
 {
     char *text = strndup(source, length);
+    if (!text)
+        return nullptr;
     glslang_input_t in = {
         .language = GLSLANG_SOURCE_GLSL,
         .stage = stage,
@@ -1007,9 +1028,22 @@ static char *preprocess_source(const char *source, size_t length, glslang_stage_
         .default_profile = GLSLANG_NO_PROFILE,
         .resource = glslang_default_resource(),
     };
-    glslang_shader_t *sh = glslang_shader_create(&in);
-    char *result = glslang_shader_preprocess(sh, &in) ? strdup(glslang_shader_get_preprocessed_code(sh)) : nullptr;
-    glslang_shader_delete(sh);
+    char *result = nullptr;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        glslang_shader_t *sh = glslang_shader_create(&in);
+        if (!sh)
+            break;
+        bool ok = glslang_shader_preprocess(sh, &in);
+        if (ok)
+            result = strdup(glslang_shader_get_preprocessed_code(sh));
+        /* Some GL drivers support line splicing in older profiles. Retry the
+         * equivalent logical lines without changing the source's GLSL version. */
+        const char *log = !ok && !attempt ? glslang_shader_get_info_log(sh) : nullptr;
+        bool retry = log && strstr(log, "'line continuation'");
+        glslang_shader_delete(sh);
+        if (!retry || !splice_lines(text))
+            break;
+    }
     free(text);
     return result;
 }

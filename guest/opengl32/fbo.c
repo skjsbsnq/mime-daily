@@ -818,6 +818,12 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     GL_CONTEXT_OR_RETURN();
     if (ctx->st.skip)
         return;
+    gl_device_lock();
+    take_channel(ctx);
+    gl_flush_clears(ctx);
+    gl_end_pass(ctx);
+    if ((!ctx->read_fbo || !ctx->draw_fbo) && ctx->surface && ctx->dc)
+        gl_surface_refresh(ctx->surface, ctx->dc);
     GlTarget src, dst;
     const void *so, *dow;
     uint32_t ss, ds;
@@ -825,12 +831,10 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     gl_resolve_target(ctx, TRUE, &dst, &dow, &ds);
     MimeGpuAttachment read;
     uint32_t rf, rw, rh;
-    if (!gl_read_source(ctx, &read, &rf, &rw, &rh) && (mask & GL_COLOR_BUFFER_BIT))
+    if (!gl_read_source(ctx, &read, &rf, &rw, &rh) && (mask & GL_COLOR_BUFFER_BIT)) {
+        gl_device_unlock();
         return;
-    gl_device_lock();
-    take_channel(ctx);
-    gl_flush_clears(ctx);
-    gl_end_pass(ctx);
+    }
     if (mask & GL_COLOR_BUFFER_BIT) {
         for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
             if (!dst.color[i].id)

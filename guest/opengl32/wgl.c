@@ -326,11 +326,19 @@ void gl_surface_refresh(GlSurface *s, HDC dc)
         return;
     ULONG stamp = info.Stamp;
     info.Stamp = 0;
-    if (s->configured && !memcmp(&info, &s->info, sizeof(info)))
+    gl_device_lock();
+    if (s->configured && !memcmp(&info, &s->info, sizeof(info))) {
+        gl_device_unlock();
         return;
+    }
+    GlContext *owner = GlDev.owner;
+    if (owner && owner->surface == s && (s->info.Width != info.Width || s->info.Height != info.Height)) {
+        /* Finish work targeting the old image before its surface ID names new storage. */
+        gl_flush_clears(owner);
+        gl_end_pass(owner);
+    }
     s->info = info;
     s->configured = TRUE;
-    gl_device_lock();
     MimeGpuSurfaceConfig *c = gl_emit(MIME_GPU_SURFACE_CONFIG, sizeof(MimeGpuSurfaceConfig));
     c->id = s->id;
     c->window_id = info.HostWindow;

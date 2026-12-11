@@ -1454,9 +1454,8 @@ GLAPI void APIENTRY glGetFloatv(GLenum pname, GLfloat *data)
         data[i] = (GLfloat)v[i];
 }
 
-GLAPI void APIENTRY glGetIntegerv(GLenum pname, GLint *data)
+static int get_int_values(GlContext *ctx, GLenum pname, GLint *data)
 {
-    GL_CONTEXT_OR_RETURN();
     GLdouble v[16];
     BOOL colors;
     int n = get_values(ctx, pname, v, &colors);
@@ -1470,13 +1469,22 @@ GLAPI void APIENTRY glGetIntegerv(GLenum pname, GLint *data)
         else
             data[i] = (GLint)(int64_t)v[i];
     }
+    return n;
+}
+
+GLAPI void APIENTRY glGetIntegerv(GLenum pname, GLint *data)
+{
+    GL_CONTEXT_OR_RETURN();
+    get_int_values(ctx, pname, data);
 }
 
 GLAPI void APIENTRY glGetInteger64v(GLenum pname, GLint64 *data)
 {
-    GLint v[16] = {};
-    glGetIntegerv(pname, v);
-    for (int i = 0; i < 4; i++)
+    GL_CONTEXT_OR_RETURN();
+    GLint v[16];
+    /* The caller only reserves space for this pname's components. */
+    int n = get_int_values(ctx, pname, v);
+    for (int i = 0; i < n; i++)
         data[i] = v[i];
 }
 

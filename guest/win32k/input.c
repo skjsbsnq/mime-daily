@@ -1658,13 +1658,14 @@ BOOLEAN InputTranslate(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND filter, 
         *consumed = TRUE;
         return TRUE;
     case MIME_INPUT_MOUSE_LEAVE:
-        if (w->CaptionHot)
-            MsgSend(w, WM_NCMOUSELEAVE, 0, 0);
         if (t->MouseWindow && (t->Track.dwFlags & TME_LEAVE) && t->Track.hwndTrack == t->MouseWindow) {
             QueuePost(t, t->MouseWindow, (t->Track.dwFlags & TME_NONCLIENT) ? WM_NCMOUSELEAVE : WM_MOUSELEAVE, 0, 0);
             t->Track.dwFlags &= ~TME_LEAVE;
         }
+        /* Finish tracking before the caption notification can reenter the pump. */
         t->MouseWindow = nullptr;
+        if (w->CaptionHot)
+            MsgSend(w, WM_NCMOUSELEAVE, 0, 0);
         break;
     }
     return FALSE;

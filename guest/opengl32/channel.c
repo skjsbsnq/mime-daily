@@ -129,6 +129,9 @@ void *gl_emit(uint32_t op, uint32_t size)
         memset(g_sink, 0, size < sizeof(g_sink) ? size : sizeof(g_sink));
         return g_sink;
     }
+    /* The caller fills the new payload after gl_emit returns. Publish only earlier records. */
+    if (GlDev.put - GlDev.published >= PUBLISH_BYTES)
+        gl_publish();
     uint64_t pos = GlDev.put % MIME_GPU_RING_SIZE;
     if (pos + size > MIME_GPU_RING_SIZE) {
         uint32_t pad = (uint32_t)(MIME_GPU_RING_SIZE - pos);
@@ -145,8 +148,6 @@ void *gl_emit(uint32_t op, uint32_t size)
     cmd->op = op;
     cmd->size = size;
     GlDev.put += size;
-    if (GlDev.put - GlDev.published >= PUBLISH_BYTES)
-        gl_publish();
     return cmd;
 }
 

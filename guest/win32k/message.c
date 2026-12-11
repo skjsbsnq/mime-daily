@@ -926,8 +926,9 @@ scan_posted:
             QUEUED_MESSAGE *qm = CONTAINING_RECORD(e, QUEUED_MESSAGE, Links);
             e = e->Flink;
             BOOLEAN consumed = FALSE;
-            if (qm->Input.type == MIME_INPUT_WINDOW_STATE) {
-                /* state commands may enter a nested message loop. */
+            if (qm->Input.type == MIME_INPUT_WINDOW_STATE || qm->Input.type == MIME_INPUT_MOUSE_LEAVE) {
+                /* Either event can dispatch a window procedure. Unlink it before a nested pump can see it.
+                 * Rescan posted messages so a tracked WM_MOUSELEAVE precedes the next input. */
                 RemoveEntryList(&qm->Links);
                 InputTranslate(t, qm, out, hwnd, min, max, remove, &consumed);
                 W32Free(qm);

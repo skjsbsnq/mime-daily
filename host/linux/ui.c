@@ -102,6 +102,7 @@ typedef struct UiWindow {
     char set_app_id[200];
     double wheel_x, wheel_y;
     double motion_x, motion_y; /* fractions of guest pixels moved, kept for the next motion. */
+    bool restore_pointer_pending;
 
     pthread_mutex_t lock;
     uint8_t *pixels; /* the latest guest surface, copied by the presenting vCPU. */
@@ -994,6 +995,9 @@ static int32_t g_pointer_x, g_pointer_y;
 /* motion in guest pixels; locked, the device's own counts, as raw input reports them. */
 static void emit_motion(UiWindow *w, double x, double y, double dx, double dy)
 {
+    /* The compositor can restore pointer focus before the guest restores its window rectangle. */
+    if (w->config.flags & MIME_WIN_MINIMIZED)
+        return;
     MimeInputEvent ev = {};
     ev.type = MIME_INPUT_MOUSE_MOVE;
     ev.window_id = w->id;
@@ -1015,15 +1019,32 @@ static void emit_motion(UiWindow *w, double x, double y, double dx, double dy)
     w->motion_y -= ev.dy;
     if ((ev.flags & 4) && !ev.dx && !ev.dy)
         return;
-    /* a window that appears under a pointer at rest reports it again, which is no move, as Windows posts none. */
+    /* Only deduplicate within the same focus interval and the same guest geometry. */
     if (!(ev.flags & 4)) {
-        if (g_pointer_known && ev.x == g_pointer_x && ev.y == g_pointer_y)
+        if (!w->restore_pointer_pending && g_pointer_known && ev.x == g_pointer_x && ev.y == g_pointer_y)
             return;
+        w->restore_pointer_pending = false;
         g_pointer_known = true;
         g_pointer_x = ev.x;
         g_pointer_y = ev.y;
     }
     emit(&ev);
+}
+
+static void note_pointer_config(UiWindow *w, uint32_t flags)
+{
+    if (!(flags & MIME_WIN_VISIBLE) || (flags & MIME_WIN_MINIMIZED))
+        w->restore_pointer_pending = false;
+    else if (w->configured && (w->config.flags & MIME_WIN_MINIMIZED))
+        w->restore_pointer_pending = true;
+}
+
+/* Replay once after both sides have restored, never on behalf of a different surface. */
+static void refresh_restored_pointer(UiWindow *w)
+{
+    double x, y;
+    if (w->restore_pointer_pending && w->shown && mime_wl_pointer_position(w->window, &x, &y))
+        emit_motion(w, x, y, 0, 0);
 }
 
 static uint32_t mouse_button(uint32_t button)
@@ -1717,6 +1738,8 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
                           can_size(w, &w->config) != can_size(w, cfg) ||
                           host_part(&w->config).right - host_part(&w->config).left != host_part(cfg).right - host_part(cfg).left ||
                           host_part(&w->config).bottom - host_part(&w->config).top != host_part(cfg).bottom - host_part(cfg).top;
+    bool guest_was_minimized = w->configured && (w->config.flags & MIME_WIN_MINIMIZED);
+    note_pointer_config(w, cfg->flags);
     pthread_mutex_lock(&w->lock);
     w->config = *cfg;
     pthread_mutex_unlock(&w->lock);
@@ -1822,7 +1845,9 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         else if (cfg->flags & MIME_WIN_ACTIVATE)
             raise_window(w);
         w->shown = true;
-        if ((opening || was_minimized) && w->vk)
+        /* Wayland may have cleared its minimized bit before the guest restored.
+         * The preceding guest minimize still suspended the presenter. */
+        if ((opening || was_minimized || guest_was_minimized) && w->vk)
             mime_vk_window_shown(w->id);
     } else if (prepare_popup) {
         mime_wl_window_prepare(w->window);
@@ -1857,8 +1882,10 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
             mime_wl_window_fullscreen(w->window, false, 0);
         }
     }
-    if (w->shown)
+    if (w->shown) {
         draw(w);
+        refresh_restored_pointer(w);
+    }
 }
 
 /* a notification click token is consumed by the first window raised within a few seconds. */
@@ -3452,6 +3479,12 @@ static void on_motion(MimeWlWindow *window, double x, double y, double dx, doubl
         emit_motion(w, x, y, dx, dy);
 }
 
+static void on_pointer_enter(MimeWlWindow *window, double x, double y)
+{
+    g_pointer_known = false;
+    on_motion(window, x, y, 0, 0);
+}
+
 static void on_button(MimeWlWindow *window, double x, double y, uint32_t button, bool down)
 {
     before_event(false, false);
@@ -3472,6 +3505,8 @@ static void on_wheel(MimeWlWindow *window, double x, double y, double wx, double
 static void on_leave(MimeWlWindow *window)
 {
     before_event(false, false);
+    /* Re-entry at the same guest pixel still needs a motion notification. */
+    g_pointer_known = false;
     UiWindow *w = ui_of(window);
     if (w) {
         MimeInputEvent ev = {.type = MIME_INPUT_MOUSE_LEAVE, .window_id = w->id};
@@ -3562,6 +3597,7 @@ static void on_state(MimeWlWindow *window, MimeWlState state)
         break;
     case MIME_WL_RESTORED:
         on_restored(w);
+        refresh_restored_pointer(w);
         break;
     case MIME_WL_MAXIMIZED:
         /*
@@ -3631,7 +3667,7 @@ void mime_ui_init(MimeUiInputSink sink, void *ctx)
     g_sink_ctx = ctx;
     g_main_thread = pthread_self();
     static const MimeWlHandlers handlers = {
-        .key = on_key,       .keymap = on_keymap, .text = on_text,     .editing = on_editing, .motion = on_motion,
+        .key = on_key,       .keymap = on_keymap, .text = on_text,     .editing = on_editing, .enter = on_pointer_enter, .motion = on_motion,
         .button = on_button, .wheel = on_wheel,   .leave = on_leave,   .focus = on_focus,     .close = on_close,
         .state = on_state,   .resized = on_resized, .redraw = on_redraw, .output = on_output, .outputs = on_outputs,
     };

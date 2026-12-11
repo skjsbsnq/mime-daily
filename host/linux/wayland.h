@@ -50,6 +50,8 @@ typedef struct MimeWlHandlers {
     void (*text)(MimeWlWindow *w, const char *utf8);
     /* the text an input method composes, start and length in characters, -1 where it tells none. */
     void (*editing)(MimeWlWindow *w, const char *utf8, int start, int length);
+    /* Enter starts a new absolute position even when it matches the last reported pixel. */
+    void (*enter)(MimeWlWindow *w, double x, double y);
     /* dx and dy are the device's own counts while the pointer is locked, and x and y then stay. */
     void (*motion)(MimeWlWindow *w, double x, double y, double dx, double dy);
     /* button is BTN_LEFT and its neighbours. */
@@ -152,6 +154,8 @@ void mime_wl_text_reset(void);
 
 MimeWlWindow *mime_wl_keyboard_focus(void);
 MimeWlWindow *mime_wl_pointer_focus(void);
+/* Main thread: a usable absolute sample exists only on the visible, focused surface. */
+bool mime_wl_pointer_position(const MimeWlWindow *w, double *x, double *y);
 uint32_t mime_wl_mods(void);
 /* the character a key types at a level of the layout, 0 base, 1 shifted, 2 the third level. 0 for none. */
 uint32_t mime_wl_key_char(uint32_t key, int level);

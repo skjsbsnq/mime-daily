@@ -1270,8 +1270,19 @@ static void map(MimeWlWindow *w)
     wl_display_flush(g.display);
 }
 
+static void pointer_focus_lost(MimeWlWindow *w)
+{
+    if (!w || g.pointer_focus != w)
+        return;
+    g.pointer_focus = nullptr;
+    if (g.h.leave)
+        g.h.leave(w);
+}
+
 static void unmap_ex(MimeWlWindow *w, bool keep_popup_buffers)
 {
+    /* The surface may go away before the compositor's pointer leave can reach us. */
+    pointer_focus_lost(w);
     /* its popups go first, as the protocol has it. */
     for (MimeWlWindow *o = g.windows; o; o = o->next)
         if (o->parent == w && o->kind != MIME_WL_TOPLEVEL && o->kind != MIME_WL_BARE && o->xdg) {
@@ -1860,23 +1871,25 @@ void mime_wl_cursor_set(MimeWlCursor *cursor, uint32_t shape)
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface,
                           wl_fixed_t x, wl_fixed_t y)
 {
-    g.pointer_focus = surface ? mime_wl_window_of(surface) : nullptr;
+    MimeWlWindow *w = surface ? mime_wl_window_of(surface) : nullptr;
+    if (g.pointer_focus != w)
+        pointer_focus_lost(g.pointer_focus);
+    g.pointer_focus = w;
     g.enter_serial = serial;
     g.pointer_x = wl_fixed_to_double(x);
     g.pointer_y = wl_fixed_to_double(y);
-    if (!g.pointer_focus)
+    if (!w)
         return;
     apply_cursor();
-    if (g.h.motion)
-        g.h.motion(g.pointer_focus, g.pointer_x, g.pointer_y, 0, 0);
+    if (g.h.enter)
+        g.h.enter(w, g.pointer_x, g.pointer_y);
 }
 
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface)
 {
     MimeWlWindow *w = g.pointer_focus;
-    g.pointer_focus = nullptr;
-    if (w && g.h.leave)
-        g.h.leave(w);
+    if (w && w->surface == surface)
+        pointer_focus_lost(w);
 }
 
 static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t x, wl_fixed_t y)
@@ -2027,6 +2040,15 @@ void mime_wl_pointer_confine(MimeWlWindow *w, const MimeRect *rect)
 MimeWlWindow *mime_wl_pointer_focus(void)
 {
     return g.pointer_focus;
+}
+
+bool mime_wl_pointer_position(const MimeWlWindow *w, double *x, double *y)
+{
+    if (!g.pointer || !w || g.pointer_focus != w || !w->shown || w->minimized || w->locked)
+        return false;
+    *x = g.pointer_x;
+    *y = g.pointer_y;
+    return true;
 }
 
 /* ------------------------------------------------------------------ keyboard. */

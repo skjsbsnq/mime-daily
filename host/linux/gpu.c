@@ -854,7 +854,8 @@ typedef struct Channel {
 
     /* the guest's pass and whether rendering to it is open. */
     MimeGpuPass pass;
-    bool pass_live, rendering, wrote;
+    VkExtent2D render_extent; /* the active Vulkan render area, bounded by the bound image views. */
+    bool pass_live, rendering, wrote, warned_render_extent;
     VkFormat pass_color[MIME_GPU_MAX_COLORS], pass_depth, pass_stencil;
     uint32_t pass_samples;
 
@@ -979,10 +980,15 @@ static void *slot(void **table, uint32_t *cap, uint32_t id_, size_t size)
 
 #define SLOT(c, table, id_) ((typeof((c)->table))slot((void **)&(c)->table, &(c)->table##_cap, id_, sizeof(*(c)->table)))
 
+static bool channel_lost(Channel *c)
+{
+    return __atomic_load_n(&c->hdr->lost, __ATOMIC_ACQUIRE) != 0;
+}
+
 static void lose(Channel *c, const char *why)
 {
-    mime_warn("gpu: channel %u stops: %s", c->id, why);
-    c->hdr->lost = 1;
+    if (!__atomic_exchange_n(&c->hdr->lost, 1, __ATOMIC_ACQ_REL))
+        mime_warn("gpu: channel %u stops: %s", c->id, why);
 }
 
 /* the heap buffer and offset of guest memory, null when out of range. */
@@ -1268,7 +1274,7 @@ static void *retire_main(void *arg)
             pthread_mutex_lock(&c->retire_lock);
         }
         if (r == VK_ERROR_DEVICE_LOST) {
-            c->hdr->lost = 1;
+            lose(c, "device lost while waiting for the GPU timeline");
             signal_fence(c, UINT64_MAX >> 1);
             break;
         }
@@ -2605,6 +2611,27 @@ static VkAttachmentLoadOp load_op(uint8_t load)
                                 : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 }
 
+/* Texture view dimensions already start at base_level; level is relative to the view. */
+static void limit_render_extent(VkExtent2D *extent, const Texture *t, uint32_t level)
+{
+    uint32_t w = level < 32 ? t->width >> level : 0;
+    uint32_t h = level < 32 ? t->height >> level : 0;
+    extent->width = MIME_MIN(extent->width, MIME_MAX(w, 1u));
+    extent->height = MIME_MIN(extent->height, MIME_MAX(h, 1u));
+}
+
+static VkRect2D bounded_scissor(VkExtent2D extent, const MimeGpuRect *sc)
+{
+    if (!sc)
+        return (VkRect2D){{0, 0}, extent};
+    int64_t x0 = MIME_MAX(sc->x, 0), y0 = MIME_MAX(sc->y, 0);
+    int64_t x1 = MIME_MIN((int64_t)sc->x + sc->width, extent.width);
+    int64_t y1 = MIME_MIN((int64_t)sc->y + sc->height, extent.height);
+    if (x1 <= x0 || y1 <= y0)
+        return (VkRect2D){{0, 0}, {0, 0}};
+    return (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+}
+
 /* begins rendering with the guest's load actions. */
 static bool begin_rendering(Channel *c)
 {
@@ -2625,6 +2652,8 @@ static bool begin_rendering(Channel *c)
     out[MIME_GPU_MAX_COLORS] = &depth;
     out[MIME_GPU_MAX_COLORS + 1] = &stencil;
     bool any_depth = false, any_stencil = false;
+    VkExtent2D requested = {c->pass.width ? c->pass.width : 1, c->pass.height ? c->pass.height : 1};
+    VkExtent2D extent = requested;
     for (int i = 0; i < ATTACHMENTS; i++) {
         VkRenderingAttachmentInfo *r = out[i];
         r->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -2637,16 +2666,21 @@ static bool begin_rendering(Channel *c)
             return false;
         }
         r->imageView = attachment_view(t, a->level, a->slice);
+        if (r->imageView)
+            limit_render_extent(&extent, t, a->level);
         r->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         r->loadOp = load_op(a->load);
         r->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (i < MIME_GPU_MAX_COLORS) {
             memcpy(r->clearValue.color.float32, c->pass.clear_color[i], sizeof(float) * 4);
             Texture *resolve = a->resolve ? texture_of(c, a->resolve, false, false) : nullptr;
-            if (resolve) {
-                r->resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            if (r->imageView && resolve) {
                 r->resolveImageView = attachment_view(resolve, 0, 0);
-                r->resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                if (r->resolveImageView) {
+                    limit_render_extent(&extent, resolve, 0);
+                    r->resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+                    r->resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                }
             }
         } else {
             r->clearValue.depthStencil.depth = c->pass.clear_depth;
@@ -2662,9 +2696,15 @@ static bool begin_rendering(Channel *c)
         any_stencil = false;
     if (!any_depth && any_stencil && !(c->pass_stencil))
         any_stencil = false;
+    if (!c->warned_render_extent && (extent.width != requested.width || extent.height != requested.height)) {
+        mime_warn("gpu: channel %u clamped render area %ux%u to %ux%u", c->id, requested.width, requested.height,
+                  extent.width, extent.height);
+        c->warned_render_extent = true;
+    }
+    c->render_extent = extent;
     VkRenderingInfo info = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = {{0, 0}, {c->pass.width ? c->pass.width : 1, c->pass.height ? c->pass.height : 1}},
+        .renderArea = {{0, 0}, extent},
         .layerCount = 1,
         .colorAttachmentCount = MIME_GPU_MAX_COLORS,
         .pColorAttachments = colors,
@@ -3064,17 +3104,7 @@ static bool flush_state(Channel *c)
         for (uint32_t i = 0; i < g_viewports; i++) {
             bool own = (c->st.scissor_own_mask & (1u << i)) != 0;
             const MimeGpuRect *sc = own ? &c->st.scissor_own[i] : &c->st.scissor;
-            int64_t x0 = 0, y0 = 0, x1 = c->pass.width, y1 = c->pass.height;
-            if (own || c->st.has_scissor) {
-                x0 = sc->x > 0 ? sc->x : 0;
-                y0 = sc->y > 0 ? sc->y : 0;
-                int64_t r = (int64_t)sc->x + sc->width, b = (int64_t)sc->y + sc->height;
-                x1 = r < x1 ? r : x1;
-                y1 = b < y1 ? b : y1;
-            }
-            rects[i] = (VkRect2D){{0, 0}, {0, 0}};
-            if (x1 > x0 && y1 > y0)
-                rects[i] = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+            rects[i] = bounded_scissor(c->render_extent, (own || c->st.has_scissor) ? sc : nullptr);
         }
         g_vk.fn.vkCmdSetScissor(cb, 0, g_viewports, rects);
     }
@@ -3212,17 +3242,9 @@ static void clear(Channel *c, const MimeGpuClear *cl)
     if (!begin_rendering(c))
         return;
     VkCommandBuffer cb = cbuf(c);
-    int64_t x0 = 0, y0 = 0, x1 = c->pass.width, y1 = c->pass.height;
-    if (c->st.has_scissor) {
-        x0 = c->st.scissor.x > 0 ? c->st.scissor.x : 0;
-        y0 = c->st.scissor.y > 0 ? c->st.scissor.y : 0;
-        int64_t r = (int64_t)c->st.scissor.x + c->st.scissor.width, b = (int64_t)c->st.scissor.y + c->st.scissor.height;
-        x1 = r < x1 ? r : x1;
-        y1 = b < y1 ? b : y1;
-    }
-    if (x1 <= x0 || y1 <= y0)
+    VkClearRect rect = {bounded_scissor(c->render_extent, c->st.has_scissor ? &c->st.scissor : nullptr), 0, 1};
+    if (!rect.rect.extent.width || !rect.rect.extent.height)
         return;
-    VkClearRect rect = {{{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}}, 0, 1};
     if (full_color && full_stencil) {
         VkClearAttachment atts[ATTACHMENTS];
         uint32_t n = 0;
@@ -3250,7 +3272,7 @@ static void clear(Channel *c, const MimeGpuClear *cl)
         return;
     g_vk.fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ps);
     c->st.bound = VK_NULL_HANDLE;
-    VkViewport vp = {0, 0, (float)c->pass.width, (float)c->pass.height, 0, 1};
+    VkViewport vp = {0, 0, (float)c->render_extent.width, (float)c->render_extent.height, 0, 1};
     g_vk.fn.vkCmdSetViewport(cb, 0, 1, &vp);
     g_vk.fn.vkCmdSetScissor(cb, 0, 1, &rect.rect);
     g_vk.fn.vkCmdSetCullMode(cb, VK_CULL_MODE_NONE);
@@ -4098,26 +4120,37 @@ static void execute(Channel *c, const MimeGpuCmd *cmd)
 }
 
 /* spins a little before sleeping: a guest in the middle of a frame publishes again within microseconds. */
+static bool channel_stopping(Channel *c)
+{
+    return __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE);
+}
+
+static bool channel_ready(Channel *c, uint64_t get)
+{
+    return __atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) != get || channel_stopping(c) || channel_lost(c);
+}
+
 static bool wait_for_work(Channel *c, uint64_t get)
 {
     /* submits pending work before sleeping unless the guest immediately supplies more. */
     if (c->batch) {
         double end = now_s() + 0.0005;
-        while (__atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) == get && !c->stop && now_s() < end)
+        while (!channel_ready(c, get) && now_s() < end)
             cpu_relax();
-        if (__atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) != get || c->stop)
-            return !c->stop;
+        if (channel_ready(c, get))
+            return !channel_stopping(c);
         commit(c, 0);
     }
     for (int i = 0; i < 4000; i++) {
-        if (__atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) != get || c->stop)
-            return !c->stop;
+        if (channel_ready(c, get))
+            return !channel_stopping(c);
         cpu_relax();
     }
     pthread_mutex_lock(&c->lock);
     c->hdr->host_idle = 1;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    while (!c->stop && !c->kicked && __atomic_load_n(&c->hdr->put, __ATOMIC_SEQ_CST) == get) {
+    while (!channel_stopping(c) && !channel_lost(c) && !c->kicked &&
+           __atomic_load_n(&c->hdr->put, __ATOMIC_SEQ_CST) == get) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 100 * 1000 * 1000;
@@ -4129,7 +4162,7 @@ static bool wait_for_work(Channel *c, uint64_t get)
     }
     c->kicked = false;
     c->hdr->host_idle = 0;
-    bool run = !c->stop;
+    bool run = !channel_stopping(c);
     pthread_mutex_unlock(&c->lock);
     return run;
 }
@@ -4142,7 +4175,7 @@ static void *channel_main(void *arg)
     for (;;) {
         for (int n = 0; n < 4096; n++) {
             uint64_t put = __atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE);
-            if (put == get || c->hdr->lost)
+            if (put == get || channel_lost(c))
                 break;
             uint64_t pos = get % MIME_GPU_RING_SIZE;
             const MimeGpuCmd *cmd = (const MimeGpuCmd *)(c->ring + pos);
@@ -4155,10 +4188,11 @@ static void *channel_main(void *arg)
             get += cmd->size;
             __atomic_store_n(&c->hdr->get, get, __ATOMIC_RELEASE);
         }
-        if (c->hdr->lost) {
-            /* nothing more runs: the guest sees lost and stops waiting. */
+        if (channel_lost(c)) {
+            /* loss is terminal: discard unread records, wake the guest, and let close join us. */
             __atomic_store_n(&c->hdr->get, __atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             signal_fence(c, UINT64_MAX >> 1);
+            break;
         }
         if (__atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) == get && !wait_for_work(c, get))
             break;
@@ -4388,7 +4422,7 @@ void mime_gpu_close(uint64_t channel)
     if (!c)
         return;
     pthread_mutex_lock(&c->lock);
-    c->stop = true;
+    __atomic_store_n(&c->stop, true, __ATOMIC_RELEASE);
     pthread_cond_signal(&c->cond);
     pthread_mutex_unlock(&c->lock);
     pthread_join(c->thread, nullptr);
