@@ -361,8 +361,6 @@ static HRESULT init_device(D3dDevice *device, IDXGIAdapter *adapter, BOOL window
     /* Victoria 3 streams map resources while holding the immediate context lock.
      * Allow three submissions in flight before recycling an initialization buffer.
      * Each slot still waits on its own timeline value before reset. */
-    HMODULE image = GetModuleHandleW(nullptr);
-    device->victoria3 = image && image == GetModuleHandleW(L"victoria3.exe");
     char trace[2];
     device->trace_streaming = device->victoria3 &&
         GetEnvironmentVariableA("MIME_D3D11_PRESENT_PROFILE", trace, sizeof(trace)) == 1 && trace[0] == '1';
@@ -1844,12 +1842,14 @@ HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEV
     device->refs = 1;
     device->feature_level = level;
     device->flags = flags;
+    HMODULE image = GetModuleHandleW(nullptr);
+    device->victoria3 = image && image == GetModuleHandleW(L"victoria3.exe");
     /* FL 11 and above only; the same runtime also backs older D3D devices. */
     if (level >= D3D_FEATURE_LEVEL_11_0) {
         char value[2];
         DWORD error = GetLastError();
         DWORD length = GetEnvironmentVariableA(D11_VSYNC_LOW_LATENCY_ENV, value, sizeof(value));
-        device->vsync_low_latency = D11VsyncLowLatencyEnabled(value, length);
+        device->vsync_low_latency = D11VsyncLowLatencyEnabled(value, length) || (!length && device->victoria3);
         length = GetEnvironmentVariableA("MIME_D3D11_RECHECK_PRESENT_SERIAL", value, sizeof(value));
         /* The ordinary FIFO Present path rechecks completed work by default.
          * A process can restore the event-only wait for comparison or rollback. */

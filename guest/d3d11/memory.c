@@ -193,11 +193,8 @@ static UINT sweep_blocks(D3dDevice *device, BOOL now)
     for (D3dBlock **link = &device->blocks; *link;) {
         D3dBlock *block = *link;
         if (block == device->depth_reserve) {
-            if (tick - block->empty_since < 180000) {
-                link = &block->next;
-                continue;
-            }
-            device->depth_reserve = nullptr;
+            link = &block->next;
+            continue;
         }
         if (block->empty_since && (now || tick - block->empty_since >= EMPTY_MS)) {
             *link = block->next;
@@ -371,9 +368,8 @@ static HRESULT map_image(D3dDevice *device, const VkImageCreateInfo *info, const
     if (info->format != VK_FORMAT_D32_SFLOAT || !(info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
         return S_FALSE;
     AcquireSRWLockExclusive(&device->memory_lock);
-    /* A 9984-square D32 map target arrives during simulation. Allocate once
-     * during loading, before the other textures, and let Trim or expiry reclaim
-     * it if the game never asks. No extra GPU allocation on a failed attempt. */
+    /* The large map target can arrive long after loading if play starts
+     * paused. Keep its block until use, explicit Trim or allocation failure. */
     if (!device->depth_seen && info->extent.width >= 2048 && info->extent.height >= 2048) {
         device->depth_seen = TRUE;
         if (req->size < BLOCK_SIZE) {
@@ -434,6 +430,14 @@ HRESULT D3dAllocImage(D3dDevice *device, VkImage image, const VkImageCreateInfo 
     if (FAILED(hr) && (other = system_type(device, req.memoryTypeBits)) >= 0 && other != type) {
         note_demotion(req.size);
         hr = allocate(device, D3D_MEMORY_DEVICE, TRUE, (UINT)other, req.size, req.alignment, out);
+    }
+    if (FAILED(hr) && device->victoria3) {
+        AcquireSRWLockExclusive(&device->memory_lock);
+        BOOL released = device->depth_reserve != nullptr;
+        device->depth_reserve = nullptr;
+        ReleaseSRWLockExclusive(&device->memory_lock);
+        if (released)
+            hr = allocate(device, D3D_MEMORY_DEVICE, TRUE, (UINT)type, req.size, req.alignment, out);
     }
     if (device->trace_streaming) {
         ULONGLONG elapsed = GetTickCount64() - start;

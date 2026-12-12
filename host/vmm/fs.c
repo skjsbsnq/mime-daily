@@ -831,6 +831,42 @@ static int system_root_fd(MimeVm *vm)
     return fd;
 }
 
+/* A mod probes many absent paths. Walk up the scratch path until an exact
+ * directory opens, then check its case-insensitive index for the first
+ * missing component. An uncertain result goes through normal resolution. */
+static bool missing_game_path(int root_fd, char *path, size_t root_length, MimeFsOpen *req)
+{
+    char *relative = path + root_length + 1;
+    const char *apps = strstr(relative, "/steamapps/");
+    if (!apps || (strncmp(apps, "/steamapps/common/Victoria 3/", sizeof("/steamapps/common/Victoria 3/") - 1) &&
+                  strncmp(apps, "/steamapps/workshop/content/529340/", sizeof("/steamapps/workshop/content/529340/") - 1)))
+        return false;
+    struct open_how directory = {.flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+                                 .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH};
+    bool parent_missing = false;
+    char *separator = strrchr(relative, '/');
+    while (separator && separator > apps) {
+        *separator = 0;
+        int parent = (int)syscall(SYS_openat2, root_fd, relative, &directory, sizeof(directory));
+        if (parent < 0) {
+            if (errno != ENOENT)
+                return false;
+            parent_missing = true;
+            separator = strrchr(relative, '/');
+            continue;
+        }
+        close(parent);
+        char spelling[256];
+        bool known = false;
+        if (strlen(separator + 1) >= sizeof(spelling) ||
+            mime_dir_spelling(path, separator + 1, spelling, &known) || !known)
+            return false;
+        req->action_out = parent_missing ? 1 : 0;
+        return true;
+    }
+    return false;
+}
+
 /*
  * Fast path for exact-case, symlink-free read-only opens and stat-only queries on C: using Linux openat2
  * (RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH). Collapses 8~12 per-component lstat/stat/open syscalls into 2 syscalls,
@@ -911,6 +947,11 @@ static bool fs_open_fast_system(MimeVm *vm, MimeFsOpen *req, uint64_t *status_ou
         fd = (int)syscall(SYS_openat2, root_fd, rel, &how, sizeof(how));
     }
 #endif
+    if (fd < 0 && errno == ENOENT && req->disposition == MIME_FS_DISP_OPEN &&
+        missing_game_path(root_fd, full, root_len, req)) {
+        *status_out = MIME_HC_STATUS_NOT_FOUND;
+        return true;
+    }
     if (fd < 0)
         return false;
 
