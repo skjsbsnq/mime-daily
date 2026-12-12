@@ -274,11 +274,20 @@ static BOOL fail(SHELLEXECUTEINFOW *info, DWORD error)
 }
 
 static BOOL run_association(SHELLEXECUTEINFOW *info, LPCWSTR type, LPCWSTR verb, LPCWSTR target,
-                            LPCWSTR parameters)
+                            LPCWSTR parameters, BOOL directory)
 {
     WCHAR template[1024];
-    if (!verb_command(type, verb, template, RTL_NUMBER_OF(template)))
-        return fail(info, ERROR_NO_ASSOCIATION);
+    if (!verb_command(type, verb, template, RTL_NUMBER_OF(template))) {
+        if (!directory || (_wcsicmp(verb, L"open") && _wcsicmp(verb, L"explore")))
+            return fail(info, ERROR_NO_ASSOCIATION);
+
+        /* A drive can be missing the default folder registration. Explorer hands the folder to the host. */
+        WCHAR windows[MAX_PATH];
+        UINT length = GetWindowsDirectoryW(windows, RTL_NUMBER_OF(windows));
+        if (!length || length >= RTL_NUMBER_OF(windows))
+            return fail(info, ERROR_PATH_NOT_FOUND);
+        _snwprintf(template, RTL_NUMBER_OF(template), L"\"%ls\\explorer.exe\" \"%%1\"", windows);
+    }
     LPWSTR command = build_command(template, target, parameters);
     if (!command)
         return fail(info, ERROR_OUTOFMEMORY);
@@ -306,7 +315,7 @@ static BOOL run_url_association(SHELLEXECUTEINFOW *info, PCWSTR scheme, PCWSTR v
     static const WCHAR prefix[] = MIME_APP_URI_PROGID_PREFIX;
     PCWSTR progid = (info->fMask & SEE_MASK_CLASSKEY) == SEE_MASK_CLASSNAME ? info->lpClass : nullptr;
     if (!progid || _wcsnicmp(progid, prefix, RTL_NUMBER_OF(prefix) - 1))
-        return run_association(info, scheme, verb, url, parameters);
+        return run_association(info, scheme, verb, url, parameters, FALSE);
 
     PCWSTR digest = progid + RTL_NUMBER_OF(prefix) - 1;
     if (_wcsicmp(verb, L"open") || (_wcsicmp(scheme, L"http") && _wcsicmp(scheme, L"https")) ||
@@ -561,7 +570,7 @@ SHSTDAPI BOOL WINAPI ShellExecuteExW(SHELLEXECUTEINFOW *info)
         return fail(info, error == ERROR_PATH_NOT_FOUND ? error : ERROR_FILE_NOT_FOUND);
     }
     if (attributes & FILE_ATTRIBUTE_DIRECTORY)
-        return run_association(info, L"Folder", verb, path, parameters);
+        return run_association(info, L"Folder", verb, path, parameters, TRUE);
     if (has_extension(path, L".lnk") && !_wcsicmp(verb, L"open"))
         return run_shortcut(info, path, parameters);
 
@@ -609,7 +618,7 @@ SHSTDAPI BOOL WINAPI ShellExecuteExW(SHELLEXECUTEINFOW *info)
         }
         return fail(info, ERROR_NO_ASSOCIATION);
     }
-    return run_association(info, type, verb, path, parameters);
+    return run_association(info, type, verb, path, parameters, FALSE);
 }
 
 /* the file itself for programs, else its type's open command. */
