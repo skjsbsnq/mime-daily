@@ -89,6 +89,7 @@ struct MimeWlWindow {
     int x, y;
     int width, height;         /* in surface coordinates. */
     int floating_w, floating_h; /* the size it has when the compositor leaves it free. */
+    MimeRect body;              /* optional painted body, without the input-only margin. */
     double scale;
     bool scale_told; /* by the compositor, for this surface. */
     bool shown, configured;
@@ -1460,6 +1461,25 @@ void mime_wl_window_geometry(MimeWlWindow *w, int width, int height)
 {
     if (w->xdg)
         xdg_surface_set_window_geometry(w->xdg, 0, 0, width, height);
+}
+
+void mime_wl_window_body(MimeWlWindow *w, MimeRect body)
+{
+    if (!g.window_hints || w->kind != MIME_WL_TOPLEVEL || !memcmp(&w->body, &body, sizeof(body)))
+        return;
+    w->body = body;
+    if (body.right <= body.left || body.bottom <= body.top) {
+        cutefish_window_hints_v1_unset_body_shape(g.window_hints, w->surface);
+        return;
+    }
+
+    /* cutefish_surface_blur_v1 path commands with 24.8 fixed-point coordinates. */
+    enum { MOVE_TO = 0, LINE_TO = 1, CLOSE = 3 };
+    wl_fixed_t x1 = wl_fixed_from_int(body.left), x2 = wl_fixed_from_int(body.right);
+    wl_fixed_t y1 = wl_fixed_from_int(body.top), y2 = wl_fixed_from_int(body.bottom);
+    int32_t points[] = {MOVE_TO, x1, y1, LINE_TO, x2, y1, LINE_TO, x2, y2, LINE_TO, x1, y2, CLOSE};
+    struct wl_array path = {.size = sizeof(points), .alloc = sizeof(points), .data = points};
+    cutefish_window_hints_v1_set_body_shape(g.window_hints, w->surface, &path);
 }
 
 void mime_wl_window_position(MimeWlWindow *w, int x, int y)

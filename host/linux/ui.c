@@ -1107,6 +1107,24 @@ static bool sane_size(int width, int height)
     return width <= limit && height <= limit;
 }
 
+/* Cutefish needs a separate outline for a buffer with invisible resize margins. */
+static MimeRect window_body(const UiWindow *w, int width, int height)
+{
+    if (w->popup || w->fullscreen ||
+        (w->config.flags & (MIME_WIN_FULLSCREEN | MIME_WIN_MAXIMIZED | MIME_WIN_MINIMIZED)))
+        return (MimeRect){};
+
+    MimeRect vis = visible_part(&w->config), host = host_part(&w->config);
+    double scale = 1.0 / config_scale(&w->config);
+    MimeRect body = {(int32_t)lround((vis.left - host.left) * scale),
+                     (int32_t)lround((vis.top - host.top) * scale),
+                     width - (int32_t)lround((host.right - vis.right) * scale),
+                     height - (int32_t)lround((host.bottom - vis.bottom) * scale)};
+    if (rect_empty(body) || (!body.left && !body.top && body.right == width && body.bottom == height))
+        return (MimeRect){};
+    return body;
+}
+
 /*
  * a host window tells the compositor its own rectangle. without it the window is the extent of the surface and its
  * subsurfaces, and a layer that reaches past the window would make the compositor configure it larger. it lands with
@@ -1118,11 +1136,14 @@ static void set_geometry(UiWindow *w)
         return;
     int width = 0, height = 0;
     mime_wl_window_get_size(w->window, &width, &height);
-    if (width <= 0 || height <= 0 || !sane_size(width, height) || (width == w->geometry_w && height == w->geometry_h))
+    if (width <= 0 || height <= 0 || !sane_size(width, height))
         return;
-    w->geometry_w = width;
-    w->geometry_h = height;
-    mime_wl_window_geometry(w->window, width, height);
+    if (width != w->geometry_w || height != w->geometry_h) {
+        w->geometry_w = width;
+        w->geometry_h = height;
+        mime_wl_window_geometry(w->window, width, height);
+    }
+    mime_wl_window_body(w->window, window_body(w, width, height));
 }
 
 static void update_pixel_size(UiWindow *w)
@@ -1883,6 +1904,7 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         }
     }
     if (w->shown) {
+        set_geometry(w);
         draw(w);
         refresh_restored_pointer(w);
     }

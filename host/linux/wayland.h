@@ -132,6 +132,7 @@ double mime_wl_window_scale(const MimeWlWindow *w);
 /* 0 for no limit. a window that is not resizable keeps its size whatever the limits. */
 void mime_wl_window_limits(MimeWlWindow *w, int min_w, int min_h, int max_w, int max_h, bool resizable);
 void mime_wl_window_geometry(MimeWlWindow *w, int width, int height);
+void mime_wl_window_body(MimeWlWindow *w, MimeRect body);
 void mime_wl_window_position(MimeWlWindow *w, int x, int y);
 void mime_wl_window_minimize(MimeWlWindow *w);
 /* forgets that the window was minimized, for one that is shown again. */
