@@ -193,24 +193,16 @@ VkCommandBuffer D3dInitCommands(D3dDevice *device)
 {
     D3dVk *vk = &device->vk;
     EnterCriticalSection(&device->init_lock);
+    D3dCommandBuffer *c = &device->init_cmd[device->init_index];
     if (!device->init_recording) {
-        D3dCommandBuffer *c = &device->init_cmd;
-        if (c->buffer)
-            D3dWaitSerial(device, c->serial);
-        else {
-            VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            alloc.commandPool = device->init_pool;
-            alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            alloc.commandBufferCount = 1;
-            vk->vkAllocateCommandBuffers(vk->device, &alloc, &c->buffer);
-        }
+        D3dWaitSerial(device, c->serial);
         vk->vkResetCommandBuffer(c->buffer, 0);
         VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk->vkBeginCommandBuffer(c->buffer, &begin);
         device->init_recording = TRUE;
     }
-    return device->init_cmd.buffer;
+    return c->buffer;
 }
 
 void D3dInitDone(D3dDevice *device) { LeaveCriticalSection(&device->init_lock); }
@@ -223,11 +215,14 @@ VkCommandBuffer D3dTakeInitCommands(D3dDevice *device)
         LeaveCriticalSection(&device->init_lock);
         return VK_NULL_HANDLE;
     }
-    D3dBarrier(device->init_cmd.buffer, device);
-    device->vk.vkEndCommandBuffer(device->init_cmd.buffer);
+    D3dCommandBuffer *c = &device->init_cmd[device->init_index];
+    D3dBarrier(c->buffer, device);
+    device->vk.vkEndCommandBuffer(c->buffer);
     device->init_recording = FALSE;
-    device->init_cmd.serial = device->next_serial;
-    return device->init_cmd.buffer;
+    c->serial = device->next_serial;
+    if (++device->init_index == device->init_count)
+        device->init_index = 0;
+    return c->buffer;
 }
 
 /* a full memory barrier: earlier writes are visible to everything after. */
@@ -362,6 +357,30 @@ static HRESULT init_device(D3dDevice *device, IDXGIAdapter *adapter, BOOL window
     pool.queueFamilyIndex = device->queue_family;
     if (vk->vkCreateCommandPool(vk->device, &pool, nullptr, &device->init_pool) != VK_SUCCESS)
         return E_FAIL;
+
+    /* Victoria 3 streams map resources while holding the immediate context lock.
+     * Allow three submissions in flight before recycling an initialization buffer.
+     * Each slot still waits on its own timeline value before reset. */
+    HMODULE image = GetModuleHandleW(nullptr);
+    device->victoria3 = image && image == GetModuleHandleW(L"victoria3.exe");
+    char trace[2];
+    device->trace_streaming = device->victoria3 &&
+        GetEnvironmentVariableA("MIME_D3D11_PRESENT_PROFILE", trace, sizeof(trace)) == 1 && trace[0] == '1';
+    UINT count = device->victoria3 ? RTL_NUMBER_OF(device->init_cmd) : 1;
+    VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = device->init_pool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    while (device->init_count < count) {
+        D3dCommandBuffer *slot = &device->init_cmd[device->init_count];
+        VkResult result = vk->vkAllocateCommandBuffers(vk->device, &alloc, &slot->buffer);
+        if (result != VK_SUCCESS) {
+            if (!device->init_count || result == VK_ERROR_DEVICE_LOST)
+                return D3dCheckResult(device, result);
+            break;
+        }
+        device->init_count++;
+    }
 
     if (FAILED(hr = D3dMemoryInit(device)) || FAILED(hr = D3dHeapInit(device)))
         return hr;

@@ -192,6 +192,13 @@ static UINT sweep_blocks(D3dDevice *device, BOOL now)
     device->blocks_swept = tick;
     for (D3dBlock **link = &device->blocks; *link;) {
         D3dBlock *block = *link;
+        if (block == device->depth_reserve) {
+            if (tick - block->empty_since < 180000) {
+                link = &block->next;
+                continue;
+            }
+            device->depth_reserve = nullptr;
+        }
         if (block->empty_since && (now || tick - block->empty_since >= EMPTY_MS)) {
             *link = block->next;
             destroy_block(device, block);
@@ -226,6 +233,8 @@ void D3dMemorySweep(D3dDevice *device, BOOL now)
         ReleaseSRWLockExclusive(&device->ring_lock);
     }
     AcquireSRWLockExclusive(&device->memory_lock);
+    if (now)
+        device->depth_reserve = nullptr; /* explicit DXGI Trim */
     sweep_blocks(device, now);
     ReleaseSRWLockExclusive(&device->memory_lock);
 }
@@ -282,7 +291,8 @@ static HRESULT allocate(D3dDevice *device, D3dMemoryKind kind, BOOL image, UINT 
     D3dBlock *block = nullptr;
     VkDeviceSize offset = 0;
     for (D3dBlock *b = device->blocks; b; b = b->next)
-        if (b->kind == kind && b->image == image && b->type == type && take_range(b, size, align, &offset)) {
+        if (b != device->depth_reserve && b->kind == kind && b->image == image && b->type == type &&
+            take_range(b, size, align, &offset)) {
             block = b;
             break;
         }
@@ -320,6 +330,8 @@ HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size,
      * buffers leave no gaps in the free list.
      */
     align = D3D_MAX(align, 256);
+    if (device->trace_streaming && size >= (64ull << 20))
+        D3dLog("v3-buffer kind=%u KiB=%llu", (UINT)kind, (unsigned long long)(size >> 10));
     HRESULT hr = allocate(device, kind, FALSE, type, D3D_ALIGN(size, align), align, out);
     int other;
     if (FAILED(hr) && kind == D3D_MEMORY_DEVICE && (other = system_type(device, device->buffer_bits)) >= 0 &&
@@ -328,6 +340,61 @@ HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size,
         hr = allocate(device, kind, FALSE, (UINT)other, D3D_ALIGN(size, align), align, out);
     }
     return hr;
+}
+
+/* On the 8 GiB discrete adapter the game fills VRAM with sampled BGRA
+ * artwork before allocating its map targets. Cap the early placement in
+ * plain system memory and keep all driver budget checks and fallback paths. */
+static HRESULT map_image(D3dDevice *device, const VkImageCreateInfo *info, const VkMemoryRequirements *req,
+                         UINT type, D3dAllocation *out)
+{
+    const VkPhysicalDeviceMemoryProperties *props = &device->memory;
+    VkMemoryType local = props->memoryTypes[type];
+    VkDeviceSize heap = props->memoryHeaps[local.heapIndex].size;
+    int other = system_type(device, req->memoryTypeBits);
+    if (local.propertyFlags != VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT || heap < (7ull << 30) || heap > (9ull << 30) ||
+        other < 0 || props->memoryTypes[other].propertyFlags || props->memoryTypes[other].heapIndex == local.heapIndex)
+        return S_FALSE;
+
+    if (info->format == VK_FORMAT_B8G8R8A8_UNORM && info->arrayLayers == 1 && info->extent.depth == 1 &&
+        info->usage == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
+        req->size >= (128ull << 10) && req->size <= BLOCK_SIZE) {
+        AcquireSRWLockExclusive(&device->memory_lock);
+        BOOL early = !device->depth_seen && device->preload_bytes + req->size <= (1024ull << 20);
+        if (early)
+            device->preload_bytes += req->size;
+        ReleaseSRWLockExclusive(&device->memory_lock);
+        if (early && SUCCEEDED(allocate(device, D3D_MEMORY_DEVICE, TRUE, (UINT)other, req->size, req->alignment, out)))
+            return S_OK;
+    }
+
+    if (info->format != VK_FORMAT_D32_SFLOAT || !(info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        return S_FALSE;
+    AcquireSRWLockExclusive(&device->memory_lock);
+    /* A 9984-square D32 map target arrives during simulation. Allocate once
+     * during loading, before the other textures, and let Trim or expiry reclaim
+     * it if the game never asks. No extra GPU allocation on a failed attempt. */
+    if (!device->depth_seen && info->extent.width >= 2048 && info->extent.height >= 2048) {
+        device->depth_seen = TRUE;
+        if (req->size < BLOCK_SIZE) {
+            device->depth_reserve = new_block(device, D3D_MEMORY_DEVICE, TRUE, type, 384ull << 20);
+            if (device->depth_reserve)
+                device->depth_reserve->empty_since = GetTickCount64();
+            if (device->trace_streaming)
+                D3dLog("v3-depth reserved=%u preload_KiB=%llu", !!device->depth_reserve,
+                       (unsigned long long)(device->preload_bytes >> 10));
+        }
+    }
+    D3dBlock *block = device->depth_reserve;
+    VkDeviceSize offset;
+    BOOL hit = block && block->type == type && req->size >= (256ull << 20) &&
+               take_range(block, req->size, req->alignment, &offset);
+    if (hit) {
+        device->depth_reserve = nullptr;
+        *out = (D3dAllocation){.block = block, .memory = block->memory, .offset = offset, .size = req->size};
+    }
+    ReleaseSRWLockExclusive(&device->memory_lock);
+    return hit ? S_OK : S_FALSE;
 }
 
 HRESULT D3dAllocImage(D3dDevice *device, VkImage image, const VkImageCreateInfo *info, D3dAllocation *out)
@@ -359,11 +426,22 @@ HRESULT D3dAllocImage(D3dDevice *device, VkImage image, const VkImageCreateInfo 
     int type = pick_type(device, D3D_MEMORY_DEVICE, req.memoryTypeBits);
     if (type < 0)
         return E_OUTOFMEMORY;
-    HRESULT hr = allocate(device, D3D_MEMORY_DEVICE, TRUE, (UINT)type, req.size, req.alignment, out);
+    ULONGLONG start = device->trace_streaming ? GetTickCount64() : 0;
+    HRESULT hr = device->victoria3 ? map_image(device, info, &req, (UINT)type, out) : S_FALSE;
+    if (hr != S_OK)
+        hr = allocate(device, D3D_MEMORY_DEVICE, TRUE, (UINT)type, req.size, req.alignment, out);
     int other;
     if (FAILED(hr) && (other = system_type(device, req.memoryTypeBits)) >= 0 && other != type) {
         note_demotion(req.size);
         hr = allocate(device, D3D_MEMORY_DEVICE, TRUE, (UINT)other, req.size, req.alignment, out);
+    }
+    if (device->trace_streaming) {
+        ULONGLONG elapsed = GetTickCount64() - start;
+        if (req.size >= (16ull << 20) || elapsed >= 5 || FAILED(hr))
+            D3dLog("v3-image w=%u h=%u layers=%u mips=%u fmt=%u usage=%u KiB=%llu type=%u ms=%llu",
+                   info->extent.width, info->extent.height, info->arrayLayers, info->mipLevels, (UINT)info->format,
+                   info->usage, (unsigned long long)(req.size >> 10), FAILED(hr) ? ~0u : out->block->type,
+                   (unsigned long long)elapsed);
     }
     if (FAILED(hr))
         return hr;

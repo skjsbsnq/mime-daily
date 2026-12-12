@@ -32,6 +32,16 @@ static SRWLOCK g_shared_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_shared_idle = CONDITION_VARIABLE_INIT;
 static UINT g_shared_destroying;
 
+static BOOL wants_fifo_queue(const MimeVkProfile *profile)
+{
+    if (profile->windowed)
+        return TRUE;
+
+    /* Victoria 3 creates its D3D11 device before creating the window swapchain. */
+    HMODULE image = GetModuleHandleW(nullptr);
+    return image && image == GetModuleHandleW(L"victoria3.exe");
+}
+
 HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const void *profile, UINT profile_size,
                           MIME_DXGI_SHARED_VK **out)
 {
@@ -65,9 +75,7 @@ HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const voi
         if (info->queueCreateInfoCount == 1) {
             if (GetModuleHandleW(L"d3d12.dll"))
                 create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, MVK_D3D12_PRESENT_DEVICE);
-            /* An ordinary device can present through its graphics queue if
-             * the caller creates a window swapchain later. */
-            else if (options && options->windowed && info->pQueueCreateInfos[0].queueCount == 1)
+            else if (options && info->pQueueCreateInfos[0].queueCount == 1 && wants_fifo_queue(options))
                 create = (PFN_vkCreateDevice)vk->get_instance_proc(vk->instance, MVK_D3D11_FIFO_DEVICE);
         }
         if (!create)

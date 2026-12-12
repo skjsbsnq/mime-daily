@@ -681,6 +681,7 @@ struct D3dDevice {
     UINT exception_mode;
     UINT requested_frame_latency; /* atomic; zero until the app explicitly sets it */
     BOOL vsync_low_latency;
+    BOOL victoria3;
     BOOL recheck_present_serial;
     MimePrivateData data;
 
@@ -732,6 +733,9 @@ struct D3dDevice {
 
     SRWLOCK memory_lock;
     D3dBlock *blocks;
+    D3dBlock *depth_reserve;
+    BOOL depth_seen;
+    VkDeviceSize preload_bytes;
     /* Last unextended 2D image. maintenance4 makes equivalent descriptors interchangeable here. */
     struct {
         UINT width, height, mips, layers;
@@ -742,6 +746,7 @@ struct D3dDevice {
     } last_image;
     /* when empty blocks were last looked for, to give back the ones that stayed empty. */
     ULONGLONG blocks_swept;
+    BOOL trace_streaming;
     UINT buffer_types[D3D_MEMORY_KINDS];
     UINT buffer_bits; /* the memory types buffers may take. */
     UINT image_type_device;
@@ -772,7 +777,8 @@ struct D3dDevice {
     /* the device's own work, initial data and image layouts, submitted before the context's. */
     CRITICAL_SECTION init_lock;
     VkCommandPool init_pool;
-    D3dCommandBuffer init_cmd;
+    D3dCommandBuffer init_cmd[4];
+    UINT init_count, init_index;
     BOOL init_recording;
 
     D3dContext *immediate;

@@ -387,8 +387,18 @@ static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode, BOOL d
         if (sc->desc.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
             info.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
+    /* Keep the displayed image out of the rotation while up to three frames
+     * are pending. The DXGI frame latency limit is unchanged. */
+    UINT minimum = info.minImageCount;
+    if (direct && device->victoria3 && chosen == VK_PRESENT_MODE_FIFO_KHR &&
+        (!caps.maxImageCount || caps.maxImageCount >= 5) && MAX_IMAGES >= 5)
+        info.minImageCount = D3D_MAX(minimum, 5);
     VkSwapchainKHR swapchain;
     r = create(vk->device, &info, nullptr, &swapchain);
+    if (info.minImageCount != minimum && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY)) {
+        info.minImageCount = minimum;
+        r = create(vk->device, &info, nullptr, &swapchain);
+    }
     /* the old one may be what keeps the new one from fitting. */
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && sc->swapchain) {
         destroy_swapchain(sc);
@@ -613,6 +623,10 @@ static LONGLONG fifo_pacing_delay(D3dSwapChain *sc)
             sc->pace_period = refresh_period;
         else
             sc->pace_period = period > 0 && period < sc->pace_hz / 30 ? period * 15 / 16 : 0;
+        /* Simulation and map streaming spikes should not become a slower target
+         * for the next eight frames. FIFO still enforces the display cadence. */
+        if (sc->device->victoria3 && sc->pace_period > refresh_period)
+            sc->pace_period = refresh_period;
         sc->pace_frames = 0;
         sc->pace_start = now;
     }
