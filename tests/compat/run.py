@@ -167,6 +167,7 @@ CASES = {
     "batch8d-lazy-blend": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
     "batch8d-texture": ["kernel32", "d3d11"],
     "batch8c-message": ["kernel32", "user32", "gdi32", "ntdll"],
+    "d3d-child-paint": ["kernel32", "user32"],
     "batch8b-image": ["kernel32", "ntdll"],
     "batch8a-hidden": ["kernel32", "user32", "comdlg32", "shell32"],
     "batch8a-compat": ["kernel32", "user32", "gdi32", "gdiplus", "ws2_32"],

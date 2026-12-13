@@ -989,8 +989,15 @@ scan_posted:
                 out->lParam = 0;
                 out->time = W32TickCount();
                 out->pt = InputCursorPos;
-                if (remove)
+                if (remove) {
                     w->Flags &= ~WNDF_INTERNAL_PAINT;
+                    /* Chromium's D3D helper uses a transparent layered child without a GDI redirection bitmap. */
+                    const DWORD d3d_style = WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT;
+                    if ((w->Style & WS_CHILD) && (w->ExStyle & d3d_style) == d3d_style &&
+                        !RgnIsEmpty(&w->Update) && w->Class && w->Class->Name &&
+                        !_wcsicmp(w->Class->Name, L"Intermediate D3D Window"))
+                        w->Flags |= WNDF_D3D_PAINT;
+                }
                 return TRUE;
             }
         }
@@ -1311,7 +1318,19 @@ BOOLEAN MsgDirectProc(WND *w, UINT msg, BOOLEAN send, WNDPROC *proc, BOOLEAN *an
 
 void MsgPaintDispatched(WND *w)
 {
-    if (!w->Header.Destroyed && (w->Flags & WNDF_FRAME_DIRTY) && RgnIsEmpty(&w->Update)) {
+    if (w->Header.Destroyed)
+        return;
+    if ((w->Flags & WNDF_D3D_PAINT) && w->Thread == PsGetCurrentThreadWin32Thread()) {
+        w->Flags &= ~WNDF_D3D_PAINT;
+        /* This helper can return without BeginPaint. Give it one retry for the same
+         * unchanged update without keeping QS_PAINT set forever.
+         * Invalidation or validation between retrieval and dispatch clears both flags. */
+        if (w->Flags & WNDF_D3D_PAINT_RETRY)
+            WndValidate(w, nullptr);
+        else
+            w->Flags |= WNDF_D3D_PAINT_RETRY;
+    }
+    if ((w->Flags & WNDF_FRAME_DIRTY) && RgnIsEmpty(&w->Update)) {
         /* the application painted without BeginPaint; draw the frame ourselves so it does not spin. */
         w->Flags &= ~WNDF_FRAME_DIRTY;
         FramePaint(w);
@@ -1329,8 +1348,12 @@ LRESULT NTAPI NtUserDispatchMessage(const MSG *user_msg)
     LRESULT r = 0;
     if (w && w->Thread == t) {
         r = MsgCallWindowProc(w, w->Proc, w->Ansi, m.message, m.wParam, m.lParam, MIME_LPARAM_VALUE, 0);
-        if (m.message == WM_PAINT)
-            MsgPaintDispatched(w);
+        if (m.message == WM_PAINT) {
+            /* The callback may destroy the window before it returns. */
+            WND *painted = WndLookup(m.hwnd);
+            if (painted && painted->Thread == t)
+                MsgPaintDispatched(painted);
+        }
     }
     UserLeave();
     return r;

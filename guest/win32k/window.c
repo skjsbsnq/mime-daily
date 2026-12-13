@@ -716,6 +716,8 @@ void WndInvalidateRegion(WND *w, const REGION *screen_rgn, ULONG flags)
         RgnFree(&rgn);
         return;
     }
+    if (flags & (RDW_INVALIDATE | RDW_VALIDATE | RDW_INTERNALPAINT))
+        w->Flags &= ~(WNDF_D3D_PAINT | WNDF_D3D_PAINT_RETRY);
     if (flags & RDW_INVALIDATE) {
         /* measured on windows 11: RDW_FRAME brings WM_NCPAINT, for a window without a frame and a part of the client too. */
         if (flags & RDW_FRAME) {
@@ -788,6 +790,7 @@ void WndInvalidate(WND *w, const RECT *client_rect, BOOLEAN erase, BOOLEAN child
 
 void WndValidate(WND *w, const RECT *client_rect)
 {
+    w->Flags &= ~(WNDF_D3D_PAINT | WNDF_D3D_PAINT_RETRY);
     if (!client_rect) {
         RgnClear(&w->Update);
         w->Flags &= ~(WNDF_NEEDS_ERASE | WNDF_ERASE_PENDING | WNDF_INTERNAL_PAINT);

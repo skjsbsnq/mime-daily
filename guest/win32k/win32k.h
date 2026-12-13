@@ -846,7 +846,7 @@ ULONG_PTR CallProcShown(WND_CLASS *cls, WNDPROC proc, BOOLEAN proc_ansi, BOOLEAN
 #define WNDF_DIALOG 0x0040
 #define WNDF_HOST_WINDOW 0x0080    /* has a host window. */
 #define WNDF_RESTORETOMAX 0x0100
-#define WNDF_PAINT_PENDING 0x0200  /* WM_PAINT will be generated. */
+#define WNDF_D3D_PAINT 0x0200    /* generated WM_PAINT removed for a D3D helper child. */
 #define WNDF_MOUSE_TRACKED 0x0400
 #define WNDF_ERASE_PENDING 0x0800  /* BeginPaint must send WM_ERASEBKGND. */
 #define WNDF_NCPAINT_SENT 0x1000
@@ -863,6 +863,7 @@ ULONG_PTR CallProcShown(WND_CLASS *cls, WNDPROC proc, BOOLEAN proc_ansi, BOOLEAN
 #define WNDF_DPI_PENDING 0x800000  /* the dpi changed and the program has not been told. */
 #define WNDF_HOST_PLACED 0x1000000 /* the host tells where the window is, a wayland compositor does not. */
 #define WNDF_PRESENTS 0x2000000    /* a swap chain or a GL context asked where the window lies, so it has a layer. */
+#define WNDF_D3D_PAINT_RETRY 0x04000000 /* one dispatch left the D3D helper's update unchanged. */
 #define WNDF_HIDDENPOPUP 0x40000000 /* hidden with its owner and shown again with it, WNDS_HIDDENPOPUP. */
 
 /* caption buttons for hot and pressed tracking. */
