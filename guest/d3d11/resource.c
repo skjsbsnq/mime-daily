@@ -795,6 +795,17 @@ void D3dImageCopyRegions(const D3dResource *r, UINT index, VkDeviceSize base, Vk
     }
 }
 
+static void pack_rows(BYTE *dst, const D3D11_SUBRESOURCE_DATA *src, UINT y, UINT row, UINT count)
+{
+    const BYTE *p = (const BYTE *)src->pSysMem + (SIZE_T)y * src->SysMemPitch;
+    if (src->SysMemPitch == row) {
+        memcpy(dst, p, (SIZE_T)count * row);
+        return;
+    }
+    for (UINT j = 0; j < count; j++)
+        memcpy(dst + (SIZE_T)j * row, p + (SIZE_T)j * src->SysMemPitch, row);
+}
+
 static HRESULT stream_map(D3dDevice *device, D3dResource *r, const D3D11_SUBRESOURCE_DATA *data,
                           const VkDependencyInfo *transition)
 {
@@ -842,9 +853,27 @@ static HRESULT stream_map(D3dDevice *device, D3dResource *r, const D3D11_SUBRESO
         }
         for (UINT y = 0; y < rows;) {
             UINT n = D3D_MIN(rows - y, (UINT)(scratch.size / row));
-            for (UINT j = 0; j < n; j++)
-                memcpy(scratch.mapped + (SIZE_T)j * row,
-                       (const BYTE *)data[mip].pSysMem + (SIZE_T)(y + j) * data[mip].SysMemPitch, row);
+            pack_rows(scratch.mapped, &data[mip], y, row, n);
+            UINT top = y * f->block;
+            VkBufferImageCopy regions[16];
+            regions[0] = (VkBufferImageCopy){scratch.offset, 0, 0, {r->tex.aspect, mip, 0, 1},
+                                            {0, (int32_t)top, 0}, {e.width, D3D_MIN(n * f->block, e.height - top), 1}};
+            UINT count = 1;
+            VkDeviceSize used = (VkDeviceSize)n * row;
+            while (y + n == rows && mip + 1 < r->tex.mips && count < RTL_NUMBER_OF(regions)) {
+                VkExtent3D next = D3dMipExtent(r, mip + 1);
+                UINT stride = ((next.width + f->block - 1) / f->block) * f->block_bytes;
+                UINT lines = (next.height + f->block - 1) / f->block;
+                VkDeviceSize at = D3D_ALIGN(used, 256ull);
+                VkDeviceSize end = at + (VkDeviceSize)lines * stride;
+                if (end > scratch.size || !data[mip + 1].pSysMem || data[mip + 1].SysMemPitch < stride)
+                    break;
+                mip++;
+                pack_rows(scratch.mapped + at, &data[mip], 0, stride, lines);
+                regions[count++] = (VkBufferImageCopy){scratch.offset + at, 0, 0,
+                                                       {r->tex.aspect, mip, 0, 1}, {0, 0, 0}, next};
+                used = end;
+            }
             VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
             hr = E_FAIL;
@@ -853,10 +882,7 @@ static HRESULT stream_map(D3dDevice *device, D3dResource *r, const D3D11_SUBRESO
                 goto done;
             if (!value)
                 vk->vkCmdPipelineBarrier2(cmd, transition);
-            UINT top = y * f->block;
-            VkBufferImageCopy region = {scratch.offset, 0, 0, {r->tex.aspect, mip, 0, 1},
-                                        {0, (int32_t)top, 0}, {e.width, D3D_MIN(n * f->block, e.height - top), 1}};
-            vk->vkCmdCopyBufferToImage(cmd, scratch.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            vk->vkCmdCopyBufferToImage(cmd, scratch.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, count, regions);
             D3dBarrier(cmd, device);
             if (vk->vkEndCommandBuffer(cmd) != VK_SUCCESS)
                 goto done;
