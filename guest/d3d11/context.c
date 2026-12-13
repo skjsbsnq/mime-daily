@@ -704,21 +704,30 @@ static void STDMETHODCALLTYPE ia_set_vertex_buffers(ID3D11DeviceContext4 *iface,
     if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
         return;
     count = D3D_MIN(count, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - slot);
+    BOOL reuse = c->child.device->victoria3 && c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+    BOOL changed = FALSE;
     for (UINT i = 0; i < count; i++) {
         UINT k = slot + i;
         D3dResource *r = buffers ? D3dResourceFrom((ID3D11Resource *)buffers[i]) : nullptr;
         if (bound_as_output(c, r))
             r = nullptr;
         UINT stride = strides ? strides[i] : 0;
+        UINT offset = offsets ? offsets[i] : 0;
+        if (reuse && c->vb[k] == r && c->vb_stride[k] == stride && c->vb_offset[k] == offset &&
+            (!r || c->vb_version[k] == r->buf.version))
+            continue;
+        changed = TRUE;
         if (c->vb_stride[k] != stride)
             c->vertex_input_dirty = TRUE;
         ref_resource(&c->vb[k], r);
         c->vb_stride[k] = stride;
-        c->vb_offset[k] = offsets ? offsets[i] : 0;
+        c->vb_offset[k] = offset;
         c->vb_version[k] = ~0u;
     }
-    update_vb_high(c);
-    c->ia_dirty = TRUE;
+    if (changed || !reuse) {
+        update_vb_high(c);
+        c->ia_dirty = TRUE;
+    }
 }
 
 static void STDMETHODCALLTYPE ia_set_index_buffer(ID3D11DeviceContext4 *iface, ID3D11Buffer *buffer,
@@ -727,7 +736,13 @@ static void STDMETHODCALLTYPE ia_set_index_buffer(ID3D11DeviceContext4 *iface, I
     D3D_SYNC(impl(iface));
     D3dContext *c = impl(iface);
     D3dResource *r = D3dResourceFrom((ID3D11Resource *)buffer);
-    ref_resource(&c->ib, bound_as_output(c, r) ? nullptr : r);
+    if (bound_as_output(c, r))
+        r = nullptr;
+    if (c->child.device->victoria3 && c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+        c->ib == r && c->ib_format == format && c->ib_offset == offset &&
+        (!r || c->ib_version == r->buf.version))
+        return;
+    ref_resource(&c->ib, r);
     c->ib_format = format;
     c->ib_offset = offset;
     c->ib_version = ~0u;
@@ -1464,9 +1479,8 @@ static void emit_vertex_input(D3dContext *c, VkCommandBuffer cmd)
     UINT count = 0;
     D3dInputLayout *layout = c->layout;
     if (layout)
-        for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
-            if (!(layout->slot_mask & (1u << i)))
-                continue;
+        for (UINT slots = layout->slot_mask; slots; slots &= slots - 1) {
+            UINT i = (UINT)__builtin_ctz(slots);
             VkVertexInputBindingDescription2EXT *b = &bindings[count++];
             b->sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
             b->pNext = nullptr;
