@@ -328,7 +328,26 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
         PUCHAR bounce = nullptr;
         ULONG bounce_size = at_end ? IO_APPEND_ATOMIC : IO_BOUNCE_SIZE;
         if (mode == UserMode && length) {
-            bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < bounce_size ? length : bounce_size, KI_TAG('I', 'o', 'B', 'n'));
+            if (length < bounce_size)
+                bounce_size = length;
+            /* Never split atomic appends. For ordinary files, reduce
+             * staging before transferring any data. Keep the position lock
+             * and range across the whole request, even on partial writes. */
+            ULONG original_size = bounce_size;
+            for (;;) {
+                bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, bounce_size, KI_TAG('I', 'o', 'B', 'n'));
+                if (bounce || at_end || bounce_size <= PAGE_SIZE || !IopIsMimeFs(file))
+                    break;
+                bounce_size = write && bounce_size > (32u << 10) ? (32u << 10) : PAGE_SIZE;
+            }
+            if (bounce_size < original_size) {
+                static ULONG retries[2];
+                ULONG n = __atomic_add_fetch(&retries[!!write], 1, __ATOMIC_RELAXED);
+                if (!(n & (n - 1)))
+                    KiLogPrintf("io: compact %s #%u length %u chunk %u ok %u for %s",
+                                write ? "write" : "read", n, length, bounce_size, !!bounce,
+                                PsCurrentProcess()->ImageFileName);
+            }
             if (!bounce) {
                 FsLocksEndIo(&range);
                 unlock_file(file);
@@ -390,6 +409,9 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
     unlock_file(file);
     io.Status = status;
     io.Information = done;
+    if (!NT_SUCCESS(status) && status != STATUS_END_OF_FILE && IopIsMimeFs(file) &&
+        !strcmp((const char *)PsCurrentProcess()->ImageFileName, "victoria3.exe"))
+        KiLogPrintf("io: Victoria %s status %08x done %u of %u", write ? "write" : "read", status, done, length);
     store_iosb(iosb, &io);
     if (event) {
         PKEVENT ev;

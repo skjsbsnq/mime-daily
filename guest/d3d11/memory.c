@@ -157,8 +157,11 @@ static BOOL take_range(D3dBlock *block, VkDeviceSize size, VkDeviceSize align, V
             }
         } else {
             block->free[i].size = start - r.offset;
-            if (tail && !add_free(block, start + size, tail))
+            if (tail && !add_free(block, start + size, tail)) {
+                /* A failed range-table growth must not lose the original hole. */
+                block->free[i] = r;
                 return FALSE;
+            }
         }
         *out = start;
         block->empty_since = 0;
@@ -196,7 +199,11 @@ static UINT sweep_blocks(D3dDevice *device, BOOL now)
             link = &block->next;
             continue;
         }
-        if (block->empty_since && (now || tick - block->empty_since >= EMPTY_MS)) {
+        /* Retire oversized, completely unused map targets at the next
+         * regular sweep after half a second. Keep the depth reserve above. */
+        ULONGLONG idle = device->victoria3 && block->image && block->size >= (128ull << 20)
+                             ? SWEEP_MS : EMPTY_MS;
+        if (block->empty_since && (now || tick - block->empty_since >= idle)) {
             *link = block->next;
             destroy_block(device, block);
             freed++;
@@ -207,26 +214,37 @@ static UINT sweep_blocks(D3dDevice *device, BOOL now)
     return freed;
 }
 
+/* Called with ring_lock held. Never query the timeline from a sweep
+ * triggered by D3dCompleted itself. */
+static void trim_ring(D3dDevice *device, UINT64 completed, VkDeviceSize limit)
+{
+    VkDeviceSize cached = 0;
+    for (D3dRingChunk **link = &device->ring_chunks; *link;) {
+        D3dRingChunk *chunk = *link;
+        /* Keep a small working set after a loading burst. Explicit Trim
+         * still discards every completed chunk. */
+        if (chunk->serial <= completed)
+            cached += chunk->alloc.size;
+        if (chunk->serial <= completed && cached > limit) {
+            *link = chunk->next;
+            if (chunk->table_set)
+                device->vk.vkFreeDescriptorSets(device->vk.device, device->table_pool, 1, &chunk->table_set);
+            D3dFree(device, &chunk->alloc);
+            HeapFree(GetProcessHeap(), 0, chunk);
+        } else {
+            link = &chunk->next;
+        }
+    }
+}
+
 void D3dMemorySweep(D3dDevice *device, BOOL now)
 {
     if (!now && GetTickCount64() - device->blocks_swept < SWEEP_MS)
         return;
     if (now) {
-        /* ring chunks the gpu is done with go back to their blocks. */
         UINT64 completed = D3dCompleted(device);
         AcquireSRWLockExclusive(&device->ring_lock);
-        for (D3dRingChunk **link = &device->ring_chunks; *link;) {
-            D3dRingChunk *chunk = *link;
-            if (chunk->serial <= completed) {
-                *link = chunk->next;
-                if (chunk->table_set)
-                    device->vk.vkFreeDescriptorSets(device->vk.device, device->table_pool, 1, &chunk->table_set);
-                D3dFree(device, &chunk->alloc);
-                HeapFree(GetProcessHeap(), 0, chunk);
-            } else {
-                link = &chunk->next;
-            }
-        }
+        trim_ring(device, completed, 0);
         ReleaseSRWLockExclusive(&device->ring_lock);
     }
     AcquireSRWLockExclusive(&device->memory_lock);
@@ -262,7 +280,8 @@ static D3dBlock *new_block(D3dDevice *device, D3dMemoryKind kind, BOOL image, UI
         buffer.usage = buffer_usage(device);
         if (vk->vkCreateBuffer(vk->device, &buffer, nullptr, &block->buffer) != VK_SUCCESS)
             goto fail;
-        vk->vkBindBufferMemory(vk->device, block->buffer, block->memory, 0);
+        if (vk->vkBindBufferMemory(vk->device, block->buffer, block->memory, 0) != VK_SUCCESS)
+            goto fail;
     }
     if (!add_free(block, 0, size))
         goto fail;
@@ -287,19 +306,40 @@ static HRESULT allocate(D3dDevice *device, D3dMemoryKind kind, BOOL image, UINT 
     AcquireSRWLockExclusive(&device->memory_lock);
     D3dBlock *block = nullptr;
     VkDeviceSize offset = 0;
-    for (D3dBlock *b = device->blocks; b; b = b->next)
-        if (b != device->depth_reserve && b->kind == kind && b->image == image && b->type == type &&
-            take_range(b, size, align, &offset)) {
+    /* Pack small images into ordinary blocks first. Reuse the smallest
+     * suitable empty map target only if the existing pools cannot fit it. */
+    D3dBlock *spare = nullptr;
+    for (D3dBlock *b = device->blocks; b; b = b->next) {
+        if (b == device->depth_reserve || b->kind != kind || b->image != image || b->type != type ||
+            b->size < size || !b->free_count)
+            continue;
+        if (device->victoria3 && image && b->size > BLOCK_SIZE && b->empty_since && block_empty(b)) {
+            if (!spare || b->size < spare->size)
+                spare = b;
+            continue;
+        }
+        if (take_range(b, size, align, &offset)) {
             block = b;
             break;
         }
+    }
+    if (!block && spare && take_range(spare, size, align, &offset))
+        block = spare;
     if (!block) {
         VkDeviceSize whole = D3D_ALIGN(size, 1 << 16);
-        block = new_block(device, kind, image, type, D3D_MAX(BLOCK_SIZE, whole));
+        /* Smaller upload blocks need shorter contiguous physical runs
+         * and can be returned independently after the loading screen. */
+        VkDeviceSize preferred = device->victoria3 && kind == D3D_MEMORY_UPLOAD ? (16ull << 20) : BLOCK_SIZE;
+        block = new_block(device, kind, image, type, D3D_MAX(preferred, whole));
         /* near the end of the budget, empty blocks go back and a block just big enough may still fit. */
         if (!block && sweep_blocks(device, TRUE))
-            block = new_block(device, kind, image, type, D3D_MAX(BLOCK_SIZE, whole));
-        if (!block && whole < BLOCK_SIZE)
+            block = new_block(device, kind, image, type, D3D_MAX(preferred, whole));
+        /* Near the VRAM limit, share an 8 MiB slab across small textures
+         * before resorting to a separate driver allocation per texture. */
+        if (!block && device->victoria3 && image && whole < (8ull << 20) &&
+            (device->memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            block = new_block(device, kind, image, type, 8ull << 20);
+        if (!block && whole < preferred)
             block = new_block(device, kind, image, type, whole);
         if (!block || !take_range(block, size, align, &offset)) {
             ReleaseSRWLockExclusive(&device->memory_lock);
@@ -546,6 +586,8 @@ HRESULT D3dMemoryInit(D3dDevice *device)
 static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
 {
     UINT64 completed = D3dCompleted(device);
+    if (device->victoria3)
+        trim_ring(device, completed, 32ull << 20);
     for (D3dRingChunk **link = &device->ring_chunks; *link; link = &(*link)->next) {
         D3dRingChunk *chunk = *link;
         if (chunk->serial <= completed && chunk->alloc.size >= size) {

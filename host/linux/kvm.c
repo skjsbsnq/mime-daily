@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
 #include <x86intrin.h>
 
@@ -92,8 +93,7 @@ void mime_host_wake_word_one(uint32_t *word)
 }
 
 /*
- * the guest's memory is all of the host's. programs size their caches by what they are told, so they get what a native
- * machine would tell them. none of it is reserved: the host backs a page when the guest first writes it, the guest asks
+ * the guest can use a bounded share of free swap for commit peaks. the host backs pages on demand, the guest asks
  * for each new host block with MIME_HC_MEM_GRANT, which keeps a floor for the desktop, and free pages go back through
  * MIME_HC_MEM_REPORT.
  */
@@ -103,6 +103,11 @@ uint64_t mime_vm_default_ram(void)
     if (pages <= 0 || page <= 0)
         return MIME_VMM_FALLBACK_RAM;
     uint64_t mem = (uint64_t)pages * (uint64_t)page;
+    struct sysinfo info;
+    if (sysinfo(&info) == 0) {
+        uint64_t free_swap = (uint64_t)info.freeswap * info.mem_unit;
+        mem += MIME_MIN(MIME_MIN(free_swap, mem) / 4, 3ull << 30);
+    }
     return MIME_ALIGN_DOWN(MIME_MIN(mem, MIME_VMM_MAX_RAM), 2ull << 20);
 }
 

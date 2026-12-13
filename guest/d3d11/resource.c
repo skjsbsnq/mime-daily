@@ -4,6 +4,7 @@
  * except staging textures, whose subresources are packed in mapped memory for the cpu.
  */
 #include "d3d11_private.h"
+#include <mime/mvk_wire.h>
 
 #define VTBL_FN(f) ((void *)(f))
 
@@ -606,6 +607,23 @@ static D3dResource *new_resource(D3dDevice *device, D3D11_RESOURCE_DIMENSION dim
 
 static BOOL upload_buffer(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, const void *data, UINT size)
 {
+    if (device->victoria3 && size > (4u << 20)) {
+        VkCommandBuffer cmd = D3dInitCommands(device);
+        for (UINT start = 0; start < size;) {
+            UINT count = D3D_MIN(size - start, 4u << 20);
+            D3dRingSlice part;
+            if (!D3dRingAlloc(device, count, 16, &part)) {
+                D3dInitDone(device);
+                return FALSE;
+            }
+            memcpy(part.mapped, (const BYTE *)data + start, count);
+            VkBufferCopy copy = {part.offset, offset + start, count};
+            device->vk.vkCmdCopyBuffer(cmd, part.buffer, buffer, 1, &copy);
+            start += count;
+        }
+        D3dInitDone(device);
+        return TRUE;
+    }
     D3dRingSlice slice;
     if (!D3dRingAlloc(device, size, 16, &slice))
         return FALSE;
@@ -777,6 +795,109 @@ void D3dImageCopyRegions(const D3dResource *r, UINT index, VkDeviceSize base, Vk
     }
 }
 
+static HRESULT stream_map(D3dDevice *device, D3dResource *r, const D3D11_SUBRESOURCE_DATA *data,
+                          const VkDependencyInfo *transition)
+{
+    D3dVk *vk = &device->vk;
+    const D3dFormat *f = r->tex.fmt;
+    UINT pitch = ((r->tex.width + f->block - 1) / f->block) * f->block_bytes;
+    UINT height = (r->tex.height + f->block - 1) / f->block;
+    if ((VkDeviceSize)pitch * height < (16ull << 20) || !pitch)
+        return S_FALSE;
+    PFN_vkQueueSubmit2 send = (PFN_vkQueueSubmit2)vk->vkGetDeviceProcAddr(vk->device, MVK_CHECKED_SUBMIT2);
+    if (!send)
+        return S_FALSE;
+    D3dAllocation scratch = {};
+    for (UINT bytes = 4u << 20; bytes >= (256u << 10) && bytes >= pitch; bytes >>= 1)
+        if (SUCCEEDED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, bytes, 256, &scratch)))
+            break;
+    if (!scratch.mapped)
+        return S_FALSE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pc = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                  VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, device->queue_family};
+    VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
+                                      VK_SEMAPHORE_TYPE_TIMELINE, 0};
+    VkSemaphoreCreateInfo sc = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+    VkCommandBufferAllocateInfo ac = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkCommandBuffer cmd;
+    HRESULT hr = S_FALSE;
+    UINT64 value = 0;
+    if (vk->vkCreateCommandPool(vk->device, &pc, nullptr, &pool) != VK_SUCCESS)
+        goto done;
+    ac.commandPool = pool;
+    ac.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ac.commandBufferCount = 1;
+    if (vk->vkAllocateCommandBuffers(vk->device, &ac, &cmd) != VK_SUCCESS ||
+        vk->vkCreateSemaphore(vk->device, &sc, nullptr, &timeline) != VK_SUCCESS)
+        goto done;
+    for (UINT mip = 0; mip < r->tex.mips; mip++) {
+        VkExtent3D e = D3dMipExtent(r, mip);
+        UINT row = ((e.width + f->block - 1) / f->block) * f->block_bytes;
+        UINT rows = (e.height + f->block - 1) / f->block;
+        if (!data[mip].pSysMem || data[mip].SysMemPitch < row) {
+            hr = E_INVALIDARG;
+            goto done;
+        }
+        for (UINT y = 0; y < rows;) {
+            UINT n = D3D_MIN(rows - y, (UINT)(scratch.size / row));
+            for (UINT j = 0; j < n; j++)
+                memcpy(scratch.mapped + (SIZE_T)j * row,
+                       (const BYTE *)data[mip].pSysMem + (SIZE_T)(y + j) * data[mip].SysMemPitch, row);
+            VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                               VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            hr = E_FAIL;
+            if ((value && vk->vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) ||
+                vk->vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+                goto done;
+            if (!value)
+                vk->vkCmdPipelineBarrier2(cmd, transition);
+            UINT top = y * f->block;
+            VkBufferImageCopy region = {scratch.offset, 0, 0, {r->tex.aspect, mip, 0, 1},
+                                        {0, (int32_t)top, 0}, {e.width, D3D_MIN(n * f->block, e.height - top), 1}};
+            vk->vkCmdCopyBufferToImage(cmd, scratch.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            D3dBarrier(cmd, device);
+            if (vk->vkEndCommandBuffer(cmd) != VK_SUCCESS)
+                goto done;
+            VkCommandBufferSubmitInfo buffer = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd};
+            VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, timeline,
+                                            ++value, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+            VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            submit.commandBufferInfoCount = submit.signalSemaphoreInfoCount = 1;
+            submit.pCommandBufferInfos = &buffer;
+            submit.pSignalSemaphoreInfos = &signal;
+            AcquireSRWLockExclusive(device->queue_lock);
+            VkResult result = send(device->queue, 1, &submit, VK_NULL_HANDLE);
+            ReleaseSRWLockExclusive(device->queue_lock);
+            if (result != VK_SUCCESS) {
+                hr = D3dCheckResult(device, result);
+                goto done;
+            }
+            VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &timeline, &value};
+            result = vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX);
+            if (result != VK_SUCCESS) {
+                AcquireSRWLockExclusive(device->queue_lock);
+                vk->vkDeviceWaitIdle(vk->device);
+                ReleaseSRWLockExclusive(device->queue_lock);
+                hr = D3dCheckResult(device, result);
+                goto done;
+            }
+            y += n;
+        }
+    }
+    hr = S_OK;
+done:
+    D3dLog("v3-stream %ux%u scratch=%u KiB batches=%llu hr=%x", r->tex.width, r->tex.height,
+           (UINT)(scratch.size >> 10), (unsigned long long)value, (UINT)hr);
+    if (timeline)
+        vk->vkDestroySemaphore(vk->device, timeline, nullptr);
+    if (pool)
+        vk->vkDestroyCommandPool(vk->device, pool, nullptr);
+    D3dFree(device, &scratch);
+    return hr;
+}
+
 static HRESULT upload_texture(D3dDevice *device, D3dResource *r, const D3D11_SUBRESOURCE_DATA *data)
 {
     UINT count = D3dSubresourceCount(r);
@@ -819,6 +940,35 @@ static HRESULT upload_texture(D3dDevice *device, D3dResource *r, const D3D11_SUB
             continue;
         }
         VkDeviceSize size = (VkDeviceSize)row * rows * e.depth;
+        /* Host-visible buffers need contiguous guest pages. Split large map
+         * uploads on complete block rows, including the partial final block.
+         * Hold the init lock until the copies referencing these slices are
+         * recorded so a concurrent submit cannot retire their serial early. */
+        if (device->victoria3 && e.depth == 1 && r->tex.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+            size > (4ull << 20)) {
+            UINT batch = D3D_MAX(1u, (4u << 20) / row);
+            VkCommandBuffer cmd = D3dInitCommands(device);
+            for (UINT y = 0; y < rows; y += batch) {
+                UINT n = D3D_MIN(batch, rows - y);
+                D3dRingSlice part;
+                if (!D3dRingAlloc(device, (VkDeviceSize)n * row, D3D_MAX(f->block_bytes, 16), &part)) {
+                    D3dInitDone(device);
+                    D3dLog("v3: upload failed at block row %u of %u, pitch %u", y, rows, row);
+                    return E_OUTOFMEMORY;
+                }
+                for (UINT j = 0; j < n; j++)
+                    memcpy(part.mapped + (SIZE_T)j * row,
+                           (const BYTE *)data[i].pSysMem + (SIZE_T)(y + j) * data[i].SysMemPitch, row);
+                UINT top = y * f->block;
+                VkBufferImageCopy region = {part.offset, 0, 0, {r->tex.aspect, mip, layer, 1},
+                                            {0, (int32_t)top, 0}, {e.width, D3D_MIN(n * f->block, e.height - top), 1}};
+                device->vk.vkCmdCopyBufferToImage(cmd, part.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            }
+            D3dInitDone(device);
+            if (device->trace_streaming && size >= (64ull << 20))
+                D3dLog("v3-upload rows=%u pitch=%u batches=%u", rows, row, (rows + batch - 1) / batch);
+            continue;
+        }
         D3dRingSlice slice;
         if (!D3dRingAlloc(device, size, D3D_MAX(f->block_bytes, 16), &slice))
             return E_OUTOFMEMORY;
@@ -1044,7 +1194,6 @@ static HRESULT create_texture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimens
             }
         }
         /* textures stay in the general layout and start zeroed, as in direct3d. */
-        VkCommandBuffer cmd = D3dInitCommands(device);
         VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         barrier.srcStageMask = import ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_NONE;
         barrier.srcAccessMask = import ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0;
@@ -1059,6 +1208,19 @@ static HRESULT create_texture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimens
         VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = 1;
         dep.pImageMemoryBarriers = &barrier;
+        if (device->victoria3 && data && !shared && layers == 1 && depth == 1 &&
+            dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && r->tex.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+            !(f->flags & D3D_FORMAT_PLANAR)) {
+            hr = stream_map(device, r, data, &dep);
+            if (hr != S_FALSE) {
+                if (FAILED(hr))
+                    destroy(r);
+                else
+                    *out = r;
+                return hr;
+            }
+        }
+        VkCommandBuffer cmd = D3dInitCommands(device);
         device->vk.vkCmdPipelineBarrier2(cmd, &dep);
         if (!data && !import) {
             VkImageSubresourceRange range = barrier.subresourceRange;
