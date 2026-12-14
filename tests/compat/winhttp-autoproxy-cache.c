@@ -26,6 +26,41 @@ static SOCKET g_listen = INVALID_SOCKET;
 static volatile LONG g_stop;
 static volatile LONG g_fail_hits;
 static volatile LONG g_good_hits;
+static volatile LONG g_path_hits;
+
+static BOOL starts_with(const char *text, const char *prefix)
+{
+    for (; *prefix; text++, prefix++)
+        if (*text != *prefix)
+            return FALSE;
+    return TRUE;
+}
+
+static void reply_http(SOCKET c, const char *status, const char *body)
+{
+    char response[512];
+    int n = 0, len = 0;
+    for (const char *p = status; *p; p++)
+        response[n++] = *p;
+    static const char head[] = "\r\nContent-Length: ";
+    for (const char *p = head; *p; p++)
+        response[n++] = *p;
+    for (const char *p = body; *p; p++)
+        len++;
+    char digits[12];
+    int dn = 0;
+    do
+        digits[dn++] = (char)('0' + len % 10);
+    while (len /= 10);
+    while (dn > 0)
+        response[n++] = digits[--dn];
+    static const char tail[] = "\r\nConnection: close\r\n\r\n";
+    for (const char *p = tail; *p; p++)
+        response[n++] = *p;
+    for (const char *p = body; *p; p++)
+        response[n++] = *p;
+    send(c, response, n, 0);
+}
 
 static DWORD WINAPI server_thread(LPVOID param)
 {
@@ -38,32 +73,37 @@ static DWORD WINAPI server_thread(LPVOID param)
         int n = recv(c, buf, sizeof(buf) - 1, 0);
         if (n > 0) {
             buf[n] = 0;
-            BOOL is_good = FALSE;
-            for (int i = 0; i + 8 <= n; i++) {
-                if (buf[i] == 'g' && buf[i + 1] == 'o' && buf[i + 2] == 'o' && buf[i + 3] == 'd' &&
-                    buf[i + 4] == '.' && buf[i + 5] == 'p' && buf[i + 6] == 'a' && buf[i + 7] == 'c') {
-                    is_good = TRUE;
-                    break;
-                }
-            }
-            if (is_good) {
-                InterlockedIncrement(&g_good_hits);
-                Sleep(150);
-                static const char resp[] =
-                    "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: application/x-ns-proxy-autoconfig\r\n"
-                    "Content-Length: 64\r\n"
-                    "Connection: close\r\n\r\n"
-                    "function FindProxyForURL(u,h){ return \"PROXY 127.0.0.1:8080\"; }\n";
-                send(c, resp, (int)(sizeof(resp) - 1), 0);
+            if (starts_with(buf, "GET /service/settings/v3/?brand=doubaowork HTTP/1.1\r\n")) {
+                InterlockedIncrement(&g_path_hits);
+                reply_http(c, "HTTP/1.1 200 OK", "{\"path\":\"ok\"}");
             } else {
-                InterlockedIncrement(&g_fail_hits);
-                Sleep(150);
-                static const char resp[] =
-                    "HTTP/1.1 404 Not Found\r\n"
-                    "Content-Length: 0\r\n"
-                    "Connection: close\r\n\r\n";
-                send(c, resp, (int)(sizeof(resp) - 1), 0);
+                BOOL is_good = FALSE;
+                for (int i = 0; i + 8 <= n; i++) {
+                    if (buf[i] == 'g' && buf[i + 1] == 'o' && buf[i + 2] == 'o' && buf[i + 3] == 'd' &&
+                        buf[i + 4] == '.' && buf[i + 5] == 'p' && buf[i + 6] == 'a' && buf[i + 7] == 'c') {
+                        is_good = TRUE;
+                        break;
+                    }
+                }
+                if (is_good) {
+                    InterlockedIncrement(&g_good_hits);
+                    Sleep(150);
+                    static const char resp[] =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/x-ns-proxy-autoconfig\r\n"
+                        "Content-Length: 64\r\n"
+                        "Connection: close\r\n\r\n"
+                        "function FindProxyForURL(u,h){ return \"PROXY 127.0.0.1:8080\"; }\n";
+                    send(c, resp, (int)(sizeof(resp) - 1), 0);
+                } else {
+                    InterlockedIncrement(&g_fail_hits);
+                    Sleep(150);
+                    static const char resp[] =
+                        "HTTP/1.1 400 Bad Request\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n\r\n";
+                    send(c, resp, (int)(sizeof(resp) - 1), 0);
+                }
             }
         }
         closesocket(c);
@@ -303,6 +343,38 @@ void mainCRTStartup(void)
     }
 
     WinHttpCloseHandle(session);
+
+    /* 8. WinHttpOpenRequest adds the leading slash Windows adds to relative object names. */
+    HINTERNET direct = WinHttpOpen(L"mime-test", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    HINTERNET connection = direct ? WinHttpConnect(direct, L"127.0.0.1", port, 0) : nullptr;
+    HINTERNET request =
+        connection ? WinHttpOpenRequest(connection, L"GET", L"service/settings/v3/?brand=doubaowork", nullptr,
+                                        nullptr, nullptr, 0)
+                   : nullptr;
+    BOOL path_ok = request && WinHttpSendRequest(request, nullptr, 0, nullptr, 0, 0, 0) &&
+                   WinHttpReceiveResponse(request, nullptr);
+    DWORD status = 0, status_size = sizeof(status);
+    if (path_ok)
+        path_ok = WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                      WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
+    char body[32] = {0};
+    DWORD total = 0;
+    while (path_ok && total < sizeof(body) - 1) {
+        DWORD got = 0;
+        if (!WinHttpReadData(request, body + total, (DWORD)(sizeof(body) - 1 - total), &got) || !got)
+            break;
+        total += got;
+    }
+    body[total] = 0;
+    check(path_ok && status == 200 && starts_with(body, "{\"path\":\"ok\"}") && g_path_hits == 1,
+          "WinHttpOpenRequest adds a leading slash to relative object names");
+    if (request)
+        WinHttpCloseHandle(request);
+    if (connection)
+        WinHttpCloseHandle(connection);
+    if (direct)
+        WinHttpCloseHandle(direct);
+
     InterlockedExchange(&g_stop, 1);
     closesocket(g_listen);
     WaitForSingleObject(srv, 5000);

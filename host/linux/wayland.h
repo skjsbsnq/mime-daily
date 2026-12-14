@@ -100,7 +100,7 @@ typedef struct MimeWlOutput {
     uint32_t id;
     struct wl_output *output;
     int x, y, width, height; /* in the compositor's coordinates. */
-    int work_width, work_height; /* usable size without panels/docks when known, else 0. */
+    int work_x, work_y, work_width, work_height; /* usable area without panels/docks when known. */
     double scale;
     double refresh;
     char name[32];
@@ -116,6 +116,9 @@ void mime_wl_window_destroy(MimeWlWindow *w);
 void *mime_wl_window_user(const MimeWlWindow *w);
 bool mime_wl_has_placement_anchor(void);
 void mime_wl_tray_anchor(MimeWlWindow *w, bool enable, int x, int y);
+/* centre a normal toplevel in a work area, and optionally keep its centre across early client resizes. */
+void mime_wl_window_center_anchor(MimeWlWindow *w, bool enable, int x, int y);
+void mime_wl_window_resize_center(MimeWlWindow *w, bool enable);
 struct wl_surface *mime_wl_window_surface(const MimeWlWindow *w);
 MimeWlWindow *mime_wl_window_of(const struct wl_surface *surface);
 void mime_wl_window_show(MimeWlWindow *w);

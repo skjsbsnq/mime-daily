@@ -69,7 +69,8 @@ typedef struct Output {
     int x, y, mode_w, mode_h, refresh, scale, transform;
     bool logical;
     int lx, ly, lw, lh;
-    int work_w, work_h;
+    int work_x, work_y, work_w, work_h;
+    bool work_have;
     char name[32];
     bool listed;
 } Output;
@@ -131,6 +132,12 @@ typedef struct Call {
     uint64_t due; /* 0 for a call, else when a timer runs. */
 } Call;
 
+typedef struct WorkHint {
+    char name[32];
+    int x, y, w, h;
+    bool used;
+} WorkHint;
+
 static struct {
     MimeWlHandlers h;
     struct wl_display *display;
@@ -153,6 +160,7 @@ static struct {
     struct zxdg_output_manager_v1 *xdg_outputs;
     struct wl_proxy *order;
     char primary[32];
+    WorkHint work_hints[16];
     bool order_first;
     Output *outputs;
     bool synced; /* the first list of globals is in. */
@@ -309,6 +317,26 @@ static void outputs_changed(bool listed)
     mime_wl_post(outputs_main, nullptr);
 }
 
+static void output_apply_work(Output *o)
+{
+    o->work_have = false;
+    o->work_x = o->x;
+    o->work_y = o->y;
+    if (!o->name[0])
+        return;
+    for (size_t i = 0; i < MIME_ARRAY_COUNT(g.work_hints); i++) {
+        const WorkHint *h = &g.work_hints[i];
+        if (h->used && !strcmp(h->name, o->name)) {
+            o->work_x = h->x;
+            o->work_y = h->y;
+            o->work_w = h->w;
+            o->work_h = h->h;
+            o->work_have = true;
+            return;
+        }
+    }
+}
+
 static void output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y, int32_t pw, int32_t ph,
                             int32_t subpixel, const char *make, const char *model, int32_t transform)
 {
@@ -324,8 +352,10 @@ static void output_mode(void *data, struct wl_output *output, uint32_t flags, in
     Output *o = data;
     if (!(flags & WL_OUTPUT_MODE_CURRENT))
         return;
-    if (o->mode_w != width || o->mode_h != height)
+    if (o->mode_w != width || o->mode_h != height) {
         o->work_w = o->work_h = 0;
+        output_apply_work(o);
+    }
     o->mode_w = width;
     o->mode_h = height;
     o->refresh = refresh;
@@ -348,6 +378,7 @@ static void output_name(void *data, struct wl_output *output, const char *name)
 {
     Output *o = data;
     mime_strlcpy(o->name, name, sizeof(o->name));
+    output_apply_work(o);
 }
 
 static void output_description(void *data, struct wl_output *output, const char *description)
@@ -367,8 +398,10 @@ static void logical_position(void *data, struct zxdg_output_v1 *xdg, int32_t x, 
 static void logical_size(void *data, struct zxdg_output_v1 *xdg, int32_t width, int32_t height)
 {
     Output *o = data;
-    if (o->lw != width || o->lh != height)
+    if (o->lw != width || o->lh != height) {
         o->work_w = o->work_h = 0;
+        output_apply_work(o);
+    }
     o->lw = width;
     o->lh = height;
     o->logical = width > 0 && height > 0;
@@ -457,7 +490,15 @@ static void output_info(const Output *o, MimeWlOutput *out)
     }
     if (out->scale < 1.0)
         out->scale = 1.0;
+    out->work_x = out->x;
+    out->work_y = out->y;
     if (valid_work_size(o->work_w, o->work_h, out->width, out->height)) {
+        if (o->work_have && o->work_x >= out->x && o->work_y >= out->y &&
+            o->work_x + o->work_w <= out->x + out->width &&
+            o->work_y + o->work_h <= out->y + out->height) {
+            out->work_x = o->work_x;
+            out->work_y = o->work_y;
+        }
         out->work_width = o->work_w;
         out->work_height = o->work_h;
     } else if (o == primary_output() &&
@@ -1004,6 +1045,25 @@ void mime_wl_tray_anchor(MimeWlWindow *w, bool enable, int x, int y)
         cutefish_window_hints_v1_unset_placement_anchor(g.window_hints, w->surface);
 }
 
+void mime_wl_window_center_anchor(MimeWlWindow *w, bool enable, int x, int y)
+{
+    if (!g.window_hints || !w || !w->surface || w->kind != MIME_WL_TOPLEVEL)
+        return;
+    if (enable)
+        cutefish_window_hints_v1_set_placement_anchor(g.window_hints, w->surface, x, y, 0, 0,
+            CUTEFISH_WINDOW_HINTS_V1_PLACEMENT_EDGE_NONE, CUTEFISH_WINDOW_HINTS_V1_PLACEMENT_EDGE_NONE);
+    else
+        cutefish_window_hints_v1_unset_placement_anchor(g.window_hints, w->surface);
+}
+
+void mime_wl_window_resize_center(MimeWlWindow *w, bool enable)
+{
+    if (!g.window_hints || !w || !w->surface || w->kind != MIME_WL_TOPLEVEL)
+        return;
+    cutefish_window_hints_v1_set_resize_anchor(g.window_hints, w->surface,
+        enable ? CUTEFISH_WINDOW_HINTS_V1_RESIZE_ANCHOR_CENTER : CUTEFISH_WINDOW_HINTS_V1_RESIZE_ANCHOR_TOP_LEFT);
+}
+
 struct wl_surface *mime_wl_window_surface(const MimeWlWindow *w)
 {
     return w->surface;
@@ -1152,7 +1212,7 @@ static void xdg_configure(void *data, struct xdg_surface *xdg, uint32_t serial)
                 output_info(o, &info);
                 /* tiling compositors may set TILED_* alongside MAXIMIZED, or instead of it for a full-width tile. */
                 bool full_work = w->maximized || w->pending_w >= info.width * 3 / 4;
-                if (full_work && valid_work_size(w->pending_w, w->pending_h, info.width, info.height) &&
+                if (!o->work_have && full_work && valid_work_size(w->pending_w, w->pending_h, info.width, info.height) &&
                     (o->work_w != w->pending_w || o->work_h != w->pending_h)) {
                     o->work_w = w->pending_w;
                     o->work_h = w->pending_h;
@@ -2390,7 +2450,42 @@ static const struct xdg_wm_base_listener base_listener = {base_ping};
 /* These advisory events do not change xdg-shell configuration. */
 static void hints_resize(void *data, struct cutefish_window_hints_v1 *hints, struct wl_surface *surface, uint32_t active) {}
 static void hints_work(void *data, struct cutefish_window_hints_v1 *hints, const char *output, int32_t x, int32_t y,
-                       int32_t width, int32_t height, uint32_t primary) {}
+                       int32_t width, int32_t height, uint32_t primary)
+{
+    (void)data;
+    (void)hints;
+    (void)primary;
+    if (!output || !output[0])
+        return;
+    WorkHint *slot = nullptr;
+    for (size_t i = 0; i < MIME_ARRAY_COUNT(g.work_hints); i++) {
+        WorkHint *h = &g.work_hints[i];
+        if (h->used && !strcmp(h->name, output)) {
+            slot = h;
+            break;
+        }
+        if (!h->used && !slot)
+            slot = h;
+    }
+    if (!slot)
+        return;
+    memset(slot, 0, sizeof(*slot));
+    mime_strlcpy(slot->name, output, sizeof(slot->name));
+    slot->x = x;
+    slot->y = y;
+    slot->w = width;
+    slot->h = height;
+    slot->used = true;
+    bool listed = false;
+    for (Output *o = g.outputs; o; o = o->next) {
+        if (o->name[0] && !strcmp(o->name, output)) {
+            output_apply_work(o);
+            listed = listed || o->listed;
+        }
+    }
+    if (listed)
+        outputs_changed(false);
+}
 static void hints_reveal(void *data, struct cutefish_window_hints_v1 *hints, struct wl_surface *surface,
                          int32_t offset, uint32_t duration) {}
 static const struct cutefish_window_hints_v1_listener hints_listener = {hints_resize, hints_work, hints_reveal};

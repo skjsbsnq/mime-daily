@@ -620,13 +620,24 @@ static BOOL EscapedInPath(WCHAR c, DWORD flags)
 
 static PWSTR EscapePath(LPCWSTR object, DWORD flags)
 {
-    if (flags & WINHTTP_FLAG_ESCAPE_DISABLE)
-        return WhDupW(object);
     SIZE_T length = wcslen(object);
-    PWSTR path = WhAlloc((length * 3 + 1) * sizeof(WCHAR));
+    BOOL leading_slash = *object != L'/';
+    if (flags & WINHTTP_FLAG_ESCAPE_DISABLE) {
+        PWSTR path = WhAlloc((length + leading_slash + 1) * sizeof(WCHAR));
+        if (!path)
+            return nullptr;
+        PWSTR out = path;
+        if (leading_slash)
+            *out++ = L'/';
+        memcpy(out, object, (length + 1) * sizeof(WCHAR));
+        return path;
+    }
+    PWSTR path = WhAlloc(((length + leading_slash) * 3 + 1) * sizeof(WCHAR));
     if (!path)
         return nullptr;
     PWSTR out = path;
+    if (leading_slash)
+        *out++ = L'/';
     BOOL query = FALSE;
     for (LPCWSTR p = object; *p; p++) {
         if (*p == '?' && !query) {
@@ -707,7 +718,7 @@ HINTERNET WINAPI WinHttpOpenRequest(HINTERNET connect_handle, LPCWSTR verb, LPCW
                                       : (request->Secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
     request->Host = WhDupW(connect->Server);
     request->Verb = WhDupWn(verb_start, verb_length);
-    request->Path = object && *object ? EscapePath(object, flags) : WhDupW(L"/");
+    request->Path = EscapePath(object && *object ? object : L"/", flags);
     ParseVersion(version, &request->Major, &request->Minor);
     request->ReadBufferSize = session->ReadBufferSize;
     request->WriteBufferSize = session->WriteBufferSize;

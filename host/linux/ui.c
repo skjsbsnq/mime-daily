@@ -103,6 +103,7 @@ typedef struct UiWindow {
     double wheel_x, wheel_y;
     double motion_x, motion_y; /* fractions of guest pixels moved, kept for the next motion. */
     bool restore_pointer_pending;
+    bool center_resize; /* keep the centre of a new toplevel while it settles its first size. */
 
     pthread_mutex_t lock;
     uint8_t *pixels; /* the latest guest surface, copied by the presenting vCPU. */
@@ -523,10 +524,16 @@ static void update_display(void)
         Placed *m = &d[i];
         memset(m, 0, sizeof(*m));
         m->id = o->id;
-        int usable_w = o->work_width > 0 && o->work_width < o->width ? o->work_width : o->width;
-        int usable_h = o->work_height > 0 && o->work_height < o->height ? o->work_height : o->height;
+        int usable_x = o->x, usable_y = o->y;
+        int usable_w = o->width, usable_h = o->height;
+        if (o->work_width > 0 && o->work_height > 0 && o->work_width <= o->width && o->work_height <= o->height) {
+            usable_x = o->work_x;
+            usable_y = o->work_y;
+            usable_w = o->work_width;
+            usable_h = o->work_height;
+        }
         m->bounds = (Box){o->x, o->y, o->width, o->height};
-        m->usable = (Box){o->x, o->y, usable_w, usable_h};
+        m->usable = (Box){usable_x, usable_y, usable_w, usable_h};
         m->scale = o->scale;
         m->width = (int32_t)lround(m->bounds.w * m->scale);
         m->height = (int32_t)lround(m->bounds.h * m->scale);
@@ -716,6 +723,33 @@ static uint32_t display_of_rect(const MimeRect *r)
     }
     pthread_mutex_unlock(&g_monitor_lock);
     return best;
+}
+
+static bool work_center_of_rect(const MimeRect *r, int *cx, int *cy)
+{
+    uint32_t display = display_of_rect(r);
+    MimeWlOutput outputs[MIME_MAX_MONITORS];
+    uint32_t count = mime_wl_outputs(outputs, MIME_MAX_MONITORS);
+    const MimeWlOutput *chosen = nullptr;
+    for (uint32_t i = 0; i < count; i++) {
+        if (outputs[i].id == display) {
+            chosen = &outputs[i];
+            break;
+        }
+    }
+    if (!chosen && count)
+        chosen = &outputs[0];
+    if (!chosen)
+        return false;
+    if (chosen->work_width > 0 && chosen->work_height > 0 &&
+        chosen->work_width <= chosen->width && chosen->work_height <= chosen->height) {
+        *cx = chosen->work_x + chosen->work_width / 2;
+        *cy = chosen->work_y + chosen->work_height / 2;
+    } else {
+        *cx = chosen->x + chosen->width / 2;
+        *cy = chosen->y + chosen->height / 2;
+    }
+    return true;
 }
 
 /* returns -1 when the display is absent from the guest list. */
@@ -1690,6 +1724,7 @@ static int limit_of(int32_t limit, int outside, double scale)
 
 static void unminimize(UiWindow *w, bool activate);
 static void size_recheck_main(void *arg);
+static void release_resize_center_main(void *arg);
 
 /*
  * hyprland tells every window it is maximized, tiled or floating, so that none draws shadows. the state says nothing
@@ -1770,6 +1805,16 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     bool fresh = !w->window;
     if (fresh && !create_host_window(w, cfg, owner, panel))
         return;
+    if (fresh && !w->popup && !w->panel && !w->tray_anchored && !w->owner &&
+        !(cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_MAXIMIZED)) && mime_wl_has_placement_anchor()) {
+        int cx, cy;
+        if (work_center_of_rect(&cfg->rect, &cx, &cy)) {
+            mime_wl_window_center_anchor(w->window, true, cx, cy);
+            mime_wl_window_resize_center(w->window, true);
+            w->center_resize = true;
+            mime_wl_timer(1000, release_resize_center_main, (void *)(uintptr_t)w->id);
+        }
+    }
     if (anchor) {
         mime_wl_window_parent(w->window, nullptr);
         mime_wl_tray_anchor(w->window, true, anchor_x, anchor_y);
@@ -3055,18 +3100,19 @@ static bool is_hoi4_image(const MimeWinConfig *c)
     return true;
 }
 
-/* At 150%, a native 2560x1600 surface rounds to 1707x1067 logical units,
- * then 2561x1601 pixels. Avoid bilinearly filtering the whole frame for that
- * 1-pixel fractional rounding error. The viewport keeps the compositor's logical size. */
-static bool native_fullscreen_layer(const UiWindow *w, const VkLayer *layer, const MimeUiFrame *f,
-                                    MimeRect dest, MimeRect image)
+/* Fractional-DPI scaling rounds logical dimensions to integer pixels (for example,
+ * 2560x1600 becomes 1707x1067, then 2561x1601). Avoid bilinearly filtering the
+ * whole frame for that one-pixel error. Full-client geometry, rather than the
+ * guest's fullscreen flag, also recognizes borderless windows that are truly 1:1. */
+static bool native_pixel_layer(const UiWindow *w, const VkLayer *layer, const MimeUiFrame *f,
+                               MimeRect dest, MimeRect image)
 {
     const MimeWinConfig *c = &w->config;
     const MimeRect *h = &f->host;
     int64_t width = (int64_t)h->right - h->left, height = (int64_t)h->bottom - h->top;
-    return (c->flags & MIME_WIN_FULLSCREEN) && f->shown && !w->popup && layer->top && layer->viewport &&
-           surface_stretch(c) == 1.0 && !dest.left && !dest.top && dest.right == w->logical_width &&
-           dest.bottom == w->logical_height && width > 0 && height > 0 && f->pixel_width && f->pixel_height &&
+    return f->shown && !w->popup && layer->top && layer->viewport && surface_stretch(c) == 1.0 &&
+           !dest.left && !dest.top && dest.right == w->logical_width && dest.bottom == w->logical_height &&
+           width > 0 && height > 0 && f->pixel_width && f->pixel_height &&
            llabs((int64_t)f->pixel_width - width) <= 1 && llabs((int64_t)f->pixel_height - height) <= 1 &&
            !memcmp(&f->area, h, sizeof(*h)) && !memcmp(&f->client, h, sizeof(*h)) &&
            !memcmp(&f->visible, h, sizeof(*h)) && !memcmp(&image, h, sizeof(*h));
@@ -3119,7 +3165,7 @@ bool mime_ui_vk_frame(uint32_t id, uint32_t source, const MimeUiPlace *place, Mi
             MimeRect r = client_in_window(w, area);
             frame->pixel_width = (uint32_t)MIME_MAX(lround((r.right - r.left) * density), 0);
             frame->pixel_height = (uint32_t)MIME_MAX(lround((r.bottom - r.top) * density), 0);
-            if (native_fullscreen_layer(w, layer, frame, r, image)) {
+            if (native_pixel_layer(w, layer, frame, r, image)) {
                 frame->pixel_width = (uint32_t)(frame->host.right - frame->host.left);
                 frame->pixel_height = (uint32_t)(frame->host.bottom - frame->host.top);
                 frame->hoi4_native = is_hoi4_image(&w->config);
@@ -3392,6 +3438,19 @@ static void size_recheck_main(void *arg)
     if (w) {
         w->size_recheck = false;
         report_size(w);
+    }
+}
+
+static void release_resize_center_main(void *arg)
+{
+    UiWindow *w = find_window((uint32_t)(uintptr_t)arg);
+    if (!w || !w->center_resize)
+        return;
+    w->center_resize = false;
+    if (w->window && !w->popup) {
+        mime_wl_window_resize_center(w->window, false);
+        if (!w->tray_anchored)
+            mime_wl_window_center_anchor(w->window, false, 0, 0);
     }
 }
 
