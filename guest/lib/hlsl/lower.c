@@ -1053,10 +1053,40 @@ static uint32_t object_elements(const HlType *t)
     return n;
 }
 
+static ObjRef *resource_fields(Lower *lower, HlExpr *expr)
+{
+    if (expr->kind == E_VAR) {
+        VarInfo *info = expr->var->lower;
+        if (info && info->kind == VK_OBJECT && info->object_count == expr->type->st->field_count)
+            return info->objects;
+    } else if (expr->kind == E_CALL) {
+        return lw_expr(lower, expr).objects;
+    } else if (expr->kind == E_CONSTRUCT && expr->arg_count == expr->type->st->field_count) {
+        ObjRef *fields = hl_alloc(lower->h, expr->arg_count * sizeof(ObjRef));
+        for (uint32_t index = 0; index < expr->arg_count; index++)
+            if (!lw_obj(lower, expr->args[index], &fields[index]))
+                return nullptr;
+        return fields;
+    }
+    lw_error(lower, expr->loc, 3000, "expected initialized resource fields");
+    return nullptr;
+}
+
 bool lw_obj(Lower *l, HlExpr *e, ObjRef *out)
 {
     __builtin_memset(out, 0, sizeof(*out));
     switch (e->kind) {
+    case E_FIELD: {
+        if (!hl_resource_struct(e->a->type)) {
+            lw_error(l, e->loc, 3000, "expected a resource structure");
+            return false;
+        }
+        ObjRef *fields = resource_fields(l, e->a);
+        if (!fields)
+            return false;
+        *out = fields[e->field];
+        return true;
+    }
     case E_VAR: {
         HlVar *v = e->var;
         VarInfo *vi = v->lower;
@@ -1500,6 +1530,24 @@ bool lw_lvalue(Lower *l, HlExpr *e, LValue *lv)
     return true;
 }
 
+static void materialize_lvalue(Lower *l, LValue *lv, HlType *type)
+{
+    lv->type = type;
+    Value vals = lw_load(l, lv);
+    VarInfo *tmp = new_regs(l, nullptr, type);
+    for (uint32_t i = 0; i < tmp->count && i < vals.count; i++)
+        set_known(l, tmp, i, immutable(l, &vals.c[i]) ? vals.c[i] : lw_mov(l, vals.c[i]));
+    lv->kind = LV_REGS;
+    lv->vi = tmp;
+    lv->count = tmp->count;
+    lv->comps = hl_alloc(l->h, (tmp->count ? tmp->count : 1) * sizeof(uint32_t));
+    for (uint32_t i = 0; i < tmp->count; i++)
+        lv->comps[i] = i;
+    lv->has_dynamic = false;
+    lv->dynamic = (IrSrc){};
+    lv->elements = 0;
+}
+
 static bool object_element_lvalue(Lower *l, HlExpr *e, LValue *lv);
 
 /*
@@ -1561,6 +1609,8 @@ static bool lvalue_path(Lower *l, HlExpr *e, LValue *lv, HlType **type)
     case E_SWIZZLE: {
         if (!lvalue_path(l, e->a, lv, type))
             return false;
+        if (lv->kind == LV_REGS_DYNAMIC)
+            materialize_lvalue(l, lv, e->a->type);
         uint32_t n = hl_type_components(e->type);
         uint32_t *c = hl_alloc(h, (n ? n : 1) * sizeof(uint32_t));
         for (uint32_t i = 0; i < n; i++)
@@ -1663,17 +1713,38 @@ static bool lvalue_path(Lower *l, HlExpr *e, LValue *lv, HlType **type)
         }
         case LV_REGS:
             if (lv->vi->kind == VK_CB) {
-                /* registers per element of the array, as cbuffers lay arrays out. */
-                uint32_t stride_bytes = lv->count > n ? lv->comps[0] : 0;
                 VarInfo *vi = lv->vi;
-                stride_bytes = (n < lv->count) ? vi->offsets[lv->comps[n]] - vi->offsets[lv->comps[0]] : 16;
-                IrSrc scaled = lw_op2(l, OP_IMUL, index, ir_imm(stride_bytes / 16 ? stride_bytes / 16 : 1));
-                if (lv->has_dynamic)
-                    scaled = lw_op2(l, OP_IADD, lv->dynamic, scaled);
-                lv->dynamic = scaled;
-                lv->has_dynamic = true;
-                lv->count = n;
-                return true;
+                uint32_t stride_bytes = (n < lv->count) ? vi->offsets[lv->comps[n]] - vi->offsets[lv->comps[0]] : 16;
+                bool reg_strided = at->kind == TY_ARRAY;
+                if (at->kind == TY_MATRIX && n < lv->count && stride_bytes >= 16 && (stride_bytes % 16) == 0) {
+                    reg_strided = true;
+                    for (uint32_t row = 1; row < at->rows && reg_strided; row++)
+                        for (uint32_t col = 0; col < n && reg_strided; col++)
+                            if (vi->offsets[lv->comps[row * n + col]] != vi->offsets[lv->comps[col]] + row * stride_bytes)
+                                reg_strided = false;
+                }
+                if (reg_strided) {
+                    /* registers per element of the array or row-major matrix, as cbuffers lay them out. */
+                    IrSrc scaled = lw_op2(l, OP_IMUL, index, ir_imm(stride_bytes / 16 ? stride_bytes / 16 : 1));
+                    if (lv->has_dynamic)
+                        scaled = lw_op2(l, OP_IADD, lv->dynamic, scaled);
+                    lv->dynamic = scaled;
+                    lv->has_dynamic = true;
+                    lv->count = n;
+                    return true;
+                }
+                if (at->kind == TY_VECTOR || at->kind == TY_MATRIX) {
+                    /* vector components and column-major matrix rows pack within registers: select via movc. */
+                    materialize_lvalue(l, lv, at);
+                    lv->kind = LV_REGS_DYNAMIC;
+                    lv->dynamic = index;
+                    lv->has_dynamic = true;
+                    lv->elements = at->kind == TY_VECTOR ? at->cols : at->rows;
+                    lv->count = n;
+                    return true;
+                }
+                lw_error(l, e->loc, 3000, "unsupported dynamic index of '%s'", vi->var ? vi->var->name : "");
+                return false;
             }
             if (lv->vi->kind == VK_VERTICES || lv->vi->kind == VK_CONTROL_POINTS) {
                 lv->dynamic = index;
@@ -1691,6 +1762,18 @@ static bool lvalue_path(Lower *l, HlExpr *e, LValue *lv, HlType **type)
                 return true;
             }
             lw_error(l, e->loc, 3000, "unsupported dynamic index of '%s'", lv->vi->var ? lv->vi->var->name : "");
+            return false;
+        case LV_REGS_DYNAMIC:
+            if (at->kind == TY_VECTOR || at->kind == TY_MATRIX) {
+                materialize_lvalue(l, lv, at);
+                lv->kind = LV_REGS_DYNAMIC;
+                lv->dynamic = index;
+                lv->has_dynamic = true;
+                lv->elements = at->kind == TY_VECTOR ? at->cols : at->rows;
+                lv->count = n;
+                return true;
+            }
+            lw_error(l, e->loc, 3000, "unsupported dynamic index");
             return false;
         default:
             lw_error(l, e->loc, 3000, "unsupported dynamic index");
@@ -2001,6 +2084,11 @@ static void declare_local(Lower *l, HlVar *var)
         vi->type = var->type;
         var->lower = vi;
         if (var->init) {
+            if (hl_resource_struct(var->type)) {
+                vi->objects = resource_fields(l, var->init);
+                vi->object_count = vi->objects ? var->type->st->field_count : 0;
+                return;
+            }
             uint32_t n = object_elements(var->type);
             vi->objects = hl_alloc(l->h, n * sizeof(ObjRef));
             vi->object_count = n;
@@ -2297,7 +2385,9 @@ static void lower_switch(Lower *l, HlStmt *s)
 static void lower_return(Lower *l, HlStmt *s)
 {
     Frame *f = l->frame;
-    if (s->expr && f->ret) {
+    if (s->expr && hl_resource_struct(f->func->ret)) {
+        f->objects = resource_fields(l, s->expr);
+    } else if (s->expr && f->ret) {
         Value v = lw_convert(l, lw_expr(l, s->expr), f->func->ret);
         LValue lv = {.kind = f->ret->kind == VK_X ? LV_X : LV_REGS, .vi = f->ret, .type = f->func->ret,
                      .count = f->ret->count};
@@ -2424,8 +2514,15 @@ Value lw_call_function(Lower *l, HlFunc *f, HlExpr **args, uint32_t count, HlLoc
     LValue *outs = hl_alloc(h, (count + 1) * sizeof(LValue));
     bool *has_out = hl_alloc(h, (count + 1) * sizeof(bool));
     ObjRef *objs = hl_alloc(h, (count + 1) * sizeof(ObjRef));
+    ObjRef **fields = nullptr;
     for (uint32_t i = 0; i < count && i < def->param_count; i++) {
         HlVar *param = def->params[i];
+        if (hl_resource_struct(param->type)) {
+            if (!fields)
+                fields = hl_alloc(h, count * sizeof(*fields));
+            fields[i] = resource_fields(l, args[i]);
+            continue;
+        }
         if (param->type->kind == TY_OBJECT || hl_type_has_object(param->type)) {
             lw_obj(l, args[i], &objs[i]);
             continue;
@@ -2464,7 +2561,10 @@ Value lw_call_function(Lower *l, HlFunc *f, HlExpr **args, uint32_t count, HlLoc
     Frame frame = {.func = def, .outer = l->frame};
     frame.loops = l->loops;
     frame.needs_flag = !returns_only_at_end(def->body);
-    if (def->ret->kind != TY_VOID)
+    if (hl_resource_struct(def->ret)) {
+        if (frame.needs_flag)
+            lw_error(l, loc, 3000, "resources cannot be selected by a condition");
+    } else if (def->ret->kind != TY_VOID)
         frame.ret = new_local(l, nullptr, def->ret);
     if (frame.needs_flag) {
         VarInfo *flag = new_regs(l, nullptr, hl_type_scalar(h, BT_BOOL));
@@ -2491,7 +2591,10 @@ Value lw_call_function(Lower *l, HlFunc *f, HlExpr **args, uint32_t count, HlLoc
             vi->kind = VK_OBJECT;
             vi->var = param;
             vi->type = param->type;
-            if (i < count) {
+            if (i < count && fields && fields[i]) {
+                vi->objects = fields[i];
+                vi->object_count = param->type->st->field_count;
+            } else if (i < count) {
                 ObjRef *o = &objs[i];
                 VarInfo *src = o->var ? o->var->lower : nullptr;
                 if (src && (src->kind == VK_VERTICES || src->kind == VK_CONTROL_POINTS)) {
@@ -2552,6 +2655,11 @@ Value lw_call_function(Lower *l, HlFunc *f, HlExpr **args, uint32_t count, HlLoc
             lv.comps[k] = k;
         Value v = lw_load(l, &lv);
         lw_store(l, &outs[i], lw_convert(l, v, outs[i].type));
+    }
+    if (hl_resource_struct(def->ret)) {
+        if (!frame.objects)
+            lw_error(l, loc, 3000, "missing resource return value");
+        return (Value){.type = def->ret, .objects = frame.objects};
     }
     if (!frame.ret)
         return lw_value(l, def->ret, 0);

@@ -250,6 +250,7 @@ static BOOL begin_list(D3dContext *c)
     c->list_cmd.serial = UINT64_MAX;
     c->list_id = (UINT64)InterlockedIncrement64(&g_list_ids);
     c->cmd = &c->list_cmd;
+    InterlockedIncrement(&device->deferred_active);
     D3dBarrier(c->cmd->buffer, device);
     return TRUE;
 }
@@ -508,11 +509,17 @@ static void set_constant_buffers(D3dContext *c, D3dStage stage, UINT slot, UINT 
     D3dStageState *s = &c->stages[stage];
     for (UINT i = 0; i < count; i++) {
         D3dResource *r = buffers ? D3dResourceFrom((ID3D11Resource *)buffers[i]) : nullptr;
-        ref_resource(&s->cb[slot + i], bound_as_output(c, r) ? nullptr : r);
-        s->cb_first[slot + i] = first ? first[i] : 0;
-        s->cb_count[slot + i] = num ? num[i] : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
+        D3dResource *bound = bound_as_output(c, r) ? nullptr : r;
+        UINT f = first ? first[i] : 0;
+        UINT n = num ? num[i] : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
+        if (s->cb[slot + i] != bound || s->cb_first[slot + i] != f || s->cb_count[slot + i] != n) {
+            if (s->cb[slot + i] != bound)
+                ref_resource(&s->cb[slot + i], bound);
+            s->cb_first[slot + i] = f;
+            s->cb_count[slot + i] = n;
+            s->table_valid = FALSE;
+        }
     }
-    s->table_valid = FALSE;
 }
 
 static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT count,
@@ -539,9 +546,13 @@ static void set_samplers(D3dContext *c, D3dStage stage, UINT slot, UINT count, I
         return;
     count = D3D_MIN(count, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - slot);
     D3dStageState *s = &c->stages[stage];
-    for (UINT i = 0; i < count; i++)
-        ref_D3dSamplerState(c, &s->sampler[slot + i], samplers ? D3dSamplerFrom(samplers[i]) : nullptr);
-    s->table_valid = FALSE;
+    for (UINT i = 0; i < count; i++) {
+        D3dSamplerState *st = samplers ? D3dSamplerFrom(samplers[i]) : nullptr;
+        if (s->sampler[slot + i] != st) {
+            ref_D3dSamplerState(c, &s->sampler[slot + i], st);
+            s->table_valid = FALSE;
+        }
+    }
 }
 
 static void set_shader(D3dContext *c, D3dStage stage, void *iface)
@@ -704,7 +715,7 @@ static void STDMETHODCALLTYPE ia_set_vertex_buffers(ID3D11DeviceContext4 *iface,
     if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
         return;
     count = D3D_MIN(count, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - slot);
-    BOOL reuse = c->child.device->victoria3 && c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+    BOOL reuse = c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE;
     BOOL changed = FALSE;
     for (UINT i = 0; i < count; i++) {
         UINT k = slot + i;
@@ -738,7 +749,7 @@ static void STDMETHODCALLTYPE ia_set_index_buffer(ID3D11DeviceContext4 *iface, I
     D3dResource *r = D3dResourceFrom((ID3D11Resource *)buffer);
     if (bound_as_output(c, r))
         r = nullptr;
-    if (c->child.device->victoria3 && c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
         c->ib == r && c->ib_format == format && c->ib_offset == offset &&
         (!r || c->ib_version == r->buf.version))
         return;
@@ -911,21 +922,24 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
      */
     BOOL same = c->rtv_count == count && c->dsv == d;
     BOOL bound = d != nullptr;
+    D3dView *targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
-        D3dView *v = i < count && views ? D3dViewFrom(views[i], D3D_VIEW_RTV) : nullptr;
-        if (v) {
-            unbind_inputs(c, v->resource);
+        targets[i] = i < count && views ? D3dViewFrom(views[i], D3D_VIEW_RTV) : nullptr;
+        if (targets[i])
             bound = TRUE;
-        }
-        same = same && c->rtv[i] == v;
-        ref_view(c, &c->rtv[i], v);
+        same = same && c->rtv[i] == targets[i];
+    }
+    if (same && bound)
+        return;
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+        if (targets[i])
+            unbind_inputs(c, targets[i]->resource);
+        ref_view(c, &c->rtv[i], targets[i]);
     }
     c->rtv_count = count;
     if (d)
         unbind_inputs(c, d->resource);
     ref_view(c, &c->dsv, d);
-    if (same && bound)
-        return;
     c->targets_dirty = TRUE;
     c->outputs_dirty = TRUE;
 }
@@ -1545,10 +1559,11 @@ static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, D3dResource *
         *resource = r;
         const D3dRingSlice *slice = D3dContextListRange(c, r);
         UINT first = s->cb_first[i] * 16;
+        BOOL pinned = c->type == D3D11_DEVICE_CONTEXT_DEFERRED;
         if (!slice)
-            return D3dBufferCbv(r, first, s->cb_count[i] * 16);
+            return D3dBufferCbv(r, first, s->cb_count[i] * 16, pinned);
         return first < r->buf.size ? D3dCbvIndex(c->child.device, slice->buffer, slice->offset + first,
-                                                 D3D_MIN(s->cb_count[i] * 16, r->buf.size - first))
+                                                 D3D_MIN(s->cb_count[i] * 16, r->buf.size - first), pinned)
                                    : 0;
     }
     if (entry < DXBC_TABLE_SRV) {
@@ -2365,6 +2380,7 @@ static ULONG STDMETHODCALLTYPE list_release(void *iface)
     for (UINT i = 0; i < list->held_count; i++)
         list->held[i]->lpVtbl->Release(list->held[i]);
     D3dDefer(device, list->last_serial, D3D_GARBAGE_COMMAND_POOL, (UINT64)list->pool);
+    InterlockedDecrement(&device->deferred_active);
     HeapFree(GetProcessHeap(), 0, list->held);
     HeapFree(GetProcessHeap(), 0, list->chunks);
     HeapFree(GetProcessHeap(), 0, list->resources);
@@ -3024,6 +3040,8 @@ HRESULT D3dCreateContext(D3dDevice *device, D3D11_DEVICE_CONTEXT_TYPE type, D3dC
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool.queueFamilyIndex = device->queue_family;
     if (device->vk.vkCreateCommandPool(device->vk.device, &pool, nullptr, &c->pool) != VK_SUCCESS) {
+        if (type == D3D11_DEVICE_CONTEXT_DEFERRED)
+            device->iface.lpVtbl->Release(&device->iface);
         DeleteCriticalSection(&c->lock);
         HeapFree(GetProcessHeap(), 0, c);
         return E_FAIL;
@@ -3040,6 +3058,8 @@ void D3dContextDestroy(D3dContext *c)
                             RTL_NUMBER_OF(DRAW_PROFILE_STAGES), DRAW_PROFILE_COUNTERS,
                             RTL_NUMBER_OF(DRAW_PROFILE_COUNTERS), D3dLog);
     D3dDevice *device = c->child.device;
+    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED && c->cmd)
+        InterlockedDecrement(&device->deferred_active);
     clear_state(c);
     D3dQueriesRelease(c);
     /* an unfinished recording never reached the gpu. */

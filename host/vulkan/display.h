@@ -39,6 +39,7 @@ typedef struct MimeUiFrame {
     bool subsurface;
     uint32_t serial; /* counts the frames of the layer. */
     bool shown;
+    bool hoi4_native; /* unscaled, fully visible Wayland game surface. */
 } MimeUiFrame;
 
 /*

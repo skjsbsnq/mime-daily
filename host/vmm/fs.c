@@ -839,7 +839,9 @@ static bool missing_game_path(int root_fd, char *path, size_t root_length, MimeF
     char *relative = path + root_length + 1;
     const char *apps = strstr(relative, "/steamapps/");
     if (!apps || (strncmp(apps, "/steamapps/common/Victoria 3/", sizeof("/steamapps/common/Victoria 3/") - 1) &&
-                  strncmp(apps, "/steamapps/workshop/content/529340/", sizeof("/steamapps/workshop/content/529340/") - 1)))
+                  strncmp(apps, "/steamapps/workshop/content/529340/", sizeof("/steamapps/workshop/content/529340/") - 1) &&
+                  strncmp(apps, "/steamapps/common/Hearts of Iron IV/", sizeof("/steamapps/common/Hearts of Iron IV/") - 1) &&
+                  strncmp(apps, "/steamapps/workshop/content/394360/", sizeof("/steamapps/workshop/content/394360/") - 1)))
         return false;
     struct open_how directory = {.flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
                                  .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH};

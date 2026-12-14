@@ -287,12 +287,13 @@ typedef struct D3dHeap {
     VkDescriptorSet set;
     UINT capacity[D3D_HEAP_KINDS];
     UINT next[D3D_HEAP_KINDS];
-    /* freed indices and the submission after which the gpu is done with each. */
+    /* freed indices and the submission after which the gpu is done with each (circular queue). */
     struct {
         UINT *index;
         UINT64 *serial;
-        UINT count, capacity;
+        UINT head, count, capacity;
     } freed[D3D_HEAP_KINDS];
+    volatile LONG full_logs[D3D_HEAP_KINDS];
 } D3dHeap;
 
 UINT D3dHeapAlloc(D3dDevice *device, UINT kind);
@@ -340,6 +341,9 @@ struct D3dResource {
         /* chunk and descriptor of a dynamic constant buffer discarded into the constant buffer ring. */
         D3dCbChunk *cb_chunk;
         UINT cb_cbv;
+        D3dResource *cb_prev, *cb_next;
+        UINT64 alloc_serial;
+        UINT map_count;
         /* stream output targets keep their written byte count here, after the data. */
         VkDeviceSize so_counter;
     } buf;
@@ -423,7 +427,7 @@ void D3dResourceRelease(D3dResource *resource);
 UINT D3dSubresourceCount(const D3dResource *resource);
 void D3dSubresourceDecompose(const D3dResource *resource, UINT index, UINT *mip, UINT *layer);
 VkExtent3D D3dMipExtent(const D3dResource *resource, UINT mip);
-UINT D3dBufferCbv(D3dResource *resource, UINT offset, UINT size);
+UINT D3dBufferCbv(D3dResource *resource, UINT offset, UINT size, BOOL pinned);
 BOOL D3dBufferRename(D3dDevice *device, D3dResource *resource);
 BOOL D3dBufferDiscardCb(D3dDevice *device, D3dResource *resource, BOOL *retired);
 void D3dImageCopyRegions(const D3dResource *resource, UINT index, VkDeviceSize base, VkBufferImageCopy *regions,
@@ -682,6 +686,7 @@ struct D3dDevice {
     UINT requested_frame_latency; /* atomic; zero until the app explicitly sets it */
     BOOL vsync_low_latency;
     BOOL victoria3;
+    BOOL map_streaming;
     BOOL recheck_present_serial;
     MimePrivateData data;
 
@@ -760,6 +765,7 @@ struct D3dDevice {
     D3dCbChunk *cb_chunks;
     D3dCbChunk *cb_current;
     UINT cb_chunk_count;
+    volatile LONG deferred_active;
 
     D3dHeap heap;
     VkDescriptorSetLayout heap_layout;
@@ -822,8 +828,10 @@ HRESULT D3dCheckResult(D3dDevice *device, VkResult result);
 void D3dDefer(D3dDevice *device, UINT64 serial, D3dGarbageType type, UINT64 handle);
 void D3dDeferFree(D3dDevice *device, UINT64 serial, D3dAllocation *alloc);
 HRESULT D3dMemoryInit(D3dDevice *device);
-UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size);
+UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, BOOL pinned);
 void D3dCbvForgetBuffer(D3dDevice *device, VkBuffer buffer);
+void D3dCbvForgetRange(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, UINT64 serial);
+void D3dCbvSweep(D3dDevice *device, UINT64 completed, BOOL aggressive);
 
 D3dDevice *D3dDeviceFrom(ID3D11Device *iface);
 HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count,
@@ -875,8 +883,8 @@ typedef struct D3dCbSlice {
     UINT cbv;
 } D3dCbSlice;
 /* *retired says the previous chunk was retired, and the caller must submit. */
-BOOL D3dCbAlloc(D3dDevice *device, VkDeviceSize size, D3dCbSlice *out, BOOL *retired);
-void D3dCbUnpin(D3dDevice *device, D3dCbChunk *chunk, UINT64 serial);
+BOOL D3dCbAlloc(D3dDevice *device, D3dResource *resource, VkDeviceSize size, D3dCbSlice *out, BOOL *retired);
+void D3dCbUnpin(D3dDevice *device, D3dResource *resource, UINT64 serial);
 
 /* for CheckFormatSupport. */
 UINT D3dFormatSupport(D3dDevice *device, DXGI_FORMAT format, UINT *support2);

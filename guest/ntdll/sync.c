@@ -257,7 +257,7 @@ typedef struct ADDRESS_WAITER {
 } ADDRESS_WAITER;
 
 #define WAIT_BUCKETS 128
-#define BUCKET_WAIT_NODES 8
+#define BUCKET_WAIT_NODES 32
 #define OVERFLOW_WAIT_NODES 256
 
 static struct {
@@ -470,26 +470,78 @@ NTDLL_EXPORT void NTAPI RtlWakeAddressAll(const void *address)
 /* ------------------------------------------------------------------ srw locks */
 
 /*
- * the word holds an exclusive bit, a waiters bit and a reader count.
- * contention spins briefly, then sets the waiters bit and sleeps on the
- * word. releasing a lock with waiters wakes them all to compete again.
+ * the word holds an exclusive bit, a waiters bit, a shared-waiters bit and a
+ * reader count. contention spins briefly, then sets the waiter bits and sleeps
+ * on the word. releasing an exclusive lock with only exclusive waiters wakes
+ * one waiter and keeps SRW_WAITING set while more remain, avoiding O(N^2)
+ * thundering herds on contended locks.
  */
 #define SRW_EXCLUSIVE ((ULONG_PTR)1)
 #define SRW_WAITING ((ULONG_PTR)2)
-#define SRW_READER ((ULONG_PTR)4)
-#define SRW_SPINS 64
+#define SRW_SHARED_WAIT ((ULONG_PTR)4)
+#define SRW_WAIT_BITS (SRW_WAITING | SRW_SHARED_WAIT)
+#define SRW_READER ((ULONG_PTR)8)
+#define SRW_SPINS 512
+
+static ULONG srw_spin_limit(void)
+{
+    return NtCurrentPeb()->NumberOfProcessors > 1 ? SRW_SPINS : 0;
+}
 
 /* sleeps until the word changes, as long as the busy bits still block the caller. */
-static void srw_sleep(PRTL_SRWLOCK lock, ULONG_PTR busy)
+static void srw_sleep(PRTL_SRWLOCK lock, ULONG_PTR busy, ULONG_PTR wait_bits)
 {
     ULONG_PTR v = __atomic_load_n((ULONG_PTR *)&lock->Ptr, __ATOMIC_RELAXED);
     if (!(v & busy))
         return;
-    if ((v & SRW_WAITING) ||
-        __atomic_compare_exchange_n((ULONG_PTR *)&lock->Ptr, &v, v | SRW_WAITING, FALSE, __ATOMIC_RELAXED,
+    if ((v & wait_bits) == wait_bits ||
+        __atomic_compare_exchange_n((ULONG_PTR *)&lock->Ptr, &v, v | wait_bits, FALSE, __ATOMIC_RELAXED,
                                     __ATOMIC_RELAXED)) {
-        v |= SRW_WAITING;
+        v |= wait_bits;
         RtlWaitOnAddress(&lock->Ptr, &v, sizeof(v), nullptr);
+    }
+}
+
+/*
+ * Wakes one exclusive waiter (or all waiters when shared readers may be parked).
+ * Wait bits are cleared only while holding the wait-bucket lock once no waiters
+ * remain for &lock->Ptr, so any racing sleeper in RtlWaitOnAddress either fails
+ * its value check under the same bucket lock or re-sets wait bits afterwards.
+ */
+static void srw_wake(PRTL_SRWLOCK lock, BOOLEAN all)
+{
+    const void *address = &lock->Ptr;
+    ULONG b = bucket_of(address);
+    HANDLE threads[64];
+    for (;;) {
+        ULONG count = 0;
+        BOOLEAN more = FALSE;
+        bucket_lock(&g_wait_buckets[b].Lock);
+        ADDRESS_WAITER **p = &g_wait_buckets[b].Head;
+        while (*p) {
+            ADDRESS_WAITER *w = *p;
+            if (w->Address != address) {
+                p = &w->Next;
+                continue;
+            }
+            if (count < (all ? RTL_NUMBER_OF(threads) : 1u)) {
+                *p = w->Next;
+                threads[count++] = w->Thread;
+                /* the waiter's stack may go as soon as it sees this. */
+                __atomic_store_n(&w->Queued, 0, __ATOMIC_RELEASE);
+            } else {
+                more = TRUE;
+                break;
+            }
+        }
+        if (!more)
+            __atomic_fetch_and((ULONG_PTR *)&lock->Ptr, ~SRW_WAIT_BITS, __ATOMIC_RELEASE);
+        bucket_unlock(&g_wait_buckets[b].Lock);
+        BOOLEAN gone = FALSE;
+        for (ULONG i = 0; i < count; i++)
+            gone = !NT_SUCCESS(NtAlertThreadByThreadId(threads[i]));
+        if (all ? !more : !(count == 1 && gone && more))
+            break;
     }
 }
 
@@ -501,7 +553,7 @@ NTDLL_EXPORT void NTAPI RtlInitializeSRWLock(PRTL_SRWLOCK lock)
 NTDLL_EXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockExclusive(PRTL_SRWLOCK lock)
 {
     ULONG_PTR v = __atomic_load_n((ULONG_PTR *)&lock->Ptr, __ATOMIC_RELAXED);
-    while (!(v & ~SRW_WAITING)) {
+    while (!(v & ~SRW_WAIT_BITS)) {
         if (__atomic_compare_exchange_n((ULONG_PTR *)&lock->Ptr, &v, v | SRW_EXCLUSIVE, TRUE, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED))
             return TRUE;
@@ -511,20 +563,25 @@ NTDLL_EXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockExclusive(PRTL_SRWLOCK lock)
 
 NTDLL_EXPORT void NTAPI RtlAcquireSRWLockExclusive(PRTL_SRWLOCK lock)
 {
+    ULONG limit = srw_spin_limit();
     for (ULONG spins = 0;; spins++) {
         if (RtlTryAcquireSRWLockExclusive(lock))
             return;
-        if (spins < SRW_SPINS)
+        if (spins < limit)
             YieldProcessor();
         else
-            srw_sleep(lock, ~SRW_WAITING);
+            srw_sleep(lock, ~SRW_WAIT_BITS, SRW_WAITING);
     }
 }
 
 NTDLL_EXPORT void NTAPI RtlReleaseSRWLockExclusive(PRTL_SRWLOCK lock)
 {
-    if (__atomic_exchange_n((ULONG_PTR *)&lock->Ptr, 0, __ATOMIC_RELEASE) & SRW_WAITING)
-        RtlWakeAddressAll(&lock->Ptr);
+    ULONG_PTR expected = SRW_EXCLUSIVE;
+    if (__atomic_compare_exchange_n((ULONG_PTR *)&lock->Ptr, &expected, 0, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return;
+    ULONG_PTR prev = __atomic_fetch_and((ULONG_PTR *)&lock->Ptr, ~SRW_EXCLUSIVE, __ATOMIC_RELEASE);
+    if (prev & SRW_WAIT_BITS)
+        srw_wake(lock, (prev & SRW_SHARED_WAIT) != 0);
 }
 
 NTDLL_EXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockShared(PRTL_SRWLOCK lock)
@@ -540,13 +597,14 @@ NTDLL_EXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockShared(PRTL_SRWLOCK lock)
 
 NTDLL_EXPORT void NTAPI RtlAcquireSRWLockShared(PRTL_SRWLOCK lock)
 {
+    ULONG limit = srw_spin_limit();
     for (ULONG spins = 0;; spins++) {
         if (RtlTryAcquireSRWLockShared(lock))
             return;
-        if (spins < SRW_SPINS)
+        if (spins < limit)
             YieldProcessor();
         else
-            srw_sleep(lock, SRW_EXCLUSIVE);
+            srw_sleep(lock, SRW_EXCLUSIVE, SRW_WAIT_BITS);
     }
 }
 
@@ -554,9 +612,8 @@ NTDLL_EXPORT void NTAPI RtlReleaseSRWLockShared(PRTL_SRWLOCK lock)
 {
     ULONG_PTR v = __atomic_sub_fetch((ULONG_PTR *)&lock->Ptr, SRW_READER, __ATOMIC_RELEASE);
     /* the last reader out hands the lock to the sleepers. */
-    if (v == SRW_WAITING &&
-        __atomic_compare_exchange_n((ULONG_PTR *)&lock->Ptr, &v, 0, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        RtlWakeAddressAll(&lock->Ptr);
+    if ((v & ~SRW_WAIT_BITS) == 0 && (v & SRW_WAIT_BITS))
+        srw_wake(lock, (v & SRW_SHARED_WAIT) != 0);
 }
 
 /* ------------------------------------------------------------------ condition variables */

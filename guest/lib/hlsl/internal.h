@@ -650,6 +650,7 @@ static inline bool hl_type_numeric_p(const HlType *t)
 /* scalars in the flattened type: structs field by field, arrays element by element, matrices row by row. */
 uint32_t hl_type_components(const HlType *t);
 bool hl_type_has_object(const HlType *t);
+bool hl_resource_struct(const HlType *type);
 const char *hl_type_name(Hlsl *h, const HlType *t);
 const char *hl_base_name(uint8_t base);
 bool hl_base_float(uint8_t base);

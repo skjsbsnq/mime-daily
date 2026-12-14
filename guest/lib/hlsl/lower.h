@@ -65,6 +65,7 @@ typedef struct Value {
     HlType *type;
     uint32_t count;
     IrSrc *c;
+    ObjRef *objects;
 } Value;
 
 enum {
@@ -108,6 +109,7 @@ typedef struct Frame {
     struct Frame *outer;
     /* the return value's homes. */
     VarInfo *ret;
+    ObjRef *objects;
     /* set when a return ran, for code after returns that are not last. */
     struct VarInfo *flag;
     bool needs_flag;

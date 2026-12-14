@@ -410,8 +410,10 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
     io.Status = status;
     io.Information = done;
     if (!NT_SUCCESS(status) && status != STATUS_END_OF_FILE && IopIsMimeFs(file) &&
-        !strcmp((const char *)PsCurrentProcess()->ImageFileName, "victoria3.exe"))
-        KiLogPrintf("io: Victoria %s status %08x done %u of %u", write ? "write" : "read", status, done, length);
+        (!strcmp((const char *)PsCurrentProcess()->ImageFileName, "victoria3.exe") ||
+         !strcmp((const char *)PsCurrentProcess()->ImageFileName, "hoi4.exe")))
+        KiLogPrintf("io: %s %s status %08x done %u of %u", PsCurrentProcess()->ImageFileName,
+                    write ? "write" : "read", status, done, length);
     store_iosb(iosb, &io);
     if (event) {
         PKEVENT ev;

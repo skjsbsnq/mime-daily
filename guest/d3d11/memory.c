@@ -201,7 +201,7 @@ static UINT sweep_blocks(D3dDevice *device, BOOL now)
         }
         /* Retire oversized, completely unused map targets at the next
          * regular sweep after half a second. Keep the depth reserve above. */
-        ULONGLONG idle = device->victoria3 && block->image && block->size >= (128ull << 20)
+        ULONGLONG idle = device->map_streaming && block->image && block->size >= (128ull << 20)
                              ? SWEEP_MS : EMPTY_MS;
         if (block->empty_since && (now || tick - block->empty_since >= idle)) {
             *link = block->next;
@@ -313,7 +313,7 @@ static HRESULT allocate(D3dDevice *device, D3dMemoryKind kind, BOOL image, UINT 
         if (b == device->depth_reserve || b->kind != kind || b->image != image || b->type != type ||
             b->size < size || !b->free_count)
             continue;
-        if (device->victoria3 && image && b->size > BLOCK_SIZE && b->empty_since && block_empty(b)) {
+        if (device->map_streaming && image && b->size > BLOCK_SIZE && b->empty_since && block_empty(b)) {
             if (!spare || b->size < spare->size)
                 spare = b;
             continue;
@@ -329,14 +329,14 @@ static HRESULT allocate(D3dDevice *device, D3dMemoryKind kind, BOOL image, UINT 
         VkDeviceSize whole = D3D_ALIGN(size, 1 << 16);
         /* Smaller upload blocks need shorter contiguous physical runs
          * and can be returned independently after the loading screen. */
-        VkDeviceSize preferred = device->victoria3 && kind == D3D_MEMORY_UPLOAD ? (16ull << 20) : BLOCK_SIZE;
+        VkDeviceSize preferred = device->map_streaming && kind == D3D_MEMORY_UPLOAD ? (16ull << 20) : BLOCK_SIZE;
         block = new_block(device, kind, image, type, D3D_MAX(preferred, whole));
         /* near the end of the budget, empty blocks go back and a block just big enough may still fit. */
         if (!block && sweep_blocks(device, TRUE))
             block = new_block(device, kind, image, type, D3D_MAX(preferred, whole));
         /* Near the VRAM limit, share an 8 MiB slab across small textures
          * before resorting to a separate driver allocation per texture. */
-        if (!block && device->victoria3 && image && whole < (8ull << 20) &&
+        if (!block && device->map_streaming && image && whole < (8ull << 20) &&
             (device->memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             block = new_block(device, kind, image, type, 8ull << 20);
         if (!block && whole < preferred)
@@ -586,7 +586,7 @@ HRESULT D3dMemoryInit(D3dDevice *device)
 static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
 {
     UINT64 completed = D3dCompleted(device);
-    if (device->victoria3)
+    if (device->map_streaming)
         trim_ring(device, completed, 32ull << 20);
     for (D3dRingChunk **link = &device->ring_chunks; *link; link = &(*link)->next) {
         D3dRingChunk *chunk = *link;
@@ -663,8 +663,8 @@ BOOL D3dRingChunkAlloc(D3dRingChunk *chunk, VkDeviceSize size, VkDeviceSize alig
 #define CB_CHUNK_SIZE (4ull << 20)
 #define CB_WINDOW ((VkDeviceSize)D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16)
 #define CB_STEP 256
-/* each chunk takes an eighth of the uniform buffer heap in descriptors, so at most six. */
-#define CB_CHUNKS_MAX 6
+/* cap ring descriptors to at most half the uniform buffer heap, and at most 8 chunks (32 MiB). */
+#define CB_CHUNKS_MAX 8
 
 struct D3dCbChunk {
     D3dCbChunk *next;
@@ -673,7 +673,37 @@ struct D3dCbChunk {
     UINT64 serial;
     LONG pins;
     UINT cbv_base;
+    D3dResource *users;
 };
+
+static void cb_unlink_locked(D3dResource *r)
+{
+    D3dCbChunk *chunk = r->buf.cb_chunk;
+    if (!chunk)
+        return;
+    if (r->buf.cb_prev)
+        r->buf.cb_prev->buf.cb_next = r->buf.cb_next;
+    else
+        chunk->users = r->buf.cb_next;
+    if (r->buf.cb_next)
+        r->buf.cb_next->buf.cb_prev = r->buf.cb_prev;
+    r->buf.cb_prev = r->buf.cb_next = nullptr;
+    r->buf.cb_chunk = nullptr;
+    r->buf.cb_cbv = 0;
+    chunk->pins--;
+}
+
+static void cb_link_locked(D3dCbChunk *chunk, D3dResource *r, UINT cbv)
+{
+    r->buf.cb_chunk = chunk;
+    r->buf.cb_cbv = cbv;
+    r->buf.cb_prev = nullptr;
+    r->buf.cb_next = chunk->users;
+    if (chunk->users)
+        chunk->users->buf.cb_prev = r;
+    chunk->users = r;
+    chunk->pins++;
+}
 
 static D3dCbChunk *cb_chunk(D3dDevice *device)
 {
@@ -687,29 +717,71 @@ static D3dCbChunk *cb_chunk(D3dDevice *device)
             return chunk;
         }
     }
-    if (device->cb_chunk_count >= CB_CHUNKS_MAX)
-        return nullptr;
-    D3dCbChunk *chunk = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*chunk));
-    if (!chunk)
-        return nullptr;
-    /* an extra window past the last slice keeps every descriptor inside the buffer. */
     UINT count = (UINT)(CB_CHUNK_SIZE / CB_STEP);
-    if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, CB_CHUNK_SIZE + CB_WINDOW, CB_STEP, &chunk->alloc))) {
-        HeapFree(GetProcessHeap(), 0, chunk);
-        return nullptr;
+    UINT max_chunks = device->heap.capacity[D3D_HEAP_UNIFORM_BUFFER] / (2 * count);
+    if (max_chunks > CB_CHUNKS_MAX)
+        max_chunks = CB_CHUNKS_MAX;
+    if (!max_chunks && device->heap.capacity[D3D_HEAP_UNIFORM_BUFFER] >= count * 2)
+        max_chunks = 1;
+    if (device->cb_chunk_count < max_chunks) {
+        D3dCbChunk *chunk = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*chunk));
+        if (!chunk)
+            return nullptr;
+        /* an extra window past the last slice keeps every descriptor inside the buffer. */
+        if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, CB_CHUNK_SIZE + CB_WINDOW, CB_STEP, &chunk->alloc))) {
+            HeapFree(GetProcessHeap(), 0, chunk);
+            return nullptr;
+        }
+        chunk->cbv_base = D3dHeapAllocRange(device, D3D_HEAP_UNIFORM_BUFFER, count);
+        if (!chunk->cbv_base) {
+            D3dFree(device, &chunk->alloc);
+            HeapFree(GetProcessHeap(), 0, chunk);
+            return nullptr;
+        }
+        D3dHeapWriteBuffers(device, chunk->cbv_base, chunk->alloc.buffer, chunk->alloc.offset, CB_STEP, CB_WINDOW, count);
+        device->cb_chunk_count++;
+        return chunk;
     }
-    chunk->cbv_base = D3dHeapAllocRange(device, D3D_HEAP_UNIFORM_BUFFER, count);
-    if (!chunk->cbv_base) {
-        D3dFree(device, &chunk->alloc);
-        HeapFree(GetProcessHeap(), 0, chunk);
-        return nullptr;
+    /*
+     * A retired chunk can remain pinned indefinitely by a few rarely-updated dynamic buffers that are still read
+     * every frame. When no deferred contexts exist, copy those unmapped buffers back to their own upload
+     * allocation (once that original allocation is GPU-idle) and bump chunk->serial past their last_use so the
+     * 4 MiB chunk is reclaimed as soon as in-flight reads finish instead of permanently deadlocking the ring.
+     */
+    if (!device->deferred_active) {
+        D3dCbChunk *ready = nullptr;
+        for (D3dCbChunk **link = &device->cb_chunks; *link; ) {
+            D3dCbChunk *chunk = *link;
+            D3dResource *u = chunk->users;
+            while (u) {
+                D3dResource *next_u = u->buf.cb_next;
+                if (!u->buf.map_count && u->buf.alloc.mapped && u->buf.alloc_serial <= completed) {
+                    memcpy(u->buf.alloc.mapped, u->buf.mapped, u->buf.size);
+                    chunk->serial = D3D_MAX(chunk->serial, u->last_use);
+                    u->buf.buffer = u->buf.alloc.buffer;
+                    u->buf.offset = u->buf.alloc.offset;
+                    u->buf.mapped = u->buf.alloc.mapped;
+                    cb_unlink_locked(u);
+                    u->buf.version++;
+                }
+                u = next_u;
+            }
+            if (!ready && chunk->serial <= completed && !chunk->pins) {
+                *link = chunk->next;
+                chunk->next = nullptr;
+                chunk->head = 0;
+                ready = chunk;
+                continue;
+            }
+            link = &(*link)->next;
+        }
+        if (ready)
+            return ready;
     }
-    D3dHeapWriteBuffers(device, chunk->cbv_base, chunk->alloc.buffer, chunk->alloc.offset, CB_STEP, CB_WINDOW, count);
-    device->cb_chunk_count++;
-    return chunk;
+    return nullptr;
 }
 
-BOOL D3dCbAlloc(D3dDevice *device, VkDeviceSize size, D3dCbSlice *out, BOOL *retired)
+BOOL D3dCbAlloc(D3dDevice *device, D3dResource *r, VkDeviceSize size, D3dCbSlice *out, BOOL *retired)
 {
     *retired = FALSE;
     if (size > CB_WINDOW)
@@ -731,26 +803,35 @@ BOOL D3dCbAlloc(D3dDevice *device, VkDeviceSize size, D3dCbSlice *out, BOOL *ret
         }
         chunk = device->cb_current = next;
     }
+    if (r->buf.cb_chunk) {
+        r->buf.cb_chunk->serial = D3D_MAX(r->buf.cb_chunk->serial, D3D_MAX(r->last_use, device->next_serial));
+        cb_unlink_locked(r);
+    } else {
+        r->buf.alloc_serial = D3D_MAX(r->last_use, device->next_serial);
+    }
     VkDeviceSize offset = chunk->head;
     chunk->head += size;
-    chunk->pins++;
+    UINT cbv = chunk->cbv_base + (UINT)(offset / CB_STEP);
+    cb_link_locked(chunk, r, cbv);
     out->chunk = chunk;
     out->buffer = chunk->alloc.buffer;
     out->offset = chunk->alloc.offset + offset;
     out->mapped = chunk->alloc.mapped + offset;
-    out->cbv = chunk->cbv_base + (UINT)(offset / CB_STEP);
+    out->cbv = cbv;
     ReleaseSRWLockExclusive(&device->cb_lock);
     return TRUE;
 }
 
 /* the gpu may read the chunk until serial. */
-void D3dCbUnpin(D3dDevice *device, D3dCbChunk *chunk, UINT64 serial)
+void D3dCbUnpin(D3dDevice *device, D3dResource *r, UINT64 serial)
 {
-    if (!chunk)
+    if (!r->buf.cb_chunk)
         return;
     AcquireSRWLockExclusive(&device->cb_lock);
-    chunk->serial = D3D_MAX(chunk->serial, serial);
-    chunk->pins--;
+    if (r->buf.cb_chunk) {
+        r->buf.cb_chunk->serial = D3D_MAX(r->buf.cb_chunk->serial, serial);
+        cb_unlink_locked(r);
+    }
     ReleaseSRWLockExclusive(&device->cb_lock);
 }
 
@@ -766,6 +847,7 @@ void D3dRingTrim(D3dDevice *device, const D3dRingSlice *slice, VkDeviceSize rese
 /* reused once the command list's last execution is done. */
 void D3dRingChunkRelease(D3dDevice *device, D3dRingChunk *chunk, UINT64 serial)
 {
+    D3dCbvForgetRange(device, chunk->alloc.buffer, chunk->alloc.offset, chunk->alloc.size, serial);
     AcquireSRWLockExclusive(&device->ring_lock);
     chunk->serial = serial;
     chunk->next = device->ring_chunks;

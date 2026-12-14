@@ -38,30 +38,57 @@ BOOLEAN KiFaultStackBounds(ULONG_PTR address, ULONG_PTR *top)
 void KiSwitchAddressSpace(PKPROCESS process)
 {
     ULONG64 state = KiDisableInterrupts();
-    __atomic_store_n(&KeGetCurrentPrcb()->ActiveAsid, (ULONG)process->Asid, __ATOMIC_SEQ_CST);
-    if (KiReadCr3() == process->DirectoryTableBase) {
+    PKPRCB prcb = KeGetCurrentPrcb();
+    ULONG64 dtb = process->DirectoryTableBase;
+    ULONG asid = (ULONG)process->Asid;
+    if (prcb->ActiveCr3 == dtb && prcb->ActiveAsid == asid) {
+        KiRestoreInterrupts(state);
+        return;
+    }
+    __atomic_store_n(&prcb->ActiveAsid, asid, __ATOMIC_SEQ_CST);
+    if (KiReadCr3() == dtb) {
+        __atomic_store_n(&prcb->ActiveCr3, dtb, __ATOMIC_SEQ_CST);
         KiRestoreInterrupts(state);
         return;
     }
     /* a root without the kernel's half leaves the next fault nowhere to go and the processor resets: stop before. */
     ULONG kernel = (MIME_KVA_KERNEL >> 39) & 0x1FF;
-    if (((ULONG64 *)HalPhysmap(process->DirectoryTableBase))[kernel] != MiKernelRoot()[kernel])
-        KeBugCheckEx(0x0000001A, process->DirectoryTableBase, (ULONG_PTR)process,
+    if (((ULONG64 *)HalPhysmap(dtb))[kernel] != MiKernelRoot()[kernel])
+        KeBugCheckEx(0x0000001A, dtb, (ULONG_PTR)process,
                      (ULONG_PTR)__builtin_return_address(0), 0); /* MEMORY_MANAGEMENT */
-    KiWriteCr3(process->DirectoryTableBase);
+    KiWriteCr3(dtb);
+    __atomic_store_n(&prcb->ActiveCr3, dtb, __ATOMIC_SEQ_CST);
     KiRestoreInterrupts(state);
 }
 
-/* the base of fs, read without an exit where rdfsbase is allowed: the msr is only written when it changes. */
+/* the base of fs, read and written without a serializing msr write where fsgsbase is allowed. */
 static BOOLEAN g_fsgsbase;
 
 static void set_fs_base(ULONG64 base)
 {
-    ULONG64 now = ~base;
-    if (g_fsgsbase)
+    if (g_fsgsbase) {
+        ULONG64 now;
         __asm__ volatile("rdfsbase %0" : "=r"(now));
-    if (now != base)
+        if (now != base)
+            __asm__ volatile("wrfsbase %0" ::"r"(base));
+    } else {
         KiWriteMsr(MSR_FS_BASE, base);
+    }
+}
+
+static void set_kernel_gs_base(ULONG64 base)
+{
+    if (g_fsgsbase) {
+        /* KiSwapContext runs with interrupts disabled; swapgs/wrgsbase/swapgs avoids serializing wrmsr. */
+        __asm__ volatile("swapgs\n\t"
+                         "wrgsbase %0\n\t"
+                         "swapgs"
+                         :
+                         : "r"(base)
+                         : "memory");
+    } else {
+        KiWriteMsr(MSR_KERNEL_GS_BASE, base);
+    }
 }
 
 /* in 32-bit code, fs of a wow64 thread points at its 32-bit teb. */
@@ -122,7 +149,7 @@ void KiSwapContext(PKTHREAD old, PKTHREAD next)
         load_debug(next);
     /* in user mode gs is the teb, swapped in at each return there. */
     if (next->Teb)
-        KiWriteMsr(MSR_KERNEL_GS_BASE, (ULONG64)next->Teb);
+        set_kernel_gs_base((ULONG64)next->Teb);
     if (next->Teb32)
         set_teb32((ULONG_PTR)next->Teb32);
     else

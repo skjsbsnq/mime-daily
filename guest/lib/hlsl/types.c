@@ -144,6 +144,16 @@ uint32_t hl_type_components(const HlType *t)
     }
 }
 
+bool hl_resource_struct(const HlType *type)
+{
+    if (type->kind != TY_STRUCT || !type->st->field_count)
+        return false;
+    for (uint32_t index = 0; index < type->st->field_count; index++)
+        if (type->st->fields[index].type->kind != TY_OBJECT)
+            return false;
+    return true;
+}
+
 bool hl_type_has_object(const HlType *t)
 {
     switch (t->kind) {

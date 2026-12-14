@@ -63,9 +63,10 @@ static void destroy(D3dResource *r)
     D3dDevice *device = r->child.device;
     UINT64 serial = D3D_MAX(r->last_use, device->next_serial);
     if (r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        D3dCbvForgetRange(device, r->buf.alloc.buffer, r->buf.alloc.offset, r->buf.alloc.size, serial);
         D3dDeferFree(device, serial, &r->buf.alloc);
         free_cbv(device, serial, r->buf.cbv);
-        D3dCbUnpin(device, r->buf.cb_chunk, serial);
+        D3dCbUnpin(device, r, serial);
         free_spares(r);
     } else {
         D3dDefer(device, serial, D3D_GARBAGE_IMAGE, (UINT64)r->tex.image);
@@ -95,14 +96,12 @@ static D3dSpares *spares_of(D3dResource *r) { return (D3dSpares *)r->buf.spares;
 BOOL D3dBufferDiscardCb(D3dDevice *device, D3dResource *r, BOOL *retired)
 {
     *retired = FALSE;
-    if (r->usage != D3D11_USAGE_DYNAMIC || !(r->bind & D3D11_BIND_CONSTANT_BUFFER) || r->buf.spares)
+    if ((r->usage != D3D11_USAGE_DYNAMIC && r->usage != D3D11_USAGE_DEFAULT) ||
+        !(r->bind & D3D11_BIND_CONSTANT_BUFFER) || r->buf.spares)
         return FALSE;
     D3dCbSlice slice;
-    if (!D3dCbAlloc(device, r->buf.size, &slice, retired))
+    if (!D3dCbAlloc(device, r, r->buf.size, &slice, retired))
         return FALSE;
-    D3dCbUnpin(device, r->buf.cb_chunk, D3D_MAX(r->last_use, device->next_serial));
-    r->buf.cb_chunk = slice.chunk;
-    r->buf.cb_cbv = slice.cbv;
     r->buf.buffer = slice.buffer;
     r->buf.offset = slice.offset;
     r->buf.mapped = slice.mapped;
@@ -120,9 +119,10 @@ BOOL D3dBufferRename(D3dDevice *device, D3dResource *r)
             return FALSE;
         r->buf.spares = spares;
     }
-    /* asking the gpu for its progress costs a round trip, so only do it before growing. */
+    /* asking the gpu for its progress costs a round trip, so only do it when the oldest spare was submitted. */
     BOOL reuse = spares->count && (spares->list[spares->head].serial <= device->completed ||
-                                   spares->list[spares->head].serial <= D3dCompleted(device));
+                                   (spares->list[spares->head].serial < device->next_serial &&
+                                    spares->list[spares->head].serial <= D3dCompleted(device)));
     D3dAllocation next;
     UINT cbv = 0;
     if (reuse) {
@@ -170,6 +170,7 @@ static void free_spares(D3dResource *r)
         return;
     for (UINT i = 0; i < spares->count; i++) {
         D3dSpare *spare = &spares->list[(spares->head + i) % spares->capacity];
+        D3dCbvForgetRange(r->child.device, spare->alloc.buffer, spare->alloc.offset, spare->alloc.size, spare->serial);
         D3dDeferFree(r->child.device, spare->serial, &spare->alloc);
         free_cbv(r->child.device, spare->serial, spare->cbv);
     }
@@ -178,7 +179,7 @@ static void free_spares(D3dResource *r)
     r->buf.spares = nullptr;
 }
 
-UINT D3dBufferCbv(D3dResource *r, UINT offset, UINT size)
+UINT D3dBufferCbv(D3dResource *r, UINT offset, UINT size, BOOL pinned)
 {
     if (offset >= r->buf.size)
         return 0;
@@ -187,7 +188,7 @@ UINT D3dBufferCbv(D3dResource *r, UINT offset, UINT size)
     if (r->buf.cb_chunk && !offset && D3D_MIN(size, whole) == whole)
         return r->buf.cb_cbv;
     if (offset || D3D_MIN(size, whole) != whole)
-        return D3dCbvIndex(r->child.device, r->buf.buffer, r->buf.offset + offset, size);
+        return D3dCbvIndex(r->child.device, r->buf.buffer, r->buf.offset + offset, size, pinned);
     /* the usual whole-range binding has its own descriptor, carried along by renames. */
     if (r->buf.cbv)
         return r->buf.cbv;
@@ -607,7 +608,7 @@ static D3dResource *new_resource(D3dDevice *device, D3D11_RESOURCE_DIMENSION dim
 
 static BOOL upload_buffer(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, const void *data, UINT size)
 {
-    if (device->victoria3 && size > (4u << 20)) {
+    if (device->map_streaming && size > (4u << 20)) {
         VkCommandBuffer cmd = D3dInitCommands(device);
         for (UINT start = 0; start < size;) {
             UINT count = D3D_MIN(size - start, 4u << 20);
@@ -970,7 +971,7 @@ static HRESULT upload_texture(D3dDevice *device, D3dResource *r, const D3D11_SUB
          * uploads on complete block rows, including the partial final block.
          * Hold the init lock until the copies referencing these slices are
          * recorded so a concurrent submit cannot retire their serial early. */
-        if (device->victoria3 && e.depth == 1 && r->tex.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+        if (device->map_streaming && e.depth == 1 && r->tex.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
             size > (4ull << 20)) {
             UINT batch = D3D_MAX(1u, (4u << 20) / row);
             VkCommandBuffer cmd = D3dInitCommands(device);
@@ -1234,7 +1235,7 @@ static HRESULT create_texture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimens
         VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = 1;
         dep.pImageMemoryBarriers = &barrier;
-        if (device->victoria3 && data && !shared && layers == 1 && depth == 1 &&
+        if (device->map_streaming && data && !shared && layers == 1 && depth == 1 &&
             dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && r->tex.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
             !(f->flags & D3D_FORMAT_PLANAR)) {
             hr = stream_map(device, r, data, &dep);

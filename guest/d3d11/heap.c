@@ -10,7 +10,37 @@ typedef struct D3dCbvEntry {
     VkBuffer buffer;
     VkDeviceSize offset, size;
     UINT index;
+    UINT64 last_use;
 } D3dCbvEntry;
+
+static UINT heap_pop_ready(D3dHeap *heap, UINT kind, UINT64 completed, BOOL scan_all)
+{
+    UINT count = heap->freed[kind].count;
+    if (!count)
+        return 0;
+    UINT cap = heap->freed[kind].capacity;
+    UINT head = heap->freed[kind].head;
+    if (heap->freed[kind].serial[head] <= completed) {
+        UINT index = heap->freed[kind].index[head];
+        heap->freed[kind].head = (head + 1) % cap;
+        heap->freed[kind].count--;
+        return index;
+    }
+    if (!scan_all)
+        return 0;
+    for (UINT i = 1; i < count; i++) {
+        UINT pos = (head + i) % cap;
+        if (heap->freed[kind].serial[pos] <= completed) {
+            UINT index = heap->freed[kind].index[pos];
+            UINT last = (head + count - 1) % cap;
+            heap->freed[kind].index[pos] = heap->freed[kind].index[last];
+            heap->freed[kind].serial[pos] = heap->freed[kind].serial[last];
+            heap->freed[kind].count--;
+            return index;
+        }
+    }
+    return 0;
+}
 
 UINT D3dHeapAlloc(D3dDevice *device, UINT kind)
 {
@@ -19,20 +49,46 @@ UINT D3dHeapAlloc(D3dDevice *device, UINT kind)
     AcquireSRWLockExclusive(&heap->lock);
     UINT64 completed = device->completed;
     /* reuse a freed index the gpu is done with, else take a new one. */
-    for (UINT i = 0; i < heap->freed[kind].count; i++)
-        if (heap->freed[kind].serial[i] <= completed) {
-            index = heap->freed[kind].index[i];
-            heap->freed[kind].count--;
-            heap->freed[kind].index[i] = heap->freed[kind].index[heap->freed[kind].count];
-            heap->freed[kind].serial[i] = heap->freed[kind].serial[heap->freed[kind].count];
-            break;
-        }
+    index = heap_pop_ready(heap, kind, completed, FALSE);
     if (!index && heap->next[kind] < heap->capacity[kind])
         index = heap->next[kind]++;
     ReleaseSRWLockExclusive(&heap->lock);
-    if (!index)
-        D3dLog("d3d11: descriptor heap %u is full", kind);
-    return index;
+    if (index)
+        return index;
+
+    /* heap appears full: refresh GPU progress, collect deferred garbage, and sweep cached CBVs. */
+    completed = D3dCompleted(device);
+    if (kind == D3D_HEAP_UNIFORM_BUFFER)
+        D3dCbvSweep(device, completed, TRUE);
+    AcquireSRWLockExclusive(&heap->lock);
+    index = heap_pop_ready(heap, kind, device->completed, TRUE);
+    if (!index && heap->next[kind] < heap->capacity[kind])
+        index = heap->next[kind]++;
+    BOOL has_pending = heap->freed[kind].count != 0;
+    ReleaseSRWLockExclusive(&heap->lock);
+    if (index)
+        return index;
+
+    /* last resort: wait for already-submitted GPU work so in-flight descriptors can be reclaimed. */
+    UINT64 submitted = device->next_serial > 1 ? device->next_serial - 1 : 0;
+    if (submitted > device->completed &&
+        (has_pending || device->garbage_count || (kind == D3D_HEAP_UNIFORM_BUFFER && device->cbv_count))) {
+        D3dWaitSerial(device, submitted);
+        if (kind == D3D_HEAP_UNIFORM_BUFFER)
+            D3dCbvSweep(device, device->completed, TRUE);
+        AcquireSRWLockExclusive(&heap->lock);
+        index = heap_pop_ready(heap, kind, device->completed, TRUE);
+        if (!index && heap->next[kind] < heap->capacity[kind])
+            index = heap->next[kind]++;
+        ReleaseSRWLockExclusive(&heap->lock);
+        if (index)
+            return index;
+    }
+
+    LONG logged = InterlockedIncrement(&heap->full_logs[kind]);
+    if (logged <= 4 || (logged & (logged - 1)) == 0)
+        D3dLog("d3d11: descriptor heap %u is full (count=%ld)", kind, logged);
+    return 0;
 }
 
 UINT D3dHeapAllocRange(D3dDevice *device, UINT kind, UINT count)
@@ -51,26 +107,42 @@ UINT D3dHeapAllocRange(D3dDevice *device, UINT kind, UINT count)
 static void heap_release(D3dDevice *device, UINT kind, UINT index, UINT64 serial)
 {
     D3dHeap *heap = &device->heap;
+    if (serial <= device->completed)
+        serial = 0;
     AcquireSRWLockExclusive(&heap->lock);
     if (heap->freed[kind].count == heap->freed[kind].capacity) {
-        UINT capacity = heap->freed[kind].capacity ? heap->freed[kind].capacity * 2 : 256;
-        UINT *index_array = heap->freed[kind].index
-                                ? HeapReAlloc(GetProcessHeap(), 0, heap->freed[kind].index, capacity * sizeof(UINT))
-                                : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(UINT));
-        if (index_array)
+        UINT old_cap = heap->freed[kind].capacity;
+        UINT capacity = old_cap ? old_cap * 2 : 256;
+        UINT *index_array = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(UINT));
+        UINT64 *serial_array = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(UINT64));
+        if (index_array && serial_array) {
+            for (UINT i = 0; i < heap->freed[kind].count; i++) {
+                UINT pos = (heap->freed[kind].head + i) % old_cap;
+                index_array[i] = heap->freed[kind].index[pos];
+                serial_array[i] = heap->freed[kind].serial[pos];
+            }
+            HeapFree(GetProcessHeap(), 0, heap->freed[kind].index);
+            HeapFree(GetProcessHeap(), 0, heap->freed[kind].serial);
             heap->freed[kind].index = index_array;
-        UINT64 *serial_array =
-            heap->freed[kind].serial
-                ? HeapReAlloc(GetProcessHeap(), 0, heap->freed[kind].serial, capacity * sizeof(UINT64))
-                : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(UINT64));
-        if (serial_array)
             heap->freed[kind].serial = serial_array;
-        if (index_array && serial_array)
+            heap->freed[kind].head = 0;
             heap->freed[kind].capacity = capacity;
+        } else {
+            HeapFree(GetProcessHeap(), 0, index_array);
+            HeapFree(GetProcessHeap(), 0, serial_array);
+        }
     }
     if (heap->freed[kind].count < heap->freed[kind].capacity) {
-        heap->freed[kind].index[heap->freed[kind].count] = index;
-        heap->freed[kind].serial[heap->freed[kind].count] = serial;
+        UINT cap = heap->freed[kind].capacity;
+        UINT pos;
+        if (!serial) {
+            heap->freed[kind].head = (heap->freed[kind].head + cap - 1) % cap;
+            pos = heap->freed[kind].head;
+        } else {
+            pos = (heap->freed[kind].head + heap->freed[kind].count) % cap;
+        }
+        heap->freed[kind].index[pos] = index;
+        heap->freed[kind].serial[pos] = serial;
         heap->freed[kind].count++;
     }
     ReleaseSRWLockExclusive(&heap->lock);
@@ -238,7 +310,7 @@ HRESULT D3dHeapInit(D3dDevice *device)
         p12.maxDescriptorSetUpdateAfterBindSampledImages, p12.maxDescriptorSetUpdateAfterBindStorageImages,
         p12.maxDescriptorSetUpdateAfterBindSamplers,      p12.maxDescriptorSetUpdateAfterBindUniformBuffers,
     };
-    static const UINT wanted[D3D_HEAP_KINDS] = {1 << 18, 1 << 16, 1 << 16, 1 << 16, 4096 + 1, 1 << 17};
+    static const UINT wanted[D3D_HEAP_KINDS] = {1 << 18, 1 << 16, 1 << 16, 1 << 16, 4096 + 1, 1 << 19};
     VkDescriptorSetLayoutBinding bindings[D3D_HEAP_KINDS];
     VkDescriptorBindingFlags flags[D3D_HEAP_KINDS];
     VkDescriptorPoolSize sizes[D3D_HEAP_KINDS];
@@ -330,10 +402,11 @@ static UINT64 cbv_hash(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size)
 }
 
 /* cached per range, made the first time it is bound. */
-UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size)
+UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, BOOL pinned)
 {
     size = D3D_MIN(size, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
     UINT64 hash = cbv_hash(buffer, offset, size);
+    UINT64 use_serial = pinned ? UINT64_MAX : device->next_serial;
     AcquireSRWLockShared(&device->cbv_lock);
     if (device->cbv_capacity) {
         UINT mask = device->cbv_capacity - 1;
@@ -343,12 +416,19 @@ UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDevi
                 break;
             if (e->buffer == buffer && e->offset == offset && e->size == size) {
                 UINT index = e->index;
+                if (e->last_use < use_serial)
+                    e->last_use = use_serial;
                 ReleaseSRWLockShared(&device->cbv_lock);
                 return index;
             }
         }
     }
+    UINT current_count = device->cbv_count;
     ReleaseSRWLockShared(&device->cbv_lock);
+
+    UINT soft_cap = D3D_MIN(D3D_MAX(device->heap.capacity[D3D_HEAP_UNIFORM_BUFFER] / 4, 4096u), 65536u);
+    if (current_count >= soft_cap)
+        D3dCbvSweep(device, device->completed, FALSE);
 
     UINT index = D3dHeapAlloc(device, D3D_HEAP_UNIFORM_BUFFER);
     if (!index)
@@ -380,16 +460,71 @@ UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDevi
                                           device->cbv[i].size == size))
             i = (i + 1) & mask;
         if (!device->cbv[i].buffer) {
-            device->cbv[i] = (D3dCbvEntry){buffer, offset, size, index};
+            device->cbv[i] = (D3dCbvEntry){buffer, offset, size, index, use_serial};
             device->cbv_count++;
         } else {
             /* another thread made it first. */
+            if (device->cbv[i].last_use < use_serial)
+                device->cbv[i].last_use = use_serial;
             D3dHeapFree(device, D3D_HEAP_UNIFORM_BUFFER, index);
             index = device->cbv[i].index;
         }
+    } else {
+        /* table failed to grow: return descriptor when this submission completes so it cannot leak. */
+        D3dHeapFree(device, D3D_HEAP_UNIFORM_BUFFER, index);
     }
     ReleaseSRWLockExclusive(&device->cbv_lock);
     return index;
+}
+
+static void cbv_erase_at(D3dDevice *device, UINT i)
+{
+    UINT mask = device->cbv_capacity - 1;
+    device->cbv[i] = (D3dCbvEntry){0};
+    device->cbv_count--;
+    for (UINT j = (i + 1) & mask; device->cbv[j].buffer; j = (j + 1) & mask) {
+        D3dCbvEntry move = device->cbv[j];
+        device->cbv[j] = (D3dCbvEntry){0};
+        UINT k = (UINT)(cbv_hash(move.buffer, move.offset, move.size) >> 32) & mask;
+        while (device->cbv[k].buffer)
+            k = (k + 1) & mask;
+        device->cbv[k] = move;
+    }
+}
+
+void D3dCbvSweep(D3dDevice *device, UINT64 completed, BOOL aggressive)
+{
+    if (!device->cbv_count)
+        return;
+    UINT64 cutoff = aggressive ? completed : (completed > 8 ? completed - 8 : 0);
+    if (!cutoff && !aggressive)
+        return;
+    AcquireSRWLockExclusive(&device->cbv_lock);
+    UINT cap = device->cbv_capacity;
+    for (UINT i = 0; i < cap; i++) {
+        while (device->cbv[i].buffer && device->cbv[i].last_use != UINT64_MAX &&
+               device->cbv[i].last_use <= cutoff) {
+            heap_release(device, D3D_HEAP_UNIFORM_BUFFER, device->cbv[i].index, 0);
+            cbv_erase_at(device, i);
+        }
+    }
+    ReleaseSRWLockExclusive(&device->cbv_lock);
+}
+
+void D3dCbvForgetRange(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, UINT64 serial)
+{
+    if (!buffer || !size || !device->cbv_count)
+        return;
+    VkDeviceSize end = offset + size;
+    AcquireSRWLockExclusive(&device->cbv_lock);
+    UINT cap = device->cbv_capacity;
+    for (UINT i = 0; i < cap; i++) {
+        while (device->cbv[i].buffer == buffer && device->cbv[i].offset >= offset && device->cbv[i].offset < end) {
+            heap_release(device, D3D_HEAP_UNIFORM_BUFFER, device->cbv[i].index, serial);
+            cbv_erase_at(device, i);
+        }
+    }
+    ReleaseSRWLockExclusive(&device->cbv_lock);
 }
 
 void D3dCbvForgetBuffer(D3dDevice *device, VkBuffer buffer)

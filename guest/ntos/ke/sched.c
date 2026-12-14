@@ -239,9 +239,12 @@ void KiInsertReadyThread(PKTHREAD thread)
     int prio = thread->Priority;
     thread->State = Ready;
     InsertTailList(&KiReadyListHead[prio], &thread->ReadyListEntry);
-    KiReadySummary |= 1u << prio;
-    if (SharedUserData)
-        SharedUserData->MimeReadyThreads = KiReadySummary;
+    ULONG bit = 1u << prio;
+    if (!(KiReadySummary & bit)) {
+        KiReadySummary |= bit;
+        if (SharedUserData)
+            SharedUserData->MimeReadyThreads = KiReadySummary;
+    }
 }
 
 /*
@@ -302,6 +305,14 @@ void KiInterruptThread(PKTHREAD thread)
 static PKPRCB pick_processor(PKTHREAD thread)
 {
     PKPRCB self = KeGetCurrentPrcb(), idle = nullptr, low = nullptr;
+    BOOLEAN self_idle = self->CurrentThread == self->IdleThread;
+    /* fast path: the thread's last processor is idle and polling (highest possible non-self rank 3). */
+    if (!self_idle && thread->Processor < KeNumberProcessors && (thread->Affinity >> thread->Processor & 1)) {
+        PKPRCB prev = KiProcessorBlock[thread->Processor];
+        if (prev && !prev->DispatchPending && prev->CurrentThread == prev->IdleThread &&
+            prev->IdleState == KI_IDLE_POLLING)
+            return prev;
+    }
     int low_prio = thread->Priority, best = 0;
     for (ULONG i = 0; i < KeNumberProcessors; i++) {
         PKPRCB p = KiProcessorBlock[i];
@@ -313,13 +324,60 @@ static PKPRCB pick_processor(PKTHREAD thread)
             if (!idle || rank > best) {
                 idle = p;
                 best = rank;
+                if (best == 4 || (!self_idle && best == 3))
+                    return idle;
             }
-        } else if (cur->Priority < low_prio || (cur->Priority == low_prio && low && p == self)) {
+        } else if (!idle && (cur->Priority < low_prio || (cur->Priority == low_prio && low && p == self))) {
             low = p;
             low_prio = cur->Priority;
         }
     }
     return idle ? idle : low;
+}
+
+/*
+ * whether a zero-delay yield by thread on prcb should put it back on the ready queue and switch.
+ * avoids futile yields against lower-priority threads and cache-thrashing steals from idle cpus
+ * that are already waking up to take a ready same-priority peer. dispatcher lock held.
+ */
+BOOLEAN KiShouldYield(PKPRCB prcb, PKTHREAD thread)
+{
+    ULONG higher_or_eq = KiReadySummary >> thread->Priority;
+    if (!higher_or_eq)
+        return FALSE;
+    ULONG64 cpu_bit = 1ull << prcb->Number;
+    ULONG64 idle_cpus = ~KiActiveCpuMask & KiAllProcessors();
+    if (higher_or_eq > 1) {
+        ULONG higher = thread->Priority < 31 ? (KiReadySummary & ~((1u << (thread->Priority + 1)) - 1)) : 0;
+        for (ULONG s = higher; s;) {
+            int prio = 31 - __builtin_clz(s);
+            PLIST_ENTRY head = &KiReadyListHead[prio];
+            for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+                PKTHREAD t = CONTAINING_RECORD(e, KTHREAD, ReadyListEntry);
+                if (t->Affinity & cpu_bit)
+                    return TRUE;
+            }
+            s &= ~(1u << prio);
+        }
+    }
+    if (higher_or_eq & 1) {
+        PLIST_ENTRY head = &KiReadyListHead[thread->Priority];
+        ULONG eligible = 0;
+        ULONG64 cover = 0;
+        for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+            PKTHREAD t = CONTAINING_RECORD(e, KTHREAD, ReadyListEntry);
+            if (!(t->Affinity & cpu_bit))
+                continue;
+            ULONG64 free_for_t = t->Affinity & idle_cpus;
+            if (!free_for_t)
+                return TRUE;
+            eligible++;
+            cover |= free_for_t;
+            if (eligible > (ULONG)__builtin_popcountll(cover))
+                return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 /* dispatcher lock held. */
@@ -578,23 +636,28 @@ void KiSwapThread(void)
     prcb->CurrentThread = next;
     prcb->ContextSwitches++;
     next->ContextSwitches++;
+    ULONG64 switched_out = HalReadCounter();
     /* a busy processor ticks for its quanta, an idle one sleeps until its next timer. */
     if ((old == prcb->IdleThread) != (next == prcb->IdleThread)) {
         if (old == prcb->IdleThread) {
             if (prcb->Number < 64)
                 KiActiveCpuMask |= 1ull << prcb->Number;
-            prcb->TickTime = KiQueryInterruptTime();
             /* an idle wait left in an interrupt: the processor no longer watches its flags, see KiRequestDispatch. */
             prcb->IdleState = KI_IDLE_RUNNING;
-            KiCatchUpClockTick();
+            prcb->TickTime = KiCatchUpClockTickAt(switched_out);
         } else if (prcb->Number < 64) {
             KiActiveCpuMask &= ~(1ull << prcb->Number);
         }
         KiProgramNextTimer();
     }
+#ifdef __x86_64__
+    /* lazy TLB: the idle thread only runs kernel code (mapped identically in every root), so keep CR3 warm. */
+    if (next != prcb->IdleThread && next->ApcStateProcess->DirectoryTableBase)
+        KiSwitchAddressSpace(next->ApcStateProcess);
+#else
     if (next->ApcStateProcess != old->ApcStateProcess && next->ApcStateProcess->DirectoryTableBase)
         KiSwitchAddressSpace(next->ApcStateProcess);
-    ULONG64 switched_out = HalReadCounter();
+#endif
     /* the level is the thread's while it runs: the next thread finds its own when it resumes, as windows keeps a wait irql. */
     KIRQL irql = KeGetPcr()->Irql;
 #ifdef __x86_64__

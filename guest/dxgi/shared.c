@@ -37,9 +37,9 @@ static BOOL wants_fifo_queue(const MimeVkProfile *profile)
     if (profile->windowed)
         return TRUE;
 
-    /* Victoria 3 creates its D3D11 device before creating the window swapchain. */
+    /* Victoria 3 and Hearts of Iron IV create their D3D11 device before creating the window swapchain. */
     HMODULE image = GetModuleHandleW(nullptr);
-    return image && image == GetModuleHandleW(L"victoria3.exe");
+    return image && (image == GetModuleHandleW(L"victoria3.exe") || image == GetModuleHandleW(L"hoi4.exe"));
 }
 
 HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const void *profile, UINT profile_size,

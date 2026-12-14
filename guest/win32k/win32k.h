@@ -864,6 +864,7 @@ ULONG_PTR CallProcShown(WND_CLASS *cls, WNDPROC proc, BOOLEAN proc_ansi, BOOLEAN
 #define WNDF_HOST_PLACED 0x1000000 /* the host tells where the window is, a wayland compositor does not. */
 #define WNDF_PRESENTS 0x2000000    /* a swap chain or a GL context asked where the window lies, so it has a layer. */
 #define WNDF_D3D_PAINT_RETRY 0x04000000 /* one dispatch left the D3D helper's update unchanged. */
+#define WNDF_INITIAL_LAYOUT 0x08000000
 #define WNDF_HIDDENPOPUP 0x40000000 /* hidden with its owner and shown again with it, WNDS_HIDDENPOPUP. */
 
 /* caption buttons for hot and pressed tracking. */

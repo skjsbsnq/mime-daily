@@ -248,10 +248,12 @@ bool at_type(Parser *p)
         return false;
     if (t->ident == p->k.k_unsigned || t->ident == p->k.k_struct)
         return true;
+    Symbol *s = lookup(p, t->ident);
+    if (s && s->kind == SYM_VAR)
+        return false;
     uint8_t object;
     if (builtin_type(p, t->ident, &object))
         return true;
-    Symbol *s = lookup(p, t->ident);
     return s && (s->kind == SYM_TYPE || s->kind == SYM_STRUCT);
 }
 
@@ -978,9 +980,16 @@ static void parse_cbuffer(Parser *p, bool tbuffer)
         recover(p);
         return;
     }
-    for (uint32_t i = 0; i < p->prog->buffer_count; i++)
-        if (p->prog->buffers[i]->name == b->name)
+    for (uint32_t i = 0; i < p->prog->buffer_count; i++) {
+        HlBuffer *prior = p->prog->buffers[i];
+        if (prior->name != b->name)
+            continue;
+        if (tbuffer || prior->tbuffer || b->register_count != 1 || prior->register_count != 1 ||
+            b->registers->kind != 'b' || prior->registers->kind != 'b' ||
+            b->registers->index != prior->registers->index || b->registers->space != prior->registers->space ||
+            b->registers->profile != prior->registers->profile)
             redefinition(p, b->name, name->loc);
+    }
     HL_PUSH(h, p->prog->buffers, p->prog->buffer_count, p->prog->buffer_capacity, b);
     uint32_t last = ~0u;
     while (!at_punct(p, '}') && peek(p)->kind != TK_EOF && !hl_too_many_errors(h)) {

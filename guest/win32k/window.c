@@ -1456,6 +1456,10 @@ void WndSetPos(WND *w, WND *after_wnd, LONG x, LONG y, LONG cx, LONG cy, UINT fl
         MsgSend(w, WM_CHILDACTIVATE, 0, 0);
     if (!alive(w))
         goto done;
+    if ((w->Flags & WNDF_INITIAL_LAYOUT) && (pos.flags & SWP_SHOWWINDOW)) {
+        w->Flags &= ~WNDF_INITIAL_LAYOUT;
+        client_moved = client_sized = TRUE;
+    }
     pos.flags |= (moved ? 0 : SWP_NOMOVE) | (sized ? 0 : SWP_NOSIZE) | (client_moved ? 0 : SWP_NOCLIENTMOVE) |
                  (client_sized ? 0 : SWP_NOCLIENTSIZE);
     RECT final = w->WindowRect;
@@ -3056,7 +3060,9 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
         goto fail;
     w->Flags |= WNDF_SENT_CREATE;
 
-    if (!(w->Flags & WNDF_DESTROYING)) {
+    if (!(style & (WS_CHILD | WS_POPUP)) && !(w->Style & WS_VISIBLE)) {
+        w->Flags |= WNDF_INITIAL_LAYOUT;
+    } else if (!(w->Flags & WNDF_DESTROYING)) {
         MsgSend(w, WM_SIZE, SIZE_RESTORED,
                 MAKELPARAM(w->ClientRect.right - w->ClientRect.left, w->ClientRect.bottom - w->ClientRect.top));
         RECT c = w->ClientRect;

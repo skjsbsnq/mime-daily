@@ -259,7 +259,9 @@ typedef struct _KPRCB {
      */
     ULONG64 FastServices[KI_FAST_SERVICE_KINDS], FastServicesLocked, FastWin32Services, FastInterrupts,
         FastInterruptsLocked;
-    volatile ULONG ActiveAsid; /* ASID currently loaded in CR3 on this processor (0 for system/idle). */
+    volatile ULONG ActiveAsid;   /* ASID currently loaded in CR3 on this processor (0 for system/idle). */
+    volatile ULONG64 ActiveCr3;  /* physical CR3 currently loaded on this processor. */
+    volatile ULONG64 EvictCr3;   /* non-zero physical CR3 an idle processor must switch off before it is freed. */
 } KPRCB, *PKPRCB;
 
 #define KI_UNLOCK_TIMER 1 /* the timer is to be set to TimerArmed. */
@@ -557,6 +559,7 @@ NTSTATUS DbgkCheckLiveKernelDumpAvailability(void);
 void KiInitializeTimers(void);
 void KiClockInterrupt(PKTRAP_FRAME frame);
 void KiCatchUpClockTick(void);
+ULONG64 KiCatchUpClockTickAt(ULONG64 counter);
 ULONG64 KiQueryInterruptTime(void);
 ULONG64 KiQueryTickSystemTime(void);
 ULONG64 KiQpcFrequency(void);
@@ -567,6 +570,8 @@ void KiAttachProcess(PKPROCESS process);
 
 /* arch/<processor>/context.c: the processor specific half of threads, contexts and user mode entry. */
 void KiSwitchAddressSpace(PKPROCESS process);
+BOOLEAN KiShouldYield(PKPRCB prcb, PKTHREAD thread);
+void MmReapDeferredRoots(void);
 void KiSwapContext(PKTHREAD old, PKTHREAD next);
 /*
  * called and returns with interrupts masked. arm64 has the kernel lock on both sides. x64 comes without it, and

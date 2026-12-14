@@ -144,6 +144,11 @@ static DECLSPEC_NORETURN void idle_loop(void)
         KiDisableInterrupts();
         /* a thread that waits in a service without the kernel lock leaves it set, see KiFastSystemService. */
         KeGetPcr()->UserMode = 0;
+        if (__atomic_load_n(&prcb->EvictCr3, __ATOMIC_ACQUIRE)) {
+            ULONG64 evict = __atomic_exchange_n(&prcb->EvictCr3, 0, __ATOMIC_SEQ_CST);
+            if (evict && prcb->ActiveCr3 == evict && PsInitialSystemProcess)
+                KiSwitchAddressSpace(&PsInitialSystemProcess->Pcb);
+        }
         if (KiKernelLock[KI_LOCK_OWNER] == prcb->Number) {
             /* dpcs, and a switch that hands the lock to the next thread. */
             KiDispatchPendingWork();
@@ -164,6 +169,7 @@ static DECLSPEC_NORETURN void idle_loop(void)
         PspReapDeadThreads();
         if (prcb->Number == 0 && MmDiscardIdleDue()) {
             KiAcquireKernelLock();
+            MmReapDeferredRoots();
             MmDiscardIdle();
             /* MmDiscardIdle may wake the trim thread and yield the processor without the lock. */
             if (KiKernelLock[KI_LOCK_OWNER] == prcb->Number)

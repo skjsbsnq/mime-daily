@@ -353,6 +353,7 @@ typedef struct MvkWsi {
     bool mailbox_extra_images; /* independent Acquire experiment; never coalesces jobs. */
     bool mailbox_extra_frames; /* optional presenter resources for the extra images experiment. */
     bool opaque_fastpath; /* full opaque layers do not need an alpha-only draw. */
+    bool opaque_hoi4;
     bool gpu_profile;
     bool mailbox_blocked; /* sticky after multiple swapchains/queues or a failed ready submission. */
     bool mailbox_created;
@@ -434,6 +435,7 @@ static MvkWsi *wsi_of(MvkConnection *c)
     /* Throughput improves, but DX12 unlimited-frame P99 regressed in ABBA.
      * Keep this independent experiment off until that trade-off is resolved. */
     w->opaque_fastpath = opaque && !strcmp(opaque, "1");
+    w->opaque_hoi4 = !opaque; /* an explicit 0 still opts out. */
     const char *gpu = getenv("MIME_VK_GPU_PROFILE");
     w->gpu_profile = c->profile && gpu && !strcmp(gpu, "1");
 #ifdef __linux__
@@ -3095,7 +3097,10 @@ static bool show_ex_body(MvkConnection *c, Presenter *p, VkQueue render, uint32_
         p->owner = s->serial;
         p->owner_seen = now;
     }
-    bool opaque = w->opaque_fastpath && p->source && owner && !p->opaque_shared && full_opaque_frame(s, frame);
+    /* Only the non-FIFO DX11 path uses per-image wait semaphores. */
+    bool native = w->opaque_hoi4 && s->image_semaphore && frame->hoi4_native &&
+                  s->extent.width == want.width && s->extent.height == want.height;
+    bool opaque = (w->opaque_fastpath || native) && p->source && owner && !p->opaque_shared && full_opaque_frame(s, frame);
     bool split = fifo && fifo_handoff && p->wayland_surface && frame->subsurface && owner && !re_show &&
                  now >= p->want_last_until;
     if (fifo && p->last_queue && (p->last_queue == fifo) != split && has_window_images(p)) {

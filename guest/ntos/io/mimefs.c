@@ -1863,7 +1863,8 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
     if (!write && length <= MIMEFS_CHUNK && !MmVerifyPool &&
         pa >= HalBootInfo->ram_base && length <= HalBootInfo->ram_size &&
         pa - HalBootInfo->ram_base <= HalBootInfo->ram_size - length &&
-        !strcmp((const char *)PsCurrentProcess()->ImageFileName, "victoria3.exe")) {
+        (!strcmp((const char *)PsCurrentProcess()->ImageFileName, "victoria3.exe") ||
+         !strcmp((const char *)PsCurrentProcess()->ImageFileName, "hoi4.exe"))) {
         ULONG64 got = 0;
         NTSTATUS st = host_status(HalHypercallUnlocked(MIME_HC_FS_READ, fcb->HostHandle, offset,
                                                       pa, length, 0, 0, &got), FALSE);

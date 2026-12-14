@@ -322,17 +322,22 @@ void KiChargeServiceTime(PKPRCB prcb, ULONG64 start_counter, BOOLEAN dpc)
 }
 
 /* dispatcher lock held. refreshes shared time after a tickless idle period and claims the clock if its owner sleeps. */
-void KiCatchUpClockTick(void)
+ULONG64 KiCatchUpClockTickAt(ULONG64 counter)
 {
     PKPRCB prcb = KeGetCurrentPrcb();
     if (g_timer_cpu < 64 && !(KiActiveCpuMask & (1ull << g_timer_cpu)))
         g_timer_cpu = prcb->Number;
-    ULONG64 counter = HalReadCounter();
     ULONG64 now = HalCounterToHns(counter - g_boot_counter);
     if (now >= g_next_tick) {
         g_next_tick += ((now - g_next_tick) / KI_CLOCK_TICK_HNS + 1) * KI_CLOCK_TICK_HNS;
         update_shared_time(counter);
     }
+    return now;
+}
+
+void KiCatchUpClockTick(void)
+{
+    (void)KiCatchUpClockTickAt(HalReadCounter());
 }
 
 /* interrupts masked. */

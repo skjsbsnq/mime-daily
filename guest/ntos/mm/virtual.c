@@ -1714,12 +1714,79 @@ void MmDeleteAddressSpace(PMMADDRESS_SPACE as)
     MiUnlockAddressSpace(as);
 }
 
+#ifdef __x86_64__
+static volatile LONG g_deferred_roots_lock;
+static ULONG64 g_deferred_roots[MAXIMUM_PROCESSORS];
+static ULONG g_deferred_root_count;
+
+static BOOLEAN root_in_use(ULONG64 root)
+{
+    for (ULONG i = 0; i < KeNumberProcessors; i++) {
+        PKPRCB p = KiProcessorBlock[i];
+        if (p && __atomic_load_n(&p->ActiveCr3, __ATOMIC_SEQ_CST) == root)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+void MmReapDeferredRoots(void)
+{
+    if (!__atomic_load_n(&g_deferred_root_count, __ATOMIC_RELAXED))
+        return;
+    ULONG64 ready[MAXIMUM_PROCESSORS];
+    ULONG nready = 0;
+    ULONG64 state = KiAcquireRawLock(&g_deferred_roots_lock);
+    ULONG keep = 0;
+    for (ULONG i = 0; i < g_deferred_root_count; i++) {
+        ULONG64 root = g_deferred_roots[i];
+        if (!root_in_use(root))
+            ready[nready++] = root;
+        else
+            g_deferred_roots[keep++] = root;
+    }
+    g_deferred_root_count = keep;
+    KiReleaseRawLock(&g_deferred_roots_lock, state);
+    for (ULONG i = 0; i < nready; i++)
+        MmFreePage(ready[i]);
+}
+#else
+void MmReapDeferredRoots(void)
+{
+}
+#endif
+
 void MmFreeAddressSpaceRoot(PMMADDRESS_SPACE as)
 {
     MmDeleteAddressSpace(as);
-    if (as->RootPhys)
-        MmFreePage(as->RootPhys);
+    if (!as->RootPhys)
+        return;
+    ULONG64 root = as->RootPhys;
     as->RootPhys = 0;
+#ifdef __x86_64__
+    MmReapDeferredRoots();
+    PKPRCB self = KeGetCurrentPrcb();
+    if (self->ActiveCr3 == root && PsInitialSystemProcess)
+        KiSwitchAddressSpace(&PsInitialSystemProcess->Pcb);
+    BOOLEAN busy = FALSE;
+    for (ULONG i = 0; i < KeNumberProcessors; i++) {
+        PKPRCB p = KiProcessorBlock[i];
+        if (!p || p == self)
+            continue;
+        if (__atomic_load_n(&p->ActiveCr3, __ATOMIC_SEQ_CST) == root) {
+            __atomic_store_n(&p->EvictCr3, root, __ATOMIC_SEQ_CST);
+            KiRequestDispatch(i);
+            busy = TRUE;
+        }
+    }
+    if (busy) {
+        ULONG64 state = KiAcquireRawLock(&g_deferred_roots_lock);
+        if (g_deferred_root_count < MAXIMUM_PROCESSORS)
+            g_deferred_roots[g_deferred_root_count++] = root;
+        KiReleaseRawLock(&g_deferred_roots_lock, state);
+        return;
+    }
+#endif
+    MmFreePage(root);
 }
 
 /* -------------------------------------------------------- system services */

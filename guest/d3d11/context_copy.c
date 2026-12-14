@@ -85,6 +85,7 @@ HRESULT D3dCtxMap(D3dContext *c, ID3D11Resource *resource, UINT sub, D3D11_MAP t
         }
         if (FAILED(hr))
             return hr;
+        r->buf.map_count++;
         if (mapped) {
             mapped->pData = r->buf.mapped;
             mapped->RowPitch = mapped->DepthPitch = r->buf.size;
@@ -127,8 +128,11 @@ HRESULT D3dCtxMap(D3dContext *c, ID3D11Resource *resource, UINT sub, D3D11_MAP t
 void D3dCtxUnmap(D3dContext *c, ID3D11Resource *resource, UINT sub)
 {
     D3dResource *r = D3dResourceFrom(resource);
-    if (!r || r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+    if (!r || r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        if (r && c->type != D3D11_DEVICE_CONTEXT_DEFERRED && r->buf.map_count)
+            r->buf.map_count--;
         return;
+    }
     D3dResourceMarkWritten(r);
     if (r->usage != D3D11_USAGE_DYNAMIC)
         return;
@@ -189,13 +193,23 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     if (r->buf.mapped) {
         /* the gpu may be reading the mapped memory: take a new range and carry the old bytes over. */
         if (r->last_use > device->completed) {
-            renaming(c);
             BYTE *old = r->buf.mapped;
-            if (D3dBufferRename(device, r)) {
+            BOOL retired;
+            if (D3dBufferDiscardCb(device, r, &retired)) {
+                if (retired)
+                    D3dContextFlush(c);
                 if (offset || size < r->buf.size)
                     memcpy(r->buf.mapped, old, r->buf.size);
-            } else {
+            } else if (r->buf.cb_chunk) {
                 wait_idle(c, r, 0);
+            } else {
+                renaming(c);
+                if (D3dBufferRename(device, r)) {
+                    if (offset || size < r->buf.size)
+                        memcpy(r->buf.mapped, old, r->buf.size);
+                } else {
+                    wait_idle(c, r, 0);
+                }
             }
         }
         memcpy(r->buf.mapped + offset, data, size);

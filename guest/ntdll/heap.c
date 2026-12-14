@@ -58,7 +58,7 @@ typedef struct HEAP_LARGE {
 } HEAP_LARGE;
 MIME_STATIC_ASSERT(sizeof(HEAP_LARGE) % HEAP_GRANULE == 0, "HEAP_LARGE");
 
-typedef struct HEAP {
+typedef struct DECLSPEC_ALIGN(64) HEAP {
     ULONG Signature;
     ULONG Flags;
     RTL_CRITICAL_SECTION Lock;
@@ -77,8 +77,9 @@ typedef struct HEAP {
     BOOLEAN AllowArenas;
 } HEAP, *PHEAP;
 
-/* Copied into each heap so native and translated allocation paths share policy. */
-static BOOLEAN g_allow_arenas;
+/* Enabled by default so multi-threaded processes avoid single-lock heap contention;
+ * extra arenas are still created lazily on first actual lock contention. */
+static BOOLEAN g_allow_arenas = TRUE;
 static PHEAP g_heaps[64];
 static ULONG g_heap_count;
 static RTL_CRITICAL_SECTION g_heap_list_lock = {nullptr, -1, 0, nullptr, nullptr, 0};
@@ -157,7 +158,7 @@ static void unlock_heap(PHEAP heap, ULONG flags)
 /* Keep one public heap and one walk order. Only bins and their segment
  * boundary tags are private to an arena. RegionLock protects the shared
  * lists while a grow or a large allocation holds an individual arena. */
-#define HEAP_ARENAS 8
+#define HEAP_ARENAS 16
 
 static PHEAP region_owner(PHEAP arena)
 {
@@ -280,7 +281,18 @@ static HEAP_BLOCK *find_free(PHEAP heap, ULONG granules)
         while (mask) {
             ULONG b = word * 64 + (ULONG)__builtin_ctzll(mask);
             mask &= mask - 1;
-            for (HEAP_BLOCK *blk = heap->Bins[b]; blk; blk = free_links(blk)->Next) {
+            BOOLEAN has_higher = mask != 0;
+            if (!has_higher) {
+                for (ULONG w2 = word + 1; w2 < RTL_NUMBER_OF(heap->BinMask); w2++) {
+                    if (heap->BinMask[w2]) {
+                        has_higher = TRUE;
+                        break;
+                    }
+                }
+            }
+            ULONG limit = (b == bin && b >= HEAP_SMALL_BINS && b < HEAP_BINS - 1 && has_higher) ? 32 : ~0u;
+            ULONG scanned = 0;
+            for (HEAP_BLOCK *blk = heap->Bins[b]; blk && scanned < limit; blk = free_links(blk)->Next, scanned++) {
                 if (blk->Size >= granules)
                     return blk;
             }

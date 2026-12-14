@@ -3038,6 +3038,40 @@ static MimeRect area_over(const MimeUiPlace *place)
     return rect_empty(place->visible) ? (MimeRect){} : place->visible;
 }
 
+static bool is_hoi4_image(const MimeWinConfig *c)
+{
+    static const char name[] = "hoi4.exe";
+    uint32_t n = c->image_chars;
+    if (n < sizeof(name) - 1 || n > MIME_ARRAY_COUNT(c->image_path))
+        return false;
+    const uint16_t *base = c->image_path + n - (sizeof(name) - 1);
+    if (base != c->image_path && base[-1] != '\\' && base[-1] != '/')
+        return false;
+    for (size_t i = 0; i < sizeof(name) - 1; i++) {
+        uint16_t ch = base[i];
+        if ((ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch) != name[i])
+            return false;
+    }
+    return true;
+}
+
+/* At 150%, a native 2560x1600 surface rounds to 1707x1067 logical units,
+ * then 2561x1601 pixels. Avoid bilinearly filtering the whole frame for that
+ * 1-pixel fractional rounding error. The viewport keeps the compositor's logical size. */
+static bool native_fullscreen_layer(const UiWindow *w, const VkLayer *layer, const MimeUiFrame *f,
+                                    MimeRect dest, MimeRect image)
+{
+    const MimeWinConfig *c = &w->config;
+    const MimeRect *h = &f->host;
+    int64_t width = (int64_t)h->right - h->left, height = (int64_t)h->bottom - h->top;
+    return (c->flags & MIME_WIN_FULLSCREEN) && f->shown && !w->popup && layer->top && layer->viewport &&
+           surface_stretch(c) == 1.0 && !dest.left && !dest.top && dest.right == w->logical_width &&
+           dest.bottom == w->logical_height && width > 0 && height > 0 && f->pixel_width && f->pixel_height &&
+           llabs((int64_t)f->pixel_width - width) <= 1 && llabs((int64_t)f->pixel_height - height) <= 1 &&
+           !memcmp(&f->area, h, sizeof(*h)) && !memcmp(&f->client, h, sizeof(*h)) &&
+           !memcmp(&f->visible, h, sizeof(*h)) && !memcmp(&image, h, sizeof(*h));
+}
+
 bool mime_ui_vk_frame(uint32_t id, uint32_t source, const MimeUiPlace *place, MimeRect image, MimeUiFrame *frame)
 {
     pthread_mutex_lock(&g_windows_lock);
@@ -3061,6 +3095,7 @@ bool mime_ui_vk_frame(uint32_t id, uint32_t source, const MimeUiPlace *place, Mi
     frame->surface_height = w->pixels ? w->height : 0;
     frame->shown = w->shown && !(w->config.flags & MIME_WIN_MINIMIZED);
     frame->subsurface = true;
+    frame->hoi4_native = false;
     MimeRect area = area_over(place);
     frame->client = physical_rect(w, place->client);
     frame->area = physical_rect(w, area);
@@ -3084,6 +3119,11 @@ bool mime_ui_vk_frame(uint32_t id, uint32_t source, const MimeUiPlace *place, Mi
             MimeRect r = client_in_window(w, area);
             frame->pixel_width = (uint32_t)MIME_MAX(lround((r.right - r.left) * density), 0);
             frame->pixel_height = (uint32_t)MIME_MAX(lround((r.bottom - r.top) * density), 0);
+            if (native_fullscreen_layer(w, layer, frame, r, image)) {
+                frame->pixel_width = (uint32_t)(frame->host.right - frame->host.left);
+                frame->pixel_height = (uint32_t)(frame->host.bottom - frame->host.top);
+                frame->hoi4_native = is_hoi4_image(&w->config);
+            }
             moved = memcmp(&r, &layer->place, sizeof(r)) != 0 || layer->order != place->order;
         }
     } else {

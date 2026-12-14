@@ -10,42 +10,54 @@ LIST_ENTRY PsActiveProcessHead;
 
 static PVOID *g_cid_table;
 static ULONG g_cid_capacity;
-/* a real lock: a thread is looked up by its id without the kernel lock, see KiFastSystemService. */
-static volatile LONG g_cid_lock;
+/* sharded real locks: threads are looked up by id without the kernel lock on many cpus at once. */
+#define CID_LOCK_SHARDS 16
+static struct {
+    volatile LONG lock;
+    UCHAR pad[64 - sizeof(LONG)];
+} g_cid_locks[CID_LOCK_SHARDS] __attribute__((aligned(64)));
 static USHORT g_next_asid = 1;
 static ULONG64 g_system_root;
 
 
 NTSTATUS PspAllocateId(PVOID object, PHANDLE id)
 {
-    ULONG64 state = KiAcquireRawLock(&g_cid_lock);
     for (ULONG i = 2; i < g_cid_capacity; i++) {
+        if (__atomic_load_n(&g_cid_table[i], __ATOMIC_RELAXED))
+            continue;
+        volatile LONG *lock = &g_cid_locks[i & (CID_LOCK_SHARDS - 1)].lock;
+        ULONG64 state = KiAcquireRawLock(lock);
         if (!g_cid_table[i]) {
             g_cid_table[i] = object;
-            KiReleaseRawLock(&g_cid_lock, state);
+            KiReleaseRawLock(lock, state);
             *id = (HANDLE)(ULONG_PTR)(i * 4);
             return STATUS_SUCCESS;
         }
+        KiReleaseRawLock(lock, state);
     }
-    KiReleaseRawLock(&g_cid_lock, state);
     return STATUS_INSUFFICIENT_RESOURCES;
 }
 
 void PspFreeId(HANDLE id)
 {
     ULONG i = (ULONG)((ULONG_PTR)id / 4);
-    ULONG64 state = KiAcquireRawLock(&g_cid_lock);
-    if (i < g_cid_capacity)
-        g_cid_table[i] = nullptr;
-    KiReleaseRawLock(&g_cid_lock, state);
+    if (i >= g_cid_capacity)
+        return;
+    volatile LONG *lock = &g_cid_locks[i & (CID_LOCK_SHARDS - 1)].lock;
+    ULONG64 state = KiAcquireRawLock(lock);
+    g_cid_table[i] = nullptr;
+    KiReleaseRawLock(lock, state);
 }
 
 static PVOID lookup_cid(HANDLE id, POBJECT_TYPE type)
 {
     ULONG i = (ULONG)((ULONG_PTR)id / 4);
+    if (i >= g_cid_capacity)
+        return nullptr;
     PVOID object = nullptr;
-    ULONG64 state = KiAcquireRawLock(&g_cid_lock);
-    if (i < g_cid_capacity && g_cid_table[i] && OBJECT_TO_HEADER(g_cid_table[i])->Type == type) {
+    volatile LONG *lock = &g_cid_locks[i & (CID_LOCK_SHARDS - 1)].lock;
+    ULONG64 state = KiAcquireRawLock(lock);
+    if (g_cid_table[i] && OBJECT_TO_HEADER(g_cid_table[i])->Type == type) {
         /* an object on its way out is still listed until its end frees the id, and is no longer to be referenced. */
         OBJECT_HEADER *h = OBJECT_TO_HEADER(g_cid_table[i]);
         LONG_PTR count = __atomic_load_n(&h->PointerCount, __ATOMIC_RELAXED);
@@ -55,7 +67,7 @@ static PVOID lookup_cid(HANDLE id, POBJECT_TYPE type)
         if (count > 0)
             object = g_cid_table[i];
     }
-    KiReleaseRawLock(&g_cid_lock, state);
+    KiReleaseRawLock(lock, state);
     return object;
 }
 

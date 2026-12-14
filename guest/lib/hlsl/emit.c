@@ -1025,6 +1025,13 @@ void ir_bind(IrShader *s)
                 continue;
             if (pass == 2 && (slot != ~0u || globals))
                 continue;
+            if (!pass && used_b[slot & 255]) {
+                for (uint32_t prior = 0; prior < i; prior++) {
+                    IrCbuffer *other = &s->cbuffers[prior];
+                    if (other->used && other->buffer->name == b->name && other->slot == slot && other->space == space)
+                        hl_error(h, b->loc, 3003, "conflicting active definitions of '%s'", b->name);
+                }
+            }
             if (slot == ~0u) {
                 slot = 0;
                 while (slot < 255 && used_b[slot])

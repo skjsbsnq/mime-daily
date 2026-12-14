@@ -1606,6 +1606,22 @@ HlExpr *check_initializer(Parser *p, HlExpr *init, HlType **type, HlLoc loc)
     HlExpr **items = nullptr;
     uint32_t count = 0, capacity = 0;
     flatten_init(p, init, &items, &count, &capacity);
+    if (hl_resource_struct(t)) {
+        if (count != t->st->field_count) {
+            hl_error(h, loc, 3017, "incorrect number of resource initializers");
+            return error_expr(p, loc);
+        }
+        for (uint32_t index = 0; index < count; index++) {
+            if (!hl_type_equal(items[index]->type, t->st->fields[index].type)) {
+                hl_error(h, items[index]->loc, 3017, "incompatible resource initializer");
+                return error_expr(p, loc);
+            }
+        }
+        HlExpr *result = new_expr(p, E_CONSTRUCT, t, loc);
+        result->args = items;
+        result->arg_count = count;
+        return result;
+    }
     uint32_t total = 0;
     for (uint32_t i = 0; i < count; i++) {
         if (is_error(items[i]))
