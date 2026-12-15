@@ -856,7 +856,14 @@ int WINAPI MultiByteToWideChar(UINT cp, DWORD flags, LPCCH src, int src_len, LPW
             return 0;
         }
     } else if (resolved == CP_UTF8) {
-        if (flags & ~(DWORD)MB_ERR_INVALID_CHARS) {
+        /* The CRT calls MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED | MB_ERR_INVALID_CHARS, ...).
+         * When the process active code page is UTF-8 (activeCodePage UTF-8 manifest), accept the
+         * table-code-page composition/glyph flags for pseudo code pages and ignore them for UTF-8.
+         * Explicit CP_UTF8 keeps the documented flag restriction. */
+        DWORD allowed = MB_ERR_INVALID_CHARS;
+        if (cp <= CP_THREAD_ACP)
+            allowed |= MB_PRECOMPOSED | MB_COMPOSITE | MB_USEGLYPHCHARS;
+        if ((flags & ~allowed) || ((flags & MB_PRECOMPOSED) && (flags & MB_COMPOSITE))) {
             KbSetError(ERROR_INVALID_FLAGS);
             return 0;
         }
