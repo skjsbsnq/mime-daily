@@ -209,14 +209,9 @@ static void pad_open(const char *name)
         memset(made.keys, 0, sizeof(made.keys));
     made.has_rumble = bit(types, EV_FF) && ioctl(fd, EVIOCGBIT(EV_FF, sizeof(effects)), effects) >= 0 &&
                       bit(effects, FF_RUMBLE);
-    char label[96] = "";
-    if (ioctl(fd, EVIOCGNAME(sizeof(label)), label) < 0)
-        label[0] = 0;
     pthread_mutex_lock(&g_lock);
     made.id = ++g_next_id;
     *p = made;
-    mime_info("game controller %s: %s, %04x:%04x%s", name, label, id.vendor, id.product,
-              made.has_rumble ? ", rumble" : "");
     hide_shadowed();
     pthread_mutex_unlock(&g_lock);
 }

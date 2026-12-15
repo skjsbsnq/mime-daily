@@ -97,6 +97,14 @@ BOOL WsIsLoopbackV6(const IN6_ADDR *addr);
 /* the service and protocol tables, used by getaddrinfo and getnameinfo too. */
 BOOL WsServiceByName(const char *name, const char *proto, USHORT *port, const char **found_proto);
 const char *WsServiceByPort(USHORT port, const char *proto);
+/* the table entry of a service by name, or by port when name is null, with up to three aliases. */
+typedef struct {
+    const char *name;
+    USHORT port;
+    const char *proto;
+    const char *aliases[3];
+} WS_SERVICE_ENTRY;
+BOOL WsServiceEntry(const char *name, USHORT port, const char *proto, WS_SERVICE_ENTRY *entry);
 
 
 /* TRUE when s names an open socket. */

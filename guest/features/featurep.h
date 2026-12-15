@@ -59,6 +59,7 @@ typedef struct RUN {
     METER ConsoleMeter;
     ULONGLONG ConsoleTick;
     LONG PrintedPermille;
+    DWORD SpinnerFrame;
     BOOL BarShown;
     BOOL Finished;            /* The work ended well, the bar is full. */
     struct UI *Ui;

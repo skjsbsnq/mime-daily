@@ -301,6 +301,8 @@ EXPORTS
     NtUserNotifyWinEvent=_NtUserNotifyWinEvent@16
     NtUserSetWinEventHook=_NtUserSetWinEventHook@32
     NtUserUnhookWinEvent=_NtUserUnhookWinEvent@4
+    NtUserGetDpiForMonitor=_NtUserGetDpiForMonitor@16
+    NtUserGetHDevName=_NtUserGetHDevName@8
     NtUserLogicalToPerMonitorDPIPhysicalPoint=_NtUserLogicalToPerMonitorDPIPhysicalPoint@8 @257
     NtUserPerMonitorDPIPhysicalToLogicalPoint=_NtUserPerMonitorDPIPhysicalToLogicalPoint@8 @279
     NtUserShowOwnedPopups=_NtUserShowOwnedPopups@8 @332

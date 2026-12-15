@@ -15,6 +15,9 @@
 
 #define MIME_PATH_MAX 1024
 
+/* the name of mime's own directories, entries and ids wherever the host shares a namespace with other programs. */
+#define MIME_APP_ID "com.vexcited.mime"
+
 /* names the calling thread, as ps and debuggers show it. */
 #ifdef __APPLE__
 #define mime_set_thread_name(name) pthread_setname_np(name)

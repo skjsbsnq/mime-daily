@@ -257,6 +257,7 @@ EXPORTS
     GetDoubleClickTime=_GetDoubleClickTime@0
     GetDpiAwarenessContextForProcess=_GetDpiAwarenessContextForProcess@4
     GetDpiForSystem=_GetDpiForSystem@0
+    GetDpiForMonitorInternal=_GetDpiForMonitorInternal@16
     GetDpiForWindow=_GetDpiForWindow@4
     GetDpiFromDpiAwarenessContext=_GetDpiFromDpiAwarenessContext@4
     GetFocus=_GetFocus@0

@@ -2893,3 +2893,17 @@ _NtUserUnhookWinEvent@4:
     movl %esp, %edx
     int $0x2e
     retl $4
+    .p2align 4, 0x90
+    .globl _NtUserGetDpiForMonitor@16
+_NtUserGetDpiForMonitor@16:
+    movl $0x1441, %eax
+    movl %esp, %edx
+    int $0x2e
+    retl $16
+    .p2align 4, 0x90
+    .globl _NtUserGetHDevName@8
+_NtUserGetHDevName@8:
+    movl $0x1448, %eax
+    movl %esp, %edx
+    int $0x2e
+    retl $8

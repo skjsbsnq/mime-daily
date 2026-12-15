@@ -241,8 +241,6 @@ bool mime_vm_load_kernel(MimeVm *vm)
     boot->first_free_phys = MIME_ALIGN_UP(kernel_phys + span, 1ull << 21);
     boot->reserved_count = 0;
     vm->kernel_entry = kernel_virt + entry_rva;
-    mime_info("kernel loaded at %#llx (%u KiB), entry %#llx", (unsigned long long)kernel_virt, image_size / 1024,
-              (unsigned long long)vm->kernel_entry);
     ok = true;
 out:
     if (!ok)

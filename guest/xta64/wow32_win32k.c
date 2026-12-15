@@ -1177,6 +1177,16 @@ ULONG Mx32Win32kCall(ULONG number, const ULONG *a)
         }
         return (ULONG)MxCallService(number, v);
     }
+    case MIME_SVC_NtUserGetDpiForMonitor:
+        v[0] = (LONG64)(LONG)a[0];
+        v[1] = a[1];
+        v[2] = a[2];
+        v[3] = a[3];
+        return (ULONG)MxCallService(number, v);
+    case MIME_SVC_NtUserGetHDevName:
+        v[0] = (LONG64)(LONG)a[0];
+        v[1] = a[1];
+        return (ULONG)MxCallService(number, v);
     case MIME_SVC_NtUserGetObjectInformation:
     case MIME_SVC_NtUserSetObjectInformation:
     case MIME_SVC_NtUserBuildNameList:

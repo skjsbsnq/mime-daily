@@ -643,15 +643,57 @@ WINBASEAPI BOOL WINAPI Thread32Next(HANDLE snapshot, LPTHREADENTRY32 entry)
 
 /* ------------------------------------------------------------------ volumes */
 
-/* windows derives volume guids from the partition, these are made up from the drive letter. */
+/* queries MountPointManager for the volume GUID symlink of a drive letter, matching Windows. */
 #define VOLUME_NAME_CHARS 49
+#define IOCTL_MOUNTMGR_QUERY_POINTS_ 0x006D0008
 
-static void volume_name(WCHAR letter, LPWSTR out)
+/* a drive whose MountPointManager query is unavailable keeps the made-up identity the local VM understands. */
+static void synthetic_volume_name(WCHAR letter, LPWSTR out)
 {
     static const WCHAR hex[] = L"0123456789abcdef";
     wcscpy(out, L"\\\\?\\Volume{4d696d65-0000-00XX-0000-0000000000XX}\\");
     out[27] = out[45] = hex[letter >> 4];
     out[28] = out[46] = hex[letter & 15];
+}
+
+static BOOL volume_name(WCHAR letter, LPWSTR out)
+{
+    WCHAR dos[4] = {letter, L':', 0, 0}, device[64] = {};
+    if (!QueryDosDeviceW(dos, device, RTL_NUMBER_OF(device)))
+        return FALSE;
+    USHORT dev_bytes = (USHORT)(wcslen(device) * sizeof(WCHAR));
+    HANDLE mgr = CreateFileW(L"\\\\.\\MountPointManager", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_EXISTING, 0, nullptr);
+    if (mgr != INVALID_HANDLE_VALUE) {
+        UCHAR in[24 + 128] = {};
+        *(ULONG *)(in + 16) = 24;
+        *(USHORT *)(in + 20) = dev_bytes;
+        memcpy(in + 24, device, dev_bytes);
+        UCHAR buf[1024] = {};
+        DWORD got = 0;
+        BOOL ok = DeviceIoControl(mgr, IOCTL_MOUNTMGR_QUERY_POINTS_, in, 24 + dev_bytes, buf, sizeof(buf), &got, nullptr);
+        CloseHandle(mgr);
+        if (ok && got >= 8) {
+            ULONG count = *(ULONG *)(buf + 4);
+            for (ULONG i = 0; i < count && 8 + (i + 1) * 24 <= got; i++) {
+                const UCHAR *pt = buf + 8 + i * 24;
+                ULONG link_off = *(const ULONG *)pt;
+                USHORT link_len = *(const USHORT *)(pt + 4);
+                if (link_len == 48 * sizeof(WCHAR) && link_off + link_len <= got) {
+                    const WCHAR *s = (const WCHAR *)(buf + link_off);
+                    if (!_wcsnicmp(s, L"\\??\\Volume{", 11)) {
+                        memcpy(out, s, link_len);
+                        out[1] = L'\\';
+                        out[48] = L'\\';
+                        out[49] = 0;
+                        return TRUE;
+                    }
+                }
+            }
+        }
+    }
+    synthetic_volume_name(letter, out);
+    return TRUE;
 }
 
 static DWORD volume_letters(void)

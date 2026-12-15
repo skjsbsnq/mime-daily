@@ -33,8 +33,6 @@ typedef struct D8Direct3D D8Direct3D;
 typedef struct D8Device D8Device;
 typedef struct D8Object D8Object;
 
-void D8Log(const char *format, ...);
-
 /* ------------------------------------------------------------------ IDirect3D8 */
 
 typedef struct D8Mode {

@@ -967,6 +967,16 @@ WINUSERAPI UINT WINAPI GetDpiForSystem(void)
     return (UINT)NtUserCallNoParam(MIME_NOPARAM_GETDPIFORSYSTEM);
 }
 
+/* shcore resolves this by name; it is NtUserGetDpiForMonitor with the dpi type checked. */
+WINUSERAPI BOOL WINAPI GetDpiForMonitorInternal(HMONITOR monitor, UINT type, UINT *x, UINT *y)
+{
+    if (type > 2) {
+        SetLastError(ERROR_BAD_ARGUMENTS);
+        return FALSE;
+    }
+    return NtUserGetDpiForMonitor(monitor, type, x, y);
+}
+
 UINT UserWindowDpi(HWND hwnd)
 {
     UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0;

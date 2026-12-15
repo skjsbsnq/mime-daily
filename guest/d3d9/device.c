@@ -21,12 +21,6 @@ void D9Unlock(D9Device *device)
         LeaveCriticalSection(&device->lock);
 }
 
-static HRESULT not_yet(D9Device *device, const char *what)
-{
-    D9Log("d3d9: %s is not supported yet", what);
-    return D3DERR_INVALIDCALL;
-}
-
 static DWORD dbits(float f)
 {
     DWORD v;
@@ -2061,7 +2055,7 @@ static HRESULT STDMETHODCALLTYPE device_compose_rects(IDirect3DDevice9Ex *iface,
                                                       UINT count, IDirect3DVertexBuffer9 *dest_rects,
                                                       D3DCOMPOSERECTSOP op, int x, int y)
 {
-    return not_yet(impl(iface), "ComposeRects");
+    return D3DERR_INVALIDCALL;
 }
 
 static HRESULT STDMETHODCALLTYPE device_present_ex(IDirect3DDevice9Ex *iface, const RECT *source, const RECT *dest,

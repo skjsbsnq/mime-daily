@@ -19,8 +19,9 @@ WINBASEAPI_SEC BOOL WINAPI LookupAccountSidW(LPCWSTR system, PVOID sid, LPWSTR n
 WINBASEAPI_SEC BOOL WINAPI SetThreadToken(PHANDLE thread, HANDLE token);
 WINBASEAPI_SEC BOOL WINAPI OpenThreadToken(HANDLE thread, DWORD access, BOOL as_self, PHANDLE token);
 WINBASEAPI_SEC BOOL WINAPI OpenProcessToken(HANDLE process, DWORD access, PHANDLE token);
-WINBASEAPI_SEC DWORD WINAPI SspiPublishToken(BYTE *ticket);
-WINBASEAPI_SEC DWORD WINAPI SspiRedeemToken(const BYTE *ticket, HANDLE *token);
+/* see ticket.c. */
+DWORD SecPublishToken(BYTE *ticket);
+DWORD SecRedeemToken(const BYTE *ticket, HANDLE *token);
 
 #define TOKEN_QUERY_ 0x0008
 #define TOKEN_USER_ 1
@@ -242,7 +243,7 @@ static ULONG negotiate_message(BUF *b)
 }
 
 /* the server's answer: its name, the exchange it holds open and the names that identify the machine. */
-static void challenge_message(BUF *b, AUTH_CONTEXT *a, ULONG client_flags)
+static bool challenge_message(BUF *b, AUTH_CONTEXT *a, ULONG client_flags)
 {
     WCHAR machine[64];
     machine_name(machine, RTL_NUMBER_OF(machine));
@@ -250,10 +251,12 @@ static void challenge_message(BUF *b, AUTH_CONTEXT *a, ULONG client_flags)
                   NTLM_EXTENDED_SESSIONSECURITY | NTLM_TARGET_INFO | NTLM_VERSION | NTLM_128 | NTLM_KEY_EXCH | NTLM_56;
     if (client_flags & NTLM_LOCAL_CALL)
         flags |= NTLM_LOCAL_CALL;
+    UCHAR server_challenge[8], context_id[8];
+    if (!SchRandom(server_challenge, sizeof(server_challenge)) ||
+        !SchRandom(context_id, sizeof(context_id)))
+        return false;
+    memcpy(a->ContextId, context_id, sizeof(a->ContextId));
     a->Negotiated = flags;
-    UCHAR server_challenge[8];
-    SchRandom(server_challenge, sizeof(server_challenge));
-    SchRandom(a->ContextId, sizeof(a->ContextId));
     put(b, k_signature, 8);
     put32(b, NTLM_CHALLENGE);
     ULONG target_at = b->Size;
@@ -285,6 +288,7 @@ static void challenge_message(BUF *b, AUTH_CONTEXT *a, ULONG client_flags)
     put16(b, 0);
     patch_field(b, target_at, target_length, target_offset);
     patch_field(b, info_at, b->Size - info_offset, info_offset);
+    return true;
 }
 
 /* the client's last message: who it is and the ticket that proves it to a server on the machine. */
@@ -361,7 +365,7 @@ static SECURITY_STATUS accept_authenticate(AUTH_CONTEXT *a, const UCHAR *m, ULON
     if (nt_length != 24 || memcmp(nt + 16, a->ContextId, 8))
         return SEC_E_LOGON_DENIED;
     HANDLE token;
-    if (SspiRedeemToken(nt, &token))
+    if (SecRedeemToken(nt, &token))
         return SEC_E_LOGON_DENIED;
     PWSTR name = token_name(token);
     /* the account it says it is must be the one the ticket belongs to. */
@@ -725,7 +729,7 @@ SECURITY_STATUS SecAuthEstablish(const SEC_PACKAGE *package, PCredHandle credent
                 goto done;
             }
             UCHAR ticket[16];
-            if (SspiPublishToken(ticket)) {
+            if (SecPublishToken(ticket)) {
                 status = SEC_E_NO_CREDENTIALS;
                 goto done;
             }
@@ -777,7 +781,11 @@ SECURITY_STATUS SecAuthEstablish(const SEC_PACKAGE *package, PCredHandle credent
                 goto done;
             }
             BUF challenge = {};
-            challenge_message(&challenge, a, get32(message, 12));
+            if (!challenge_message(&challenge, a, get32(message, 12))) {
+                SecHeapFree(challenge.Data);
+                status = SEC_E_INTERNAL_ERROR;
+                goto done;
+            }
             if (a->Spnego)
                 wrap_response(&out, 1, true, challenge.Data, challenge.Size);
             else

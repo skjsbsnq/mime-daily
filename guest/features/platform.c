@@ -187,14 +187,8 @@ static void ops_stage(void *context, const FEATURE_DEF *feature, FEATURE_STAGE s
     run->Done = run->Total = 0;
     run->Step[0] = 0;
     LeaveCriticalSection(&run->Lock);
-    if (run->Console) {
-        static const WCHAR *const texts[] = {L"Downloading the files", L"Downloading the files", L"Checking the files",
-                                             L"Installing", L"Removing"};
-        ConsoleProgressEnd(run);
-        tu_print(L"%ls...\n", stage == FEATURE_STAGE_COLLECTING && run->Source[0] ? L"Reading the file" : texts[stage]);
-        tu_flush();
-        ConsoleProgress(run, TRUE);
-    }
+    if (run->Console)
+      ConsoleProgress(run, TRUE);
     UiStage(run);
 }
 
@@ -302,9 +296,16 @@ void FeatureInstalledVersion(RUN *run, const FEATURE_DEF *feature, WCHAR *versio
         WidenName(feature->Version, version, chars);
 }
 
+/*
+ * A feature whose files are on the drive is on, whoever put them there: an installer the user ran, a program's own
+ * setup, another version than the one Mime would fetch. The state is recorded when that is seen.
+ */
 BOOL FeatureFilesPresent(RUN *run, const FEATURE_DEF *feature)
 {
-    return HandlerPresent(run, feature);
+    BOOL present = HandlerPresent(run, feature);
+    if (present && ops_get_state(run, feature) != FEATURE_STATE_ENABLED)
+        ops_set_state(run, feature, FEATURE_STATE_ENABLED, FEATURE_OK, true);
+    return present;
 }
 
 /* ------------------------------------------------------------------ files */

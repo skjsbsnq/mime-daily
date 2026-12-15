@@ -12,6 +12,7 @@ static ULONG g_count;
 static MimeMonitor *g_page;
 static BOOLEAN g_changed;
 static ULONG g_generation;
+static ULONG g_mm[MIME_MAX_MONITORS][2]; /* the size of each in millimetres, 0 when the host does not know it. */
 
 /* \\.\DISPLAYn of a monitor, n counting from 1. */
 static void device_name(ULONG index, WCHAR name[32])
@@ -58,9 +59,12 @@ void MonitorsRefresh(void)
             count = (ULONG)value;
     }
     memset(g_monitors, 0, sizeof(g_monitors));
+    memset(g_mm, 0, sizeof(g_mm));
     for (ULONG i = 0; i < count; i++) {
         const MimeMonitor *h = &g_page[i];
         MIME_MONITOR_INFO *m = &g_monitors[i];
+        g_mm[i][0] = h->width_mm;
+        g_mm[i][1] = h->height_mm;
         m->Flags = (h->flags & MIME_MONITOR_PRIMARY) ? MONITORINFOF_PRIMARY : 0;
         if (h->flags & MIME_MONITOR_HDR)
             m->Flags |= MIME_MONITORINFOF_HDR;
@@ -226,6 +230,37 @@ LONG MonitorIndexOfHandle(HMONITOR monitor)
     return (LONG)(h - 0x00010001);
 }
 
+/*
+ * the size the edid of a monitor tells, as monitor_edid of ntos/cm/boot.c writes it: centimetres in the basic block,
+ * 34 by 19 when the host does not know them, and millimetres in the detailed timing, which are the centimetres when
+ * it does not either.
+ */
+void MonitorEdidSize(ULONG index, ULONG mm[2], ULONG cm[2])
+{
+    const MimeBootInfo *boot = HalMimeGetBootInfo();
+    if (index == 0 && boot && boot->monitor_edid_size >= 128) {
+        const UCHAR *edid = boot->monitor_edid;
+        ULONG edid_cm[2] = {edid[21], edid[22]};
+        ULONG edid_mm[2] = {
+            (ULONG)edid[66] | (((ULONG)edid[68] >> 4) << 8),
+            (ULONG)edid[67] | (((ULONG)edid[68] & 0x0Fu) << 8),
+        };
+        if (edid_cm[0] && edid_cm[1]) {
+            cm[0] = edid_cm[0];
+            cm[1] = edid_cm[1];
+            mm[0] = edid_mm[0] ? edid_mm[0] : cm[0] * 10;
+            mm[1] = edid_mm[1] ? edid_mm[1] : cm[1] * 10;
+            return;
+        }
+    }
+    static const ULONG unknown[2] = {34, 19};
+    for (ULONG i = 0; i < 2; i++) {
+        ULONG host = index < MonitorCount() ? g_mm[index][i] : 0;
+        cm[i] = host / 10 ? host / 10 : unknown[i];
+        mm[i] = host ? host : cm[i] * 10;
+    }
+}
+
 /* NtUserCallTwoParam's monitor requests. */
 ULONG_PTR MonitorCall(ULONG_PTR param1, ULONG_PTR param2, ULONG routine)
 {
@@ -263,4 +298,71 @@ ULONG_PTR MonitorCall(ULONG_PTR param1, ULONG_PTR param2, ULONG routine)
         return count;
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ services of user32 */
+
+/* MONITOR_DPI_TYPE of shellscalingapi.h. */
+enum { MDT_EFFECTIVE_DPI = 0, MDT_ANGULAR_DPI = 1, MDT_RAW_DPI = 2 };
+
+/* the name of the display of a monitor, at most 32 characters with the terminator. */
+BOOL NTAPI NtUserGetHDevName(HMONITOR monitor, PWSTR user_name)
+{
+    UserEnter();
+    LONG index = MonitorIndexOfHandle(monitor);
+    MIME_MONITOR_INFO m;
+    BOOLEAN found = index >= 0 && MonitorGet((ULONG)index, &m);
+    UserLeave();
+    if (!found) {
+        W32SetLastError(ERROR_INVALID_MONITOR_HANDLE);
+        return FALSE;
+    }
+    m.Device[RTL_NUMBER_OF(m.Device) - 1] = 0;
+    SIZE_T bytes = (wcslen(m.Device) + 1) * sizeof(WCHAR);
+    if (!NT_SUCCESS(MimeCopyToUser(user_name, m.Device, bytes))) {
+        W32SetLastError(ERROR_NOACCESS);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * NtUserGetDpiForMonitor. the effective dpi is the monitor's for a per monitor aware thread, the system's for a
+ * system aware one and 96 for the others. the raw and the angular dpi come from the size in the edid, and are scaled
+ * to what the thread sees unless it is per monitor aware.
+ */
+BOOL NTAPI NtUserGetDpiForMonitor(HMONITOR monitor, ULONG type, UINT *user_x, UINT *user_y)
+{
+    UserEnter();
+    LONG index = MonitorIndexOfHandle(monitor);
+    MIME_MONITOR_INFO m;
+    ULONG mm[2], cm[2];
+    BOOLEAN found = index >= 0 && MonitorGet((ULONG)index, &m);
+    if (found)
+        MonitorEdidSize((ULONG)index, mm, cm);
+    ULONG awareness = DpiCurrentAwareness();
+    UINT own = W32SystemDpi();
+    UserLeave();
+    if (!found) {
+        W32SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    UINT dpi = m.Dpi ? m.Dpi : 96;
+    UINT seen = awareness >= DPI_AWARE_PER_MONITOR ? dpi : awareness == DPI_AWARE_SYSTEM ? own : 96;
+    LONG64 size[2] = {m.Rect.right - m.Rect.left, m.Rect.bottom - m.Rect.top};
+    UINT out[2] = {seen, seen};
+    for (ULONG i = 0; i < 2; i++) {
+        if (type == MDT_RAW_DPI)
+            out[i] = (UINT)(size[i] * 254 / ((LONG64)mm[i] * 10));
+        else if (type == MDT_ANGULAR_DPI)
+            out[i] = (UINT)W32MulDiv((LONG)((size[i] * 254 + cm[i] * 50) / (cm[i] * 100)), 96, 100);
+        if (type != MDT_EFFECTIVE_DPI && awareness < DPI_AWARE_PER_MONITOR)
+            out[i] = (UINT)W32MulDiv((LONG)out[i], (LONG)seen, (LONG)dpi);
+    }
+    if (!NT_SUCCESS(MimeCopyToUser(user_x, &out[0], sizeof(UINT))) ||
+        !NT_SUCCESS(MimeCopyToUser(user_y, &out[1], sizeof(UINT)))) {
+        W32SetLastError(ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
+    return TRUE;
 }

@@ -38,6 +38,12 @@ uint8_t *mime_ui_request_guest(uint32_t event, uint32_t kind, int timeout_ms, si
 uint64_t mime_ui_shell_window(const void *command);
 /* dialog.c: a MimeShellDialog, shown by a helper of the desktop in a process of its own so no thread of mime waits. */
 uint64_t mime_ui_dialog(const MimeShellDialog *dialog);
+int mime_ui_ask(const char *title, const char *instruction, const char *content, const char *allow_label,
+                const char *deny_label);
+void mime_ui_show_error(const char *title, const char *instruction, const char *content);
+uint32_t mime_ui_progress_open(const char *title, const char *instruction, const char *content, int32_t permille);
+void mime_ui_progress_update(uint32_t id, const char *instruction, const char *content, int32_t permille);
+void mime_ui_progress_close(uint32_t id);
 /* folder.c: the folder in the file manager of the desktop. */
 uint64_t mime_ui_folder(const MimeShellFolder *folder);
 /* url.c: a web address in the browser of the desktop, and the protocols of the guest it can open in return. */
@@ -84,7 +90,8 @@ bool mime_activation_raise(struct wl_display *display, struct wl_surface *surfac
  * thread of its own when an answer is no longer the one given.
  */
 struct wl_output;
-bool mime_color_output(struct wl_display *display, struct wl_output *output, bool *hdr, MimeMonitorColor *color);
+bool mime_color_output(struct wl_display *display, struct wl_output *output, const char *name, bool *hdr,
+                       MimeMonitorColor *color);
 void mime_color_watch(void (*changed)(void));
 void mime_color_forget(void);
 void mime_color_stop(void);

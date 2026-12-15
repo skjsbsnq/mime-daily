@@ -10,20 +10,6 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved)
     return TRUE;
 }
 
-void D8Log(const char *format, ...)
-{
-    char text[512];
-    va_list ap;
-    va_start(ap, format);
-    int n = _vsnprintf(text, sizeof(text) - 2, format, ap);
-    va_end(ap);
-    if (n < 0 || n > (int)sizeof(text) - 2)
-        n = sizeof(text) - 2;
-    text[n++] = '\n';
-    text[n] = 0;
-    OutputDebugStringA(text);
-}
-
 /* DirectX 8.0 programs pass 120, 8.1 ones 220, and later sdks up to 319. */
 __declspec(dllexport) IDirect3D8 *WINAPI Direct3DCreate8(UINT sdk)
 {

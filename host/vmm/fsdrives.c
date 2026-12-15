@@ -35,9 +35,6 @@ static bool rescan(void)
         g_count = count;
     }
     pthread_rwlock_unlock(&g_lock);
-    if (changed)
-        for (size_t i = 0; i < count; i++)
-            mime_info("drives: %c: is %s", found[i].letter, found[i].root);
     free(found);
     return changed;
 }

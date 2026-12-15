@@ -23,6 +23,7 @@ EXPORTS
     SetupDiCreateDeviceInfoW@28
     SetupDiCreateDeviceInfoList@8
     SetupDiCreateDeviceInterfaceRegKeyW@24
+    SetupDiDestroyClassImageList@4
     SetupDiDestroyDeviceInfoList@4
     SetupDiEnumDeviceInfo@12
     SetupDiEnumDeviceInterfaces@20
@@ -31,6 +32,8 @@ EXPORTS
     SetupDiGetClassDevsA@16
     SetupDiGetClassDevsExW@28
     SetupDiGetClassDevsW@16
+    SetupDiGetClassImageIndex@12
+    SetupDiGetClassImageList@4
     SetupDiGetDeviceInstanceIdA@20
     SetupDiGetDeviceInstanceIdW@20
     SetupDiGetDeviceInterfaceDetailA@24

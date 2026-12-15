@@ -16,7 +16,7 @@
 #define REQUEST_TIMEOUT_MS 5000
 #define READ_TIMEOUT_MS 5000
 /* a type no program reads, which tells an offer of the selection is the machine's own. */
-#define OWN_TYPE "application/x-mime-owner"
+#define OWN_TYPE "application/x-" MIME_APP_ID "-owner"
 
 /* the kinds as bits 0 to 7 of a mask. */
 static int kind_index(uint32_t kind)
@@ -507,7 +507,7 @@ static void offer_main(void *arg)
              * no program clears the selection of another. it is replaced with an unreadable type so pasting is empty
              * and the old owner releases it.
              */
-            static const char *const nothing[] = {"application/x-mime-empty"};
+            static const char *const nothing[] = {"application/x-" MIME_APP_ID "-empty"};
             ok = set_selection(nothing, 1, false);
         } else {
             return;

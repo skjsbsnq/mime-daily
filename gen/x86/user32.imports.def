@@ -255,6 +255,7 @@ EXPORTS
     GetDlgItemTextW@16
     GetDoubleClickTime@0
     GetDpiForSystem@0
+    GetDpiForMonitorInternal@16
     GetDpiForWindow@4
     GetFocus@0
     GetForegroundWindow@0

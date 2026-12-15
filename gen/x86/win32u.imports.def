@@ -292,6 +292,8 @@ EXPORTS
     NtUserNotifyWinEvent@16
     NtUserSetWinEventHook@32
     NtUserUnhookWinEvent@4
+    NtUserGetDpiForMonitor@16
+    NtUserGetHDevName@8
     NtUserGetCursor@0
     NtUserShowCursor@4
     NtUserSetProcessMousewheelRoutingMode@4

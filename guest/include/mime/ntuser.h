@@ -667,6 +667,8 @@ W32KAPI BOOL NTAPI NtUserEnableChildWindowDpiMessage(HWND hwnd, BOOL enable);
 W32KAPI BOOL NTAPI NtUserIsChildWindowDpiMessageEnabled(HWND hwnd);
 W32KAPI BOOL NTAPI NtUserIsWindowBroadcastingDpiToChildren(HWND hwnd);
 W32KAPI BOOL NTAPI NtUserMessageBeep(UINT type);
+W32KAPI BOOL NTAPI NtUserGetHDevName(HMONITOR monitor, PWSTR name);
+W32KAPI BOOL NTAPI NtUserGetDpiForMonitor(HMONITOR monitor, ULONG type, UINT *x, UINT *y);
 
 W32KAPI HICON NTAPI NtUserCreateEmptyCurObject(BOOL icon);
 W32KAPI BOOL NTAPI NtUserSetCursorIconData(HICON icon, PUNICODE_STRING module, PUNICODE_STRING resource,

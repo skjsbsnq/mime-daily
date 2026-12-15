@@ -28,9 +28,8 @@ const WicCodec *WicFindEncoder(const GUID *clsid)
 /* the newest decoder has the highest version bits and appears later in the table. */
 const WicCodec *WicDecoderByContainer(const GUID *container, const GUID *vendor)
 {
+    (void)vendor;
     const WicCodec *found = nullptr;
-    if (vendor && !WicVendorOurs(vendor))
-        return nullptr;
     for (UINT i = 0; i < WIC_ARRAY_SIZE(g_decoders); i++) {
         if (IsEqualGUID(g_decoders[i].container, container) && (!found || g_decoders[i].versions >= found->versions))
             found = &g_decoders[i];
@@ -41,8 +40,7 @@ const WicCodec *WicDecoderByContainer(const GUID *container, const GUID *vendor)
 
 const WicCodec *WicEncoderByContainer(const GUID *container, const GUID *vendor)
 {
-    if (vendor && !WicVendorOurs(vendor))
-        return nullptr;
+    (void)vendor;
     for (UINT i = 0; i < WIC_ARRAY_SIZE(g_encoders); i++) {
         if (IsEqualGUID(g_encoders[i].container, container))
             return &g_encoders[i];

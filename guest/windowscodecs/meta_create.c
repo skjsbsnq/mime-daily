@@ -15,8 +15,7 @@ static BOOL known_format(const GUID *f) { return WicFormatShortName(f) != nullpt
 
 HRESULT WicMetaCreateWriter(const GUID *format, const GUID *vendor, DWORD options, IWICMetadataWriter **writer)
 {
-    if (vendor && !WicVendorOurs(vendor) && !IsEqualGUID(vendor, &GUID_NULL))
-        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    (void)vendor;
     if (!known_format(format) && (options & WICMetadataCreationFailUnknown))
         return WINCODEC_ERR_COMPONENTNOTFOUND;
     if (!known_format(format))
@@ -27,8 +26,7 @@ HRESULT WicMetaCreateWriter(const GUID *format, const GUID *vendor, DWORD option
 HRESULT WicMetaCreateReader(const GUID *format, const GUID *vendor, DWORD options, IStream *stream,
                             IWICMetadataReader **reader)
 {
-    if (vendor && !WicVendorOurs(vendor) && !IsEqualGUID(vendor, &GUID_NULL))
-        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    (void)vendor;
     BOOL known = known_format(format);
     if (!known && (options & WICMetadataCreationFailUnknown))
         return WINCODEC_ERR_COMPONENTNOTFOUND;
@@ -94,8 +92,7 @@ HRESULT WicMetaCreateReaderFromContainer(const GUID *container, const GUID *vend
 
 HRESULT WicMetaWriterFromReader(IWICMetadataReader *reader, const GUID *vendor, IWICMetadataWriter **writer)
 {
-    if (vendor && !WicVendorOurs(vendor) && !IsEqualGUID(vendor, &GUID_NULL))
-        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    (void)vendor;
     return WicMetaCopyToWriter(reader, writer);
 }
 

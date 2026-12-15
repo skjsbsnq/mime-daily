@@ -362,6 +362,8 @@ void NtUserSwitchDesktop(void);
 void NtUserSystemParametersInfo(void);
 void NtUserSystemParametersInfoForDpi(void);
 void NtUserThunkedMenuInfo(void);
+void NtUserGetDpiForMonitor(void);
+void NtUserGetHDevName(void);
 void NtUserThunkedMenuItemInfo(void);
 void NtUserTrackMouseEvent(void);
 void NtUserTranslateMessage(void);
@@ -2184,6 +2186,16 @@ void Win32kInitializeServices(SERVICE *table)
     table[MIME_SVC_NtUserUnhookWinEvent & 0xFFF] = (SERVICE){(void *)NtUserUnhookWinEvent, STACK_ARGS(1), 1, 0};
 #else
 #warning "NtUserUnhookWinEvent has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserGetDpiForMonitor
+    table[MIME_SVC_NtUserGetDpiForMonitor & 0xFFF] = (SERVICE){(void *)NtUserGetDpiForMonitor, STACK_ARGS(4), 1, 0};
+#else
+#warning "NtUserGetDpiForMonitor has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserGetHDevName
+    table[MIME_SVC_NtUserGetHDevName & 0xFFF] = (SERVICE){(void *)NtUserGetHDevName, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtUserGetHDevName has no syscall number"
 #endif
 
 }

@@ -506,7 +506,7 @@ static void display_color(struct wl_output *output, Placed *m)
     const char *env = getenv("MIME_HDR");
     if (env && !strcmp(env, "off"))
         return;
-    mime_color_output(mime_wl_display(), output, &m->hdr, &m->color);
+    mime_color_output(mime_wl_display(), output, m->name, &m->hdr, &m->color);
     if (env && !strcmp(env, "force") && !m->hdr) {
         m->hdr = true;
         m->color = (MimeMonitorColor){708000, 292000, 170000, 797000, 131000, 46000, 312700, 329000,

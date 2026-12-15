@@ -1330,7 +1330,6 @@ static void translate(Tx *t, const D9Inst *inst)
         return;
     default:
         fail(t, "an instruction of an unknown kind");
-        D9Log("d3d9: no translation of opcode %u of shader model %u.%u", op, info->major, info->minor);
         return;
     }
     t->next_temp = save_next;

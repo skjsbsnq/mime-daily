@@ -1378,6 +1378,7 @@ BOOLEAN MonitorCoveredBy(const RECT *rect);
 LONG MonitorFromDeviceName(PCWSTR name);
 HMONITOR MonitorHandle(ULONG index);
 LONG MonitorIndexOfHandle(HMONITOR monitor);
+void MonitorEdidSize(ULONG index, ULONG mm[2], ULONG cm[2]); /* what its edid tells, in millimetres and centimetres. */
 ULONG_PTR MonitorCall(ULONG_PTR param1, ULONG_PTR param2, ULONG routine);
 void WndHostDisplay(WND *w, ULONG monitor);
 void WndHostSize(WND *w, LONG width, LONG height);

@@ -660,9 +660,8 @@ HRESULT WicDecoderCreate(const WicCodec *codec, IWICBitmapDecoder **out)
 /* select a decoder for the open stream contents. */
 HRESULT WicDecoderFromStream(IStream *stream, const GUID *vendor, WICDecodeOptions options, IWICBitmapDecoder **out)
 {
+    (void)vendor;
     *out = nullptr;
-    if (vendor && !WicVendorOurs(vendor) && !IsEqualGUID(vendor, &GUID_NULL))
-        return WINCODEC_ERR_COMPONENTNOTFOUND;
     LARGE_INTEGER zero;
     ULARGE_INTEGER start;
     zero.QuadPart = 0;

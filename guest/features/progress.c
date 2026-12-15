@@ -143,40 +143,91 @@ void MeterRead(METER *meter, RUN *run, PROGRESS_VIEW *view)
         _snwprintf(view->Detail, RTL_NUMBER_OF(view->Detail), L"%ld%% done", view->Permille / 10);
 }
 
-/* The bar of dism, redrawn in place: [=====     42.0%          ]. */
+static const WCHAR *const g_spinner[] = {
+  L"⠋", L"⠙", L"⠹", L"⠸", L"⠼", L"⠴", L"⠦", L"⠧", L"⠇", L"⠏",
+};
+
 void ConsoleProgress(RUN *run, BOOL force)
 {
-    if (!run->Console)
-        return;
-    ULONGLONG tick = GetTickCount64();
-    if (!force && tick - run->ConsoleTick < 250)
-        return;
-    PROGRESS_VIEW view;
-    MeterRead(&run->ConsoleMeter, run, &view);
-    if (!view.Known && !view.Permille)
-        return;
-    if (!force && view.Permille == run->PrintedPermille)
-        return;
-    run->ConsoleTick = tick;
-    run->PrintedPermille = view.Permille;
-    WCHAR bar[BAR_WIDTH + 1], percent[16];
-    int filled = view.Permille * BAR_WIDTH / 1000;
-    for (int i = 0; i < BAR_WIDTH; i++)
-        bar[i] = i < filled ? L'=' : L' ';
-    bar[BAR_WIDTH] = 0;
-    int n = _snwprintf(percent, RTL_NUMBER_OF(percent), L"%ld.%ld%%", view.Permille / 10, view.Permille % 10);
-    memcpy(bar + (BAR_WIDTH - n) / 2, percent, n * sizeof(WCHAR));
-    tu_print(L"\r[%ls]", bar);
+  if (!run->Console)
+    return;
+
+  ULONGLONG tick = GetTickCount64();
+
+  if (!force && tick - run->ConsoleTick < 80)
+    return;
+
+  PROGRESS_VIEW view;
+  MeterRead(&run->ConsoleMeter, run, &view);
+  run->ConsoleTick = tick;
+  run->PrintedPermille = view.Permille;
+
+  const WCHAR *glyph = g_spinner[run->SpinnerFrame % TU_ARRAY(g_spinner)];
+  run->SpinnerFrame++;
+
+  int width = tu_console_width();
+
+  if (width < 40)
+    width = 40;
+
+  if (!view.Known && !view.Permille) {
+    tu_print(L"\r\x1b[2K\x1b[96m%ls\x1b[0m \x1b[97m%ls\x1b[0m", glyph,
+             view.Line);
+
+    if (view.Detail[0])
+      tu_print(L"  \x1b[90m%ls\x1b[0m", view.Detail);
+
     tu_flush();
     run->BarShown = TRUE;
+    return;
+  }
+
+  int pct = (int)((view.Permille + 5) / 10);
+
+  if (pct > 100)
+    pct = 100;
+
+  int line_len = (int)wcslen(view.Line);
+  int detail_len = (int)wcslen(view.Detail);
+  int fixed = 2 + line_len + 2 + 2 + 5 + (detail_len ? 2 + detail_len : 0) + 2;
+  int bar_width = width - fixed;
+
+  if (bar_width > 24)
+    bar_width = 24;
+
+  if (bar_width < 10)
+    bar_width = 10;
+
+  int filled = (int)(view.Permille * bar_width / 1000);
+
+  if (filled > bar_width)
+    filled = bar_width;
+
+  tu_print(L"\r\x1b[2K\x1b[96m%ls\x1b[0m \x1b[97m%ls\x1b[0m  \x1b[90m[\x1b[97m",
+           glyph, view.Line);
+
+  for (int i = 0; i < filled; i++)
+    tu_print(L"█");
+
+  tu_print(L"\x1b[90m");
+
+  for (int i = filled; i < bar_width; i++)
+    tu_print(L"░");
+
+  tu_print(L"]\x1b[0m \x1b[1m%3d%%\x1b[0m", pct);
+
+  if (view.Detail[0])
+    tu_print(L"  \x1b[90m%ls\x1b[0m", view.Detail);
+
+  tu_flush();
+  run->BarShown = TRUE;
 }
 
-/* Ends the line of the bar, before the next text. */
 void ConsoleProgressEnd(RUN *run)
 {
-    if (run->BarShown) {
-        tu_print(L"\n");
-        tu_flush();
-        run->BarShown = FALSE;
-    }
+  if (run->BarShown) {
+    tu_print(L"\r\x1b[2K");
+    tu_flush();
+    run->BarShown = FALSE;
+  }
 }
