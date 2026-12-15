@@ -676,7 +676,7 @@ enum {
     MIME_HC_FS_READ = 0x12,     /* (handle, offset, pa, len) -> bytes */
     MIME_HC_FS_WRITE = 0x13,    /* (handle, offset, pa, len) -> bytes */
     MIME_HC_FS_QUERY = 0x14,    /* (handle, MimeFsInfo pa) */
-    MIME_HC_FS_READDIR = 0x15,  /* (handle, index, MimeFsDirEntry pa, count) -> entries written, 0 at end; no count is a count of one */
+    MIME_HC_FS_READDIR = 0x15,  /* (handle, index, entries pa, count or 1, optional UTF-16 filter pa, chars) -> count */
     MIME_HC_FS_SET_SIZE = 0x16, /* (handle, size) */
     MIME_HC_FS_DELETE = 0x17,   /* (handle) delete on close */
     MIME_HC_FS_MAP = 0x18,      /* handle and flags: the guest physical address of the whole file, filled on touch; read only, or with MIME_FS_MAP_WRITABLE shared and writable, so the guest's writes are the file's. */
@@ -748,7 +748,7 @@ enum {
     MIME_HC_NET_OPTION = 0x3A,     /* (socket, MIME_NET_OPT_*, set, value) -> value */
     MIME_HC_NET_POLL = 0x3B,       /* (MimeNetPoll pa, count, arm) -> ready count, then watches the asked events */
     MIME_HC_NET_EVENTS = 0x3C,     /* (pa, max) -> count of uint32 sockets whose watch fired, or resolve ids */
-    MIME_HC_NET_RESOLVE = 0x3D,    /* (pa, len, family) UTF-8 host name -> id, MIME_NET_RESOLVED | id fires */
+    MIME_HC_NET_RESOLVE = 0x3D,    /* UTF-8 (pa, len, family) -> id; MIME_NET_RESOLVED | id returned now or via IRQ */
     MIME_HC_NET_ANSWER = 0x3E,     /* (id, MimeNetAddr pa, max) -> count, frees the answer */
     MIME_HC_NET_INTERFACES = 0x3F, /* (MimeNetInterface pa, max) -> count, one per address */
 

@@ -475,7 +475,7 @@ static ULONG nv_used(const EFI_VAR *except)
 
 /* GetVariable, with the copy of the data to the caller's buffer as a fault that is reported apart. */
 static EFI_STATUS efi_get_variable(PCWSTR name, const GUID *guid, PULONG attributes, PULONG64 size, PVOID data,
-                                   NTSTATUS *fault)
+                                   NTSTATUS *fault, BOOLEAN user)
 {
     EFI_VAR *var = variable_find(name, guid);
     if (!var)
@@ -484,7 +484,10 @@ static EFI_STATUS efi_get_variable(PCWSTR name, const GUID *guid, PULONG attribu
     if (*size >= var->DataSize) {
         if (!data)
             return EFI_INVALID_PARAMETER;
-        *fault = KiCopyToUser(data, var->Data, var->DataSize);
+        if (user)
+            *fault = KiCopyToUser(data, var->Data, var->DataSize);
+        else
+            memcpy(data, var->Data, var->DataSize);
         if (!NT_SUCCESS(*fault))
             return EFI_DEVICE_ERROR;
     } else {
@@ -584,11 +587,11 @@ static PCWSTR hal_name(PCWSTR name)
     return n > EFI_MAX_NAME_CHARS ? L"" : name;
 }
 
-static NTSTATUS HalGetEnvironmentVariableEx(PCWSTR name, const GUID *guid, PVOID data, PULONG size, PULONG attributes)
+static NTSTATUS read_variable_locked(PCWSTR name, const GUID *guid, PVOID data, PULONG size, PULONG attributes, BOOLEAN user)
 {
     NTSTATUS fault = STATUS_SUCCESS;
     ULONG64 length = *size;
-    EFI_STATUS efi = efi_get_variable(hal_name(name), guid, attributes, &length, data, &fault);
+    EFI_STATUS efi = efi_get_variable(hal_name(name), guid, attributes, &length, data, &fault, user);
     *size = (ULONG)length;
     return NT_SUCCESS(fault) ? efi_to_status(efi) : fault;
 }
@@ -618,11 +621,14 @@ static NTSTATUS HalSetEnvironmentVariableEx(PCWSTR name, const GUID *guid, const
 typedef struct ENUM_OUT {
     PUCHAR Base;
     NTSTATUS Fault;
+    BOOLEAN User;
 } ENUM_OUT;
 
 static void enum_put(ENUM_OUT *out, ULONG offset, const void *src, ULONG length)
 {
-    if (NT_SUCCESS(out->Fault))
+    if (!out->User)
+        memcpy(out->Base + offset, src, length);
+    else if (NT_SUCCESS(out->Fault))
         out->Fault = KiCopyToUser(out->Base + offset, src, length);
 }
 
@@ -630,11 +636,11 @@ static void enum_put(ENUM_OUT *out, ULONG offset, const void *src, ULONG length)
  * writes the names, or the names with their values and attributes, of the variables that fit the buffer and
  * counts the room all of them need, which comes back as the length with STATUS_BUFFER_TOO_SMALL.
  */
-static NTSTATUS HalEnumerateEnvironmentVariablesEx(ULONG klass, PUCHAR buffer, PULONG length)
+static NTSTATUS enumerate_locked(ULONG klass, PUCHAR buffer, PULONG length, BOOLEAN user)
 {
     if (klass - 1 > 1 || ((ULONG_PTR)buffer & 3))
         return STATUS_INVALID_PARAMETER;
-    ENUM_OUT out = {buffer, STATUS_SUCCESS};
+    ENUM_OUT out = {buffer, STATUS_SUCCESS, user};
     ULONG header = klass == 1 ? 20 : 32;
     ULONG remaining = *length;
     ULONG offset = 0, last = 0;
@@ -752,7 +758,7 @@ static NTSTATUS get_variable(PCWSTR name, const GUID *guid, PVOID buffer, PULONG
 {
     ULONG value = 0xDEADBEEF;
     lock_store();
-    NTSTATUS status = HalGetEnvironmentVariableEx(name, guid, buffer, size, &value);
+    NTSTATUS status = read_variable_locked(name, guid, buffer, size, &value, FALSE);
     unlock_store();
     if (attributes)
         *attributes = value;
@@ -903,7 +909,7 @@ NTSTATUS NTAPI NtQuerySystemEnvironmentValueEx(PUNICODE_STRING name, PGUID guid,
     ULONG value = 0;
     ULONG length = capacity;
     lock_store();
-    status = HalGetEnvironmentVariableEx(copy, &vendor, capacity ? buffer : nullptr, &length, &value);
+    status = read_variable_locked(copy, &vendor, capacity ? buffer : nullptr, &length, &value, TRUE);
     unlock_store();
     if (NT_SUCCESS(status) || status == STATUS_BUFFER_TOO_SMALL)
         KiCopyToUser(size, &length, sizeof(length));
@@ -989,10 +995,43 @@ NTSTATUS NTAPI NtEnumerateSystemEnvironmentValuesEx(ULONG information_class, PVO
         if (!buffer)
             capacity = 0;
     }
+    BOOLEAN user = KeGetPreviousMode() == UserMode;
     lock_store();
-    status = HalEnumerateEnvironmentVariablesEx(information_class, capacity ? buffer : nullptr, &capacity);
+    status = enumerate_locked(information_class, capacity ? buffer : nullptr, &capacity, user);
     unlock_store();
-    KiCopyToUser(length, &capacity, sizeof(capacity));
+    if (user)
+        KiCopyToUser(length, &capacity, sizeof(capacity));
+    else
+        *length = capacity;
+    return status;
+}
+
+NTSTATUS NTAPI HalGetEnvironmentVariableEx(PCWSTR name, PGUID guid, PVOID data, PULONG size, PULONG attributes)
+{
+    if (ExpFirmwareType != FIRMWARE_TYPE_UEFI)
+        return STATUS_NOT_IMPLEMENTED;
+    if (!name || !guid || !size)
+        return STATUS_INVALID_PARAMETER;
+    ULONG value = 0;
+    lock_store();
+    NTSTATUS status = read_variable_locked(name, guid, data, size, &value, FALSE);
+    unlock_store();
+    if (attributes)
+        *attributes = value;
+    return status;
+}
+
+NTSTATUS NTAPI HalEnumerateEnvironmentVariablesEx(ULONG klass, PVOID buffer, PULONG length)
+{
+    if (ExpFirmwareType != FIRMWARE_TYPE_UEFI)
+        return STATUS_NOT_IMPLEMENTED;
+    if (!length)
+        return STATUS_INVALID_PARAMETER;
+    ULONG capacity = buffer ? *length : 0;
+    lock_store();
+    NTSTATUS status = enumerate_locked(klass, capacity ? buffer : nullptr, &capacity, FALSE);
+    unlock_store();
+    *length = capacity;
     return status;
 }
 

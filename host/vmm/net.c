@@ -1091,6 +1091,28 @@ static void *resolve_thread(void *arg)
     return nullptr;
 }
 
+/* No NSS or DNS calls under g_lock. Non-literals still use the resolver thread. */
+static bool resolve_literal(NetResolve *r)
+{
+    struct sockaddr_in v4 = {.sin_family = AF_INET};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6};
+    const struct sockaddr *address;
+    if (inet_pton(AF_INET, r->name, &v4.sin_addr) == 1)
+        address = (const struct sockaddr *)&v4;
+    else if (inet_pton(AF_INET6, r->name, &v6.sin6_addr) == 1)
+        address = (const struct sockaddr *)&v6;
+    else
+        return false;
+    if (r->family != AF_UNSPEC && r->family != address->sa_family)
+        r->error = 11001;
+    else {
+        from_host(address, &r->addrs[0]);
+        r->count = 1;
+    }
+    r->done = true;
+    return true;
+}
+
 static uint64_t net_resolve(MimeVm *vm, uint64_t pa, uint64_t len, uint64_t family, uint64_t *value)
 {
     const char *name = len ? mime_vm_phys(vm, pa, len) : nullptr;
@@ -1114,12 +1136,16 @@ static uint64_t net_resolve(MimeVm *vm, uint64_t pa, uint64_t len, uint64_t fami
     if (!g_next_resolve)
         g_next_resolve = 1;
     r->id = g_next_resolve;
+    r->next = g_resolves;
+    g_resolves = r;
+    if (resolve_literal(r)) {
+        *value = r->id | MIME_NET_RESOLVED;
+        return MIME_HC_STATUS_OK;
+    }
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
-    r->next = g_resolves;
-    g_resolves = r;
     if (pthread_create(&thread, &attr, resolve_thread, r)) {
         g_resolves = r->next;
         free(r);

@@ -368,8 +368,7 @@ void NTAPI MmUnmapLockedPages(PVOID base, PMDL mdl)
         return;
     PUCHAR va = PAGE_ALIGN(base);
     SIZE_T pages = owner->Locked;
-    for (SIZE_T i = 0; i < pages; i++)
-        MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, 0);
+    MiUnmapSystemPages(va, pages, FALSE);
     MmFreeSystemVa(va, pages);
     owner->Alias = nullptr;
     mdl->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
@@ -386,9 +385,22 @@ NTSTATUS NTAPI MmProtectMdlSystemAddress(PMDL mdl, ULONG protect)
         return STATUS_ACCESS_DENIED;
     if (!attrs)
         return STATUS_INVALID_PAGE_PROTECTION;
-    PUCHAR va = PAGE_ALIGN(owner->Alias);
-    for (SIZE_T i = 0; i < owner->Locked; i++)
-        MiWritePte(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE,
-                   owner->Physical[i] | attrs | MM_PTE_VALID | MM_PTE_PAGE, 0);
+    ULONG_PTR va = (ULONG_PTR)PAGE_ALIGN(owner->Alias);
+    ULONG64 values[64];
+    for (SIZE_T i = 0; i < owner->Locked;) {
+        SIZE_T n = 512 - ((va >> PAGE_SHIFT) & 511);
+        if (n > owner->Locked - i)
+            n = owner->Locked - i;
+        if (n > RTL_NUMBER_OF(values))
+            n = RTL_NUMBER_OF(values);
+        ULONG64 *pte = MiWalk(MiKernelRoot(), va, FALSE, 3);
+        if (!pte)
+            return STATUS_INVALID_ADDRESS;
+        for (SIZE_T k = 0; k < n; k++)
+            values[k] = owner->Physical[i + k] | attrs | MM_PTE_VALID | MM_PTE_PAGE;
+        MiRewritePtes(pte, va, n, values, 0);
+        va += n << PAGE_SHIFT;
+        i += n;
+    }
     return STATUS_SUCCESS;
 }

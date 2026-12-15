@@ -78,6 +78,8 @@ typedef struct MIMEFS_FCB {
     BOOLEAN DotsDone;
     UCHAR DotIndex;
     BOOLEAN HostDone; /* directories list host entries, then rom children. */
+    BOOLEAN BatchEof;
+    BOOLEAN HostFiltered;
     ULONG DirIndex;
     ULONG RomIndex;
     BOOLEAN IsRoot;
@@ -385,6 +387,33 @@ static ULONG rom_child(PCUNICODE_STRING dir, const MimeRomEntry *rom, WCHAR *nam
         name[n++] = (WCHAR)(UCHAR)rom->path[i];
     }
     return n;
+}
+
+/* Built at driver initialization. Collisions only cause an extra ROM lookup. */
+static ULONG g_rom_dirs[64];
+
+static void index_rom_dirs(void)
+{
+    const MimeRomEntry *rom;
+    for (ULONG i = 0; (rom = HalRomEntry(i)); i++) {
+        ULONG h = 2166136261u, parent = 0;
+        for (ULONG j = 0; j < sizeof(rom->path) && rom->path[j]; j++) {
+            if (rom->path[j] == '\\')
+                parent = h;
+            h = (h ^ fold((UCHAR)rom->path[j])) * 16777619u;
+        }
+        g_rom_dirs[(parent >> 5) & 63] |= 1u << (parent & 31);
+    }
+}
+
+static BOOLEAN rom_dir_has_children(PCUNICODE_STRING dir)
+{
+    ULONG n = dir->Length / sizeof(WCHAR), h = 2166136261u;
+    while (n && dir->Buffer[n - 1] == '\\')
+        n--;
+    for (ULONG i = 0; i < n; i++)
+        h = (h ^ fold(dir->Buffer[i])) * 16777619u;
+    return (g_rom_dirs[(h >> 5) & 63] & (1u << (h & 31))) != 0;
 }
 
 /* host entries named like a rom file are stale copies, the rom wins. */
@@ -758,7 +787,7 @@ static NTSTATUS query_deferred(MIMEFS_FCB *fcb, MimeFsInfo *info)
     if (!NT_SUCCESS(status))
         return status;
     BOOLEAN missing;
-    if (!drained && FsAttrLookup(fcb->Volume, &file->FileName, &missing, info, nullptr, nullptr))
+    if (!drained && FsAttrLookup(fcb->Volume, &file->FileName, &missing, nullptr, info, nullptr, nullptr))
         return !missing && info->file_id == fcb->FileId ? STATUS_SUCCESS : STATUS_MORE_PROCESSING_REQUIRED;
     ULONG chars = file->FileName.Length / sizeof(WCHAR);
     if (stat_name(fcb->Volume, file->FileName.Buffer, chars, info) && info->file_id == fcb->FileId &&
@@ -1074,15 +1103,16 @@ static NTSTATUS NTAPI mimefs_create(PDEVICE_OBJECT device, PIRP irp)
     ULONG64 sd_epoch = MimeFsSecurityEpoch();
     /* a plain open of a name known to be missing fails the same way, and its answer is kept when it is missing. */
     if (disposition == FILE_OPEN && !by_id) {
-        BOOLEAN missing;
+        BOOLEAN missing, path_missing = FALSE;
         MimeFsInfo known;
         MIMEFS_STORED stored;
         UCHAR sd_buf[sizeof(((MimeFsOpen *)nullptr)->sd_data)];
         BOOLEAN want_sd = check && (stat_only || deferred);
-        if (FsAttrLookup(vol->HostVolume, &file->FileName, &missing, &known, want_sd ? &stored : nullptr,
+        if (FsAttrLookup(vol->HostVolume, &file->FileName, &missing, (stat_only || deferred) ? &path_missing : nullptr,
+                         &known, want_sd ? &stored : nullptr,
                          want_sd ? sd_buf : nullptr)) {
             if (missing)
-                return complete(irp, host_status(MIME_HC_STATUS_NOT_FOUND, FALSE), 0);
+                return complete(irp, host_status(MIME_HC_STATUS_NOT_FOUND, path_missing), 0);
             /* an open of the wrong kind is the host's to refuse. a checked one needs the stored descriptors known too. */
             BOOLEAN kind = (known.attributes & FILE_ATTRIBUTE_DIRECTORY) ? !(options & FILE_NON_DIRECTORY_FILE)
                                                                          : !(options & FILE_DIRECTORY_FILE);
@@ -2696,7 +2726,7 @@ static ULONG entry_size(FILE_INFORMATION_CLASS klass, ULONG name_bytes)
     switch (klass) {
     case FileDirectoryInformation: base = offsetof(FILE_DIRECTORY_INFORMATION, FileName); break;
     case FileFullDirectoryInformation: base = offsetof(FILE_FULL_DIR_INFORMATION, FileName); break;
-    case FileIdFullDirectoryInformation: base = offsetof(FILE_FULL_DIR_INFORMATION, FileName) + 8; break;
+    case FileIdFullDirectoryInformation: base = offsetof(FILE_ID_FULL_DIR_INFORMATION, FileName); break;
     case FileBothDirectoryInformation: base = offsetof(FILE_BOTH_DIR_INFORMATION, FileName); break;
     case FileIdBothDirectoryInformation: base = offsetof(FILE_ID_BOTH_DIR_INFORMATION, FileName); break;
     case FileNamesInformation: base = offsetof(FILE_NAMES_INFORMATION, FileName); break;
@@ -2738,9 +2768,9 @@ static void write_entry(PUCHAR out, FILE_INFORMATION_CLASS klass, const MimeFsIn
         memcpy(((PFILE_FULL_DIR_INFORMATION)out)->FileName, name, name_bytes);
         break;
     case FileIdFullDirectoryInformation:
-        ((PFILE_FULL_DIR_INFORMATION)out)->EaSize = tag;
-        *(PLARGE_INTEGER)(out + offsetof(FILE_FULL_DIR_INFORMATION, FileName)) = (LARGE_INTEGER){.QuadPart = (LONGLONG)info->file_id};
-        memcpy(out + offsetof(FILE_FULL_DIR_INFORMATION, FileName) + 8, name, name_bytes);
+        ((PFILE_ID_FULL_DIR_INFORMATION)out)->EaSize = tag;
+        ((PFILE_ID_FULL_DIR_INFORMATION)out)->FileId.QuadPart = (LONGLONG)info->file_id;
+        memcpy(((PFILE_ID_FULL_DIR_INFORMATION)out)->FileName, name, name_bytes);
         break;
     case FileBothDirectoryInformation:
         ((PFILE_BOTH_DIR_INFORMATION)out)->EaSize = tag;
@@ -2761,22 +2791,32 @@ static void write_entry(PUCHAR out, FILE_INFORMATION_CLASS klass, const MimeFsIn
 
 static BOOLEAN host_dir_entry(MIMEFS_FCB *fcb, ULONG index, MimeFsDirEntry *out)
 {
+    if (fcb->BatchEof && index == fcb->BatchFirst + fcb->BatchCount)
+        return FALSE;
+    ULONG chars = 0;
+    ULONG64 pattern = 0;
+    if (!index && fcb->Pattern.Length && !(fcb->Pattern.Length == sizeof(WCHAR) && fcb->PatternBuffer[0] == '*')) {
+        pattern = HalPhysicalOf(fcb->PatternBuffer);
+        chars = fcb->Pattern.Length / sizeof(WCHAR);
+        fcb->HostFiltered = TRUE;
+    }
     if (!fcb->Batch)
         fcb->Batch = ExAllocatePool2(POOL_FLAG_NON_PAGED, DIR_BATCH * sizeof(MimeFsDirEntry), KI_TAG('M', 'f', 'D', 'b'));
     if (!fcb->Batch) {
         ULONG64 more = 0;
-        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(out), 0, 0, 0, &more);
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(out), 0, pattern, chars, &more);
         return hs == MIME_HC_STATUS_OK && more;
     }
     if (index < fcb->BatchFirst || index - fcb->BatchFirst >= fcb->BatchCount) {
         ULONG64 got = 0;
-        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(fcb->Batch), DIR_BATCH, 0, 0,
-                                          &got);
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(fcb->Batch), DIR_BATCH,
+                                          pattern, chars, &got);
         fcb->BatchCount = 0;
         if (hs != MIME_HC_STATUS_OK || !got || got > DIR_BATCH)
             return FALSE;
         fcb->BatchFirst = index;
         fcb->BatchCount = (ULONG)got;
+        fcb->BatchEof = got < DIR_BATCH;
     }
     *out = fcb->Batch[index - fcb->BatchFirst];
     return TRUE;
@@ -2795,8 +2835,13 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
         return complete(irp, STATUS_INVALID_INFO_CLASS, 0);
 
     BOOLEAN first_query = fcb->Pattern.Buffer == nullptr;
-    if ((stack->Flags & SL_RESTART_SCAN) || first_query) {
+    PUNICODE_STRING pattern = stack->Parameters.QueryDirectory.FileName;
+    BOOLEAN changed = fcb->HostFiltered && pattern && pattern->Length &&
+                      (pattern->Length != fcb->Pattern.Length || memcmp(pattern->Buffer, fcb->PatternBuffer, pattern->Length));
+    if ((stack->Flags & SL_RESTART_SCAN) || first_query || changed) {
         fcb->DirIndex = 0;
+        fcb->BatchEof = FALSE;
+        fcb->HostFiltered = FALSE;
         fcb->BatchCount = 0; /* the host lists the directory again for index 0. */
         fcb->RomIndex = 0;
         fcb->HostDone = FALSE;
@@ -2807,7 +2852,6 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
         if (!NT_SUCCESS(synced))
             return complete(irp, synced, 0);
     }
-    PUNICODE_STRING pattern = stack->Parameters.QueryDirectory.FileName;
     if (pattern && pattern->Length) {
         ULONG n = pattern->Length / sizeof(WCHAR);
         if (n > RTL_NUMBER_OF(fcb->PatternBuffer))
@@ -2826,6 +2870,7 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
     if (!de)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     PCUNICODE_STRING dir = &stack->FileObject->FileName;
+    BOOLEAN has_rom = fcb->Volume == MIME_FS_VOLUME_SYSTEM && rom_dir_has_children(dir);
     PUCHAR out = irp->UserBuffer;
     ULONG length = stack->Parameters.QueryDirectory.Length;
     ULONG used = 0, last = (ULONG)-1, count = 0;
@@ -2838,8 +2883,6 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
         static const WCHAR dot[] = L"..";
         ULONG index;
         if (!fcb->DotsDone) {
-            MimeFsInfo *self = &de->info;
-            HalHypercallUnlocked(MIME_HC_FS_QUERY, fcb->HostHandle, HalPhysicalOf(self), 0, 0, 0, 0, nullptr);
             name = dot;
             name_chars = fcb->DotIndex + 1;
             index = fcb->DirIndex;
@@ -2851,11 +2894,9 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
             name = de->name;
             name_chars = de->name_chars;
             index = fcb->DirIndex;
-            if (shadowed_by_rom(dir, name, name_chars)) {
-                fcb->DirIndex++;
-                continue;
-            }
         } else {
+            if (!has_rom)
+                break;
             const MimeRomEntry *rom = HalRomEntry(fcb->RomIndex);
             if (!rom)
                 break;
@@ -2868,7 +2909,8 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
             name = de->name;
             index = 0x80000000u | fcb->RomIndex;
         }
-        if (!name_matches(fcb->Pattern.Buffer, plen, name, name_chars)) {
+        if (!name_matches(fcb->Pattern.Buffer, plen, name, name_chars) ||
+            (has_rom && fcb->DotsDone && !fcb->HostDone && shadowed_by_rom(dir, name, name_chars))) {
             if (!fcb->DotsDone) {
                 if (++fcb->DotIndex == 2)
                     fcb->DotsDone = TRUE;
@@ -2888,6 +2930,8 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
         }
         if (last != (ULONG)-1)
             *(PULONG)(out + last) = aligned - last;
+        if (!fcb->DotsDone)
+            HalHypercallUnlocked(MIME_HC_FS_QUERY, fcb->HostHandle, HalPhysicalOf(&de->info), 0, 0, 0, 0, nullptr);
         write_entry(out + aligned, klass, &de->info, name, name_chars * sizeof(WCHAR), index);
         last = aligned;
         used = aligned + size;
@@ -4128,6 +4172,7 @@ static NTSTATUS NTAPI mimefs_with_host(PDEVICE_OBJECT device, PIRP irp)
 NTSTATUS MimeFsDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
     g_driver = driver;
+    index_rom_dirs();
     ExInitializeFastMutex(&g_share_lock);
     FsCacheInitialize();
     FsAttrInitialize();

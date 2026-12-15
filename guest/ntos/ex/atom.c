@@ -125,17 +125,25 @@ static ATOM_ENTRY *entry_of(ATOM_TABLE *t, USHORT atom)
     return e && e->Count ? e : nullptr;
 }
 
-/* names too long for an atom are refused. */
+/* names too long for an atom are refused; windows stops at the first nul inside the captured buffer. */
 static NTSTATUS capture(PWSTR user_name, ULONG length, WCHAR *name, ULONG *chars)
 {
     if (!user_name || (length & 1))
         return STATUS_INVALID_PARAMETER;
     if (length > MAX_NAME * sizeof(WCHAR))
         return STATUS_INVALID_PARAMETER;
-    *chars = length / sizeof(WCHAR);
-    if (KeGetPreviousMode() == UserMode)
-        return KiCopyFromUser(name, user_name, length);
-    memcpy(name, user_name, length);
+    ULONG n = length / sizeof(WCHAR);
+    if (KeGetPreviousMode() == UserMode) {
+        NTSTATUS status = KiCopyFromUser(name, user_name, length);
+        if (!NT_SUCCESS(status))
+            return status;
+    } else {
+        memcpy(name, user_name, length);
+    }
+    ULONG actual = 0;
+    while (actual < n && name[actual])
+        actual++;
+    *chars = actual;
     return STATUS_SUCCESS;
 }
 

@@ -1391,3 +1391,6 @@ EXPORTS
     EtwEventEnabled @1390
     EtwWrite @1391
     EtwWriteTransfer @1392
+    HalAcpiGetTableEx @1393
+    HalEnumerateEnvironmentVariablesEx @1394
+    HalGetEnvironmentVariableEx @1395

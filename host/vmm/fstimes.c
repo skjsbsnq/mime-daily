@@ -197,7 +197,7 @@ typedef struct MemoryRecord {
 #define MEMORY_BUCKETS 256
 static pthread_mutex_t g_memory_lock = PTHREAD_MUTEX_INITIALIZER;
 static MemoryRecord *g_memory[MEMORY_BUCKETS];
-static volatile size_t g_memory_count;
+static size_t g_memory_count;
 
 static MemoryRecord **memory_slot(dev_t dev, ino_t ino)
 {
@@ -209,7 +209,7 @@ static MemoryRecord **memory_slot(dev_t dev, ino_t ino)
 
 static bool memory_load(const struct stat *st, TimesRecord *record)
 {
-    if (!g_memory_count)
+    if (!__atomic_load_n(&g_memory_count, __ATOMIC_ACQUIRE))
         return false;
     pthread_mutex_lock(&g_memory_lock);
     MemoryRecord *m = *memory_slot(st->st_dev, st->st_ino);
@@ -227,7 +227,7 @@ static void memory_save(const struct stat *st, const TimesRecord *record)
         *link = mime_xcalloc(1, sizeof(MemoryRecord));
         (*link)->dev = st->st_dev;
         (*link)->ino = st->st_ino;
-        g_memory_count++;
+        __atomic_add_fetch(&g_memory_count, 1, __ATOMIC_RELEASE);
     }
     (*link)->record = *record;
     pthread_mutex_unlock(&g_memory_lock);
@@ -311,7 +311,7 @@ static void neg_xattr_forget(const struct stat *st)
 void mime_fs_times_forget(const struct stat *st)
 {
     neg_xattr_forget(st);
-    if (!g_memory_count)
+    if (!__atomic_load_n(&g_memory_count, __ATOMIC_ACQUIRE))
         return;
     pthread_mutex_lock(&g_memory_lock);
     MemoryRecord **link = memory_slot(st->st_dev, st->st_ino);
@@ -319,7 +319,7 @@ void mime_fs_times_forget(const struct stat *st)
     if (m) {
         *link = m->next;
         free(m);
-        g_memory_count--;
+        __atomic_sub_fetch(&g_memory_count, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_memory_lock);
 }

@@ -991,16 +991,18 @@ static void WSAAPI get_accept_ex_sockaddrs(PVOID buffer, DWORD receive_length, D
 /* the connection ends gracefully; the socket cannot be reused, which TF_REUSE_SOCKET would ask for. */
 static BOOL WSAAPI disconnect_ex(SOCKET s, LPOVERLAPPED overlapped, DWORD flags, DWORD reserved)
 {
+    if ((flags & ~2u) || reserved) {
+        SetLastError(WSAEINVAL);
+        return FALSE;
+    }
     if (shutdown(s, SD_SEND))
         return FALSE;
     if (overlapped) {
         ULONG64 zero = 0;
-        int error = afd_overlapped((HANDLE)s, IOCTL_AFD_COMPLETE, &zero, sizeof(zero), (LPWSAOVERLAPPED)overlapped,
-                                   nullptr, nullptr);
-        if (error && error != WSA_IO_PENDING) {
-            SetLastError(error);
-            return FALSE;
-        }
+        int error = afd_overlapped((HANDLE)s, IOCTL_AFD_COMPLETE_ASYNC, &zero, sizeof(zero),
+                                   (LPWSAOVERLAPPED)overlapped, nullptr, nullptr);
+        SetLastError(error);
+        return !error;
     }
     return TRUE;
 }
@@ -1723,6 +1725,49 @@ int WSAAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in, DWORD in_size, LPVOID out, 
         if (!in || in_size < sizeof(BOOL))
             error = WSAEFAULT;
         break;
+    case SIO_TCP_INITIAL_RTO:
+        if (!in || in_size < sizeof(ULONG))
+            error = WSAEFAULT;
+        else if (sock->type != SOCK_STREAM)
+            error = WSAEOPNOTSUPP;
+        break;
+    /* Transport policy is advisory. Report the default when no policy is active. */
+    case SIO_APPLY_TRANSPORT_SETTING:
+        if (!in || in_size < sizeof(GUID))
+            error = WSAEFAULT;
+        break;
+    case SIO_QUERY_TRANSPORT_SETTING:
+        if (!in || in_size < sizeof(GUID) || !out || out_size < sizeof(ULONG))
+            error = WSAEFAULT;
+        else {
+            size = sizeof(ULONG);
+            memset(out, 0, size);
+        }
+        break;
+    case SIO_SET_PRIORITY_HINT:
+        if (!in && out && out_size >= sizeof(ULONG64)) {
+            size = sizeof(ULONG64);
+            memset(out, 0, size);
+        } else if (!in || in_size < sizeof(ULONG)) {
+            error = WSAEFAULT;
+        }
+        break;
+    case SIO_IDEAL_SEND_BACKLOG_QUERY: {
+        MIME_AFD_STATE st;
+        if (sock->type != SOCK_STREAM)
+            error = WSAEOPNOTSUPP;
+        else if (!afd_state(s, &st) || st.State != MIME_AFD_STATE_CONNECTED)
+            error = WSAENOTCONN;
+        else if (!out || out_size < sizeof(ULONG))
+            error = WSAEFAULT;
+        else {
+            /* Initial stream backlog; no host congestion-control estimate. */
+            ULONG backlog = 65536;
+            size = sizeof(backlog);
+            memcpy(out, &backlog, size);
+        }
+        break;
+    }
     case SIO_BASE_HANDLE:
     case SIO_BSP_HANDLE:
     case SIO_BSP_HANDLE_SELECT:

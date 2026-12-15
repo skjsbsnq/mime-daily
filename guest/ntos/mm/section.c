@@ -87,8 +87,7 @@ static void section_delete(PVOID object)
         ExFreePool((PVOID)s->GrowHashes);
     }
     if (s->SystemVa) {
-        for (ULONG i = 0; i < s->PageCount; i++)
-            MiUnmapPage(MiKernelRoot(), (ULONG_PTR)s->SystemVa + (ULONG_PTR)i * PAGE_SIZE, 0);
+        MiUnmapSystemPages(s->SystemVa, s->PageCount, FALSE);
         MmFreeSystemVa(s->SystemVa, s->PageCount);
     }
     if (s->Pages) {
@@ -1734,22 +1733,29 @@ static void read_private(const ULONG64 *pages, ULONG64 rva, void *out, ULONG len
         bytes[i] = *((PUCHAR)HalPhysmap(pages[rva >> PAGE_SHIFT]) + (rva & (PAGE_SIZE - 1)));
 }
 
-static void apply_relocations(PSECTION s, ULONG64 *pages, ULONG_PTR base)
+static void apply_relocations(PSECTION s, ULONG64 *pages, SIZE_T first, SIZE_T count, ULONG_PTR base)
 {
     LONG64 delta = (LONG64)(base - s->Image.ImageBase);
+    BOOLEAN partial = first || count < s->PageCount;
     ULONG off = 0;
     while (off + sizeof(IMAGE_BASE_RELOCATION) <= s->RelocSize) {
         IMAGE_BASE_RELOCATION block;
         ULONG64 rva = (ULONG64)s->RelocRva + off;
         if (rva + sizeof(block) > s->Size)
             return;
-        read_private(pages, rva, &block, sizeof(block));
+        if (!partial)
+            read_private(pages, rva, &block, sizeof(block));
+        else if (!NT_SUCCESS(read_prototype(s, rva, &block, sizeof(block))))
+            return;
         if (block.SizeOfBlock < sizeof(block) || block.SizeOfBlock > s->RelocSize - off ||
             block.SizeOfBlock > s->Size - rva)
             return;
         for (ULONG i = sizeof(block); i + 2 <= block.SizeOfBlock; i += 2) {
             USHORT entry;
-            read_private(pages, rva + i, &entry, sizeof(entry));
+            if (!partial)
+                read_private(pages, rva + i, &entry, sizeof(entry));
+            else if (!NT_SUCCESS(read_prototype(s, rva + i, &entry, sizeof(entry))))
+                return;
             ULONG width = fixup_width(entry);
             if (!width)
                 continue;
@@ -1758,14 +1764,23 @@ static void apply_relocations(PSECTION s, ULONG64 *pages, ULONG_PTR base)
                 continue;
             /* a fixup may straddle two pages. */
             UCHAR bytes[8];
-            for (ULONG b = 0; b < width; b++)
-                bytes[b] = *((PUCHAR)HalPhysmap(pages[(target + b) >> PAGE_SHIFT]) + ((target + b) & (PAGE_SIZE - 1)));
+            if (partial) {
+                if (target + width <= (first << PAGE_SHIFT) || target >= ((first + count) << PAGE_SHIFT))
+                    continue;
+                if (!NT_SUCCESS(read_prototype(s, target, bytes, width)))
+                    return;
+            } else {
+                read_private(pages, target, bytes, width);
+            }
             ULONG64 v = 0;
             memcpy(&v, bytes, width);
             v += (ULONG64)delta;
             memcpy(bytes, &v, width);
-            for (ULONG b = 0; b < width; b++)
-                *((PUCHAR)HalPhysmap(pages[(target + b) >> PAGE_SHIFT]) + ((target + b) & (PAGE_SIZE - 1))) = bytes[b];
+            for (ULONG b = 0; b < width; b++) {
+                SIZE_T page = (target + b) >> PAGE_SHIFT;
+                if (page >= first && page - first < count)
+                    *((PUCHAR)HalPhysmap(pages[page - first]) + ((target + b) & (PAGE_SIZE - 1))) = bytes[b];
+            }
         }
         off += block.SizeOfBlock;
     }
@@ -1808,11 +1823,13 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
     }
     ULONG avail_pages = __atomic_load_n(&s->PageCount, __ATOMIC_ACQUIRE);
     BOOLEAN reserve_view = !image && s->File && (allocation_type & MEM_RESERVE);
-    ULONG64 first_page = image ? 0 : offset >> PAGE_SHIFT;
+    if (image && (offset & 0xffff))
+        return (NTSTATUS)0xC0000220L; /* STATUS_MAPPED_ALIGNMENT */
+    ULONG64 first_page = offset >> PAGE_SHIFT;
     if (first_page >= avail_pages && !reserve_view)
         return STATUS_INVALID_VIEW_SIZE;
     SIZE_T pages = first_page < avail_pages ? avail_pages - (ULONG)first_page : 0;
-    if (!image && *view_size) {
+    if (*view_size) {
         if (*view_size > 0x7FFFFFFF0000ull)
             return STATUS_INVALID_VIEW_SIZE;
         SIZE_T want = BYTES_TO_PAGES(*view_size + (offset & (PAGE_SIZE - 1)));
@@ -1845,7 +1862,7 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
             (!highest || s->Image.Machine != MIME_NATIVE_MACHINE || !(s->Image.Characteristics & IMAGE_FILE_DLL)))
             highest = as->AllocationLimit - 1;
         if (!va)
-            va = s->Image.ImageBase;
+            va = s->Image.ImageBase + offset;
         if ((highest && (va > highest || bytes - 1 > highest - va)) || !MiRangeIsFree(as, va, va + bytes)) {
             if (*base || !s->Image.Relocatable) {
                 MiUnlockAddressSpace(as);
@@ -1853,6 +1870,8 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
             }
             /* Reuse relocated pages only if the cached view fits this process's address range. */
             ULONG_PTR cached = __c11_atomic_load(&s->RelocBase, __ATOMIC_ACQUIRE);
+            if (cached)
+                cached += offset;
             if (cached && (!highest || (cached <= highest && bytes - 1 <= highest - cached)) &&
                 MiRangeIsFree(as, cached, cached + bytes)) {
                 va = cached;
@@ -1867,7 +1886,7 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
             }
             relocated = TRUE;
         }
-        relocated = relocated || va != s->Image.ImageBase;
+        relocated = relocated || va - offset != s->Image.ImageBase;
     } else if (replace) {
         va &= ~(ULONG_PTR)(PAGE_SIZE - 1);
         PMMVAD vad = MiFindVad(as, va);
@@ -1925,8 +1944,8 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
     vad->RelocDelta = 0;
     if (lazy) {
         vad->Flags |= MM_VAD_RELOCATED;
-        vad->RelocDelta = (LONG64)(va - s->Image.ImageBase);
-        if (share_relocated_pages(s, va))
+        vad->RelocDelta = (LONG64)(va - offset - s->Image.ImageBase);
+        if (va > offset && share_relocated_pages(s, va - offset))
             vad->Flags |= MM_VAD_RELOCATED_SHARED;
     }
     ObReferenceObject(s);
@@ -1946,7 +1965,7 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
 
     if (image && relocated && !lazy) {
         for (SIZE_T i = 0; i < pages; i++) {
-            ULONG64 src = MiSectionPage(s, (ULONG)i);
+            ULONG64 src = MiSectionPage(s, (ULONG)(first_page + i));
             private_pages[i] = src ? MmAllocatePageNoZero() : 0;
             if (!private_pages[i]) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1955,7 +1974,7 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
             memcpy(HalPhysmap(private_pages[i]), HalPhysmap(src), PAGE_SIZE);
         }
         if (NT_SUCCESS(status) && s->RelocSize)
-            apply_relocations(s, private_pages, va);
+            apply_relocations(s, private_pages, first_page, pages, va - offset);
     }
 
     /* pages the section already holds are mapped now. the rest, and writable image pages that need a private copy, on first touch. */
@@ -1963,10 +1982,10 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
     BOOLEAN section_reserved = !image && !s->File && (s->Flags & SEC_RESERVE);
     for (SIZE_T i = 0; i < pages && NT_SUCCESS(status); i++) {
         ULONG_PTR pva = va + (i << PAGE_SHIFT);
-        ULONG prot = image ? s->PageProtect[i] : protect;
+        ULONG prot = image ? s->PageProtect[first_page + i] : protect;
         BOOLEAN writable = (prot & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
         if (lazy) {
-            ULONG64 ready = MiSectionReadyPage(vad, i, prot);
+            ULONG64 ready = MiSectionReadyPage(vad, first_page + i, prot);
             if (ready) {
                 if (!MiMapPage(as->Root, pva, ready, MiSectionPteAttrs(s, prot, ready, TRUE)))
                     status = STATUS_INSUFFICIENT_RESOURCES;

@@ -157,9 +157,13 @@ static HWND button_named(HWND window, const WCHAR *text)
 
 static HWND await_window(const WCHAR *caption, unsigned tries, unsigned delay)
 {
+    /* Dialog creation publishes the caption before its controls. ShowWindow
+       follows WM_INITDIALOG; inspect the actual visible notification. */
     HWND window = nullptr;
     for (unsigned i = 0; !window && i < tries; ++i) {
         window = FindWindowW(nullptr, caption);
+        if (window && !IsWindowVisible(window))
+            window = nullptr;
         if (!window)
             Sleep(delay);
     }
@@ -175,7 +179,7 @@ static BOOL CALLBACK find_titled_window(HWND window, LPARAM param)
 {
     TITLED_WINDOW *found = (TITLED_WINDOW *)param;
     WCHAR name[64], text[256];
-    if (GetClassNameW(window, name, ARRAYSIZE(name)) && !lstrcmpW(name, L"#32770") &&
+    if (IsWindowVisible(window) && GetClassNameW(window, name, ARRAYSIZE(name)) && !lstrcmpW(name, L"#32770") &&
         GetWindowTextW(window, text, ARRAYSIZE(text)) && wcsstr(text, found->Title) && verify_process(window)) {
         found->Window = window;
         return FALSE;
@@ -290,12 +294,7 @@ static void visible_case(unsigned test, ULONG option, UINT style, ULONG expected
     check(thread != nullptr, "start isolated caller");
     if (!thread)
         return;
-    HWND window = nullptr;
-    for (unsigned i = 0; !window && i < 400; ++i) {
-        window = FindWindowW(nullptr, call.Caption);
-        if (!window)
-            Sleep(10);
-    }
+    HWND window = await_window(call.Caption, 400, 10);
     check(window && verify_process(window), "real hard error window belongs to independent System32 helper");
     if (window) {
         BOOL text_ok = FALSE;

@@ -56,6 +56,7 @@ static FAST_MUTEX g_lock;
 static ATTR_ENTRY *g_buckets[ATTR_BUCKETS];
 static LIST_ENTRY g_lru;
 static ULONG g_entries;
+static ULONG g_missing;
 /*
  * recent changes, so an answer that raced a change to its name, or below it for a directory, is not kept. changes to
  * other names do not count.
@@ -122,6 +123,8 @@ static void unlink_entry(ATTR_ENTRY *e)
         link = &(*link)->Next;
     *link = e->Next;
     RemoveEntryList(&e->Lru);
+    if (e->Missing)
+        g_missing--;
     g_entries--;
     ExFreePool(e);
 }
@@ -365,9 +368,12 @@ BOOLEAN FsAttrBegin(ULONG volume, PCUNICODE_STRING name, BOOLEAN promote, PLONG 
  * a cached answer: missing, or the attributes. stored, when asked, gets what the host said of the descriptors stored at
  * or above the name, its bytes copied to data, or a status that is not MIME_HC_STATUS_OK when that is not known.
  */
-BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, MimeFsInfo *info, MIMEFS_STORED *stored,
+BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, PBOOLEAN path_missing,
+                     MimeFsInfo *info, MIMEFS_STORED *stored,
                      PUCHAR data)
 {
+    if (path_missing)
+        *path_missing = FALSE;
     if (stored)
         *stored = (MIMEFS_STORED){MIME_HC_STATUS_NOT_FOUND, 0, 0, data};
     if (!__atomic_load_n(&g_entries, __ATOMIC_ACQUIRE))
@@ -379,8 +385,21 @@ BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, Mime
     BOOLEAN found = FALSE;
     ExAcquireFastMutex(&g_lock);
     ATTR_ENTRY *e = find_entry(volume, name->Buffer, chars, hash);
+    /* Only infer a missing path from a watched negative. Do not let a stale
+       ancestor override a newer exact entry or a reparse-point lookup. */
+    if (!e && path_missing && g_missing && chars > 1) {
+        ULONG parent = parent_chars(name->Buffer, chars);
+        if (parent > 1) {
+            ATTR_ENTRY *dir = find_entry(volume, name->Buffer, parent, hash_of(name->Buffer, parent));
+            if (dir && dir->Missing) {
+                e = dir;
+                *path_missing = TRUE;
+            }
+        }
+    }
     if (e) {
-        if ((LONGLONG)KeQueryInterruptTime() - e->Born > ATTR_LIFE) {
+        LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+        if (now - e->Born > ATTR_LIFE) {
             unlink_entry(e);
         } else {
             *missing = e->Missing;
@@ -393,7 +412,7 @@ BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, Mime
             }
             RemoveEntryList(&e->Lru);
             InsertHeadList(&g_lru, &e->Lru);
-            g_watches[e->Watch].Used_At = (LONGLONG)KeQueryInterruptTime();
+            g_watches[e->Watch].Used_At = now;
             found = TRUE;
         }
     }
@@ -440,6 +459,8 @@ void FsAttrKeep(ULONG volume, PCUNICODE_STRING name, ULONG kind, const MimeFsInf
     fresh->Watch = slot;
     fresh->Born = (LONGLONG)KeQueryInterruptTime();
     fresh->Missing = kind == ATTR_KEEP_MISSING;
+    if (fresh->Missing)
+        g_missing++;
     fresh->Chars = (USHORT)chars;
     if (info)
         fresh->Info = *info;

@@ -520,6 +520,28 @@ const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size)
     return acpi_tables[index].Data;
 }
 
+PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id, PCSTR oem_table_id)
+{
+    ULONG count = KiFirmwareAcpiCount();
+    SIZE_T vendor = 0, id = 0;
+    while (oem_id && vendor < 6 && oem_id[vendor])
+        vendor++;
+    while (oem_table_id && id < 8 && oem_table_id[id])
+        id++;
+    for (ULONG i = 0; i < count; i++) {
+        ULONG sig, size;
+        const UCHAR *table = KiFirmwareAcpi(i, &sig, &size);
+        if (!table || sig != signature)
+            continue;
+        if (oem_id && (size < 16 || memcmp(table + 10, oem_id, vendor)))
+            continue;
+        if (oem_table_id && (size < 24 || memcmp(table + 16, oem_table_id, id)))
+            continue;
+        return (PVOID)table;
+    }
+    return nullptr;
+}
+
 const UCHAR *KiFirmwareSmbios(PULONG size)
 {
     const MimeFirmware *firmware = runtime_firmware();

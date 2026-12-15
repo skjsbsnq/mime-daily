@@ -140,13 +140,14 @@ void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global)
 /* long runs flush all of the process's translations instead. */
 void MiFlushTlbRange(ULONG_PTR va, SIZE_T pages, USHORT asid)
 {
+    BOOLEAN global = va >= 0xFFFF800000000000ull;
     if (pages > 32) {
-        flush_local_all(FALSE);
+        flush_local_all(global);
     } else {
         for (SIZE_T i = 0; i < pages; i++)
             __asm__ volatile("invlpg (%0)" ::"r"(va + (i << PAGE_SHIFT)) : "memory");
     }
-    shootdown(FALSE, asid);
+    shootdown(global, asid);
 }
 
 void MiFlushTlbAsid(USHORT asid)
@@ -233,7 +234,8 @@ void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 
     SIZE_T first = count, last = 0;
     for (SIZE_T i = 0; i < count; i++) {
         ULONG64 e = pte[i];
-        old[i] = e;
+        if (old)
+            old[i] = e;
         if (e & MM_PTE_VALID) {
             if (first == count)
                 first = i;

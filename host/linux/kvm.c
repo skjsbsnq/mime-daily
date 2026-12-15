@@ -305,7 +305,12 @@ static bool load_cpuid(MimeVm *vm, bool filter_pv_msrs)
             host_cpuid(1, 0, host);
             if (filter_pv_msrs)
                 e->ecx &= ~(1u << 31);
-            e->ecx |= (1u << 21) | (1u << 24); /* x2apic, TSC deadline. */
+            e->ecx |= 1u << 21; /* x2apic */
+            /* KVM can supply a deadline timer even without a physical deadline MSR. */
+            if (ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_TSC_DEADLINE_TIMER) > 0)
+                e->ecx |= 1u << 24;
+            else
+                e->ecx &= ~(1u << 24);
             /* a multi-thread package keeps HTT and MONITOR as the host processor reports them; kvm's supported set
                clears both, which leaves an impossible single-thread multi-core cpu otherwise. */
             e->edx |= host[3] & (1u << 28);
@@ -1033,6 +1038,7 @@ static sem_t g_profile_sem;
  * such pages.
  */
 static int g_prefault_fd = -1;
+static pthread_mutex_t g_prefault_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_prefault_supported;
 
 void mime_kvm_prefault_open(MimeVm *vm)
@@ -1048,12 +1054,25 @@ bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size)
 {
     if (g_prefault_fd < 0)
         return false;
-    struct kvm_pre_fault_memory range = {.gpa = gpa, .size = size};
-    while (range.size) {
-        if (ioctl(g_prefault_fd, KVM_PRE_FAULT_MEMORY, &range) != 0 && errno != EINTR && errno != EAGAIN)
+    /* One shared helper vCPU. Bound each turn and never spin on a stalled range. */
+    while (size && !vm->stopping) {
+        uint64_t step = MIME_MIN(size, 8ull << 20);
+        struct kvm_pre_fault_memory range = {.gpa = gpa, .size = step};
+        pthread_mutex_lock(&g_prefault_lock);
+        while (range.size && !vm->stopping) {
+            uint64_t before = range.size;
+            if (ioctl(g_prefault_fd, KVM_PRE_FAULT_MEMORY, &range) != 0 && errno != EINTR && errno != EAGAIN)
+                break;
+            if (range.size >= before)
+                break;
+        }
+        pthread_mutex_unlock(&g_prefault_lock);
+        if (range.size)
             return false;
+        gpa += step;
+        size -= step;
     }
-    return true;
+    return !size;
 }
 
 /* The vCPU serving the hypercall is outside KVM_RUN. */

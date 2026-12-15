@@ -34,6 +34,7 @@
 #define IOCTL_AFD_SOCKETS MIME_AFD_IOCTL(0x812)       /* out MIME_AFD_SOCKET_INFO list of every open socket */
 
 #define IOCTL_AFD_DHCP6 MIME_AFD_IOCTL(0x813)         /* out MimeDhcp6Snapshot */
+#define IOCTL_AFD_COMPLETE_ASYNC MIME_AFD_IOCTL(0x814) /* in ULONG64, post even with skip-on-success */
 
 /* a Windows sockaddr_in or sockaddr_in6, the host's MimeNetAddr. */
 typedef struct MIME_AFD_ADDRESS {

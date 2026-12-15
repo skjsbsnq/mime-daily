@@ -2204,7 +2204,7 @@ static SIZE_T gather_working_set(PMMADDRESS_SPACE as, ULONG_PTR *resume, ULONG_P
  * a buffer too small gets the count so the caller can ask again. pages are gathered a few at a time and
  * copied out with the lock released, since the copy can fault.
  */
-static NTSTATUS query_working_set(PEPROCESS process, PVOID info, SIZE_T length)
+static NTSTATUS query_working_set(PEPROCESS process, PVOID info, SIZE_T length, PSIZE_T returned)
 {
     PMMADDRESS_SPACE as = &process->AddressSpace;
     if (length < sizeof(ULONG_PTR))
@@ -2234,6 +2234,29 @@ static NTSTATUS query_working_set(PEPROCESS process, PVOID info, SIZE_T length)
         }
         written += n;
     } while (resume && written < capacity);
+    /* The working set may have changed while the caller's buffer faulted in. */
+    if (resume) {
+        SIZE_T extra = 0;
+        MiLockAddressSpace(as);
+        do
+            extra += gather_working_set(as, &resume, chunk, RTL_NUMBER_OF(chunk));
+        while (resume);
+        MiUnlockAddressSpace(as);
+        if (extra) {
+            total = written + extra;
+            status = KiCopyToUser(info, &total, sizeof(total));
+            return NT_SUCCESS(status) ? STATUS_INFO_LENGTH_MISMATCH : status;
+        }
+    }
+    if (written != total) {
+        status = KiCopyToUser(info, &written, sizeof(written));
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    if (returned) {
+        SIZE_T bytes = (written + 1) * sizeof(ULONG_PTR);
+        return KiCopyToUser(returned, &bytes, sizeof(bytes));
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2301,7 +2324,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base, MEMORY_IN
             } else if (vad->Type == MiVadImage && vad->Section) {
                 mi.ImageBase = (PVOID)vad->StartVa;
                 mi.SizeOfImage = (SIZE_T)vad->Section->Size;
-                if (vad->SectionOffset + (vad->EndVa - vad->StartVa) < vad->Section->Size)
+                if (vad->SectionOffset || vad->EndVa - vad->StartVa < vad->Section->Size)
                     mi.ImageFlags |= MEMORY_IMAGE_PARTIAL_MAP;
             }
             MiUnlockAddressSpace(as);
@@ -2315,7 +2338,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base, MEMORY_IN
     } else if (klass == MemoryWorkingSetExInformation) {
         status = query_working_set_ex(process, info, length);
     } else if (klass == MemoryWorkingSetInformation) {
-        status = query_working_set(process, info, length);
+        status = query_working_set(process, info, length, returned);
     } else if (klass == MemoryMappedFilenameInformation) {
         PMMADDRESS_SPACE as = &process->AddressSpace;
         MiLockAddressSpace(as);

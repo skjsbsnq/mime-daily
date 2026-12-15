@@ -889,43 +889,39 @@ static bool fs_open_fast_system(MimeVm *vm, MimeFsOpen *req, uint64_t *status_ou
     if (root_fd < 0)
         return false;
 
-    char utf8[MIME_PATH_MAX * 2];
-    mime_utf16_to_utf8(utf8, sizeof(utf8), req->path, req->path_chars);
-    char *components[256];
-    int depth = 0;
-    char *save = nullptr;
-    for (char *p = utf8; *p; p++)
-        if (*p == '\\')
-            *p = '/';
-    for (char *tok = strtok_r(utf8, "/", &save); tok; tok = strtok_r(nullptr, "/", &save)) {
-        if (strcmp(tok, ".") == 0)
-            continue;
-        if (strcmp(tok, "..") == 0) {
-            if (depth > 0)
-                depth--;
-            continue;
-        }
-        if (depth == 256)
-            return false;
-        components[depth++] = tok;
-    }
-    if (depth == 0)
-        return false;
-
     char full[MIME_PATH_MAX];
     size_t root_len = strlen(vm->paths->drive_c);
-    if (root_len >= sizeof(full))
+    if (root_len + 2 >= sizeof(full))
         return false;
     memcpy(full, vm->paths->drive_c, root_len);
-    size_t n = root_len;
-    for (int i = 0; i < depth; i++) {
-        size_t clen = strlen(components[i]);
-        if (n + 1 + clen >= sizeof(full))
+    /* The root fd is already resolved. Build the relative part in place;
+       dot components and overlong paths use the normal path resolver. */
+    size_t n = root_len, begin = 0;
+    unsigned depth = 0;
+    char utf8[MIME_PATH_MAX * 2];
+    size_t bytes = mime_utf16_to_utf8(utf8, sizeof(utf8), req->path, req->path_chars);
+    for (size_t i = 0; i <= bytes; i++) {
+        char c = utf8[i];
+        if (c == '/' || c == '\\' || !c) {
+            if (begin && full[begin] == '.' && (n == begin + 1 || (n == begin + 2 && full[begin + 1] == '.')))
+                return false;
+            if (!c)
+                break;
+            begin = 0;
+            continue;
+        }
+        if (!begin) {
+            if (++depth > 256 || n + 2 >= sizeof(full))
+                return false;
+            full[n++] = '/';
+            begin = n;
+        }
+        if (n + 1 >= sizeof(full))
             return false;
-        full[n++] = '/';
-        memcpy(full + n, components[i], clen);
-        n += clen;
+        full[n++] = c;
     }
+    if (!depth)
+        return false;
     full[n] = 0;
     if (!stat_only && is_private_registry(vm, full))
         return false;
@@ -963,7 +959,7 @@ static bool fs_open_fast_system(MimeVm *vm, MimeFsOpen *req, uint64_t *status_ou
         return false;
     }
     bool is_dir = S_ISDIR(ms.st.st_mode);
-    const char *leaf = components[depth - 1];
+    const char *leaf = strrchr(full, '/') + 1;
     if (stat_only) {
         close(fd);
         if (want_dir && !is_dir) {
@@ -1225,8 +1221,43 @@ static int dirent_cmp(const void *a, const void *b)
     return (int)x->name_chars - (int)y->name_chars;
 }
 
-static void load_dir(MimeFsHandle *fh)
+/* A negative result must also be a negative in mimefs. Anything requiring
+ * Unicode folding or DOS wildcard rules is left to the guest. */
+static bool dir_candidate(const uint16_t *pattern, uint32_t length, const char *name)
 {
+    uint32_t p = 0, n = 0, star = 0, retry = 0;
+    while (name[n]) {
+        unsigned char c = (unsigned char)name[n];
+        if (c >= 128)
+            return true;
+        if (p < length && pattern[p] == '*') {
+            star = ++p;
+            retry = n;
+        } else if (p < length && (pattern[p] == '?' || pattern[p] == c ||
+                   ((c | 32) >= 'a' && (c | 32) <= 'z' && (pattern[p] | 32) == (c | 32)))) {
+            p++;
+            n++;
+        } else if (star) {
+            p = star;
+            n = ++retry;
+        } else {
+            return false;
+        }
+    }
+    while (p < length && (pattern[p] == '*' || (pattern[p] == '.' && p + 1 < length && pattern[p + 1] == '*')))
+        p++;
+    return p == length;
+}
+
+static void load_dir(MimeFsHandle *fh, const uint16_t *pattern, uint32_t length)
+{
+    for (uint32_t i = 0; i < length; i++) {
+        uint16_t c = pattern[i];
+        if (c >= 128 || c == '<' || c == '>' || c == '"') {
+            length = 0;
+            break;
+        }
+    }
     DIR *dir = opendir_quiet(fh->host_path);
     if (!dir)
         return;
@@ -1237,6 +1268,8 @@ static void load_dir(MimeFsHandle *fh)
     struct dirent *e;
     while ((e = readdir(dir))) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (length && !dir_candidate(pattern, length, e->d_name))
             continue;
         MimeFsStat st;
         if ((dfd >= 0 ? mime_fs_lstat_at(dfd, e->d_name, &st) : -1) != 0) {
@@ -1259,7 +1292,8 @@ static void load_dir(MimeFsHandle *fh)
         de->name_chars = (uint32_t)mime_utf8_to_utf16(de->name, MIME_ARRAY_COUNT(de->name), e->d_name);
     }
     closedir(dir);
-    qsort(entries, count, sizeof(MimeFsDirEntry), dirent_cmp);
+    if (count > 1)
+        qsort(entries, count, sizeof(MimeFsDirEntry), dirent_cmp);
     fh->dir_entries = entries;
     fh->dir_count = count;
 }
@@ -1910,7 +1944,12 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             free(fh->dir_entries);
             fh->dir_entries = nullptr;
             fh->dir_count = 0;
-            load_dir(fh);
+            uint16_t filter[260];
+            uint32_t len = a[5] && a[6] <= MIME_ARRAY_COUNT(filter) ? (uint32_t)a[6] : 0;
+            const void *src = len ? mime_vm_phys(vm, a[5], len * sizeof(uint16_t)) : nullptr;
+            if (src)
+                memcpy(filter, src, len * sizeof(uint16_t));
+            load_dir(fh, filter, src ? len : 0);
             fh->dir_loaded = true;
         }
         uint64_t n = 0;

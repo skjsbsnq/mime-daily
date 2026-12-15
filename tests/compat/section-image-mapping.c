@@ -48,7 +48,7 @@ static NTSTATUS image_section(HANDLE file, HANDLE *section)
     return create_section(section, SECTION_MAP_READ, nullptr, nullptr, PAGE_READONLY, SEC_IMAGE, file);
 }
 
-static HANDLE fixture_file(WCHAR path[MAX_PATH], ULONG_PTR preferred_base, BOOL relocatable)
+static HANDLE fixture_at(WCHAR path[MAX_PATH], ULONG_PTR preferred_base, BOOL relocatable, ULONG data_rva)
 {
     /* Two read-only sections, with a pointer-sized fixup in the relocatable variant. */
     static union {
@@ -78,25 +78,25 @@ static HANDLE fixture_file(WCHAR path[MAX_PATH], ULONG_PTR preferred_base, BOOL 
     nt->OptionalHeader.ImageBase = preferred_base;
     nt->OptionalHeader.SectionAlignment = 0x1000;
     nt->OptionalHeader.FileAlignment = 0x200;
-    nt->OptionalHeader.SizeOfImage = 0x3000;
+    nt->OptionalHeader.SizeOfImage = data_rva + 0x2000;
     nt->OptionalHeader.SizeOfHeaders = 0x400;
     nt->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
     nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] =
-        relocatable ? (IMAGE_DATA_DIRECTORY){0x2000, 12} : (IMAGE_DATA_DIRECTORY){};
+        relocatable ? (IMAGE_DATA_DIRECTORY){data_rva + 0x1000, 12} : (IMAGE_DATA_DIRECTORY){};
 
     IMAGE_SECTION_HEADER *sections = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < 2; i++) {
         sections[i].Name[0] = 'a' + i;
         sections[i].Misc.VirtualSize = 0x200;
-        sections[i].VirtualAddress = 0x1000 + i * 0x1000;
+        sections[i].VirtualAddress = data_rva + i * 0x1000;
         sections[i].SizeOfRawData = 0x200;
         sections[i].PointerToRawData = 0x400 + i * 0x200;
         sections[i].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
     }
     *(ULONG_PTR *)(bytes + 0x400) = preferred_base + FIXUP_VALUE;
     IMAGE_BASE_RELOCATION *reloc = (void *)(bytes + 0x600);
-    reloc->VirtualAddress = FIXUP_RVA;
+    reloc->VirtualAddress = data_rva;
     reloc->SizeOfBlock = 12;
     ((USHORT *)(reloc + 1))[0] = type << 12;
 
@@ -112,6 +112,42 @@ static HANDLE fixture_file(WCHAR path[MAX_PATH], ULONG_PTR preferred_base, BOOL 
         file = INVALID_HANDLE_VALUE;
     }
     return file;
+}
+
+static HANDLE fixture_file(WCHAR path[MAX_PATH], ULONG_PTR preferred_base, BOOL relocatable)
+{
+    return fixture_at(path, preferred_base, relocatable, FIXUP_RVA);
+}
+
+static void partial_image(void)
+{
+    WCHAR path[MAX_PATH];
+    path[0] = 0;
+    HANDLE file = fixture_at(path, PREFERRED_BASE, TRUE, VIEW_BYTES);
+    if (!check(file != INVALID_HANDLE_VALUE, "create partial image fixture"))
+        return;
+    HANDLE image = nullptr;
+    if (check(NT_SUCCESS(image_section(file, &image)), "create partial image section")) {
+        for (unsigned i = 0; i < 4; i++) {
+            LARGE_INTEGER off = {.QuadPart = i == 0 ? 0x1000 : i == 1 ? 2 * VIEW_BYTES : VIEW_BYTES};
+            PVOID base = (PVOID)(ULONG_PTR)(i == 2 ? PREFERRED_BASE + VIEW_BYTES : TEST_BASE);
+            SIZE_T size = 0x1000;
+            NTSTATUS st = map_section(image, GetCurrentProcess(), &base, 0, 0, &off, &size, ViewUnmap, 0, PAGE_READONLY);
+            if (i == 0)
+                check(st == (NTSTATUS)0xc0000220, "reject misaligned image offset");
+            else if (i == 1)
+                check(st == STATUS_INVALID_VIEW_SIZE, "reject past-end image offset");
+            else if (check(st == (i == 2 ? STATUS_SUCCESS : STATUS_IMAGE_NOT_AT_BASE) && size == 0x1000,
+                           "honor partial image size and relocation status"))
+                check(*(volatile ULONG_PTR *)base == (ULONG_PTR)base - VIEW_BYTES + FIXUP_VALUE,
+                      "partial image fixup uses the full image origin");
+            if (NT_SUCCESS(st))
+                unmap_section(GetCurrentProcess(), base);
+        }
+        CloseHandle(image);
+    }
+    CloseHandle(file);
+    DeleteFileW(path);
 }
 
 /* Inputs must be readable so the fault occurs on copy-out. */
@@ -660,6 +696,7 @@ void mainCRTStartup(void)
 #ifndef _WIN64
     wow64_placement();
 #endif
+    partial_image();
     WCHAR path[MAX_PATH];
     path[0] = 0;
     HANDLE file = fixture_file(path, PREFERRED_BASE, TRUE);

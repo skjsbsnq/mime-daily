@@ -178,7 +178,8 @@ void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 
     SIZE_T first = count, last = 0;
     for (SIZE_T i = 0; i < count; i++) {
         ULONG64 e = pte[i];
-        old[i] = e;
+        if (old)
+            old[i] = e;
         if (e & MM_PTE_VALID) {
             if (first == count)
                 first = i;

@@ -830,11 +830,13 @@ NTSTATUS Mx32QueryObject(const ULONG *a)
     switch (klass) {
     case ObjectBasicInformation: {
         /* 56 bytes in both widths, no pointer. */
-        UCHAR native[56];
+        ULONG native[14];
         ULONG needed = 0;
         NTSTATUS status = NtQueryObject(handle, klass, native, sizeof(native), &needed);
         if (NT_SUCCESS(status) && length < sizeof(native))
             status = STATUS_INFO_LENGTH_MISMATCH;
+        if (NT_SUCCESS(status) && native[10] >= 8)
+            native[10] -= 8; /* ObjectTypeInformation has a narrower UNICODE_STRING. */
         if (NT_SUCCESS(status))
             memcpy(pointer32(a[2]), native, sizeof(native));
         store32(a[4], NT_SUCCESS(status) || status == STATUS_INFO_LENGTH_MISMATCH ? sizeof(native) : needed);
@@ -1478,6 +1480,7 @@ NTSTATUS Mx32QueryVirtualMemory(const ULONG *a)
                 if (native[1 + i] < 0x100000000ull)
                     entries[1 + kept++] = (ULONG)native[1 + i];
             entries[0] = kept;
+            store32(a[5], (kept + 1) * sizeof(ULONG));
         } else if (status == STATUS_INFO_LENGTH_MISMATCH) {
             entries[0] = (ULONG)native[0];
         }

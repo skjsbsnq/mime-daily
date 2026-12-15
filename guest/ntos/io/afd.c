@@ -1772,15 +1772,15 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
     KeInitializeEvent(&waiter.Wake, NotificationEvent, FALSE);
     waiter.Done = FALSE;
     lock();
-    ULONG64 id = 0;
+    ULONG64 id = 0, count = 0;
     LONG e = host(MIME_HC_NET_RESOLVE, pa(name), q.Length, q.Family, 0, 0, &id);
-    if (!e) {
+    if (!e && (id & MIME_NET_RESOLVED)) {
+        e = host(MIME_HC_NET_ANSWER, id & ~MIME_NET_RESOLVED, pa(answers), AFD_MAX_ANSWERS, 0, 0, &count);
+        unlock();
+    } else if (!e) {
         waiter.Id = (ULONG)id;
         InsertTailList(&g_resolvers, &waiter.Links);
-    }
-    unlock();
-    ULONG64 count = 0;
-    if (!e) {
+        unlock();
         NTSTATUS wait = KeWaitForSingleObject(&waiter.Wake, UserRequest, UserMode, FALSE, nullptr);
         lock();
         RemoveEntryList(&waiter.Links);
@@ -1789,6 +1789,8 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
         unlock();
         if (!waiter.Done)
             status = wait;
+    } else {
+        unlock();
     }
     if (NT_SUCCESS(status)) {
         if (e) {
@@ -2173,10 +2175,16 @@ NTSTATUS AfdDeviceControl(PFILE_OBJECT file, HANDLE event, PVOID apc, PVOID cont
     case IOCTL_AFD_SOCKETS:
         status = do_sockets(output, out_len, &information);
         break;
+    case IOCTL_AFD_COMPLETE_ASYNC:
     case IOCTL_AFD_COMPLETE: {
         ULONG64 value = 0;
         status = capture(&value, input, sizeof(value), in_len);
         information = (ULONG_PTR)value;
+        if (code == IOCTL_AFD_COMPLETE_ASYNC && NT_SUCCESS(status)) {
+            r->Pending = TRUE;
+            immediate(r, status, information);
+            return STATUS_PENDING;
+        }
         break;
     }
     default:

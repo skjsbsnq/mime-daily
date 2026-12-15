@@ -112,29 +112,36 @@ void MmFreeSystemVa(PVOID va, SIZE_T pages)
         ExFreePool(free_b);
 }
 
+/* A PTE run cannot cross a leaf table. Retire physical pages only after invalidation. */
+void MiUnmapSystemPages(PVOID base, SIZE_T pages, BOOLEAN release)
+{
+    ULONG_PTR va = (ULONG_PTR)base;
+    ULONG64 old[64];
+    while (pages) {
+        SIZE_T n = 512 - ((va >> PAGE_SHIFT) & 511);
+        if (n > pages)
+            n = pages;
+        if (release && n > RTL_NUMBER_OF(old))
+            n = RTL_NUMBER_OF(old);
+        ULONG64 *pte = MiWalk(MiKernelRoot(), va, FALSE, 3);
+        if (pte) {
+            MiClearPtes(pte, va, n, 0, release ? old : nullptr);
+            if (release)
+                for (SIZE_T i = 0; i < n; i++)
+                    if (old[i] & MM_PTE_VALID)
+                        MmFreePage(old[i] & MM_PTE_ADDR_MASK);
+        }
+        pages -= n;
+        va += n << PAGE_SHIFT;
+    }
+}
+
 static void unmap_kernel_stack_pages(PVOID allocation, PVOID limit, SIZE_T reserve)
 {
     SIZE_T total = BYTES_TO_PAGES(reserve);
     PUCHAR end = (PUCHAR)allocation + (total + 1) * PAGE_SIZE;
-    PUCHAR page = (PUCHAR)limit;
-    while (page < end) {
-        ULONG64 pas[64];
-        ULONG count = 0;
-        for (; page < end && count < RTL_NUMBER_OF(pas); page += PAGE_SIZE) {
-            ULONG64 *pte = MiWalk(MiKernelRoot(), (ULONG_PTR)page, FALSE, 3);
-            if (!pte)
-                continue;
-            ULONG64 old = *pte;
-            *pte = 0;
-            if (old & MM_PTE_VALID)
-                pas[count++] = old & MM_PTE_ADDR_MASK;
-        }
-        if (count) {
-            MiFlushTlbAll();
-            for (ULONG i = 0; i < count; i++)
-                MmFreePage(pas[i]);
-        }
-    }
+    if ((PUCHAR)limit < end)
+        MiUnmapSystemPages(limit, (SIZE_T)(end - (PUCHAR)limit) >> PAGE_SHIFT, TRUE);
     MmFreeSystemVa(allocation, total + 1);
 }
 
@@ -145,8 +152,7 @@ PVOID MmMapPagesInSystem(const ULONG64 *pages, SIZE_T count, ULONG64 attrs)
         return nullptr;
     for (SIZE_T i = 0; i < count; i++) {
         if (!MiMapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, pages[i], attrs)) {
-            while (i)
-                MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + --i * PAGE_SIZE, 0);
+            MiUnmapSystemPages(va, i, FALSE);
             MmFreeSystemVa(va, count);
             return nullptr;
         }

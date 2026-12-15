@@ -950,6 +950,7 @@ void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global);
 void MiFlushTlbRange(ULONG_PTR va, SIZE_T pages, USHORT asid);
 void MiRewritePtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *values, USHORT asid);
 void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 *old);
+void MiUnmapSystemPages(PVOID base, SIZE_T pages, BOOLEAN release);
 void MiUpgradePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid);
 void MiFlushTlbAsid(USHORT asid);
 void MiFlushTlbAll(void);
@@ -1877,7 +1878,8 @@ void FsNotifyInitialize(void);
 void FsAttrInitialize(void);
 void FsAttrChanged(ULONG volume, const WCHAR *name, ULONG chars, BOOLEAN tree);
 BOOLEAN FsAttrBegin(ULONG volume, PCUNICODE_STRING name, BOOLEAN promote, PLONG token);
-BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, MimeFsInfo *info, MIMEFS_STORED *stored,
+BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, PBOOLEAN path_missing,
+                     MimeFsInfo *info, MIMEFS_STORED *stored,
                      PUCHAR data);
 #define ATTR_KEEP_NOTHING 0
 #define ATTR_KEEP_FILE 1
