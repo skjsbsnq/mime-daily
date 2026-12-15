@@ -517,6 +517,7 @@ enum {
     USER_TYPE_SETWINDOWPOS = 6,
     USER_TYPE_CLIPDATA = 7,
     USER_TYPE_MONITOR = 12,
+    USER_TYPE_EVENTHOOK = 15,
 };
 
 typedef struct USER_OBJECT {
@@ -1221,6 +1222,10 @@ LRESULT HookInvoke(HOOK *h, int code, WPARAM wparam, LPARAM lparam, ULONG size);
 BOOLEAN HookCbt(WND *w, int code, WPARAM wparam, LPARAM lparam, ULONG size); /* TRUE when the hook prevents it. */
 HOOK *HookLookup(HHOOK handle);
 void HookRemoveThread(W32THREAD *t);
+
+#define EVENT_SYSTEM_FOREGROUND 0x0003u
+void WinEventNotify(DWORD event, HWND hwnd, LONG object, LONG child, DWORD tid);
+void WinEventRunPending(W32THREAD *t);
 
 /* input. */
 

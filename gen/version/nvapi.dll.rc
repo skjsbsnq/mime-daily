@@ -1,0 +1,27 @@
+1 VERSIONINFO
+FILEVERSION 32, 0, 15, 5000
+PRODUCTVERSION 32, 0, 15, 5000
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 2
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "NVIDIA Corporation"
+            VALUE "FileDescription", "NVIDIA NVAPI Library"
+            VALUE "FileVersion", "32.0.15.5000"
+            VALUE "InternalName", "nvapi.dll"
+            VALUE "OriginalFilename", "nvapi.dll"
+            VALUE "ProductName", "NVIDIA Windows drivers"
+            VALUE "ProductVersion", "32.0.15.5000"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

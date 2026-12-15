@@ -23,7 +23,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 #define CAB_FLAG_NEXT 2
 #define CAB_FLAG_RESERVE 4
 #define FOLDER_CONTINUED_FROM_PREV 0xFFFD
-#define CABINET_PATH_MAX 0x100
+#define CABINET_PATH_MAX 512
 #define NAME_MAX_ 0x100
 
 typedef struct FDI {
@@ -504,4 +504,345 @@ FDIAPI HRESULT WINAPI DllGetVersion(CABINET_DLLVERSIONINFO *info)
         info->dwPlatformID = 2;
     }
     return 0;
+}
+
+typedef struct CAB_FILELIST {
+  LPSTR FileName;
+  struct CAB_FILELIST *Next;
+  BOOL DoExtract;
+} CAB_FILELIST;
+
+typedef struct CAB_SESSION {
+  UINT FileSize;
+  ERF Error;
+  CAB_FILELIST *FileList;
+  UINT FileCount;
+  UINT Operation;
+  CHAR Destination[MAX_PATH];
+  CHAR CurrentFile[MAX_PATH];
+  CHAR Reserved[MAX_PATH];
+  CAB_FILELIST *FilterList;
+} CAB_SESSION;
+
+typedef void *(WINAPI *PFN_COTASKMEMALLOC)(SIZE_T);
+typedef void (WINAPI *PFN_COTASKMEMFREE)(void *);
+
+static void *extract_alloc(SIZE_T size) {
+  static PFN_COTASKMEMALLOC fn = nullptr;
+
+  if (!fn) {
+    HMODULE ole32 = LoadLibraryA("ole32.dll");
+
+    if (ole32)
+      fn = (PFN_COTASKMEMALLOC)GetProcAddress(ole32, "CoTaskMemAlloc");
+  }
+
+  return fn ? fn(size) : nullptr;
+}
+
+static void extract_free(void *ptr) {
+  static PFN_COTASKMEMFREE fn = nullptr;
+
+  if (!ptr)
+    return;
+
+  if (!fn) {
+    HMODULE ole32 = LoadLibraryA("ole32.dll");
+
+    if (ole32)
+      fn = (PFN_COTASKMEMFREE)GetProcAddress(ole32, "CoTaskMemFree");
+  }
+
+  if (fn)
+    fn(ptr);
+}
+
+static BOOL cat_dir_and_file(char out[MAX_PATH], const char *dir,
+                             const char *file) {
+  size_t pos = 0;
+
+  out[0] = 0;
+
+  if (dir && dir[0]) {
+    size_t dir_len = strlen(dir);
+
+    if (dir_len >= MAX_PATH)
+      return FALSE;
+
+    memcpy(out, dir, dir_len);
+    pos = dir_len;
+
+    char last = out[pos - 1];
+
+    if (last != '\\' && last != '/' && last != ':') {
+      if (pos + 1 >= MAX_PATH)
+        return FALSE;
+
+      out[pos++] = '\\';
+    }
+  }
+
+  if (!file || !file[0])
+    return FALSE;
+
+  size_t file_len = strlen(file);
+
+  if (pos + file_len >= MAX_PATH)
+    return FALSE;
+
+  memcpy(out + pos, file, file_len + 1);
+  return TRUE;
+}
+
+static BOOL add_extract_file(CAB_SESSION *session, const char *name,
+                             ULONG size) {
+  if ((session->Operation & 1) == 0)
+    return TRUE;
+
+  size_t len = strlen(name);
+
+  if (len >= 0x100)
+    return FALSE;
+
+  CAB_FILELIST *node = extract_alloc(sizeof(*node));
+
+  if (!node)
+    return FALSE;
+
+  char *copy = extract_alloc(len + 1);
+
+  if (!copy) {
+    extract_free(node);
+    return FALSE;
+  }
+
+  memcpy(copy, name, len + 1);
+  node->FileName = copy;
+  node->Next = session->FileList;
+  node->DoExtract = TRUE;
+  session->FileList = node;
+  session->FileCount++;
+  session->FileSize += size;
+  return TRUE;
+}
+
+static BOOL need_extract_file(const CAB_SESSION *session, const char *name) {
+  for (CAB_FILELIST *n = session->FileList; n; n = n->Next) {
+    if (lstrcmpiA(name, n->FileName) == 0) {
+      if (!n->DoExtract)
+        return FALSE;
+
+      break;
+    }
+  }
+
+  if (session->Operation & 2)
+    return TRUE;
+
+  for (CAB_FILELIST *n = session->FilterList; n; n = n->Next) {
+    if (lstrcmpiA(n->FileName, name) == 0)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static void mark_extracted(CAB_SESSION *session, const char *name) {
+  for (CAB_FILELIST *n = session->FileList; n; n = n->Next) {
+    if (lstrcmpiA(name, n->FileName) == 0) {
+      n->DoExtract = FALSE;
+      return;
+    }
+  }
+}
+
+static void *DIAMONDAPI extract_fdi_alloc(ULONG cb) {
+  return extract_alloc(cb);
+}
+
+static void DIAMONDAPI extract_fdi_free(void *pv) {
+  extract_free(pv);
+}
+
+static INT_PTR DIAMONDAPI extract_fdi_open(char *file, int oflag, int pmode) {
+  (void)pmode;
+
+  if (oflag & 0x0008)
+    return -1;
+
+  DWORD access = (oflag & 3) ? GENERIC_WRITE : GENERIC_READ;
+  DWORD disp = OPEN_EXISTING;
+
+  if (oflag & 0x0100) {
+    if (oflag & 0x0400)
+      disp = CREATE_NEW;
+    else
+      disp = (oflag & 0x0200) ? CREATE_ALWAYS : OPEN_ALWAYS;
+  }
+  else {
+    disp = (oflag & 0x0200) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+  }
+
+  HANDLE handle = CreateFileA(file, access, FILE_SHARE_READ, nullptr, disp,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+  return handle == INVALID_HANDLE_VALUE ? -1 : (INT_PTR)handle;
+}
+
+static UINT DIAMONDAPI extract_fdi_read(INT_PTR hf, void *pv, UINT cb) {
+  DWORD got = 0;
+
+  if (!ReadFile((HANDLE)hf, pv, cb, &got, nullptr))
+    return (UINT)-1;
+
+  return got;
+}
+
+static UINT DIAMONDAPI extract_fdi_write(INT_PTR hf, void *pv, UINT cb) {
+  DWORD put = 0;
+
+  if (!WriteFile((HANDLE)hf, pv, cb, &put, nullptr))
+    return (UINT)-1;
+
+  return put;
+}
+
+static int DIAMONDAPI extract_fdi_close(INT_PTR hf) {
+  return CloseHandle((HANDLE)hf) ? 0 : -1;
+}
+
+static long DIAMONDAPI extract_fdi_seek(INT_PTR hf, long dist, int seektype) {
+  DWORD method = FILE_BEGIN;
+
+  if (seektype == 1)
+    method = FILE_CURRENT;
+  else if (seektype == 2)
+    method = FILE_END;
+
+  DWORD pos = SetFilePointer((HANDLE)hf, dist, nullptr, method);
+  return pos == INVALID_SET_FILE_POINTER ? -1 : (long)pos;
+}
+
+static INT_PTR DIAMONDAPI fdi_notify_extract(FDINOTIFICATIONTYPE fdint,
+                                             PFDINOTIFICATION pfdin) {
+  CAB_SESSION *session = pfdin->pv;
+
+  switch (fdint) {
+  case fdintCOPY_FILE: {
+    if (!cat_dir_and_file(session->CurrentFile, session->Destination,
+                          pfdin->psz1) ||
+        !add_extract_file(session, pfdin->psz1, (ULONG)pfdin->cb)) {
+      return -1;
+    }
+
+    if (!need_extract_file(session, pfdin->psz1))
+      return 0;
+
+    if (strchr(pfdin->psz1, '\\')) {
+      char dir_buf[MAX_PATH];
+      size_t base_len = strlen(session->Destination);
+
+      memcpy(dir_buf, session->CurrentFile, sizeof(dir_buf));
+
+      for (char *p = dir_buf + base_len + 1; p < dir_buf + MAX_PATH && *p;) {
+        char *sep = strchr(p, '\\');
+
+        if (!sep)
+          break;
+
+        *sep = 0;
+        CreateDirectoryA(dir_buf, nullptr);
+        *sep = '\\';
+        p = sep + 1;
+      }
+    }
+
+    return extract_fdi_open(session->CurrentFile, 0x8302, 0);
+  }
+  case fdintCLOSE_FILE_INFO: {
+    if (!cat_dir_and_file(session->CurrentFile, session->Destination,
+                          pfdin->psz1)) {
+      return -1;
+    }
+
+    FILETIME local_ft = {};
+    FILETIME ft = {};
+
+    if (DosDateTimeToFileTime(pfdin->date, pfdin->time, &local_ft) &&
+        LocalFileTimeToFileTime(&local_ft, &ft)) {
+      SetFileTime((HANDLE)pfdin->hf, &ft, &ft, &ft);
+    }
+
+    CloseHandle((HANDLE)pfdin->hf);
+
+    DWORD attrs = pfdin->attribs ? (pfdin->attribs & 0xFFD8)
+                                 : FILE_ATTRIBUTE_NORMAL;
+    SetFileAttributesA(session->CurrentFile, attrs);
+    mark_extracted(session, pfdin->psz1);
+    return 1;
+  }
+  case fdintNEXT_CABINET:
+    return -1;
+  default:
+    return 0;
+  }
+}
+
+FDIAPI HRESULT WINAPI Extract(CAB_SESSION *session, LPSTR cabinet) {
+  if (!session || !cabinet)
+    return E_INVALIDARG;
+
+  if (session->Operation & 4)
+    return S_OK;
+
+  session->Error.erfOper = 0;
+  session->Error.erfType = 0;
+  session->Error.fError = FALSE;
+
+  if (session->Operation & 1)
+    session->FileSize = 0;
+
+  HFDI hfdi = FDICreate(extract_fdi_alloc, extract_fdi_free, extract_fdi_open,
+                        extract_fdi_read, extract_fdi_write, extract_fdi_close,
+                        extract_fdi_seek, cpu80386, &session->Error);
+
+  if (!hfdi)
+    return E_FAIL;
+
+  BOOL ok = FDICopy(hfdi, cabinet, "", 0, fdi_notify_extract, nullptr, session);
+
+  if (!FDIDestroy(hfdi))
+    return E_FAIL;
+
+  if (ok && !session->Error.fError)
+    return S_OK;
+
+  DWORD err = GetLastError();
+  HRESULT hr = err ? HRESULT_FROM_WIN32(err) : E_FAIL;
+  return FAILED(hr) ? hr : E_FAIL;
+}
+
+FDIAPI void WINAPI DeleteExtractedFiles(CAB_SESSION *session) {
+  if (!session)
+    return;
+
+  CAB_FILELIST *node = session->FileList;
+
+  while (node) {
+    CAB_FILELIST *next = node->Next;
+
+    if (!node->DoExtract) {
+      char path[MAX_PATH];
+
+      if (cat_dir_and_file(path, session->Destination, node->FileName) &&
+          SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL)) {
+        DeleteFileA(path);
+      }
+    }
+
+    extract_free(node->FileName);
+    extract_free(node);
+    node = next;
+  }
+
+  session->FileList = nullptr;
 }

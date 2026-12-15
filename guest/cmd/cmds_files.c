@@ -652,22 +652,36 @@ static BOOL append_file(HANDLE out, const WCHAR *source)
     return ok;
 }
 
+static BOOL default_overwrite_yes(void)
+{
+    BOOL yes = g.batch != nullptr || g.single || g.single_batch;
+    STR copycmd;
+    str_init(&copycmd);
+    if (env_get(L"COPYCMD", &copycmd)) {
+        const WCHAR *p = copycmd.p;
+        while (*p) {
+            while (*p && *p <= L' ')
+                p++;
+            const WCHAR *start = p;
+            while (*p && *p > L' ')
+                p++;
+            SIZE_T len = (SIZE_T)(p - start);
+            if (len == 2 && !_wcsnicmp(start, L"/y", 2))
+                yes = TRUE;
+            else if (len == 3 && !_wcsnicmp(start, L"/-y", 3))
+                yes = FALSE;
+        }
+    }
+    str_free(&copycmd);
+    return yes;
+}
+
 int internal_copy(const WCHAR *args, NODE *node)
 {
     /* split into operands and switches. a + joins sources. */
     ARGS a;
     args_split(args, &a, FALSE);
-    BOOL yes = g.batch != nullptr, no_prompt_set = FALSE;
-    STR copycmd;
-    str_init(&copycmd);
-    if (env_get(L"COPYCMD", &copycmd)) {
-        if (!_wcsnicmp(copycmd.p, L"/y", 2))
-            yes = TRUE;
-        else if (!_wcsnicmp(copycmd.p, L"/-y", 3))
-            yes = FALSE;
-    }
-    str_free(&copycmd);
-    (void)no_prompt_set;
+    BOOL yes = default_overwrite_yes();
     STR sources_list;
     str_init(&sources_list);
     WCHAR *operands[64];
@@ -1000,7 +1014,7 @@ int internal_move(const WCHAR *args, NODE *node)
 {
     ARGS a;
     args_split(args, &a, FALSE);
-    BOOL yes = g.batch != nullptr;
+    BOOL yes = default_overwrite_yes();
     WCHAR *operands[8];
     int count = 0;
     for (int i = 0; i < a.n; i++) {

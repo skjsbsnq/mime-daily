@@ -17,6 +17,8 @@
 #define MIN_BUFFER (REFERENCE_TIME)400000  /* 40 ms, room for a guest busy elsewhere. */
 #define MAX_BUFFER (REFERENCE_TIME)20000000
 
+#define MAX_SESSION_EVENTS 8
+
 typedef struct CLIENT {
     const IAudioClient3Vtbl *client;
     const IAudioRenderClientVtbl *render;
@@ -24,6 +26,7 @@ typedef struct CLIENT {
     const IAudioClockVtbl *clock;
     const ISimpleAudioVolumeVtbl *simple;
     const IAudioStreamVolumeVtbl *stream;
+    const IAudioSessionControl2Vtbl *session;
     LONG refs;
     SRWLOCK lock;
     BOOL initialized, started;
@@ -46,6 +49,9 @@ typedef struct CLIENT {
     UINT64 dropped; /* host dropped frames the program was already told of. */
     float master, channel[8];
     BOOL mute;
+    WCHAR *display_name, *icon_path;
+    GUID grouping;
+    void *session_events[MAX_SESSION_EVENTS];
 } CLIENT;
 
 #define FROM(field, This) ((CLIENT *)((BYTE *)(This) - offsetof(CLIENT, field)))
@@ -243,6 +249,10 @@ static ULONG STDMETHODCALLTYPE client_release(void *This)
         NtGdiMimeAudioControl(c->slot, MIME_AUDIO_CLOSE);
     if (c->scratch)
         HeapFree(heap(), 0, c->scratch);
+    if (c->display_name)
+        HeapFree(heap(), 0, c->display_name);
+    if (c->icon_path)
+        HeapFree(heap(), 0, c->icon_path);
     HeapFree(heap(), 0, c);
     return 0;
 }
@@ -251,7 +261,11 @@ static HRESULT STDMETHODCALLTYPE client_initialize(void *This, AUDCLNT_SHAREMODE
                                                    REFERENCE_TIME duration, REFERENCE_TIME period,
                                                    const WAVEFORMATEX *format, LPCGUID session)
 {
-    return initialize(FROM(client, This), mode, flags, duration, format);
+    CLIENT *c = FROM(client, This);
+    HRESULT hr = initialize(c, mode, flags, duration, format);
+    if (SUCCEEDED(hr) && session)
+        c->grouping = *session;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE client_buffer_size(void *This, UINT32 *frames)
@@ -417,6 +431,8 @@ static HRESULT STDMETHODCALLTYPE client_get_service(void *This, REFIID iid, void
         *object = &c->simple;
     else if (IsEqualGUID(iid, &IID_IAudioStreamVolume))
         *object = &c->stream;
+    else if (IsEqualGUID(iid, &IID_IAudioSessionControl) || IsEqualGUID(iid, &IID_IAudioSessionControl2))
+        *object = &c->session;
     else
         return E_NOINTERFACE;
     if (!*object)
@@ -855,6 +871,192 @@ static const IAudioStreamVolumeVtbl stream_vtbl = {
     stream_query, stream_add_ref, stream_release, stream_count, stream_set, stream_get, stream_set_all, stream_get_all,
 };
 
+/* ------------------------------------------------------------------ session control */
+
+static HRESULT copy_task_string(const WCHAR *src, LPWSTR *out)
+{
+    if (!out)
+        return E_POINTER;
+    const WCHAR *s = src ? src : L"";
+    SIZE_T bytes = (wcslen(s) + 1) * sizeof(WCHAR);
+    WCHAR *copy = MmTaskAlloc(bytes);
+    if (!copy) {
+        *out = nullptr;
+        return E_OUTOFMEMORY;
+    }
+    memcpy(copy, s, bytes);
+    *out = copy;
+    return S_OK;
+}
+
+static HRESULT store_heap_string(WCHAR **dst, LPCWSTR src)
+{
+    if (!src)
+        return E_POINTER;
+    SIZE_T bytes = (wcslen(src) + 1) * sizeof(WCHAR);
+    WCHAR *copy = HeapAlloc(heap(), 0, bytes);
+    if (!copy)
+        return E_OUTOFMEMORY;
+    memcpy(copy, src, bytes);
+    if (*dst)
+        HeapFree(heap(), 0, *dst);
+    *dst = copy;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE session_query(void *This, REFIID riid, void **object)
+{
+    if (!object)
+        return E_POINTER;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IAudioSessionControl) ||
+        IsEqualGUID(riid, &IID_IAudioSessionControl2)) {
+        *object = This;
+        client_add_ref(&FROM(session, This)->client);
+        return S_OK;
+    }
+    *object = nullptr;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE session_add_ref(void *This) { return client_add_ref(&FROM(session, This)->client); }
+static ULONG STDMETHODCALLTYPE session_release(void *This) { return client_release(&FROM(session, This)->client); }
+
+static HRESULT STDMETHODCALLTYPE session_get_state(void *This, int *state)
+{
+    if (!state)
+        return E_POINTER;
+    *state = FROM(session, This)->started ? 1 : 0;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE session_get_display_name(void *This, LPWSTR *name)
+{
+    CLIENT *c = FROM(session, This);
+    AcquireSRWLockShared(&c->lock);
+    HRESULT hr = copy_task_string(c->display_name, name);
+    ReleaseSRWLockShared(&c->lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE session_set_display_name(void *This, LPCWSTR value, LPCGUID context)
+{
+    CLIENT *c = FROM(session, This);
+    AcquireSRWLockExclusive(&c->lock);
+    HRESULT hr = store_heap_string(&c->display_name, value);
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE session_get_icon_path(void *This, LPWSTR *path)
+{
+    CLIENT *c = FROM(session, This);
+    AcquireSRWLockShared(&c->lock);
+    HRESULT hr = copy_task_string(c->icon_path, path);
+    ReleaseSRWLockShared(&c->lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE session_set_icon_path(void *This, LPCWSTR value, LPCGUID context)
+{
+    CLIENT *c = FROM(session, This);
+    AcquireSRWLockExclusive(&c->lock);
+    HRESULT hr = store_heap_string(&c->icon_path, value);
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE session_get_grouping(void *This, GUID *param)
+{
+    if (!param)
+        return E_POINTER;
+    CLIENT *c = FROM(session, This);
+    AcquireSRWLockShared(&c->lock);
+    *param = c->grouping;
+    ReleaseSRWLockShared(&c->lock);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE session_set_grouping(void *This, LPCGUID override, LPCGUID context)
+{
+    if (!override)
+        return E_POINTER;
+    CLIENT *c = FROM(session, This);
+    AcquireSRWLockExclusive(&c->lock);
+    c->grouping = *override;
+    ReleaseSRWLockExclusive(&c->lock);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE session_register(void *This, void *notifications)
+{
+    if (!notifications)
+        return E_POINTER;
+    CLIENT *c = FROM(session, This);
+    HRESULT hr = E_OUTOFMEMORY;
+    AcquireSRWLockExclusive(&c->lock);
+    for (int i = 0; i < MAX_SESSION_EVENTS; i++) {
+        if (c->session_events[i] == notifications) {
+            hr = S_OK;
+            break;
+        }
+        if (!c->session_events[i]) {
+            c->session_events[i] = notifications;
+            hr = S_OK;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE session_unregister(void *This, void *notifications)
+{
+    if (!notifications)
+        return E_POINTER;
+    CLIENT *c = FROM(session, This);
+    HRESULT hr = E_INVALIDARG;
+    AcquireSRWLockExclusive(&c->lock);
+    for (int i = 0; i < MAX_SESSION_EVENTS; i++) {
+        if (c->session_events[i] == notifications) {
+            c->session_events[i] = nullptr;
+            hr = S_OK;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE session_get_id(void *This, LPWSTR *id)
+{
+    return copy_task_string(L"", id);
+}
+
+static HRESULT STDMETHODCALLTYPE session_get_instance_id(void *This, LPWSTR *id)
+{
+    return copy_task_string(L"", id);
+}
+
+static HRESULT STDMETHODCALLTYPE session_get_pid(void *This, DWORD *pid)
+{
+    if (!pid)
+        return E_POINTER;
+    *pid = GetCurrentProcessId();
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE session_is_system(void *This) { return S_FALSE; }
+
+static HRESULT STDMETHODCALLTYPE session_set_ducking(void *This, BOOL opt_out) { return S_OK; }
+
+static const IAudioSessionControl2Vtbl session_vtbl = {
+    session_query,        session_add_ref,         session_release,       session_get_state,
+    session_get_display_name, session_set_display_name, session_get_icon_path, session_set_icon_path,
+    session_get_grouping, session_set_grouping,    session_register,      session_unregister,
+    session_get_id,       session_get_instance_id, session_get_pid,       session_is_system,
+    session_set_ducking,
+};
+
 /* ------------------------------------------------------------------ creation */
 
 static HRESULT STDMETHODCALLTYPE client_query(void *This, REFIID riid, void **object)
@@ -889,6 +1091,7 @@ HRESULT MmCreateAudioClient(BOOL capture, const GUID *device, UINT32 rate, UINT3
     c->clock = &clock_vtbl;
     c->simple = &simple_vtbl;
     c->stream = &stream_vtbl;
+    c->session = &session_vtbl;
     c->refs = 1;
     InitializeSRWLock(&c->lock);
     c->master = 1.0f;

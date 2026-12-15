@@ -198,6 +198,26 @@ typedef struct IAudioEndpointVolumeCallbackVtbl {
     HRESULT(STDMETHODCALLTYPE *OnNotify)(void *This, const void *data);
 } IAudioEndpointVolumeCallbackVtbl;
 
+typedef struct IAudioSessionControl2Vtbl {
+    HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **object);
+    ULONG(STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG(STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT(STDMETHODCALLTYPE *GetState)(void *This, int *state);
+    HRESULT(STDMETHODCALLTYPE *GetDisplayName)(void *This, LPWSTR *name);
+    HRESULT(STDMETHODCALLTYPE *SetDisplayName)(void *This, LPCWSTR value, LPCGUID context);
+    HRESULT(STDMETHODCALLTYPE *GetIconPath)(void *This, LPWSTR *path);
+    HRESULT(STDMETHODCALLTYPE *SetIconPath)(void *This, LPCWSTR value, LPCGUID context);
+    HRESULT(STDMETHODCALLTYPE *GetGroupingParam)(void *This, GUID *param);
+    HRESULT(STDMETHODCALLTYPE *SetGroupingParam)(void *This, LPCGUID override, LPCGUID context);
+    HRESULT(STDMETHODCALLTYPE *RegisterAudioSessionNotification)(void *This, void *notifications);
+    HRESULT(STDMETHODCALLTYPE *UnregisterAudioSessionNotification)(void *This, void *notifications);
+    HRESULT(STDMETHODCALLTYPE *GetSessionIdentifier)(void *This, LPWSTR *id);
+    HRESULT(STDMETHODCALLTYPE *GetSessionInstanceIdentifier)(void *This, LPWSTR *id);
+    HRESULT(STDMETHODCALLTYPE *GetProcessId)(void *This, DWORD *pid);
+    HRESULT(STDMETHODCALLTYPE *IsSystemSoundsSession)(void *This);
+    HRESULT(STDMETHODCALLTYPE *SetDuckingPreference)(void *This, BOOL opt_out);
+} IAudioSessionControl2Vtbl;
+
 typedef struct IAudioEndpointVolumeVtbl {
     HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **object);
     ULONG(STDMETHODCALLTYPE *AddRef)(void *This);
@@ -236,6 +256,8 @@ MIME_DEFINE_GUID(IID_IAudioCaptureClient, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE
 MIME_DEFINE_GUID(IID_IAudioClock, 0xCD63314F, 0x3FBA, 0x4A1B, 0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7);
 MIME_DEFINE_GUID(IID_ISimpleAudioVolume, 0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8);
 MIME_DEFINE_GUID(IID_IAudioStreamVolume, 0x93014887, 0x242D, 0x4068, 0x8A, 0x15, 0xCF, 0x5E, 0x93, 0xB9, 0x0F, 0xE3);
+MIME_DEFINE_GUID(IID_IAudioSessionControl, 0xF4B1A599, 0x7266, 0x4319, 0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD);
+MIME_DEFINE_GUID(IID_IAudioSessionControl2, 0xBFB7FF88, 0x7239, 0x4FC9, 0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D);
 MIME_DEFINE_GUID(IID_IAudioEndpointVolume, 0x5CDF2C82, 0x841E, 0x4546, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A);
 MIME_DEFINE_GUID(IID_IAudioEndpointVolumeCallback, 0x657804FA, 0xD6AD, 0x4496, 0x8A, 0x60, 0x35, 0x27, 0x52, 0xAF, 0x4F, 0x89);
 MIME_DEFINE_GUID(KSDATAFORMAT_SUBTYPE_PCM, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);

@@ -1,7 +1,13 @@
 LIBRARY qwave.dll
 EXPORTS
     QOSAddSocketToFlow=_QOSAddSocketToFlow@24
+    QOSCancel=_QOSCancel@8
     QOSCloseHandle=_QOSCloseHandle@4
     QOSCreateHandle=_QOSCreateHandle@8
+    QOSEnumerateFlows=_QOSEnumerateFlows@12
+    QOSNotifyFlow=_QOSNotifyFlow@28
+    QOSQueryFlow=_QOSQueryFlow@28
     QOSRemoveSocketFromFlow=_QOSRemoveSocketFromFlow@16
     QOSSetFlow=_QOSSetFlow@28
+    QOSStartTrackingClient=_QOSStartTrackingClient@12
+    QOSStopTrackingClient=_QOSStopTrackingClient@12

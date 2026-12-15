@@ -2872,3 +2872,24 @@ _NtGdiDdDDIOpenAdapterFromDeviceName@4:
     movl $_Wow64SystemServiceCall, %edx
     calll *%edx
     retl $4
+    .p2align 4, 0x90
+    .globl _NtUserNotifyWinEvent@16
+_NtUserNotifyWinEvent@16:
+    movl $0x1028, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $16
+    .p2align 4, 0x90
+    .globl _NtUserSetWinEventHook@32
+_NtUserSetWinEventHook@32:
+    movl $0x10f0, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $32
+    .p2align 4, 0x90
+    .globl _NtUserUnhookWinEvent@4
+_NtUserUnhookWinEvent@4:
+    movl $0x10f1, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $4

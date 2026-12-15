@@ -298,6 +298,9 @@ EXPORTS
     NtUserLockWindowUpdate=_NtUserLockWindowUpdate@4 @256
     NtGdiPlgBlt=_NtGdiPlgBlt@44 @99
     NtGdiGetKerningPairs=_NtGdiGetKerningPairs@12 @59
+    NtUserNotifyWinEvent=_NtUserNotifyWinEvent@16
+    NtUserSetWinEventHook=_NtUserSetWinEventHook@32
+    NtUserUnhookWinEvent=_NtUserUnhookWinEvent@4
     NtUserLogicalToPerMonitorDPIPhysicalPoint=_NtUserLogicalToPerMonitorDPIPhysicalPoint@8 @257
     NtUserPerMonitorDPIPhysicalToLogicalPoint=_NtUserPerMonitorDPIPhysicalToLogicalPoint@8 @279
     NtUserShowOwnedPopups=_NtUserShowOwnedPopups@8 @332

@@ -888,6 +888,7 @@ BOOLEAN MsgPeek(W32THREAD *t, MSG *out, HWND hwnd, UINT min, UINT max, UINT flag
     for (;;) {
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
+        WinEventRunPending(t);
         ShellRunPending(t);
         t->WakeBits = 0;
 
@@ -1126,6 +1127,7 @@ BOOL NTAPI NtUserWaitMessage(void)
     if (t) {
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
+        WinEventRunPending(t);
         if (!(t->ChangeBits & (QS_ALLINPUT))) {
             PaintFlushThread(t);
             LONG64 due = TimerNextDue(t);
@@ -1142,6 +1144,7 @@ BOOL NTAPI NtUserWaitMessage(void)
             t->InWait = FALSE;
             t->LastRead = W32TickCount();
             MsgProcessSent(t);
+            WinEventRunPending(t);
         }
         t->ChangeBits = 0;
     }
@@ -1239,6 +1242,7 @@ DWORD NTAPI NtUserMsgWaitForMultipleObjectsEx(DWORD count, const HANDLE *user_ha
     while (t) {
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
+        WinEventRunPending(t);
         ULONG ready = (flags & MWMO_INPUTAVAILABLE) ? pending_bits(t) | t->ChangeBits : t->ChangeBits;
         if (ready & mask) {
             t->ChangeBits &= ~mask;

@@ -1,0 +1,4 @@
+LIBRARY Windows.Globalization.dll
+EXPORTS
+    DllCanUnloadNow=_DllCanUnloadNow@0 @1 PRIVATE
+    DllGetActivationFactory=_DllGetActivationFactory@8 @2 PRIVATE

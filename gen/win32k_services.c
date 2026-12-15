@@ -310,6 +310,9 @@ void NtUserOpenDesktop(void);
 void NtUserOpenInputDesktop(void);
 void NtUserOpenWindowStation(void);
 void NtUserPeekMessage(void);
+void NtUserNotifyWinEvent(void);
+void NtUserSetWinEventHook(void);
+void NtUserUnhookWinEvent(void);
 void NtUserPostMessage(void);
 void NtUserPostThreadMessage(void);
 void NtUserPrepareForLogoff(void);
@@ -2166,6 +2169,21 @@ void Win32kInitializeServices(SERVICE *table)
     table[MIME_SVC_NtUserSetProcessDefaultLayout & 0xFFF] = (SERVICE){(void *)NtUserSetProcessDefaultLayout, STACK_ARGS(1), 1, 0};
 #else
 #warning "NtUserSetProcessDefaultLayout has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserNotifyWinEvent
+    table[MIME_SVC_NtUserNotifyWinEvent & 0xFFF] = (SERVICE){(void *)NtUserNotifyWinEvent, STACK_ARGS(4), 1, 0};
+#else
+#warning "NtUserNotifyWinEvent has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserSetWinEventHook
+    table[MIME_SVC_NtUserSetWinEventHook & 0xFFF] = (SERVICE){(void *)NtUserSetWinEventHook, STACK_ARGS(8), 1, 0};
+#else
+#warning "NtUserSetWinEventHook has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserUnhookWinEvent
+    table[MIME_SVC_NtUserUnhookWinEvent & 0xFFF] = (SERVICE){(void *)NtUserUnhookWinEvent, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtUserUnhookWinEvent has no syscall number"
 #endif
 
 }

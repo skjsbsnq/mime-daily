@@ -692,3 +692,16 @@
 "DllPath"="C:\\Windows\\SysWOW64\\CryptoWinRT.dll"
 "Threading"=dword:00000000
 "TrustLevel"=dword:00000000
+
+; Windows.Globalization.dll
+[HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.System.UserProfile.GlobalizationPreferences]
+"ActivationType"=dword:00000000
+"DllPath"="C:\\Windows\\System32\\Windows.Globalization.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
+[HKLM\SOFTWARE\WOW6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.System.UserProfile.GlobalizationPreferences]
+"ActivationType"=dword:00000000
+"DllPath"="C:\\Windows\\SysWOW64\\Windows.Globalization.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000

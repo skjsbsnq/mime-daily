@@ -176,6 +176,7 @@ static void parse_switches(const WCHAR *line, OPTIONS *o)
             o->command = command_text(p, strip_always);
             return;
         case L'k':
+            g.single_batch = TRUE;
             o->keep_running = TRUE;
             o->command = command_text(p, strip_always);
             return;
@@ -361,6 +362,7 @@ void entry(void)
                 xfree(g.pushd[--g.pushd_count]);
             ExitProcess((UINT)result);
         }
+        g.single_batch = FALSE;
     }
     if (!o.command) {
         print_banner();

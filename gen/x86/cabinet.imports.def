@@ -1,6 +1,8 @@
 LIBRARY cabinet.dll
 EXPORTS
+    DeleteExtractedFiles@4 @4
     DllGetVersion@4 @2
+    Extract@8 @3
     FCIAddFile @11
     FCICreate @10
     FCIDestroy @14

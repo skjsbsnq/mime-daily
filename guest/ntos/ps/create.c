@@ -235,27 +235,53 @@ static NTSTATUS dos_to_nt(PCUNICODE_STRING dos, PUNICODE_STRING nt)
     return STATUS_SUCCESS;
 }
 
+typedef struct PSP_CREATED_INFO {
+    PFILE_OBJECT File;
+    ACCESS_MASK FileAccess;
+    ULONGLONG ParametersNative;
+    ULONG ParametersWow64;
+    ULONG ParameterFlags;
+} PSP_CREATED_INFO;
+
 static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG64 request_id, MIME_CONSOLE *console,
                                BOOLEAN suspended, PEPROCESS parent, PEPROCESS *out, PETHREAD *initial_thread,
-                               SD_BLOB *process_offer, SD_BLOB *thread_offer, KPROCESSOR_MODE mode)
+                               SD_BLOB *process_offer, SD_BLOB *thread_offer, KPROCESSOR_MODE mode,
+                               ACCESS_MASK additional_file_access, PSP_CREATED_INFO *created)
 {
+    if (created)
+        memset(created, 0, sizeof(*created));
     PCUNICODE_STRING image = &p->Image;
     UNICODE_STRING nt_path;
     NTSTATUS status = dos_to_nt(image, &nt_path);
     if (!NT_SUCCESS(status))
         return status;
-    PFILE_OBJECT file;
-    status = IopOpenFileObject(&nt_path, FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE, &file);
+    PFILE_OBJECT file = nullptr;
+    ACCESS_MASK open_base = FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE;
+    ACCESS_MASK extra = additional_file_access & FILE_ALL_ACCESS;
+    ACCESS_MASK file_access = FILE_EXECUTE | SYNCHRONIZE | extra;
+    status = IopOpenFileObject(&nt_path, open_base | extra, FILE_NON_DIRECTORY_FILE, &file);
+    if (!NT_SUCCESS(status) && extra) {
+        file_access = FILE_EXECUTE | SYNCHRONIZE;
+        status = IopOpenFileObject(&nt_path, open_base, FILE_NON_DIRECTORY_FILE, &file);
+    }
     ExFreePool(nt_path.Buffer);
     if (!NT_SUCCESS(status))
         return status;
     PSECTION section;
     status = MiCreateImageSection(file, &section);
-    ObDereferenceObject(file);
-    if (!NT_SUCCESS(status))
+    if (!created) {
+        ObDereferenceObject(file);
+        file = nullptr;
+    }
+    if (!NT_SUCCESS(status)) {
+        if (file)
+            ObDereferenceObject(file);
         return status;
+    }
     if (section->Image.Characteristics & IMAGE_FILE_DLL) {
         ObDereferenceObject(section);
+        if (file)
+            ObDereferenceObject(file);
         return STATUS_INVALID_IMAGE_FORMAT;
     }
     /* managed code for any processor runs in a process of the machine's width. */
@@ -263,6 +289,8 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     PPSP_SYSTEM_DLL system_dll = PspSystemDllForMachine(machine);
     if (!system_dll) {
         ObDereferenceObject(section);
+        if (file)
+            ObDereferenceObject(file);
         return STATUS_INVALID_IMAGE_FORMAT;
     }
 
@@ -270,12 +298,16 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     status = PspCreateProcessObject(parent, &process);
     if (!NT_SUCCESS(status)) {
         ObDereferenceObject(section);
+        if (file)
+            ObDereferenceObject(file);
         return status;
     }
     /* the token given for the new process, or else the creator's. */
     status = token ? SepSetProcessToken(process, token) : SepAssignProcessToken(process, parent);
     if (!NT_SUCCESS(status)) {
         ObDereferenceObject(section);
+        if (file)
+            ObDereferenceObject(file);
         PspTerminateProcess(process, status);
         ObDereferenceObject(process);
         return status;
@@ -378,6 +410,11 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     /* every 32-bit process has its 32-bit peb, which wow64.dll on x64 and xta64 on arm64 complete. */
     if (NT_SUCCESS(status) && process->Machine == IMAGE_FILE_MACHINE_I386)
         status = setup_wow64_peb(process);
+    if (NT_SUCCESS(status) && created) {
+        created->ParametersNative = (ULONGLONG)(ULONG_PTR)process->Peb->ProcessParameters;
+        created->ParametersWow64 = process->Wow64Peb ? ((MIME_PEB32 *)process->Wow64Peb)->ProcessParameters : 0;
+        created->ParameterFlags = process->Peb->ProcessParameters->Flags;
+    }
     KiAttachProcess(saved);
 
     PETHREAD thread = nullptr;
@@ -387,6 +424,8 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
                                      section->Image.StackCommit, &thread);
     }
     if (!NT_SUCCESS(status)) {
+        if (file)
+            ObDereferenceObject(file);
         PspTerminateProcess(process, status);
         ObDereferenceObject(process);
         return status;
@@ -394,6 +433,8 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     /* the descriptors come from the identity the process runs as. */
     status = SepAssignNewProcessSecurity(process, thread, process_offer, thread_offer, mode);
     if (!NT_SUCCESS(status)) {
+        if (file)
+            ObDereferenceObject(file);
         PspTerminateProcess(process, status);
         ObDereferenceObject(thread);
         ObDereferenceObject(process);
@@ -402,6 +443,8 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     status = PspNotifyProcessCreate(process, image, &p->CommandLine);
     if (!NT_SUCCESS(status)) {
         KiLogPrintf("a driver refused process %u (%wZ): %08x", (ULONG)(ULONG_PTR)process->UniqueProcessId, image, status);
+        if (file)
+            ObDereferenceObject(file);
         PspTerminateProcess(process, status);
         ObDereferenceObject(thread);
         ObDereferenceObject(process);
@@ -412,6 +455,10 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     if (shown.Length > 300 * sizeof(WCHAR))
         shown.Length = 300 * sizeof(WCHAR);
     KiLogPrintf("created process %u (%wZ) %wZ", (ULONG)(ULONG_PTR)process->UniqueProcessId, image, &shown);
+    if (created) {
+        created->File = file;
+        created->FileAccess = file_access;
+    }
     if (initial_thread)
         *initial_thread = thread;
     else
@@ -434,7 +481,8 @@ NTSTATUS PsStartServiceController(void)
     if (!token)
         return STATUS_INSUFFICIENT_RESOURCES;
     PEPROCESS process;
-    NTSTATUS status = create_process(&p, token, 0, nullptr, FALSE, PsCurrentProcess(), &process, nullptr, nullptr, nullptr, KernelMode);
+    NTSTATUS status = create_process(&p, token, 0, nullptr, FALSE, PsCurrentProcess(), &process, nullptr, nullptr, nullptr,
+                                     KernelMode, 0, nullptr);
     ObDereferenceObject(token);
     if (!NT_SUCCESS(status)) {
         KiLogPrintf("cannot start the service control manager: %08x", status);
@@ -464,7 +512,8 @@ NTSTATUS PsStartConsoleHost(PEPROCESS parent, ULONG64 console, PULONG pid)
     PSP_PARAMS p = {.Image = image, .CommandLine = cmdline, .CurrentDirectory = cwd, .Detached = TRUE,
                     .ShowWindowFlags = 1 /* SW_SHOWNORMAL */};
     PEPROCESS process;
-    NTSTATUS status = create_process(&p, nullptr, 0, nullptr, FALSE, parent, &process, nullptr, nullptr, nullptr, KernelMode);
+    NTSTATUS status = create_process(&p, nullptr, 0, nullptr, FALSE, parent, &process, nullptr, nullptr, nullptr, KernelMode,
+                                     0, nullptr);
     if (!NT_SUCCESS(status))
         return status;
     *pid = (ULONG)(ULONG_PTR)process->UniqueProcessId;
@@ -483,7 +532,7 @@ NTSTATUS PsStartHardErrorBox(PVOID request, USHORT size, PEPROCESS *process, PET
     PSP_PARAMS p = {.Image = image, .CommandLine = image, .CurrentDirectory = cwd, .Detached = TRUE,
                     .ShowWindowFlags = 1 /* SW_SHOWNORMAL */, .RuntimeData = request, .RuntimeDataLength = size};
     return create_process(&p, nullptr, 0, nullptr, FALSE, PsInitialSystemProcess, process, thread, nullptr, nullptr,
-                          KernelMode);
+                          KernelMode, 0, nullptr);
 }
 
 NTSTATUS PsCreateUserProcess(PCUNICODE_STRING image, PCUNICODE_STRING cmdline, PCUNICODE_STRING cwd, ULONG64 request_id,
@@ -495,7 +544,8 @@ NTSTATUS PsCreateUserProcess(PCUNICODE_STRING image, PCUNICODE_STRING cmdline, P
     struct _TOKEN *token = elevated ? SepCreateElevatedUserToken() : nullptr;
     if (elevated && !token)
         return STATUS_INSUFFICIENT_RESOURCES;
-    NTSTATUS status = create_process(&p, token, request_id, console, FALSE, PsCurrentProcess(), out, nullptr, nullptr, nullptr, KernelMode);
+    NTSTATUS status = create_process(&p, token, request_id, console, FALSE, PsCurrentProcess(), out, nullptr, nullptr, nullptr,
+                                     KernelMode, 0, nullptr);
     if (token)
         ObDereferenceObject(token);
     return status;
@@ -894,12 +944,12 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
                            PROCESS_CREATE_FLAGS_INHERIT_HANDLES)) ||
         (thread_flags & ~1u))
         return STATUS_NOT_SUPPORTED;
+    PS_CREATE_INFO init_info = {};
     if (create_info) {
-        PS_CREATE_INFO info;
-        NTSTATUS status = KiCopyFromUser(&info, create_info, offsetof(PS_CREATE_INFO, InitState));
+        NTSTATUS status = KiCopyFromUser(&init_info, create_info, sizeof(init_info));
         if (!NT_SUCCESS(status))
             return status;
-        if (info.Size != sizeof(PS_CREATE_INFO) || info.State != PsCreateInitialState)
+        if (init_info.Size != sizeof(PS_CREATE_INFO) || init_info.State != PsCreateInitialState)
             return STATUS_INVALID_PARAMETER;
     }
     /* the new objects' attributes may only give them a descriptor. */
@@ -964,10 +1014,12 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
         status = replace_image(&params, &attrs.Image);
     PEPROCESS process = nullptr;
     PETHREAD thread = nullptr;
+    PSP_CREATED_INFO created = {};
     if (NT_SUCCESS(status))
         /* a creator without a console, like the elevation broker, passes on the console of the parent it names. */
         status = create_process(&params, token, 0, creator->Console ? creator->Console : parent->Console, TRUE, parent,
-                                &process, &thread, process_sd, thread_sd, KeGetPreviousMode());
+                                &process, &thread, process_sd, thread_sd, KeGetPreviousMode(),
+                                init_info.InitState.AdditionalFileAccess, create_info ? &created : nullptr);
     free_params(&params);
     if (token)
         ObDereferenceObject(token);
@@ -1000,12 +1052,14 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
     if (thread_sd)
         SeSdDereference(thread_sd);
     if (!NT_SUCCESS(status)) {
+        if (created.File)
+            ObDereferenceObject(created.File);
         if (parent_referenced)
             ObDereferenceObject(parent);
         free_attributes(&attrs);
         return status;
     }
-    HANDLE ph = nullptr, th = nullptr;
+    HANDLE ph = nullptr, th = nullptr, fh = nullptr, sh = nullptr;
     ObReferenceObject(process);
     status = ObCreateHandle(creator, process, process_access, 0, &ph);
     if (!NT_SUCCESS(status))
@@ -1021,12 +1075,38 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
     if (NT_SUCCESS(status))
         status = KiCopyToUser(thread_handle, &th, sizeof(th));
     if (NT_SUCCESS(status) && create_info) {
-        /* no file or section handle is given back, so the caller has none to close. */
-        PS_CREATE_INFO info = {.Size = sizeof(info), .State = PsCreateSuccess};
-        info.SuccessState.PebAddressNative = (ULONG_PTR)process->Peb;
-        info.SuccessState.PebAddressWow64 = (ULONG)(ULONG_PTR)process->Wow64Peb;
-        status = KiCopyToUser(create_info, &info, sizeof(info));
+        /* like PspUpdateCreateInfo of windows 26300: WriteOutputOnExit populates SuccessState and its handles. */
+        PS_CREATE_INFO info = init_info;
+        info.State = PsCreateSuccess;
+        if (init_info.InitState.InitFlags & 1) {
+            memset(&info.SuccessState, 0, sizeof(info.SuccessState));
+            if (created.File && process->ImageSection) {
+                ObReferenceObject(created.File);
+                status = ObCreateHandle(creator, created.File, created.FileAccess, 0, &fh);
+                if (!NT_SUCCESS(status))
+                    ObDereferenceObject(created.File);
+                if (NT_SUCCESS(status)) {
+                    ObReferenceObject(process->ImageSection);
+                    status = ObCreateHandle(creator, process->ImageSection, SECTION_ALL_ACCESS, 0, &sh);
+                    if (!NT_SUCCESS(status))
+                        ObDereferenceObject(process->ImageSection);
+                }
+            }
+            if (NT_SUCCESS(status)) {
+                info.SuccessState.FileHandle = fh;
+                info.SuccessState.SectionHandle = sh;
+                info.SuccessState.UserProcessParametersNative = created.ParametersNative;
+                info.SuccessState.UserProcessParametersWow64 = created.ParametersWow64;
+                info.SuccessState.CurrentParameterFlags = created.ParameterFlags;
+                info.SuccessState.PebAddressNative = (ULONG_PTR)process->Peb;
+                info.SuccessState.PebAddressWow64 = (ULONG)(ULONG_PTR)process->Wow64Peb;
+            }
+        }
+        if (NT_SUCCESS(status))
+            status = KiCopyToUser(create_info, &info, sizeof(info));
     }
+    if (created.File)
+        ObDereferenceObject(created.File);
     if (NT_SUCCESS(status)) {
         return_attributes(&attrs, process, thread);
         if (!(thread_flags & 1)) {
@@ -1034,6 +1114,10 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
             KiStartThread(&thread->Tcb);
         }
     } else {
+        if (sh)
+            ObCloseHandle(sh, KernelMode);
+        if (fh)
+            ObCloseHandle(fh, KernelMode);
         if (th)
             ObCloseHandle(th, KernelMode);
         if (ph)

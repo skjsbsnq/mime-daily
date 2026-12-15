@@ -10,6 +10,8 @@
 
 #include <mime/audio.h>
 
+NTKERNELAPI PVOID NTAPI PsGetProcessWow64Process(PEPROCESS process);
+
 typedef struct AUDIO_SLOT {
     PVOID Kernel;
     ULONG64 Pa;
@@ -53,6 +55,15 @@ static void close_stream(AUDIO_SLOT *s)
     s->Stream = 0;
 }
 
+static NTSTATUS copy_user_ptr(PVOID *dst, PVOID value)
+{
+    if (PsGetProcessWow64Process(PsGetCurrentProcess())) {
+        ULONG v32 = (ULONG)(ULONG_PTR)value;
+        return MimeCopyToUser(dst, &v32, sizeof(v32));
+    }
+    return MimeCopyToUser(dst, &value, sizeof(value));
+}
+
 NTSTATUS NTAPI NtGdiMimeAudioCreate(PVOID *base, PULONG index)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -85,7 +96,7 @@ NTSTATUS NTAPI NtGdiMimeAudioCreate(PVOID *base, PULONG index)
     UserLeave();
     if (!NT_SUCCESS(status))
         return status;
-    if (!NT_SUCCESS(MimeCopyToUser(base, &user, sizeof(user))) || !NT_SUCCESS(MimeCopyToUser(index, &i, sizeof(i))))
+    if (!NT_SUCCESS(copy_user_ptr(base, user)) || !NT_SUCCESS(MimeCopyToUser(index, &i, sizeof(i))))
         return STATUS_ACCESS_VIOLATION;
     return STATUS_SUCCESS;
 }

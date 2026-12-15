@@ -1,0 +1,5 @@
+; the exports of Windows.Globalization.dll of windows that are served, with their ordinals.
+LIBRARY Windows.Globalization.dll
+EXPORTS
+    DllCanUnloadNow @1 PRIVATE
+    DllGetActivationFactory @2 PRIVATE

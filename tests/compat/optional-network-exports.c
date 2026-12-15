@@ -43,13 +43,17 @@ void mainCRTStartup(void)
     GET(qos, QOSAddSocketToFlow);
     GET(qos, QOSRemoveSocketFromFlow);
     GET(qos, QOSSetFlow);
+    typedef BOOL (WINAPI *QOS_QUERY_FLOW_FN)(HANDLE, QOS_FLOWID, ULONG, PULONG, PVOID, DWORD, LPOVERLAPPED);
+    typedef BOOL (WINAPI *QOS_ENUMERATE_FLOWS_FN)(HANDLE, PULONG, PVOID);
+    QOS_QUERY_FLOW_FN p_QOSQueryFlow = qos ? (void *)GetProcAddress(qos, "QOSQueryFlow") : nullptr;
+    QOS_ENUMERATE_FLOWS_FN p_QOSEnumerateFlows = qos ? (void *)GetProcAddress(qos, "QOSEnumerateFlows") : nullptr;
     QOS_VERSION version = {1, 0};
-    HANDLE handle = (HANDLE)1;
-    check(p_QOSCreateHandle && !p_QOSCreateHandle(&version, &handle) &&
-              GetLastError() == ERROR_NOT_SUPPORTED && handle == nullptr, "valid qWAVE request has no provider");
+    HANDLE handle = nullptr;
+    check(p_QOSCreateHandle && p_QOSCreateHandle(&version, &handle) && handle != nullptr,
+          "valid qWAVE request creates a handle");
     version.MinorVersion = 1;
     check(p_QOSCreateHandle && !p_QOSCreateHandle(&version, &handle) &&
-              GetLastError() == ERROR_INVALID_PARAMETER, "reject invalid qWAVE version");
+              GetLastError() == ERROR_NOT_SUPPORTED, "reject invalid qWAVE version");
     check(p_QOSCloseHandle && !p_QOSCloseHandle((HANDLE)1) && GetLastError() == ERROR_INVALID_HANDLE,
           "QOSCloseHandle rejects unknown handle");
     QOS_FLOWID flow = 12;
@@ -60,6 +64,23 @@ void mainCRTStartup(void)
               GetLastError() == ERROR_INVALID_HANDLE, "QOSRemoveSocketFromFlow rejects unknown handle");
     check(p_QOSSetFlow && !p_QOSSetFlow(nullptr, flow, QOSSetTrafficType, 0, nullptr, 0, nullptr) &&
               GetLastError() == ERROR_INVALID_HANDLE, "QOSSetFlow rejects unknown handle");
+    if (handle) {
+        flow = 0;
+        check(p_QOSAddSocketToFlow && p_QOSAddSocketToFlow(handle, (SOCKET)1, nullptr,
+                  QOSTrafficTypeBestEffort, 0, &flow) && flow == 1, "QOSAddSocketToFlow assigns flow ID 1");
+        check(p_QOSSetFlow && p_QOSSetFlow(handle, flow, QOSSetTrafficType, 0, nullptr, 0, nullptr),
+              "QOSSetFlow accepts a flow on a valid handle");
+        check(p_QOSQueryFlow && !p_QOSQueryFlow(handle, flow, QOSSetTrafficType, nullptr, nullptr, 0, nullptr) &&
+                  GetLastError() == ERROR_NOT_SUPPORTED, "QOSQueryFlow reports unsupported queries");
+        ULONG enumerated = 1;
+        check(p_QOSEnumerateFlows && p_QOSEnumerateFlows(handle, &enumerated, nullptr) && enumerated == 0,
+              "QOSEnumerateFlows reports no tracked flows");
+        check(p_QOSEnumerateFlows && !p_QOSEnumerateFlows(handle, nullptr, nullptr) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER, "QOSEnumerateFlows requires a size pointer");
+        check(p_QOSRemoveSocketFromFlow && p_QOSRemoveSocketFromFlow(handle, (SOCKET)1, flow, 0),
+              "QOSRemoveSocketFromFlow accepts a valid handle");
+        check(p_QOSCloseHandle && p_QOSCloseHandle(handle), "QOSCloseHandle closes a valid handle");
+    }
     check(!failures, "OPTIONAL NETWORK EXPORTS REGRESSION PASS");
     ExitProcess(failures ? 1 : 0);
 }

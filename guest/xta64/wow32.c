@@ -960,8 +960,14 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         /* the 32-bit create info is a size and a state, then the state's fields at their 32-bit offsets. */
         ULONG *info32 = pointer32(a[9]);
         PS_CREATE_INFO info = {.Size = sizeof(info)};
-        if (info32 && (info32[0] != 0x48 || info32[1] != PsCreateInitialState))
-            return STATUS_INVALID_PARAMETER;
+        ULONG init_flags = 0;
+        if (info32) {
+            if (info32[0] != 0x48 || info32[1] != PsCreateInitialState)
+                return STATUS_INVALID_PARAMETER;
+            init_flags = info32[2];
+            info.InitState.InitFlags = info32[2];
+            info.InitState.AdditionalFileAccess = info32[3];
+        }
         PS_ATTRIBUTE_LIST *native_list = nullptr;
         UCHAR list_storage[sizeof(SIZE_T) + 32 * sizeof(PS_ATTRIBUTE)];
         PVOID handle_arrays[2] = {};
@@ -1042,10 +1048,23 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         if (NT_SUCCESS(status) && teb32)
             store32(teb32, teb_wide);
         if (NT_SUCCESS(status) && info32) {
-            memset(info32 + 1, 0, 0x48 - sizeof(ULONG));
             info32[1] = info.State;
-            *(ULONGLONG *)(info32 + 10) = info.SuccessState.PebAddressNative;
-            info32[12] = info.SuccessState.PebAddressWow64;
+            if (init_flags & 1) {
+                memset(info32 + 2, 0, 0x48 - 2 * sizeof(ULONG));
+                info32[2] = info.SuccessState.OutputFlags;
+                info32[3] = (ULONG)(ULONG_PTR)info.SuccessState.FileHandle;
+                info32[4] = (ULONG)(ULONG_PTR)info.SuccessState.SectionHandle;
+                *(ULONGLONG *)(info32 + 6) = info.SuccessState.UserProcessParametersNative;
+                info32[8] = info.SuccessState.UserProcessParametersWow64;
+                info32[9] = info.SuccessState.CurrentParameterFlags;
+                *(ULONGLONG *)(info32 + 10) = info.SuccessState.PebAddressNative;
+                info32[12] = info.SuccessState.PebAddressWow64;
+                *(ULONGLONG *)(info32 + 14) = info.SuccessState.ManifestAddress;
+                info32[16] = info.SuccessState.ManifestSize;
+            }
+        } else if (info32 && info.State == PsCreateFailOnSectionCreate) {
+            info32[1] = info.State;
+            info32[2] = (ULONG)(ULONG_PTR) * (HANDLE *)&info.InitState;
         }
         return status;
     }

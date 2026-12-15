@@ -207,9 +207,12 @@ static void destroy_hook(HOOK *h)
     UserDereference(&h->Header);
 }
 
+static void win_event_remove_thread(W32THREAD *t);
+
 void HookRemoveThread(W32THREAD *t)
 {
     ShellForgetThread(t);
+    win_event_remove_thread(t);
     for (int id = WH_MIN; id <= WH_MAX; id++) {
         PLIST_ENTRY head = chain(id);
         for (PLIST_ENTRY e = head->Flink; e != head;) {
@@ -322,4 +325,211 @@ LRESULT NTAPI NtUserCallNextHookEx(int code, WPARAM wparam, LPARAM lparam, BOOL 
     }
     UserLeave();
     return r;
+}
+
+/* ------------------------------------------------------------------ win events */
+
+#define WINEVENT_SKIPOWNTHREAD 0x0001u
+#define WINEVENT_SKIPOWNPROCESS 0x0002u
+#define WINEVENT_INCONTEXT 0x0004u
+#define WINEVENT_ALL_FLAGS 0x000Fu
+#define WINEVENT_PENDING_MAX 256
+
+typedef struct EVENTHOOK {
+    USER_OBJECT Header;
+    LIST_ENTRY Links;
+    W32THREAD *Owner;
+    W32PROCESS *Process;
+    DWORD EventMin;
+    DWORD EventMax;
+    DWORD TargetPid;
+    DWORD TargetTid;
+    DWORD Flags;
+    PVOID Proc;
+} EVENTHOOK;
+
+typedef struct PENDING_WINEVENT {
+    W32THREAD *Thread;
+    HANDLE Hook;
+    DWORD Event;
+    HWND Hwnd;
+    LONG Object;
+    LONG Child;
+    DWORD ThreadId;
+    DWORD Time;
+} PENDING_WINEVENT;
+
+static LIST_ENTRY g_event_hooks = {&g_event_hooks, &g_event_hooks};
+static PENDING_WINEVENT g_event_pending[WINEVENT_PENDING_MAX];
+static ULONG g_event_pending_count;
+
+static void destroy_event_hook(EVENTHOOK *h)
+{
+    h->Header.Destroyed = TRUE;
+    RemoveEntryList(&h->Links);
+    InitializeListHead(&h->Links);
+    UserDereference(&h->Header);
+}
+
+static void win_event_remove_thread(W32THREAD *t)
+{
+    ULONG kept = 0;
+    for (ULONG i = 0; i < g_event_pending_count; i++)
+        if (g_event_pending[i].Thread != t)
+            g_event_pending[kept++] = g_event_pending[i];
+    g_event_pending_count = kept;
+    for (PLIST_ENTRY e = g_event_hooks.Flink; e != &g_event_hooks;) {
+        EVENTHOOK *h = CONTAINING_RECORD(e, EVENTHOOK, Links);
+        e = e->Flink;
+        if (h->Owner == t)
+            destroy_event_hook(h);
+    }
+}
+
+void WinEventNotify(DWORD event, HWND hwnd, LONG object, LONG child, DWORD tid)
+{
+    if (IsListEmpty(&g_event_hooks))
+        return;
+    WND *target_wnd = hwnd ? WndLookup(hwnd) : nullptr;
+    W32THREAD *src_thread = tid ? W32LookupThread((HANDLE)(ULONG_PTR)tid) : (target_wnd ? target_wnd->Thread : nullptr);
+    W32PROCESS *src_proc = src_thread ? src_thread->Process : nullptr;
+    DWORD src_pid = src_proc ? (DWORD)(ULONG_PTR)src_proc->Pid : 0;
+    DWORD src_tid = tid ? tid : (src_thread ? (DWORD)(ULONG_PTR)src_thread->Tid : 0);
+    DWORD time = W32TickCount();
+    for (PLIST_ENTRY e = g_event_hooks.Flink; e != &g_event_hooks; e = e->Flink) {
+        EVENTHOOK *h = CONTAINING_RECORD(e, EVENTHOOK, Links);
+        if (h->Header.Destroyed || !h->Owner || h->Owner->Destroying)
+            continue;
+        if (event < h->EventMin || event > h->EventMax)
+            continue;
+        if (h->TargetPid && h->TargetPid != src_pid)
+            continue;
+        if (h->TargetTid && h->TargetTid != src_tid)
+            continue;
+        if ((h->Flags & WINEVENT_SKIPOWNTHREAD) && src_thread && h->Owner == src_thread)
+            continue;
+        if ((h->Flags & WINEVENT_SKIPOWNPROCESS) && src_proc && h->Process == src_proc)
+            continue;
+        if (g_event_pending_count == WINEVENT_PENDING_MAX)
+            break;
+        g_event_pending[g_event_pending_count++] = (PENDING_WINEVENT){
+            h->Owner, h->Header.Handle, event, hwnd, object, child, src_tid, time,
+        };
+        QueueWake(h->Owner, QS_SENDMESSAGE);
+    }
+}
+
+void WinEventRunPending(W32THREAD *t)
+{
+    if (!t || t->Destroying || !g_event_pending_count)
+        return;
+    for (;;) {
+        ULONG i = 0;
+        while (i < g_event_pending_count && g_event_pending[i].Thread != t)
+            i++;
+        if (i == g_event_pending_count)
+            return;
+        PENDING_WINEVENT p = g_event_pending[i];
+        memmove(g_event_pending + i, g_event_pending + i + 1,
+                (g_event_pending_count - i - 1) * sizeof(PENDING_WINEVENT));
+        g_event_pending_count--;
+        EVENTHOOK *h = (EVENTHOOK *)UserLookup(p.Hook, USER_TYPE_EVENTHOOK);
+        if (!h || h->Header.Destroyed || h->Owner != t || !h->Proc)
+            continue;
+        MIME_WINEVENT_ARGS m = {
+            (ULONG64)(ULONG_PTR)h->Proc,
+            (ULONG64)(ULONG_PTR)h->Header.Handle,
+            p.Event,
+            0,
+            (ULONG64)(ULONG_PTR)p.Hwnd,
+            p.Object,
+            p.Child,
+            p.ThreadId,
+            p.Time,
+        };
+        MIME_STATIC_ASSERT(sizeof(m) == 48, "win event callback");
+        t->CallbackDepth++;
+        UserReference(&h->Header);
+        ULONG depth = UserLeaveAll();
+        PVOID out = nullptr;
+        ULONG out_len = 0;
+        KeUserModeCallback(MIME_CB_WINEVENT, &m, sizeof(m), &out, &out_len);
+        UserReenter(depth);
+        t->CallbackDepth--;
+        UserDereference(&h->Header);
+    }
+}
+
+HANDLE NTAPI NtUserSetWinEventHook(DWORD event_min, DWORD event_max, HMODULE module, PUNICODE_STRING module_name,
+                                   PVOID proc, DWORD pid, DWORD tid, DWORD flags)
+{
+    (void)module_name;
+    if (flags & ~WINEVENT_ALL_FLAGS) {
+        W32SetLastError(ERROR_INVALID_FLAGS);
+        return nullptr;
+    }
+    if (!proc) {
+        W32SetLastError(ERROR_INVALID_FILTER_PROC);
+        return nullptr;
+    }
+    if (event_min > event_max) {
+        W32SetLastError(ERROR_INVALID_HOOK_FILTER);
+        return nullptr;
+    }
+    if ((flags & WINEVENT_INCONTEXT) && !module) {
+        W32SetLastError(ERROR_HOOK_NEEDS_HMOD);
+        return nullptr;
+    }
+    HANDLE result = nullptr;
+    UserEnter();
+    W32THREAD *self = W32GetThread();
+    if (!self || self->Destroying)
+        goto out;
+    if (tid && !W32LookupThread((HANDLE)(ULONG_PTR)tid)) {
+        W32SetLastError(ERROR_INVALID_THREAD_ID);
+        goto out;
+    }
+    EVENTHOOK *h = W32Alloc(sizeof(EVENTHOOK));
+    if (!h || !UserCreateHandle(&h->Header, USER_TYPE_EVENTHOOK)) {
+        W32Free(h);
+        W32SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        goto out;
+    }
+    h->Owner = self;
+    h->Process = self->Process;
+    h->EventMin = event_min;
+    h->EventMax = event_max;
+    h->TargetPid = pid;
+    h->TargetTid = tid;
+    h->Flags = flags;
+    h->Proc = proc;
+    InsertHeadList(&g_event_hooks, &h->Links);
+    result = h->Header.Handle;
+out:
+    UserLeave();
+    return result;
+}
+
+BOOL NTAPI NtUserUnhookWinEvent(HANDLE hook)
+{
+    BOOL ok = FALSE;
+    UserEnter();
+    W32THREAD *self = W32GetThread();
+    EVENTHOOK *h = (EVENTHOOK *)UserLookup(hook, USER_TYPE_EVENTHOOK);
+    if (h && h->Owner == self) {
+        destroy_event_hook(h);
+        ok = TRUE;
+    } else {
+        W32SetLastError(ERROR_INVALID_HANDLE);
+    }
+    UserLeave();
+    return ok;
+}
+
+void NTAPI NtUserNotifyWinEvent(DWORD event, HWND hwnd, LONG object, LONG child)
+{
+    UserEnter();
+    W32THREAD *self = W32GetThread();
+    WinEventNotify(event, hwnd, object, child, self ? (DWORD)(ULONG_PTR)self->Tid : 0);
+    UserLeave();
 }

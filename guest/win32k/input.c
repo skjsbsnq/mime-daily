@@ -36,6 +36,9 @@ void InputSetForeground(WND *w)
     if (old != w) {
         InputForegroundChanged();
         ShellForeground(w);
+        if (w)
+            WinEventNotify(EVENT_SYSTEM_FOREGROUND, WndHandle(w), 0, 0,
+                           w->Thread ? (DWORD)(ULONG_PTR)w->Thread->Tid : 0);
     }
 }
 
@@ -1648,6 +1651,8 @@ BOOLEAN InputTranslate(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND filter, 
             /* the host moves its focus from one window to the next with a loss and a gain, which windows never tells the program. */
             if (!w->Header.Destroyed && !focus_gain_queued(t))
                 WndSendActivateApp(w->Thread, FALSE, nullptr);
+            WND *desktop = WndDesktop();
+            WinEventNotify(EVENT_SYSTEM_FOREGROUND, desktop ? WndHandle(desktop) : nullptr, 0, 0, 0);
             UserDereference(&w->Header);
         }
         break;

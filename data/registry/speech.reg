@@ -1,0 +1,111 @@
+[HKCR\CLSID\{A910187F-0C7A-45AC-92CC-59EDAFB77B53}]
+@="SpObjectTokenCategory Class"
+
+[HKCR\CLSID\{A910187F-0C7A-45AC-92CC-59EDAFB77B53}\InprocServer32]
+@=expand:"%SystemRoot%\\System32\\sapi.dll"
+"ThreadingModel"="Both"
+
+[HKCR\CLSID\{A910187F-0C7A-45AC-92CC-59EDAFB77B53}\ProgID]
+@="SAPI.SpObjectTokenCategory.1"
+
+[HKCR\CLSID\{A910187F-0C7A-45AC-92CC-59EDAFB77B53}\VersionIndependentProgID]
+@="SAPI.SpObjectTokenCategory"
+
+[HKCR\CLSID\{96749377-3391-11D2-9EE3-00C04F797396}]
+@="SpVoice Class"
+
+[HKCR\CLSID\{96749377-3391-11D2-9EE3-00C04F797396}\InprocServer32]
+@=expand:"%SystemRoot%\\System32\\sapi.dll"
+"ThreadingModel"="Both"
+
+[HKCR\CLSID\{96749377-3391-11D2-9EE3-00C04F797396}\ProgID]
+@="SAPI.SpVoice.1"
+
+[HKCR\CLSID\{96749377-3391-11D2-9EE3-00C04F797396}\VersionIndependentProgID]
+@="SAPI.SpVoice"
+
+[HKLM\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_enUS_DavidM]
+@="Microsoft David - English (United States)"
+"409"="Microsoft David - English (United States)"
+"CLSID"="{179F3D56-1B0B-42B2-A962-59B7EF59FE1B}"
+"LangDataPath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\MSTTSLocenUS.dat"
+"VoicePath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\M1033David"
+
+[HKLM\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_enUS_DavidM\Attributes]
+"Age"="Adult"
+"DataVersion"="11.0.2016.0129"
+"Gender"="Male"
+"Language"="409"
+"Name"="Microsoft David"
+"SayAsSupport"="spell=NativeSupported; cardinal=GlobalSupported; ordinal=NativeSupported; date=GlobalSupported; time=GlobalSupported; telephone=NativeSupported; currency=NativeSupported; net=NativeSupported; url=NativeSupported; address=NativeSupported; alphanumeric=NativeSupported; Name=NativeSupported; media=NativeSupported; message=NativeSupported; companyName=NativeSupported; computer=NativeSupported; math=NativeSupported; duration=NativeSupported"
+"SharedPronunciation"=""
+"Vendor"="Microsoft"
+"Version"="11.0"
+
+[HKLM\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_enUS_MarkM]
+@="Microsoft Mark - English (United States)"
+"409"="Microsoft Mark - English (United States)"
+"CLSID"="{179F3D56-1B0B-42B2-A962-59B7EF59FE1B}"
+"LangDataPath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\MSTTSLocenUS.dat"
+"VoicePath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\M1033Mark"
+
+[HKLM\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_enUS_MarkM\Attributes]
+"Age"="Adult"
+"DataVersion"="11.0.2013.1022"
+"Gender"="Male"
+"Language"="409"
+"Name"="Microsoft Mark"
+"SayAsSupport"="spell=NativeSupported; cardinal=GlobalSupported; ordinal=NativeSupported; date=GlobalSupported; time=GlobalSupported; telephone=NativeSupported; currency=NativeSupported; net=NativeSupported; url=NativeSupported; address=NativeSupported; alphanumeric=NativeSupported; Name=NativeSupported; media=NativeSupported; message=NativeSupported; companyName=NativeSupported; computer=NativeSupported; math=NativeSupported; duration=NativeSupported"
+"SharedPronunciation"=""
+"Vendor"="Microsoft"
+"Version"="11.0"
+
+[HKLM\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_enUS_ZiraM]
+@="Microsoft Zira - English (United States)"
+"409"="Microsoft Zira - English (United States)"
+"CLSID"="{179F3D56-1B0B-42B2-A962-59B7EF59FE1B}"
+"LangDataPath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\MSTTSLocenUS.dat"
+"VoicePath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\M1033Zira"
+
+[HKLM\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_enUS_ZiraM\Attributes]
+"Age"="Adult"
+"DataVersion"="11.0.2013.1022"
+"Gender"="Female"
+"Language"="409"
+"Name"="Microsoft Zira"
+"SayAsSupport"="spell=NativeSupported; cardinal=GlobalSupported; ordinal=NativeSupported; date=GlobalSupported; time=GlobalSupported; telephone=NativeSupported; currency=NativeSupported; net=NativeSupported; url=NativeSupported; address=NativeSupported; alphanumeric=NativeSupported; Name=NativeSupported; media=NativeSupported; message=NativeSupported; companyName=NativeSupported; computer=NativeSupported; math=NativeSupported; duration=NativeSupported"
+"SharedPronunciation"=""
+"Vendor"="Microsoft"
+"Version"="11.0"
+
+[HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\TTS_MS_EN-US_DAVID_11.0]
+@="Microsoft David Desktop - English (United States)"
+"409"="Microsoft David Desktop - English (United States)"
+"CLSID"="{179F3D56-1B0B-42B2-A962-59B7EF59FE1B}"
+"LangDataPath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\MSTTSLocEnUS.dat"
+"VoicePath"=expand:"%windir%\\Speech_OneCore\\Engines\\TTS\\en-US\\M1033David"
+
+[HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\TTS_MS_EN-US_DAVID_11.0\Attributes]
+"Age"="Adult"
+"Gender"="Male"
+"Language"="409"
+"Name"="Microsoft David Desktop"
+"SharedPronunciation"=""
+"Vendor"="Microsoft"
+"Version"="11.0"
+
+[HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\TTS_MS_EN-US_ZIRA_11.0]
+@="Microsoft Zira Desktop - English (United States)"
+"409"="Microsoft Zira Desktop - English (United States)"
+"CLSID"="{C64501F6-E6E6-451f-A150-25D0839BC510}"
+"LangDataPath"=expand:"%SystemRoot%\\Speech\\Engines\\TTS\\en-US\\MSTTSLocEnUS.dat"
+"VoicePath"=expand:"%SystemRoot%\\Speech\\Engines\\TTS\\en-US\\M1033ZIR"
+
+[HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\TTS_MS_EN-US_ZIRA_11.0\Attributes]
+"Age"="Adult"
+"Gender"="Female"
+"Language"="409"
+"Name"="Microsoft Zira Desktop"
+"SharedPronunciation"=""
+"Vendor"="Microsoft"
+"Version"="11.0"

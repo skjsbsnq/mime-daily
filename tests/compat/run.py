@@ -227,6 +227,11 @@ CASES = {
     "iphlpapi-startup": ["kernel32", "ws2_32"],
     "wlan-interface": ["kernel32", "iphlpapi", "shell32"],
     "optional-network-exports": ["kernel32"],
+    "u1-libraries-contract": ["kernel32", "combase", "ole32"],
+    "u1-winevent-contract": ["kernel32", "user32"],
+    "u1-audio-session": ["kernel32", "ole32", "mmdevapi"],
+    "u1-process-contract": ["kernel32", "ntdll"],
+    "u1-nls-contract": ["kernel32"],
     "designmode": ["kernel32", "combase"],
     "winrt-radio": ["kernel32", "combase"],
     "ro-metadata": ["kernel32", "combase", "ole32"],
@@ -445,6 +450,8 @@ def main():
                 command(compile_args + ["-c", HERE / "batch28-vulkan-shadow.c", "-o", shadow])
                 command(["lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:" + str(shadow.with_suffix(".dll")), shadow])
             link = ["lld-link", "/entry:mainCRTStartup", "/subsystem:console", "/nodefaultlib"]
+            if name == "u1-nls-contract":
+                link += ["/manifest:embed", "/manifestinput:" + str(HERE / "u1-nls-contract.manifest")]
             if name == "section-image-mapping" and arch == "x86":
                 command(link + ["/largeaddressaware:no", "/out:" + str(exe), *objects, *imports])
                 binaries.append(exe)

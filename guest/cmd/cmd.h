@@ -117,6 +117,7 @@ typedef struct STATE {
     BOOL quiet;        /* /q. */
     BOOL unicode_out;  /* /u. */
     BOOL single;       /* /c, /s, /r: one command and exit. */
+    BOOL single_batch; /* /k: initial command before interactive loop. */
     BOOL interactive;
     BOOL verify;
     BOOL goto_pending; /* a goto or exit /b unwinds the statements of the current batch. */

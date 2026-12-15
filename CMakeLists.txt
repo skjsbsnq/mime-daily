@@ -832,6 +832,7 @@ list(APPEND MIME_EXTRA_DLLS samlib:0x7FE9F0000000 netprofmsvc:0x7FE9E0000000 net
 
 list(APPEND MIME_EXTRA_DLLS windows.media.devices:0x7FEB60000000 windows.devices.enumeration:0x7FEB50000000
     windows.networking.connectivity:0x7FEB40000000 cryptowinrt:0x7FEB30000000)
+list(APPEND MIME_EXTRA_DLLS sapi:0x7FE960000000 windows.globalization:0x7FE970000000)
 function(mime_runtime_sources out name)
     set(items ${ARGN})
     if(name STREQUAL "combase")
@@ -887,6 +888,7 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(libs_gdiplus ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/windowscodecs.lib)
     set(libs_oledlg ${MIME_LIB_${arch}}/ole32.lib)
     set(libs_uianimation ${MIME_LIB_${arch}}/msvcrt.lib)
+    set(libs_sapi ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/ole32.lib)
     set(libs_mlang ${MIME_LIB_${arch}}/oleaut32.lib)
     set(libs_secur32 ${MIME_LIB_${arch}}/advapi32.lib)
     set(libs_rsaenh ${MIME_LIB_${arch}}/advapi32.lib)
@@ -1017,6 +1019,10 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
         set(includes_${runtime} guest/lib)
         set(libs_${runtime} ${MIME_LIB_${arch}}/combase.lib)
     endforeach()
+    # the preferences of the user are read from the profile in the registry, as Bcp47Langs does for windows'.
+    set(objects_windows.globalization ${arch}-lib-winrt)
+    set(includes_windows.globalization guest/lib)
+    set(libs_windows.globalization ${MIME_LIB_${arch}}/combase.lib ${MIME_LIB_${arch}}/advapi32.lib)
     set(libs_windows.web.diagnostics ${MIME_LIB_${arch}}/combase.lib ${MIME_LIB_${arch}}/advapi32.lib
         ${MIME_LIB_${arch}}/tdh.lib ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/rpcrt4.lib)
     list(APPEND libs_iertutil ${MIME_LIB_${arch}}/advapi32.lib)
@@ -1111,6 +1117,8 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
             set(file Windows.Graphics.dll)
         elseif(name STREQUAL "msauddecmft")
             set(file MSAudDecMFT.dll)
+        elseif(name STREQUAL "windows.globalization")
+            set(file Windows.Globalization.dll)
         endif()
         mime_glob(sources guest/${name}/*.c guest/${name}/*.cpp guest/${name}/${arch}/*.S)
         mime_runtime_sources(sources ${name} ${sources})
@@ -1342,6 +1350,9 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     mime_dll(vulkan-1 ${arch} BASE 0x7FF710000000 SOURCES ${MIME_VULKAN_SOURCES} ${MIME_VULKAN_GEN_SOURCES}
         OBJECTS ${arch}-chkstk OPTIONS ${MIME_VULKAN_OPTIONS} INCLUDES ${MIME_VULKAN_INCLUDES}
         IMPORTS ntdll kernel32 win32u user32 DEF ${MIME_GEN}/vulkan/mvk_exports.def)
+    mime_dll(nvapi64 ${arch} BASE 0x7FE950000000 SOURCES guest/nvapi/main.c
+        OBJECTS ${arch}-chkstk IMPORTS ntdll kernel32
+        DEF ${CMAKE_SOURCE_DIR}/guest/nvapi/nvapi64.def NOIMPLIB)
 endforeach()
 
 if(MIME_GUEST_ARCH STREQUAL "x64")
@@ -1698,6 +1709,9 @@ set(objects_d3dcompiler_47 x86-lib-dxbc:guest/lib/dxbc/container.c x86-lib-dxbc:
 mime_dll(vulkan-1 x86 BASE 0x69780000 SOURCES ${MIME_VULKAN_SOURCES} ${MIME_VULKAN_GEN_SOURCES}
     OBJECTS x86-chkstk OPTIONS ${MIME_VULKAN_OPTIONS} INCLUDES ${MIME_VULKAN_INCLUDES}
     IMPORTS ntdll kernel32 win32u user32)
+mime_dll(nvapi x86 BASE 0x52800000 SOURCES guest/nvapi/main.c
+    OBJECTS x86-chkstk IMPORTS ntdll kernel32
+    DEF ${CMAKE_SOURCE_DIR}/guest/nvapi/nvapi_x86.def NOIMPLIB)
 set(d3d10core_imports ntdll kernel32 win32u)
 list(APPEND MIME_X86_DLLS dxgi:0x69680000:all_five d3d11:0x68f00000:all_five
     d3d10core:0x68e80000:d3d10core_imports d3d10_1core:0x68e00000:d3d10core_imports d3d10:0x68d00000:all_five d3d10_1:0x68c80000:all_five
@@ -1738,6 +1752,10 @@ foreach(runtime windows.media.devices windows.devices.enumeration windows.networ
     set(includes_${runtime} guest/lib)
     set(options_${runtime} -DROAPI=DECLSPEC_IMPORT)
 endforeach()
+set(globalization_imports ntdll kernel32 user32 gdi32 win32u combase advapi32)
+list(APPEND MIME_X86_DLLS windows.globalization:0x1C800000:globalization_imports)
+set(objects_windows.globalization x86-lib-winrt)
+set(includes_windows.globalization guest/lib)
 foreach(entry IN LISTS MIME_X86_DLLS)
     string(REPLACE ":" ";" entry ${entry})
     list(GET entry 0 name)
@@ -1761,6 +1779,8 @@ foreach(entry IN LISTS MIME_X86_DLLS)
         set(file wshom.ocx)
     elseif(name STREQUAL "msauddecmft")
         set(file MSAudDecMFT.dll)
+    elseif(name STREQUAL "windows.globalization")
+        set(file Windows.Globalization.dll)
     endif()
     mime_dll(${name} x86 BASE ${address} FILE ${file} SOURCES ${sources} OBJECTS x86-chkstk ${objects_${name}}
         INCLUDES ${includes_${name}} IMPORTS ${${imports}} DEPENDS ${depends_${name}} OPTIONS ${options_${name}})

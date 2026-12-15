@@ -289,6 +289,9 @@ EXPORTS
     NtUserValidateRect@8
     NtUserWaitForInputIdle@12
     NtUserWaitMessage@0
+    NtUserNotifyWinEvent@16
+    NtUserSetWinEventHook@32
+    NtUserUnhookWinEvent@4
     NtUserGetCursor@0
     NtUserShowCursor@4
     NtUserSetProcessMousewheelRoutingMode@4

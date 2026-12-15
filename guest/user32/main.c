@@ -116,6 +116,18 @@ static NTSTATUS CALLBACK callback_send_async(MIME_SENDASYNC_ARGS *args, ULONG le
     return NtCallbackReturn(&res, sizeof(res), STATUS_SUCCESS);
 }
 
+typedef void(CALLBACK *MIME_WINEVENTPROC)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+
+static NTSTATUS CALLBACK callback_win_event(MIME_WINEVENT_ARGS *args, ULONG length)
+{
+    if (length >= sizeof(*args) && args->Proc) {
+        MIME_WINEVENTPROC proc = (MIME_WINEVENTPROC)(ULONG_PTR)args->Proc;
+        proc((HWINEVENTHOOK)(ULONG_PTR)args->Hook, args->Event, (HWND)(ULONG_PTR)args->Hwnd, args->Object,
+             args->Child, args->ThreadId, args->Time);
+    }
+    return NtCallbackReturn(nullptr, 0, STATUS_SUCCESS);
+}
+
 /* HCBT_CREATEWND data holds offsets in place of its pointers, see MIME_HOOKPROC_ARGS. */
 static LRESULT call_cbt_create(MIME_HOOKPROC_ARGS *args)
 {
@@ -190,8 +202,8 @@ static NTSTATUS CALLBACK callback_unused(PVOID args, ULONG length)
 }
 
 static PVOID g_callbacks[MIME_CB_COUNT] = {
-    (PVOID)callback_window_proc, (PVOID)callback_timer_proc, (PVOID)callback_unused, (PVOID)callback_hook_proc,
-    (PVOID)callback_send_async,  (PVOID)callback_unused,     (PVOID)callback_unused, (PVOID)callback_unused,
+    (PVOID)callback_window_proc, (PVOID)callback_timer_proc, (PVOID)callback_unused,  (PVOID)callback_hook_proc,
+    (PVOID)callback_send_async,  (PVOID)callback_win_event,  (PVOID)callback_unused,  (PVOID)callback_unused,
 };
 
 static void register_system_class(PCWSTR name, WNDPROC proc, ULONG fnid, UINT style)

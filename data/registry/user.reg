@@ -23,6 +23,22 @@
 "Name"="US"
 "Nation"="244"
 
+; the languages of the user in their order, which Windows.Globalization hands to programs: English, the language of
+; the installed system, with the keyboard Windows lists under it.
+[HKCU\Control Panel\International\User Profile]
+"Languages"=multi:"en-US"
+
+[HKCU\Control Panel\International\User Profile\en-US]
+"0409:00000409"=dword:00000001
+"CachedLanguageName"="@Winlangdb.dll,-1121"
+
+[HKU\.DEFAULT\Control Panel\International\User Profile]
+"Languages"=multi:"en-US"
+
+[HKU\.DEFAULT\Control Panel\International\User Profile\en-US]
+"0409:00000409"=dword:00000001
+"CachedLanguageName"="@Winlangdb.dll,-1121"
+
 [HKCU\Control Panel\Cursors]
 "CursorBaseSize"=dword:00000020
 

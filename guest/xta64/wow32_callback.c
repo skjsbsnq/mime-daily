@@ -281,6 +281,16 @@ BOOLEAN Mx32MarshalCallback(ULONG *stack, ULONG api, PVOID arguments, ULONG leng
         return marshal_hook(stack, arguments, length, callback);
     if (api == MIME_CB_SENDASYNC)
         return marshal_sendasync(stack, arguments, length, callback);
+    if (api == MIME_CB_WINEVENT) {
+        if (length < sizeof(MIME_WINEVENT_ARGS))
+            return FALSE;
+        *stack = (*stack - sizeof(MIME_WINEVENT_ARGS) - 32) & ~15u;
+        MIME_WINEVENT_ARGS *out = (void *)(ULONG_PTR)*stack;
+        *out = *(const MIME_WINEVENT_ARGS *)arguments;
+        callback->Guest = out;
+        callback->Length = sizeof(*out);
+        return TRUE;
+    }
     if (api != MIME_CB_WINDOWPROC || length < sizeof(MIME_WINDOWPROC_ARGS))
         return FALSE;
     MIME_WINDOWPROC_ARGS *in = arguments;
@@ -379,6 +389,10 @@ BOOLEAN Mx32MarshalCallback(ULONG *stack, ULONG api, PVOID arguments, ULONG leng
 
 PVOID Mx32CallbackResult(const MX_CALLBACK32 *callback, PVOID result, ULONG *length)
 {
+    if (callback->Api == MIME_CB_WINEVENT) {
+        *length = 0;
+        return nullptr;
+    }
     if (*length < 12)
         return nullptr;
     const ULONG *small = result;

@@ -907,6 +907,26 @@ ULONG Mx32Win32kCall(ULONG number, const ULONG *a)
         v[5] = a[5];
         return (ULONG)MxCallService(number, v);
     }
+    case MIME_SVC_NtUserSetWinEventHook: {
+        /* the event hook procedure stays an x86 address, called back like hook procedures. */
+        UNICODE_STRING module = str32(a[3]);
+        v[0] = a[0];
+        v[1] = a[1];
+        v[2] = a[2];
+        v[3] = a[3] ? (ULONG_PTR)&module : 0;
+        v[4] = a[4];
+        v[5] = a[5];
+        v[6] = a[6];
+        v[7] = a[7];
+        return (ULONG)MxCallService(number, v);
+    }
+    case MIME_SVC_NtUserUnhookWinEvent:
+        v[0] = a[0];
+        return (ULONG)MxCallService(number, v);
+    case MIME_SVC_NtUserNotifyWinEvent:
+        for (ULONG i = 0; i < 4; i++)
+            v[i] = a[i];
+        return (ULONG)MxCallService(number, v);
     case MIME_SVC_NtGdiEnumFonts:
         /* the face records hold no pointers, so the buffer layout is shared. */
         for (ULONG i = 0; i < 8; i++)

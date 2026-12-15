@@ -458,7 +458,7 @@ int spawn_external(const WCHAR *program, const WCHAR *command_line, DWORD flags,
         }
     }
     int subsystem = image_subsystem(program);
-    BOOL detach = !wait && g.ext && !g.batch && !g.single && subsystem == 2;
+    BOOL detach = !wait && g.ext && !g.batch && !g.single && !g.single_batch && subsystem == 2;
     if (!process || detach) {
         if (process)
             CloseHandle(process);

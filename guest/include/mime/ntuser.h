@@ -45,6 +45,7 @@ enum {
     MIME_CB_LOADSYSTEM = 2,  /* reserved. */
     MIME_CB_HOOKPROC = 3,    /* MIME_HOOKPROC_ARGS -> LRESULT, the output carries the updated lparam data. */
     MIME_CB_SENDASYNC = 4,   /* MIME_SENDASYNC_ARGS, the result of a SendMessageCallback. */
+    MIME_CB_WINEVENT = 5,    /* MIME_WINEVENT_ARGS, an event for a WinEvent hook. */
     MIME_CB_COUNT = 8,
 };
 
@@ -124,6 +125,19 @@ typedef struct MIME_HOOKPROC_ARGS {
     ULONG DataSize;
     UCHAR Data[];
 } MIME_HOOKPROC_ARGS;
+
+/* an event for a WinEvent hook; pointers and handles are kept wide for both 32-bit and 64-bit processes. */
+typedef struct MIME_WINEVENT_ARGS {
+    ULONG64 Proc;
+    ULONG64 Hook;
+    DWORD Event;
+    DWORD Pad;
+    ULONG64 Hwnd;
+    LONG Object;
+    LONG Child;
+    DWORD ThreadId;
+    DWORD Time;
+} MIME_WINEVENT_ARGS;
 
 /* ------------------------------------------------------------------ client registration */
 
@@ -601,6 +615,11 @@ W32KAPI BOOL NTAPI NtUserPeekMessage(MSG *msg, HWND hwnd, UINT min, UINT max, UI
 W32KAPI LRESULT NTAPI NtUserDispatchMessage(const MSG *msg);
 W32KAPI BOOL NTAPI NtUserTranslateMessage(const MSG *msg, UINT flags);
 W32KAPI BOOL NTAPI NtUserWaitMessage(void);
+W32KAPI HANDLE NTAPI NtUserSetWinEventHook(DWORD event_min, DWORD event_max, HMODULE module,
+                                           PUNICODE_STRING module_name, PVOID proc, DWORD pid, DWORD tid,
+                                           DWORD flags);
+W32KAPI BOOL NTAPI NtUserUnhookWinEvent(HANDLE hook);
+W32KAPI void NTAPI NtUserNotifyWinEvent(DWORD event, HWND hwnd, LONG object, LONG child);
 W32KAPI UINT NTAPI NtUserRegisterWindowMessage(PUNICODE_STRING name);
 W32KAPI ULONG_PTR NTAPI NtUserGetThreadState(ULONG routine);
 W32KAPI BOOL NTAPI NtUserGetMessagePos(void);
