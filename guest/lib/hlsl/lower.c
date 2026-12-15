@@ -946,6 +946,21 @@ static void legacy_offsets(const HlType *t, uint32_t base, bool rm, uint32_t *ou
 
 uint32_t lw_legacy_regs(const HlType *t, bool rm) { return legacy_regs(t, rm); }
 
+static uint32_t global_register_c(const IrShader *s, const HlVar *v)
+{
+    uint32_t fallback = ~0u;
+    for (uint32_t k = 0; k < v->register_count; k++) {
+        const HlRegister *r = &v->registers[k];
+        if (r->kind != 'c')
+            continue;
+        if (!r->profile)
+            fallback = r->index;
+        else if (!__builtin_strcmp(r->profile, s->profile.name))
+            return r->index;
+    }
+    return fallback;
+}
+
 /* the start of each variable of a constant buffer, by packoffset or packing. */
 static void layout_buffer(Lower *l, HlBuffer *b, uint32_t index)
 {
@@ -977,31 +992,40 @@ static void layout_buffer(Lower *l, HlBuffer *b, uint32_t index)
         b->size = offset;
         return;
     }
-    for (uint32_t i = 0; i < b->var_count; i++) {
-        HlVar *v = b->vars[i];
-        uint32_t size = hl_type_cb_size(v->type, rm);
-        uint32_t start;
-        if (v->has_packoffset) {
-            start = v->packoffset * 4;
-        } else {
-            if (aggregate(v->type) || (offset & 15) + size > 16)
-                offset = (offset + 15) & ~15u;
-            start = offset;
+    bool globals = b == l->prog->globals_buffer;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < b->var_count; i++) {
+            HlVar *v = b->vars[i];
+            uint32_t reg_c = globals && !v->has_packoffset ? global_register_c(l->s, v) : ~0u;
+            bool explicit_pos = v->has_packoffset || reg_c != ~0u;
+            if ((pass == 0) != explicit_pos)
+                continue;
+            uint32_t size = hl_type_cb_size(v->type, rm);
+            uint32_t start;
+            if (v->has_packoffset) {
+                start = v->packoffset * 4;
+            } else if (reg_c != ~0u) {
+                start = reg_c * 16;
+            } else {
+                if (aggregate(v->type) || (offset & 15) + size > 16)
+                    offset = (offset + 15) & ~15u;
+                start = offset;
+            }
+            if (start + size > offset)
+                offset = start + size;
+            VarInfo *vi = hl_alloc(l->h, sizeof(VarInfo));
+            vi->kind = VK_CB;
+            vi->var = v;
+            vi->type = v->type;
+            vi->count = hl_type_components(v->type);
+            vi->buffer = index;
+            vi->offsets = hl_alloc(l->h, (vi->count ? vi->count : 1) * sizeof(uint32_t));
+            uint32_t n = 0;
+            cb_offsets(v->type, start, rm, vi->offsets, &n);
+            v->lower = vi;
+            v->packoffset = start / 4;
+            v->has_packoffset = true;
         }
-        if (start + size > offset)
-            offset = start + size;
-        VarInfo *vi = hl_alloc(l->h, sizeof(VarInfo));
-        vi->kind = VK_CB;
-        vi->var = v;
-        vi->type = v->type;
-        vi->count = hl_type_components(v->type);
-        vi->buffer = index;
-        vi->offsets = hl_alloc(l->h, (vi->count ? vi->count : 1) * sizeof(uint32_t));
-        uint32_t n = 0;
-        cb_offsets(v->type, start, rm, vi->offsets, &n);
-        v->lower = vi;
-        v->packoffset = start / 4;
-        v->has_packoffset = true;
     }
     b->size = (offset + 15) & ~15u;
 }
@@ -1110,25 +1134,27 @@ bool lw_obj(Lower *l, HlExpr *e, ObjRef *out)
             return false;
         VarInfo *vi = base.var ? base.var->lower : nullptr;
         uint32_t stride = object_elements(e->type);
-        if (vi && vi->kind == VK_OBJECT && vi->object_count > 1 && e->b->kind == E_CONST) {
-            uint32_t i = e->b->values[0].u * stride + base.element;
-            if (i < vi->object_count) {
-                *out = vi->objects[i];
-                out->type = e->type;
-                return true;
+        IrSrc index = lw_scalar(l, e->b);
+        if (index.kind == SRC_IMM && !index.mod) {
+            if (vi && vi->kind == VK_OBJECT && vi->object_count > 1) {
+                uint32_t i = index.v * stride + base.element;
+                if (i < vi->object_count) {
+                    *out = vi->objects[i];
+                    out->type = e->type;
+                    return true;
+                }
             }
+            *out = base;
+            out->type = e->type;
+            out->element = base.element + index.v * stride;
+            return true;
         }
         *out = base;
         out->type = e->type;
-        if (e->b->kind == E_CONST) {
-            out->element = base.element + e->b->values[0].u * stride;
-            return true;
-        }
         if (!lw_sm51(l)) {
             lw_error(l, e->loc, 3512, "sampler array index must be a literal expression");
             return false;
         }
-        IrSrc index = lw_scalar(l, e->b);
         if (stride != 1)
             index = lw_op2(l, OP_IMUL, index, ir_imm(stride));
         if (base.has_dynamic)

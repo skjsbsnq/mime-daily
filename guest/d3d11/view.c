@@ -437,9 +437,16 @@ void D3dResourceRestoreSwapchainImage(D3dResource *r)
 }
 
 /* writes the texel view of the buffer's current range to the view's own heap index. */
+/* writes the view of the buffer's current range to the view's own heap index. */
 static BOOL buffer_view(D3dDevice *device, D3dView *view)
 {
     D3dResource *r = view->resource;
+    if (view->heap_kind == D3D_HEAP_STORAGE_BUFFER) {
+        view->buffer_version = r->buf.version;
+        D3dHeapWriteStorageBuffer(device, view->heap_index, r->buf.buffer, r->buf.offset + view->buffer_offset,
+                                  view->buffer_size);
+        return TRUE;
+    }
     VkBufferViewCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
     info.buffer = r->buf.buffer;
     info.format = view->format;
@@ -545,7 +552,8 @@ static HRESULT init_srv(D3dDevice *device, D3dView *view, const D3D11_SHADER_RES
         if ((d->ViewDimension != D3D11_SRV_DIMENSION_BUFFER && d->ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX) ||
             !buffer_range(view, d->Format, first, count, raw))
             return E_INVALIDARG;
-        view->heap_kind = D3D_HEAP_UNIFORM_TEXEL;
+        BOOL ssbo = raw || (r->misc & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED);
+        view->heap_kind = ssbo ? D3D_HEAP_STORAGE_BUFFER : D3D_HEAP_UNIFORM_TEXEL;
         if (!(view->heap_index = D3dHeapAlloc(device, view->heap_kind)) || !buffer_view(device, view))
             return E_OUTOFMEMORY;
         return S_OK;
@@ -763,11 +771,12 @@ static HRESULT init_uav(D3dDevice *device, D3dView *view, const D3D11_UNORDERED_
     if (!(r->bind & D3D11_BIND_UNORDERED_ACCESS))
         return E_INVALIDARG;
     if (r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        BOOL raw = (d->Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) != 0;
         if (d->ViewDimension != D3D11_UAV_DIMENSION_BUFFER ||
-            !buffer_range(view, d->Format, d->Buffer.FirstElement, d->Buffer.NumElements,
-                          d->Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW))
+            !buffer_range(view, d->Format, d->Buffer.FirstElement, d->Buffer.NumElements, raw))
             return E_INVALIDARG;
-        view->heap_kind = D3D_HEAP_STORAGE_TEXEL;
+        BOOL ssbo = raw || (r->misc & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED);
+        view->heap_kind = ssbo ? D3D_HEAP_STORAGE_BUFFER : D3D_HEAP_STORAGE_TEXEL;
         if (!(view->heap_index = D3dHeapAlloc(device, view->heap_kind)) || !buffer_view(device, view))
             return E_OUTOFMEMORY;
         if (d->Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {

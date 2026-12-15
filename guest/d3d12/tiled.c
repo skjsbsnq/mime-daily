@@ -67,12 +67,11 @@ static void bind_tiles(D12Queue *queue, D12Resource *r, const UINT *tiles, const
         bind.bufferBindCount = b.range_count ? 1 : 0;
         bind.pBufferBinds = &buffer;
     }
-    D12QueueSettle(queue);
-    AcquireSRWLockExclusive(&device->submit_lock);
+    D12QueueOp *completed = D12QueueLock(queue, TRUE);
     /* Sparse binding waits on the last serial. Check that the host accepted
      * prior submissions before handing that wait directly to Vulkan. */
     if (FAILED(D12DeviceStatus(device, TRUE))) {
-        ReleaseSRWLockExclusive(&device->submit_lock);
+        D12QueueUnlock(queue, completed);
         goto done;
     }
     AcquireSRWLockExclusive(queue->queue_lock);
@@ -100,7 +99,7 @@ static void bind_tiles(D12Queue *queue, D12Resource *r, const UINT *tiles, const
         D12Log("d3d12: vkQueueBindSparse failed");
     }
     ReleaseSRWLockExclusive(queue->queue_lock);
-    ReleaseSRWLockExclusive(&device->submit_lock);
+    D12QueueUnlock(queue, completed);
 done:
     HeapFree(GetProcessHeap(), 0, b.ranges);
     HeapFree(GetProcessHeap(), 0, b.boxes);

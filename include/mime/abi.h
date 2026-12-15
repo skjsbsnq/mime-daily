@@ -52,6 +52,8 @@
 #define MIME_HC_PORT 0x5E
 /* x64: `outl %eax` of a vulkan connection is MIME_HC_VK_KICK with no reply, which kvm takes without leaving the kernel. */
 #define MIME_VK_KICK_PORT 0x5A
+/* x64: `outl %eax` of a gpu channel is MIME_HC_GPU_KICK with no reply, taken in-kernel via ioeventfd. */
+#define MIME_GPU_KICK_PORT 0x54
 #define MIME_X64_IRQ_VECTOR 0x81
 
 /*

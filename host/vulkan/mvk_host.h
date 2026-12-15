@@ -47,6 +47,8 @@ struct MvkConnection {
     bool pageable;    /* the device enabled pageable device-local memory. */
     bool timelines;   /* the device has timeline semaphores, whether the guest asked for them or not. */
     bool hdr_metadata; /* and VK_EXT_hdr_metadata. */
+    bool gpl;          /* VK_EXT_graphics_pipeline_library with fast linking. */
+    struct MvkD12PipeCache *d12pipe; /* host-side DXIL stage cache and GPL library cache; see d12pipe.c. */
     pthread_mutex_t queue_lock; /* compatibility fallback when per-queue synchronization is disabled. */
     struct MvkQueueSync *queue_sync;
     bool queue_sync_initialized;
@@ -101,6 +103,8 @@ struct MvkConnection {
 
     uint8_t *call;   /* a private copy of the call being run. */
     uint8_t *arena;
+    uint8_t *record_scratch;
+    size_t record_scratch_cap;
 
     /* live device objects indexed by handle using open addressing. */
     pthread_mutex_t live_lock;
@@ -113,6 +117,7 @@ struct MvkConnection {
 
 uint64_t mvk_lookup(MvkConnection *c, uint64_t id);
 void mvk_bind(MvkConnection *c, uint64_t id, uint64_t handle);
+bool mvk_cas_handle(MvkConnection *c, uint64_t id, uint64_t expected, uint64_t replacement);
 /* tracks guest objects and destroys any remaining ones with the device. */
 void mvk_track(MvkConnection *c, uint64_t handle, int kind);
 void mvk_forget(MvkConnection *c, uint64_t handle);
@@ -164,6 +169,37 @@ void mvk_budget_forget(VkDevice device);
 /* whether size bytes of device local memory fit now, for what the driver allocates itself. */
 bool mvk_budget_fits(MvkConnection *c, VkDeviceSize size);
 VkResult mvk_budget_allocate(MvkConnection *c, const VkMemoryAllocateInfo *info, uint32_t bits, VkDeviceMemory *memory);
+
+/* host-side DXIL compilation and graphics pipeline library fast linking; see d12pipe.c. */
+typedef struct MvkD12HostStage {
+    uint64_t h0;
+    uint64_t h1;
+    uint32_t stage;
+    uint32_t vk_stage;
+    uint32_t sample_count;
+    uint32_t flags;
+    uint32_t inf_nan_widths;
+    uint32_t wave_size;
+    uint32_t wave_min;
+    uint32_t wave_max;
+    uint32_t wave_stages;
+    uint32_t binding_count;
+    uint32_t binding_stride;
+    uint32_t dxil_size;
+    const void *bindings;
+    const void *dxil;
+} MvkD12HostStage;
+
+void mvk_d12pipe_preregister(MvkConnection *c, uint32_t stage_count, const MvkD12HostStage *stages);
+VkResult mvk_d12pipe_graphics(MvkConnection *c, VkDevice device, VkPipelineCache cache,
+                              const VkGraphicsPipelineCreateInfo *info, uint32_t stage_count,
+                              const MvkD12HostStage *stages, uint64_t pipeline_id, VkPipeline *out);
+VkResult mvk_d12pipe_compute(MvkConnection *c, VkDevice device, VkPipelineCache cache,
+                             const VkComputePipelineCreateInfo *info, const MvkD12HostStage *stage, VkPipeline *out);
+void mvk_d12pipe_touch(MvkConnection *c, uint64_t pipeline_id);
+void mvk_d12pipe_forget_pipeline(MvkConnection *c, uint64_t pipeline_id);
+void mvk_d12pipe_forget_layout(MvkConnection *c, VkPipelineLayout layout);
+void mvk_d12pipe_close(MvkConnection *c);
 
 /* vkwsi.c: surfaces and swapchains. */
 extern const char *const mvk_wsi_instance_extensions[];

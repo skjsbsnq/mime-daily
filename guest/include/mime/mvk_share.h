@@ -19,4 +19,32 @@ typedef VkResult(VKAPI_PTR *PFN_vkMxShareExportSemaphore)(VkDevice device, VkSem
 /* makes the semaphore, a timeline of the device, share the payload kept under the id. */
 typedef VkResult(VKAPI_PTR *PFN_vkMxShareImportSemaphore)(VkDevice device, VkSemaphore semaphore, uint64_t id);
 
+/* raw DXIL stage sent to the host for native compilation and pipeline library linking. */
+typedef struct MvkD12Stage {
+    uint64_t h0;
+    uint64_t h1;
+    uint32_t stage;
+    uint32_t vk_stage;
+    const void *dxil;
+    uint32_t dxil_size;
+    const void *bindings;
+    uint32_t binding_count;
+    uint32_t binding_stride;
+    uint32_t sample_count;
+    uint32_t flags; /* bit0=dual_source, bit1=nonconstant_offsets, bit2=compute_derivatives, bit3=residency */
+    uint32_t inf_nan_widths;
+    uint32_t wave_size;
+    uint32_t wave_min;
+    uint32_t wave_max;
+    uint32_t wave_stages;
+} MvkD12Stage;
+
+typedef VkResult(VKAPI_PTR *PFN_vkMxCreateD12GraphicsPipeline)(VkDevice device, VkPipelineCache cache,
+                                                               const VkGraphicsPipelineCreateInfo *info,
+                                                               uint32_t stage_count, const MvkD12Stage *stages,
+                                                               VkPipeline *pipeline);
+typedef VkResult(VKAPI_PTR *PFN_vkMxCreateD12ComputePipeline)(VkDevice device, VkPipelineCache cache,
+                                                              const VkComputePipelineCreateInfo *info,
+                                                              const MvkD12Stage *stage, VkPipeline *pipeline);
+
 #endif

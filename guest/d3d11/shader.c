@@ -200,7 +200,7 @@ static BOOL check_stream_output(const void *bytecode, SIZE_T length, const D3D11
 
 static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShaderInfo *info, VkShaderStageFlags next)
 {
-    VkDescriptorSetLayout sets[2] = {device->heap_layout, device->table_layout};
+    VkDescriptorSetLayout sets[3] = {device->heap_layout, device->table_layout, device->cb_layout};
     VkShaderCreateInfoEXT create = {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
     create.stage = VK_STAGES[stage];
     create.nextStage = next;
@@ -208,7 +208,7 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
     create.codeSize = info->spirv_words * 4;
     create.pCode = info->spirv;
     create.pName = "main";
-    create.setLayoutCount = 2;
+    create.setLayoutCount = device->cb_layout ? 3 : 2;
     create.pSetLayouts = sets;
     VkShaderEXT shader = VK_NULL_HANDLE;
     if (device->vk.vkCreateShadersEXT(device->vk.device, 1, &create, nullptr, &shader) != VK_SUCCESS) {
@@ -265,6 +265,7 @@ VkShaderEXT D3dShaderVariant(D3dShader *shader, UINT primitive)
     DxbcCompileOptions options = so_options(shader);
     options.inf_nan_widths = shader->child.device->inf_nan_widths;
     options.fast_math = shader->child.device->fast_math;
+    options.direct_cb = shader->child.device->cb_layout != VK_NULL_HANDLE;
     DxbcShaderInfo info;
     VkShaderEXT variant = VK_NULL_HANDLE;
     if (!dxbc_compile(gs, length, &options, &info, &g_d3d_allocator))
@@ -294,6 +295,7 @@ VkShaderEXT D3dShaderDual(D3dShader *shader)
     DxbcCompileOptions options = {};
     options.inf_nan_widths = shader->child.device->inf_nan_widths;
     options.fast_math = shader->child.device->fast_math;
+    options.direct_cb = shader->child.device->cb_layout != VK_NULL_HANDLE;
     options.dual_source = 1;
     DxbcShaderInfo info;
     VkShaderEXT variant = VK_NULL_HANDLE;
@@ -381,6 +383,7 @@ HRESULT D3dCreateShader(D3dDevice *device, D3dStage stage, const void *bytecode,
     }
     options.inf_nan_widths = device->inf_nan_widths;
     options.fast_math = device->fast_math;
+    options.direct_cb = device->cb_layout != VK_NULL_HANDLE;
     const void *code = bytecode;
     SIZE_T code_length = length;
     void *passthrough = nullptr;

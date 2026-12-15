@@ -386,6 +386,23 @@ void dxil_set_parts(Compiler *c, uint32_t id, const uint32_t *parts, uint32_t co
     Value *s = dxil_slot(c, id);
     if (!s)
         return;
+    if (s->demoted && s->var) {
+        const DxValue *v = dx_value(&c->m, c->f, id);
+        const DxType *t = v ? &c->m.types[v->type] : nullptr;
+        if (t && t->kind == DT_STRUCT) {
+            uint32_t n = t->count;
+            uint32_t *members = dxil_alloc(c, (n ? n : 1) * sizeof(uint32_t));
+            if (!members)
+                return;
+            for (uint32_t i = 0; i < n; i++)
+                members[i] = i < count ? parts[i] : spv_const_null(&c->b, dxil_type(c, t->members[i]));
+            uint32_t composite = spv_op(&c->b, SpvOpCompositeConstruct, s->type, members, n);
+            spv_store(&c->b, s->var, composite);
+            s->kind = VAL_PLAIN;
+            s->id = composite;
+            return;
+        }
+    }
     s->kind = VAL_PARTS;
     s->parts = dxil_alloc(c, (count ? count : 1) * sizeof(uint32_t));
     if (!s->parts)
@@ -811,6 +828,7 @@ static void compare(Compiler *c, const DxInst *ins)
     }
     case DX_FCMP_ORD:
     case DX_FCMP_UNO: {
+        c->uses_nan_test = 1;
         uint32_t na = spv_op1(&c->b, SpvOpIsNan, type, a), nb = spv_op1(&c->b, SpvOpIsNan, type, b);
         uint32_t any = spv_op2(&c->b, SpvOpLogicalOr, type, na, nb);
         return dxil_set_plain(c, ins->value, ins->sub == DX_FCMP_UNO ? any : spv_op1(&c->b, SpvOpLogicalNot, type, any));
@@ -821,12 +839,12 @@ static void compare(Compiler *c, const DxInst *ins)
     case DX_FCMP_OLT: op = SpvOpFOrdLessThan; break;
     case DX_FCMP_OLE: op = SpvOpFOrdLessThanEqual; break;
     case DX_FCMP_ONE: op = SpvOpFOrdNotEqual; break;
-    case DX_FCMP_UEQ: op = SpvOpFUnordEqual; break;
-    case DX_FCMP_UGT: op = SpvOpFUnordGreaterThan; break;
-    case DX_FCMP_UGE: op = SpvOpFUnordGreaterThanEqual; break;
-    case DX_FCMP_ULT: op = SpvOpFUnordLessThan; break;
-    case DX_FCMP_ULE: op = SpvOpFUnordLessThanEqual; break;
-    case DX_FCMP_UNE: op = SpvOpFUnordNotEqual; break;
+    case DX_FCMP_UEQ: if (ins->ops[0] == ins->ops[1]) c->uses_nan_test = 1; op = SpvOpFUnordEqual; break;
+    case DX_FCMP_UGT: if (ins->ops[0] == ins->ops[1]) c->uses_nan_test = 1; op = SpvOpFUnordGreaterThan; break;
+    case DX_FCMP_UGE: if (ins->ops[0] == ins->ops[1]) c->uses_nan_test = 1; op = SpvOpFUnordGreaterThanEqual; break;
+    case DX_FCMP_ULT: if (ins->ops[0] == ins->ops[1]) c->uses_nan_test = 1; op = SpvOpFUnordLessThan; break;
+    case DX_FCMP_ULE: if (ins->ops[0] == ins->ops[1]) c->uses_nan_test = 1; op = SpvOpFUnordLessThanEqual; break;
+    case DX_FCMP_UNE: if (ins->ops[0] == ins->ops[1]) c->uses_nan_test = 1; op = SpvOpFUnordNotEqual; break;
     case DX_ICMP_EQ: op = boolean ? SpvOpLogicalEqual : SpvOpIEqual; break;
     case DX_ICMP_NE: op = boolean ? SpvOpLogicalNotEqual : SpvOpINotEqual; break;
     case DX_ICMP_UGT: op = SpvOpUGreaterThan; break;
@@ -901,7 +919,7 @@ static void extract_value(Compiler *c, const DxInst *ins)
     Value *s = dxil_slot(c, ins->ops[0]);
     if (!s || ins->count < 2)
         return (void)dxil_fail(c, "an extractvalue of nothing");
-    if (s->kind == VAL_PARTS) {
+    if (s->kind == VAL_PARTS && !(s->demoted && s->var)) {
         uint32_t k = ins->ops[1];
         if (k >= s->part_count || ins->count != 2)
             return (void)dxil_fail(c, "an extractvalue out of range");
@@ -923,9 +941,15 @@ static void insert_value(Compiler *c, const DxInst *ins)
         return (void)dxil_fail(c, "an unsupported insertvalue");
     uint32_t parts[32];
     Value *s = dxil_slot(c, ins->ops[0]);
-    for (uint32_t i = 0; i < t->count && i < 32; i++)
-        parts[i] = s && s->kind == VAL_PARTS && i < s->part_count ? s->parts[i]
-                                                                   : spv_const_null(&c->b, dxil_type(c, t->members[i]));
+    uint32_t prev = s && ((s->demoted && s->var) || s->kind == VAL_PLAIN) ? dxil_value(c, ins->ops[0]) : 0;
+    for (uint32_t i = 0; i < t->count && i < 32; i++) {
+        if (prev)
+            parts[i] = dxil_extract(c, dxil_type(c, t->members[i]), prev, i);
+        else if (s && s->kind == VAL_PARTS && i < s->part_count)
+            parts[i] = s->parts[i];
+        else
+            parts[i] = spv_const_null(&c->b, dxil_type(c, t->members[i]));
+    }
     parts[ins->ops[2]] = dxil_value(c, ins->ops[1]);
     dxil_set_parts(c, ins->value, parts, t->count < 32 ? t->count : 32);
 }
@@ -1156,6 +1180,24 @@ static void check_instruction(Compiler *c, const uint32_t *phi_block, const DxIn
     }
 }
 
+static int demotable_type(Compiler *c, uint32_t type_id)
+{
+    const DxType *t = &c->m.types[type_id];
+    if (t->kind == DT_POINTER || is_handle_type(c, type_id))
+        return 0;
+    if (t->kind == DT_STRUCT) {
+        if (!t->count)
+            return 0;
+        for (uint32_t i = 0; i < t->count; i++)
+            if (!demotable_type(c, t->members[i]))
+                return 0;
+        return 1;
+    }
+    if (t->kind == DT_ARRAY || t->kind == DT_VECTOR)
+        return demotable_type(c, t->element);
+    return t->kind != DT_VOID && t->kind != DT_FUNCTION;
+}
+
 static int find_demotions(Compiler *c)
 {
     const Cfg *cfg = c->cfg;
@@ -1198,8 +1240,7 @@ static int find_demotions(Compiler *c)
         if (!s->demoted)
             continue;
         const DxValue *v = &f->values[i];
-        const DxType *t = &c->m.types[v->type];
-        if (t->kind == DT_POINTER || t->kind == DT_STRUCT)
+        if (!demotable_type(c, v->type))
             return dxil_fail(c, "a pointer or aggregate whose definition does not dominate its use");
         s->type = dxil_type(c, v->type);
     }
@@ -1407,6 +1448,7 @@ static int emit_block(Compiler *c, PhiTable *t, uint32_t b)
 static int compile_function(Compiler *c, const DxFunction *f, uint32_t id)
 {
     c->f = f;
+    c->push_cache_block = 0;
     c->values = dxil_alloc(c, (f->value_count + 1) * sizeof(Value));
     c->cfg = dxil_alloc(c, sizeof(Cfg));
     if (!c->values || !c->cfg)
@@ -1717,7 +1759,8 @@ static int build(Compiler *c)
     uint32_t model[2] = {MODELS[c->kind], main};
     spv_emit_string(b, SECTION_ENTRY_POINTS, SpvOpEntryPoint, model, 2, "main", c->interface, c->interface_count);
     dxil_execution_modes(c, main);
-    spv_keep_inf_nan(&c->b, main, c->options ? c->options->inf_nan_widths : 0);
+    if (c->uses_nan_test)
+        spv_keep_inf_nan(&c->b, main, c->options ? c->options->inf_nan_widths : 0);
     return b->failed ? dxil_fail(c, "out of memory") : c->error ? -1 : 0;
 }
 

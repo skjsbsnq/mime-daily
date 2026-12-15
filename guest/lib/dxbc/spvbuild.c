@@ -11,7 +11,7 @@ static void grow(SpvBuilder *b, SpvSection *s, size_t more)
 {
     if (b->failed || s->count + more <= s->capacity)
         return;
-    size_t capacity = s->capacity ? s->capacity * 2 : 256;
+    size_t capacity = s->capacity ? s->capacity * 2 : 1024;
     while (capacity < s->count + more)
         capacity *= 2;
     uint32_t *words = mime_alloc(b->alloc, capacity * 4);
@@ -27,12 +27,23 @@ static void grow(SpvBuilder *b, SpvSection *s, size_t more)
     s->capacity = capacity;
 }
 
-static void put(SpvBuilder *b, int section, uint32_t word)
+static inline uint32_t *reserve(SpvBuilder *b, int section, size_t n)
 {
     SpvSection *s = &b->sections[section];
-    grow(b, s, 1);
-    if (!b->failed)
-        s->words[s->count++] = word;
+    if (__builtin_expect(s->count + n > s->capacity, 0))
+        grow(b, s, n);
+    if (__builtin_expect(b->failed, 0))
+        return nullptr;
+    uint32_t *dst = s->words + s->count;
+    s->count += n;
+    return dst;
+}
+
+static inline void put(SpvBuilder *b, int section, uint32_t word)
+{
+    uint32_t *dst = reserve(b, section, 1);
+    if (dst)
+        dst[0] = word;
 }
 
 void spv_init(SpvBuilder *b, const MimeAllocator *alloc)
@@ -55,9 +66,12 @@ uint32_t spv_id(SpvBuilder *b) { return b->next_id++; }
 
 void spv_emit(SpvBuilder *b, int section, uint32_t op, const uint32_t *operands, uint32_t count)
 {
-    put(b, section, (count + 1) << 16 | op);
-    for (uint32_t i = 0; i < count; i++)
-        put(b, section, operands[i]);
+    uint32_t *dst = reserve(b, section, (size_t)count + 1);
+    if (!dst)
+        return;
+    dst[0] = (count + 1) << 16 | op;
+    if (count)
+        __builtin_memcpy(dst + 1, operands, (size_t)count * 4);
 }
 
 /* nul terminated and zero padded. */
@@ -129,22 +143,28 @@ void spv_extension(SpvBuilder *b, const char *name)
 
 void spv_decorate(SpvBuilder *b, uint32_t id, uint32_t decoration, const uint32_t *args, uint32_t count)
 {
-    put(b, SECTION_ANNOTATIONS, (3 + count) << 16 | SpvOpDecorate);
-    put(b, SECTION_ANNOTATIONS, id);
-    put(b, SECTION_ANNOTATIONS, decoration);
-    for (uint32_t i = 0; i < count; i++)
-        put(b, SECTION_ANNOTATIONS, args[i]);
+    uint32_t *dst = reserve(b, SECTION_ANNOTATIONS, (size_t)count + 3);
+    if (!dst)
+        return;
+    dst[0] = (3 + count) << 16 | SpvOpDecorate;
+    dst[1] = id;
+    dst[2] = decoration;
+    if (count)
+        __builtin_memcpy(dst + 3, args, (size_t)count * 4);
 }
 
 void spv_member_decorate(SpvBuilder *b, uint32_t id, uint32_t member, uint32_t decoration, const uint32_t *args,
                          uint32_t count)
 {
-    put(b, SECTION_ANNOTATIONS, (4 + count) << 16 | SpvOpMemberDecorate);
-    put(b, SECTION_ANNOTATIONS, id);
-    put(b, SECTION_ANNOTATIONS, member);
-    put(b, SECTION_ANNOTATIONS, decoration);
-    for (uint32_t i = 0; i < count; i++)
-        put(b, SECTION_ANNOTATIONS, args[i]);
+    uint32_t *dst = reserve(b, SECTION_ANNOTATIONS, (size_t)count + 4);
+    if (!dst)
+        return;
+    dst[0] = (4 + count) << 16 | SpvOpMemberDecorate;
+    dst[1] = id;
+    dst[2] = member;
+    dst[3] = decoration;
+    if (count)
+        __builtin_memcpy(dst + 4, args, (size_t)count * 4);
 }
 
 void spv_name(SpvBuilder *b, uint32_t id, const char *name)
@@ -379,11 +399,14 @@ uint32_t spv_variable(SpvBuilder *b, uint32_t pointer_type, uint32_t storage, ui
 uint32_t spv_op(SpvBuilder *b, uint32_t op, uint32_t type, const uint32_t *operands, uint32_t count)
 {
     uint32_t id = spv_id(b);
-    put(b, SECTION_FUNCTIONS, (count + 3) << 16 | op);
-    put(b, SECTION_FUNCTIONS, type);
-    put(b, SECTION_FUNCTIONS, id);
-    for (uint32_t i = 0; i < count; i++)
-        put(b, SECTION_FUNCTIONS, operands[i]);
+    uint32_t *dst = reserve(b, SECTION_FUNCTIONS, (size_t)count + 3);
+    if (!dst)
+        return id;
+    dst[0] = (count + 3) << 16 | op;
+    dst[1] = type;
+    dst[2] = id;
+    if (count)
+        __builtin_memcpy(dst + 3, operands, (size_t)count * 4);
     return id;
 }
 

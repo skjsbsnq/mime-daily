@@ -1,6 +1,6 @@
 #include "mvk_guest.h"
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures * pFeatures)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures * pFeatures)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceFeatures);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -12,7 +12,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice physical
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties * pFormatProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties * pFormatProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceFormatProperties);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -25,7 +25,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice 
     mvk_call_done(d);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties * pImageFormatProperties)
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties * pImageFormatProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceImageFormatProperties);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -56,7 +56,7 @@ VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceProperties(VkPhysicalDevic
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physicalDevice, uint32_t * pQueueFamilyPropertyCount, VkQueueFamilyProperties * pQueueFamilyProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physicalDevice, uint32_t * pQueueFamilyPropertyCount, VkQueueFamilyProperties * pQueueFamilyProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceQueueFamilyProperties);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -109,7 +109,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(VkDevice device, VkImage image,
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements * pMemoryRequirements)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements * pMemoryRequirements)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetBufferMemoryRequirements);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -122,7 +122,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice device, VkBuff
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequirements * pMemoryRequirements)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequirements * pMemoryRequirements)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetImageMemoryRequirements);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -155,7 +155,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(VkDevice device, V
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling, uint32_t * pPropertyCount, VkSparseImageFormatProperties * pProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling, uint32_t * pPropertyCount, VkSparseImageFormatProperties * pProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceSparseImageFormatProperties);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -203,7 +203,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice device, VkQueryPool query
     mvk_free_id((uint64_t)queryPool);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCreateInfo * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkBuffer * pBuffer)
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateBuffer(VkDevice device, const VkBufferCreateInfo * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkBuffer * pBuffer)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkCreateBuffer);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -218,7 +218,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCre
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks * pAllocator)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks * pAllocator)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkDestroyBuffer);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -227,7 +227,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buffer, con
     mvk_free_id((uint64_t)buffer);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreateInfo * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkImage * pImage)
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateImage(VkDevice device, const VkImageCreateInfo * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkImage * pImage)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkCreateImage);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -242,7 +242,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreat
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks * pAllocator)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks * pAllocator)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkDestroyImage);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -910,7 +910,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice device, VkFramebuffer f
     mvk_free_id((uint64_t)framebuffer);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkRenderPass * pRenderPass)
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkRenderPass * pRenderPass)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkCreateRenderPass);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -925,7 +925,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice device, const VkRende
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks * pAllocator)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkDestroyRenderPass(VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks * pAllocator)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkDestroyRenderPass);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -934,7 +934,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(VkDevice device, VkRenderPass ren
     mvk_free_id((uint64_t)renderPass);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice device, VkRenderPass renderPass, VkExtent2D * pGranularity)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetRenderAreaGranularity(VkDevice device, VkRenderPass renderPass, VkExtent2D * pGranularity)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetRenderAreaGranularity);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -1237,7 +1237,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(VkDevice device, uint32_t bind
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex, uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags * pPeerMemoryFeatures)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex, uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags * pPeerMemoryFeatures)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetDeviceGroupPeerMemoryFeatures);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -1261,7 +1261,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMask(VkCommandBuffer commandBuffer, uin
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetImageMemoryRequirements2);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -1279,7 +1279,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(VkDevice device, const 
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2 * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetBufferMemoryRequirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2 * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetBufferMemoryRequirements2);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -1324,7 +1324,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2(VkDevice device, 
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2 * pFeatures)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2 * pFeatures)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceFeatures2);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1350,7 +1350,7 @@ VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceProperties2(VkPhysicalDevi
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2 * pFormatProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2 * pFormatProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceFormatProperties2);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1364,7 +1364,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice
     mvk_call_done(d);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2 * pImageFormatInfo, VkImageFormatProperties2 * pImageFormatProperties)
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2 * pImageFormatInfo, VkImageFormatProperties2 * pImageFormatProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceImageFormatProperties2);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1384,7 +1384,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties2(VkPhysi
     return result;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, uint32_t * pQueueFamilyPropertyCount, VkQueueFamilyProperties2 * pQueueFamilyProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, uint32_t * pQueueFamilyPropertyCount, VkQueueFamilyProperties2 * pQueueFamilyProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceQueueFamilyProperties2);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1419,7 +1419,7 @@ VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceMemoryProperties2(VkPhysic
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2 * pFormatInfo, uint32_t * pPropertyCount, VkSparseImageFormatProperties2 * pProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2 * pFormatInfo, uint32_t * pPropertyCount, VkSparseImageFormatProperties2 * pProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceSparseImageFormatProperties2);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1455,7 +1455,7 @@ VKAPI_ATTR void VKAPI_CALL vkTrimCommandPool(VkDevice device, VkCommandPool comm
     mvk_call_end(e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo * pExternalBufferInfo, VkExternalBufferProperties * pExternalBufferProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo * pExternalBufferInfo, VkExternalBufferProperties * pExternalBufferProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceExternalBufferProperties);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1473,7 +1473,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalBufferProperties(VkPhysica
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo * pExternalFenceInfo, VkExternalFenceProperties * pExternalFenceProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo * pExternalFenceInfo, VkExternalFenceProperties * pExternalFenceProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceExternalFenceProperties);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1491,7 +1491,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFenceProperties(VkPhysical
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo * pExternalSemaphoreInfo, VkExternalSemaphoreProperties * pExternalSemaphoreProperties)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo * pExternalSemaphoreInfo, VkExternalSemaphoreProperties * pExternalSemaphoreProperties)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceExternalSemaphoreProperties);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -1599,7 +1599,7 @@ VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(VkDevice device, VkQueryPool queryPo
     mvk_call_end(e);
 }
 
-VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo * pInfo)
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL mvk_raw_vkGetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo * pInfo)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetBufferDeviceAddress);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -1678,7 +1678,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(VkCommandBuffer command
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2 * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkRenderPass * pRenderPass)
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2 * pCreateInfo, const VkAllocationCallbacks * pAllocator, VkRenderPass * pRenderPass)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkCreateRenderPass2);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -1893,7 +1893,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2(VkCommandBuffer commandBuffer
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(VkDevice device, const VkDeviceBufferMemoryRequirements * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDeviceBufferMemoryRequirements(VkDevice device, const VkDeviceBufferMemoryRequirements * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetDeviceBufferMemoryRequirements);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -1911,7 +1911,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(VkDevice device, 
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements * pInfo, VkMemoryRequirements2 * pMemoryRequirements)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetDeviceImageMemoryRequirements);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -2955,7 +2955,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetImageOpaqueCaptureDataEXT(VkDevice device, u
     return result;
 }
 
-VKAPI_ATTR VkDeviceSize VKAPI_CALL vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice, VkDescriptorType descriptorType)
+VKAPI_ATTR VkDeviceSize VKAPI_CALL mvk_raw_vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice, VkDescriptorType descriptorType)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetPhysicalDeviceDescriptorSizeEXT);
     mvk_put_handle(e, 1, mvk_dispatch_id(physicalDevice));
@@ -4287,7 +4287,7 @@ VKAPI_ATTR void VKAPI_CALL vkShutdownLatencyDeviceLegacyNV(VkDevice device)
     mvk_call_end(e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDescriptorSetLayout layout, VkDeviceSize * pLayoutSizeInBytes)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDescriptorSetLayout layout, VkDeviceSize * pLayoutSizeInBytes)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetDescriptorSetLayoutSizeEXT);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
@@ -4300,7 +4300,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDe
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice device, VkDescriptorSetLayout layout, uint32_t binding, VkDeviceSize * pOffset)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice device, VkDescriptorSetLayout layout, uint32_t binding, VkDeviceSize * pOffset)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkGetDescriptorSetLayoutBindingOffsetEXT);
     mvk_put_handle(e, 1, mvk_dispatch_id(device));

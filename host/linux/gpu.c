@@ -808,9 +808,8 @@ typedef struct Channel {
     uint64_t block_size[MIME_GPU_MAX_BLOCKS];
 
     pthread_t thread, retirer;
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-    bool kicked, stop;
+    MimeWake *kick;
+    volatile bool stop;
 
     VkCommandPool pool;
     VkSemaphore timeline;
@@ -4146,25 +4145,14 @@ static bool wait_for_work(Channel *c, uint64_t get)
             return !channel_stopping(c);
         cpu_relax();
     }
-    pthread_mutex_lock(&c->lock);
-    c->hdr->host_idle = 1;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    while (!channel_stopping(c) && !channel_lost(c) && !c->kicked &&
-           __atomic_load_n(&c->hdr->put, __ATOMIC_SEQ_CST) == get) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 100 * 1000 * 1000;
-        if (ts.tv_nsec >= 1000000000) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000;
-        }
-        pthread_cond_timedwait(&c->cond, &c->lock, &ts);
+    __atomic_store_n(&c->hdr->host_idle, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&c->hdr->put, __ATOMIC_SEQ_CST) == get) {
+        while (!channel_stopping(c) && !channel_lost(c) && !mime_wake_wait(c->kick, 100) &&
+               __atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) == get)
+            ;
     }
-    c->kicked = false;
-    c->hdr->host_idle = 0;
-    bool run = !channel_stopping(c);
-    pthread_mutex_unlock(&c->lock);
-    return run;
+    __atomic_store_n(&c->hdr->host_idle, 0, __ATOMIC_SEQ_CST);
+    return !channel_stopping(c);
 }
 
 static void *channel_main(void *arg)
@@ -4323,8 +4311,6 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
                         (g_fp64 ? MIME_GPU_FEATURE_FP64 : 0) | (g_dual_blend ? MIME_GPU_FEATURE_DUAL_BLEND : 0) |
                         (g_cube_array ? MIME_GPU_FEATURE_CUBE_ARRAY : 0) | MIME_GPU_FEATURE_TEXEL_BUFFER |
                         MIME_GPU_FEATURE_TEXTURE_VIEW;
-    pthread_mutex_init(&c->lock, nullptr);
-    pthread_cond_init(&c->cond, nullptr);
     pthread_mutex_init(&c->retire_lock, nullptr);
     pthread_mutex_init(&c->query_lock, nullptr);
     pthread_cond_init(&c->retire_cond, nullptr);
@@ -4358,8 +4344,11 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
     pthread_mutex_lock(&g_lock);
     for (uint32_t i = 1; ok && i < MAX_CHANNELS; i++) {
         if (!g_channels[i]) {
-            c->id = i;
-            g_channels[i] = c;
+            c->kick = mime_wake_create_port(vm, MIME_GPU_KICK_PORT, i);
+            if (c->kick) {
+                c->id = i;
+                g_channels[i] = c;
+            }
             break;
         }
     }
@@ -4397,13 +4386,11 @@ uint64_t mime_gpu_add_block(MimeVm *vm, uint64_t channel, uint64_t index, uint64
 
 void mime_gpu_kick(uint64_t channel)
 {
-    Channel *c = find_channel(channel);
-    if (!c)
-        return;
-    pthread_mutex_lock(&c->lock);
-    c->kicked = true;
-    pthread_cond_signal(&c->cond);
-    pthread_mutex_unlock(&c->lock);
+    pthread_mutex_lock(&g_lock);
+    Channel *c = channel < MAX_CHANNELS ? g_channels[channel] : nullptr;
+    if (c && c->kick)
+        mime_wake_signal(c->kick);
+    pthread_mutex_unlock(&g_lock);
 }
 
 void mime_gpu_close_all(void)
@@ -4421,10 +4408,9 @@ void mime_gpu_close(uint64_t channel)
     pthread_mutex_unlock(&g_lock);
     if (!c)
         return;
-    pthread_mutex_lock(&c->lock);
-    __atomic_store_n(&c->stop, true, __ATOMIC_RELEASE);
-    pthread_cond_signal(&c->cond);
-    pthread_mutex_unlock(&c->lock);
+    __atomic_store_n(&c->stop, true, __ATOMIC_SEQ_CST);
+    if (c->kick)
+        mime_wake_signal(c->kick);
     pthread_join(c->thread, nullptr);
 
     end_rendering(c);
@@ -4481,8 +4467,7 @@ void mime_gpu_close(uint64_t channel)
     free(c->surfaces);
     free(c->garbage);
     free(c->spare_pools);
-    pthread_mutex_destroy(&c->lock);
-    pthread_cond_destroy(&c->cond);
+    mime_wake_destroy(c->vm, c->kick);
     pthread_mutex_destroy(&c->retire_lock);
     pthread_cond_destroy(&c->retire_cond);
     free(c);

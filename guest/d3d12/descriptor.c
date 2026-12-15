@@ -128,47 +128,129 @@ static void address_descriptor(D12Device *device, VkDescriptorType type, VkDevic
     device->vk.vkGetDescriptorEXT(device->vk.device, &info, descriptor_size(device, type), out);
 }
 
-/* the descriptor of a typed buffer view, cached by address, range and format. */
+static UINT64 texel_hash(BOOL storage, VkDeviceAddress address, VkDeviceSize range, VkFormat format)
+{
+    UINT64 h = (UINT64)address ^ ((UINT64)range * 0x9e3779b97f4a7c15ull) ^
+               (((UINT64)(UINT)format << 1) | (UINT64)(storage ? 1u : 0u));
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    return h ^ (h >> 31);
+}
+
+/* the descriptor of a typed buffer view, cached in an O(1) hash table by address, range and format. */
 static void texel_descriptor(D12Device *device, BOOL storage, VkDeviceAddress address, VkDeviceSize range,
                              VkFormat format, BYTE *out)
 {
-    AcquireSRWLockExclusive(&device->texel_lock);
-    for (UINT i = device->texel_count; i-- > 0;) {
-        D12TexelEntry *e = &device->texels[i];
-        if (e->address == address && e->range == range && e->format == format && e->storage == storage) {
-            memcpy(out, e->descriptor, sizeof(e->descriptor));
-            ReleaseSRWLockExclusive(&device->texel_lock);
-            return;
+    UINT64 hash = texel_hash(storage, address, range, format);
+    BYTE st = (BYTE)(storage ? 1 : 0);
+
+    AcquireSRWLockShared(&device->texel_lock);
+    UINT cap = device->texel_capacity;
+    if (cap) {
+        UINT mask = cap - 1;
+        for (UINT idx = (UINT)hash & mask;; idx = (idx + 1) & mask) {
+            const D12TexelEntry *e = &device->texels[idx];
+            if (!e->used)
+                break;
+            if (e->address == address && e->range == range && e->format == format && e->storage == st) {
+                memcpy(out, e->descriptor, sizeof(e->descriptor));
+                ReleaseSRWLockShared(&device->texel_lock);
+                return;
+            }
         }
     }
+    ReleaseSRWLockShared(&device->texel_lock);
+
     address_descriptor(device,
                        storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
                        address, range, format, out);
-    if (device->texel_count >= 4096) {
-        /* drop the older half so long-running dynamic range suballocations stay bounded. */
-        UINT half = device->texel_count / 2;
-        memmove(device->texels, device->texels + half, (device->texel_count - half) * sizeof(D12TexelEntry));
-        device->texel_count -= half;
-    }
-    if (device->texel_count == device->texel_capacity) {
-        UINT capacity = device->texel_capacity ? device->texel_capacity * 2 : 256;
-        D12TexelEntry *list = device->texels
-                                  ? HeapReAlloc(GetProcessHeap(), 0, device->texels, capacity * sizeof(*list))
-                                  : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*list));
-        if (!list) {
+
+    AcquireSRWLockExclusive(&device->texel_lock);
+    if (!device->texel_capacity) {
+        UINT ncap = 1024;
+        D12TexelEntry *tab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*tab));
+        if (!tab) {
             ReleaseSRWLockExclusive(&device->texel_lock);
             return;
         }
-        device->texels = list;
-        device->texel_capacity = capacity;
+        device->texels = tab;
+        device->texel_capacity = ncap;
+        device->texel_count = 0;
+    } else if ((device->texel_count + 1) * 2 > device->texel_capacity) {
+        if (device->texel_capacity >= 65536u) {
+            memset(device->texels, 0, device->texel_capacity * sizeof(*device->texels));
+            device->texel_count = 0;
+        } else {
+            UINT ncap = device->texel_capacity * 2;
+            D12TexelEntry *ntab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*ntab));
+            if (ntab) {
+                UINT nmask = ncap - 1;
+                for (UINT i = 0; i < device->texel_capacity; i++) {
+                    const D12TexelEntry *old = &device->texels[i];
+                    if (!old->used)
+                        continue;
+                    UINT idx = (UINT)texel_hash(old->storage, old->address, old->range, old->format) & nmask;
+                    while (ntab[idx].used)
+                        idx = (idx + 1) & nmask;
+                    ntab[idx] = *old;
+                }
+                HeapFree(GetProcessHeap(), 0, device->texels);
+                device->texels = ntab;
+                device->texel_capacity = ncap;
+            } else {
+                memset(device->texels, 0, device->texel_capacity * sizeof(*device->texels));
+                device->texel_count = 0;
+            }
+        }
     }
-    D12TexelEntry *e = &device->texels[device->texel_count++];
-    e->address = address;
-    e->range = range;
-    e->format = format;
-    e->storage = (BYTE)storage;
-    memcpy(e->descriptor, out, sizeof(e->descriptor));
+    UINT mask = device->texel_capacity - 1;
+    UINT idx = (UINT)hash & mask;
+    for (;; idx = (idx + 1) & mask) {
+        D12TexelEntry *e = &device->texels[idx];
+        if (!e->used) {
+            e->address = address;
+            e->range = range;
+            e->format = format;
+            e->storage = st;
+            e->used = 1;
+            memcpy(e->descriptor, out, sizeof(e->descriptor));
+            device->texel_count++;
+            break;
+        }
+        if (e->address == address && e->range == range && e->format == format && e->storage == st)
+            break;
+    }
     ReleaseSRWLockExclusive(&device->texel_lock);
+}
+
+static BOOL texel_in_range(const D12TexelEntry *e, UINT64 va, UINT64 end)
+{
+    return (UINT64)e->address >= va && (UINT64)e->address < end;
+}
+
+/* removes every cached descriptor whose address falls in [va, va + size) from the open-addressed table.
+ * matching slots are erased with backward-shift deletion so probe chains stay intact. */
+static void texel_erase(D12Device *device, UINT i)
+{
+    UINT mask = device->texel_capacity - 1;
+    UINT hole = i;
+    UINT j = (i + 1) & mask;
+    for (;;) {
+        D12TexelEntry *e = &device->texels[j];
+        if (!e->used) {
+            device->texels[hole].used = 0;
+            device->texel_count--;
+            return;
+        }
+        UINT home = (UINT)texel_hash(e->storage, e->address, e->range, e->format) & mask;
+        if (((hole - home) & mask) < ((j - home) & mask)) {
+            device->texels[hole] = *e;
+            hole = j;
+        }
+        j = (j + 1) & mask;
+    }
 }
 
 void D12TexelsForget(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 size)
@@ -177,11 +259,14 @@ void D12TexelsForget(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 siz
         return;
     UINT64 end = va + size;
     AcquireSRWLockExclusive(&device->texel_lock);
-    for (UINT i = 0; i < device->texel_count;) {
-        if (device->texels[i].address >= va && device->texels[i].address < end)
-            device->texels[i] = device->texels[--device->texel_count];
-        else
-            i++;
+    if (device->texel_capacity) {
+        for (UINT i = 0; i < device->texel_capacity;) {
+            const D12TexelEntry *e = &device->texels[i];
+            if (e->used && texel_in_range(e, va, end))
+                texel_erase(device, i);
+            else
+                i++;
+        }
     }
     ReleaseSRWLockExclusive(&device->texel_lock);
 }
@@ -276,6 +361,17 @@ static VkSampler create_sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *d)
 VkSampler D12Sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, const BYTE **descriptor)
 {
     D3D12_SAMPLER_DESC2 key = *desc;
+    AcquireSRWLockShared(&device->sampler_lock);
+    for (UINT i = 0; i < device->sampler_count; i++) {
+        D12SamplerEntry *e = &device->samplers[i];
+        if (!memcmp(&e->desc, &key, sizeof(key))) {
+            if (descriptor)
+                *descriptor = e->descriptor;
+            ReleaseSRWLockShared(&device->sampler_lock);
+            return e->sampler;
+        }
+    }
+    ReleaseSRWLockShared(&device->sampler_lock);
     AcquireSRWLockExclusive(&device->sampler_lock);
     for (UINT i = 0; i < device->sampler_count; i++) {
         D12SamplerEntry *e = &device->samplers[i];
@@ -417,7 +513,7 @@ static HRESULT null_views(D12Device *device)
     dependency.imageMemoryBarrierCount = D12_NULL_IMAGES;
     dependency.pImageMemoryBarriers = barriers;
     vk->vkCmdPipelineBarrier2(cmd, &dependency);
-    vk->vkCmdFillBuffer(cmd, device->null_buffer.heap->buffer, device->null_buffer.offset, 256, 0);
+    vk->vkCmdFillBuffer(cmd, device->null_buffer.heap->buffer, device->null_buffer.offset, 65536, 0);
     D12InitDone(device);
     return S_OK;
 }
@@ -529,8 +625,8 @@ HRESULT D12DescriptorsInit(D12Device *device)
                        device->null_descriptors[D12_DESC_STORAGE_TEXEL]);
     memcpy(device->null_descriptors[D12_DESC_NONE], device->null_descriptors[D12_DESC_SAMPLED_IMAGE], 64);
 
-    /* what null views' records point to: zeros, which the stand ins of null texel views read. */
-    HRESULT hr = D12Alloc(device, D12_MEMORY_DEVICE, ~0u, 256, 256, FALSE, &device->null_buffer);
+    /* what null views' records point to: 64 KiB of zeros so constant CBV loads need no per-load bounds check. */
+    HRESULT hr = D12Alloc(device, D12_MEMORY_DEVICE, ~0u, 65536, 256, FALSE, &device->null_buffer);
     if (FAILED(hr))
         return hr;
     device->null_address = device->null_buffer.heap->va + device->null_buffer.offset;
@@ -822,26 +918,57 @@ static HRESULT descriptor_buffer(D12Device *device, D12DescriptorHeap *heap, UIN
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                (samplers ? VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT
                                          : VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    int type;
-    HRESULT hr = bound_buffer(device, size, usage, g_mapped, &heap->buffer, &heap->memory, &type);
-    if (FAILED(hr) && type < 0 && heap->buffer) {
-        vk->vkDestroyBuffer(vk->device, heap->buffer, nullptr);
-        heap->buffer = VK_NULL_HANDLE;
+    int type = -1;
+    HRESULT hr = E_FAIL;
+    /* on discrete GPUs, keep shader-visible descriptor buffers in DEVICE_LOCAL VRAM with a cached RAM shadow
+     * so shaders read descriptors and records at full VRAM bandwidth instead of traversing PCIe to system RAM. */
+    if (device->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
         hr = bound_buffer(device, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                           &heap->buffer, &heap->memory, &type);
-        if (SUCCEEDED(hr))
-            hr = bound_buffer(device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, g_mapped, &heap->shadow,
-                              &heap->shadow_memory, &type);
-        if (FAILED(hr))
+        if (SUCCEEDED(hr)) {
+            hr = bound_buffer(device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                              g_mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &heap->shadow, &heap->shadow_memory,
+                              &type);
+            if (FAILED(hr) && type < 0 && heap->shadow) {
+                vk->vkDestroyBuffer(vk->device, heap->shadow, nullptr);
+                heap->shadow = VK_NULL_HANDLE;
+                hr = bound_buffer(device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, g_mapped, &heap->shadow,
+                                  &heap->shadow_memory, &type);
+            }
+            if (FAILED(hr))
+                return hr;
+            heap->size = size;
+            heap->dirty_words = (UINT)((size + STAGE_PAGE * 64 - 1) / (STAGE_PAGE * 64));
+            heap->dirty = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                    (SIZE_T)D12_STAGE_SLOTS * heap->dirty_words * sizeof(*heap->dirty));
+            if (!heap->dirty)
+                return E_OUTOFMEMORY;
+        } else if (heap->buffer) {
+            vk->vkDestroyBuffer(vk->device, heap->buffer, nullptr);
+            heap->buffer = VK_NULL_HANDLE;
+        }
+    }
+    if (FAILED(hr)) {
+        hr = bound_buffer(device, size, usage, g_mapped, &heap->buffer, &heap->memory, &type);
+        if (FAILED(hr) && type < 0 && heap->buffer) {
+            vk->vkDestroyBuffer(vk->device, heap->buffer, nullptr);
+            heap->buffer = VK_NULL_HANDLE;
+            hr = bound_buffer(device, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &heap->buffer, &heap->memory, &type);
+            if (SUCCEEDED(hr))
+                hr = bound_buffer(device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, g_mapped, &heap->shadow,
+                                  &heap->shadow_memory, &type);
+            if (FAILED(hr))
+                return hr;
+            heap->size = size;
+            heap->dirty_words = (UINT)((size + STAGE_PAGE * 64 - 1) / (STAGE_PAGE * 64));
+            heap->dirty = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                    (SIZE_T)D12_STAGE_SLOTS * heap->dirty_words * sizeof(*heap->dirty));
+            if (!heap->dirty)
+                return E_OUTOFMEMORY;
+        } else if (FAILED(hr)) {
             return hr;
-        heap->size = size;
-        heap->dirty_words = (UINT)((size + STAGE_PAGE * 64 - 1) / (STAGE_PAGE * 64));
-        heap->dirty = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                                (SIZE_T)D12_STAGE_SLOTS * heap->dirty_words * sizeof(*heap->dirty));
-        if (!heap->dirty)
-            return E_OUTOFMEMORY;
-    } else if (FAILED(hr)) {
-        return hr;
+        }
     }
     VkDeviceMemory mapped = heap->shadow_memory ? heap->shadow_memory : heap->memory;
     if (vk->vkMapMemory(vk->device, mapped, 0, VK_WHOLE_SIZE, 0, (void **)&heap->base) != VK_SUCCESS)
@@ -879,12 +1006,22 @@ static VkCommandBuffer upload_commands(D12Queue *queue, UINT64 serial)
 {
     D12Device *device = queue->child.device;
     D12Vk *vk = &device->vk;
-    UINT64 ran = 0;
-    vk->vkGetSemaphoreCounterValue(vk->device, queue->timeline, &ran);
     UINT at = queue->upload_count;
-    for (UINT i = 0; i < queue->upload_count && at == queue->upload_count; i++)
-        if (queue->uploads[i].serial <= ran)
+    for (UINT i = 0; i < queue->upload_count; i++)
+        if (queue->uploads[i].serial <= queue->upload_completed) {
             at = i;
+            break;
+        }
+    if (at == queue->upload_count && queue->upload_count) {
+        UINT64 ran = 0;
+        vk->vkGetSemaphoreCounterValue(vk->device, queue->timeline, &ran);
+        queue->upload_completed = ran;
+        for (UINT i = 0; i < queue->upload_count; i++)
+            if (queue->uploads[i].serial <= ran) {
+                at = i;
+                break;
+            }
+    }
     if (at == queue->upload_count) {
         if (at == queue->upload_capacity) {
             UINT capacity = at ? at * 2 : 4;
@@ -976,7 +1113,16 @@ VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
     if (!cmd)
         return VK_NULL_HANDLE;
     /* the copies before every read of the descriptors in the submission. */
-    D12Barrier(device, cmd);
+    VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                           (device->has_rt_pipeline ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
+    barrier.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT | VK_ACCESS_2_SHADER_READ_BIT;
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &barrier;
+    device->vk.vkCmdPipelineBarrier2(cmd, &dep);
     device->vk.vkEndCommandBuffer(cmd);
     return cmd;
 }
@@ -1178,7 +1324,7 @@ static DxbcRecord null_record(D12Device *device)
 void D12CreateCbv(D12Device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
     DxbcRecord record = null_record(device);
-    if (desc && desc->BufferLocation) {
+    if (desc && desc->BufferLocation && desc->SizeInBytes) {
         record.address = desc->BufferLocation;
         record.size = desc->SizeInBytes;
     }

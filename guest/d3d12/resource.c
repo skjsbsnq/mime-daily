@@ -613,7 +613,8 @@ static BOOL feedback_info(const D3D12_RESOURCE_DESC1 *desc, VkImageCreateInfo *i
     return TRUE;
 }
 
-static BOOL image_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, VkImageCreateInfo *info)
+static BOOL image_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, VkImageCreateInfo *info,
+                       VkImageFormatListCreateInfo *fmt_list, VkFormat fmt_pair[2])
 {
     if (D12IsFeedback(desc->Format))
         return feedback_info(desc, info);
@@ -661,11 +662,25 @@ static BOOL image_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, VkIm
     if (device->vrs_tier >= D3D12_VARIABLE_SHADING_RATE_TIER_2 && desc->Format == DXGI_FORMAT_R8_UINT &&
         info->imageType == VK_IMAGE_TYPE_2D && info->samples == VK_SAMPLE_COUNT_1_BIT)
         info->usage |= VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
-    /* views in other formats of the same size: typeless formats and the casting Direct3D 12 allows. */
-    if (!(f->flags & (D3D_FORMAT_DEPTH | D3D_FORMAT_STENCIL)) || !depth) {
-        info->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
-        if (f->block > 1)
-            info->flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+    /* views in other formats of the same size: typeless formats and SRGB/block casting Direct3D 12 allows. */
+    BOOL is_rgba8 = desc->Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    BOOL is_bgra8 = desc->Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                    desc->Format == DXGI_FORMAT_B8G8R8X8_UNORM || desc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    BOOL srgb_castable = is_rgba8 || is_bgra8;
+    if ((!(f->flags & (D3D_FORMAT_DEPTH | D3D_FORMAT_STENCIL)) || !depth) &&
+        ((f->flags & D3D_FORMAT_TYPELESS) || srgb_castable || f->block > 1)) {
+        info->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if ((f->flags & D3D_FORMAT_TYPELESS) || f->block > 1) {
+            info->flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            if (f->block > 1)
+                info->flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+        } else if (fmt_list && fmt_pair) {
+            /* narrow format list keeps hardware color compression active on RGBA8/BGRA8 render targets. */
+            fmt_pair[0] = is_rgba8 ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+            fmt_pair[1] = is_rgba8 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_B8G8R8A8_SRGB;
+            *fmt_list = (VkImageFormatListCreateInfo){VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, fmt_pair};
+            info->pNext = fmt_list;
+        }
     }
     info->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -761,7 +776,9 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(D12Device *device, const D
     if (find_info(&key, &info, type_bits))
         return info;
     VkImageCreateInfo image;
-    if (!image_info(device, desc, &image))
+    VkImageFormatListCreateInfo fmt_list;
+    VkFormat fmt_pair[2];
+    if (!image_info(device, desc, &image, &fmt_list, fmt_pair))
         return (D3D12_RESOURCE_ALLOCATION_INFO){~0ull, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
     /* sizes are asked for placed textures, which take the alias bit. */
     image.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
@@ -1266,7 +1283,9 @@ static HRESULT create_texture(D12Device *device, D12Resource *resource, D12Heap 
     D12Vk *vk = &device->vk;
     const D3D12_RESOURCE_DESC1 *desc = &resource->desc;
     VkImageCreateInfo info;
-    if (!image_info(device, desc, &info))
+    VkImageFormatListCreateInfo fmt_list;
+    VkFormat fmt_pair[2];
+    if (!image_info(device, desc, &info, &fmt_list, fmt_pair))
         return E_INVALIDARG;
     BOOL feedback = D12IsFeedback(desc->Format);
     resource->fmt = D3dGetFormat(feedback ? DXGI_FORMAT_R32_UINT : desc->Format);
@@ -1287,8 +1306,10 @@ static HRESULT create_texture(D12Device *device, D12Resource *resource, D12Heap 
             info.usage = resource->import_blob->vk_usage;
             info.flags = resource->import_blob->vk_flags;
             info.arrayLayers = resource->import_blob->vk_layers;
+            info.pNext = nullptr;
         }
         info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+        external.pNext = info.pNext;
         info.pNext = &external;
     }
     /*
@@ -1731,7 +1752,9 @@ static HRESULT create_reserved_texture(D12Device *device, D12Resource *r)
 {
     D12Vk *vk = &device->vk;
     VkImageCreateInfo info;
-    if (!image_info(device, &r->desc, &info))
+    VkImageFormatListCreateInfo fmt_list;
+    VkFormat fmt_pair[2];
+    if (!image_info(device, &r->desc, &info, &fmt_list, fmt_pair))
         return E_INVALIDARG;
     info.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;

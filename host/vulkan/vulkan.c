@@ -25,6 +25,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifndef __APPLE__
+#include <sys/resource.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -462,6 +465,17 @@ void mvk_bind(MvkConnection *c, uint64_t id, uint64_t handle)
     bind(c, id, handle);
 }
 
+bool mvk_cas_handle(MvkConnection *c, uint64_t id, uint64_t expected, uint64_t replacement)
+{
+    if (!id || id >= MAX_IDS || !c->handle_chunks)
+        return false;
+    uint64_t *chunk = __atomic_load_n(&c->handle_chunks[id >> CHUNK_BITS], __ATOMIC_ACQUIRE);
+    if (!chunk)
+        return false;
+    return __atomic_compare_exchange_n(&chunk[id & (CHUNK_IDS - 1)], &expected, replacement, false, __ATOMIC_RELEASE,
+                                       __ATOMIC_RELAXED);
+}
+
 /* an id that names nothing, as an object whose creation failed, is not passed to the driver as null. */
 uint64_t mvk_get_handle(MvkDecoder *d, int dispatchable)
 {
@@ -611,6 +625,9 @@ static bool load_library(MvkConnection *c)
 {
     if (c->library)
         return true;
+    /* keep NVIDIA's shader disk cache from evicting large UE5 games at its default cap. */
+    setenv("__GL_SHADER_DISK_CACHE_SIZE", "2000000000", 0);
+    setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 0);
     c->library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!c->library) {
         mime_warn("vulkan: no vulkan loader on the host (%s)", dlerror());
@@ -1234,7 +1251,7 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
         c->fn.vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr);
         VkExtensionProperties *list = calloc(count ? count : 1, sizeof(*list));
         c->fn.vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, list);
-        const char **names = mvk_alloc(d, sizeof(char *) * (info.enabledExtensionCount + 25));
+        const char **names = mvk_alloc(d, sizeof(char *) * (info.enabledExtensionCount + 32));
         uint32_t n = 0;
         bool video = false;
         for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
@@ -1364,6 +1381,44 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             }
         }
         bool timeline_extension = host_has(list, count, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        bool gpl_supported = host_has(list, count, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+                             host_has(list, count, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+        bool enable_gpl = false;
+        if (gpl_supported) {
+            VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_query = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &gpl_query};
+            c->fn.vkGetPhysicalDeviceFeatures2(physical, &f2);
+            VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &gpl_props};
+            c->fn.vkGetPhysicalDeviceProperties2(physical, &p2);
+            if (gpl_query.graphicsPipelineLibrary && gpl_props.graphicsPipelineLibraryFastLinking) {
+                bool has_pl = false, has_gpl = false;
+                for (uint32_t i = 0; i < n; i++) {
+                    has_pl |= !strcmp(names[i], VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+                    has_gpl |= !strcmp(names[i], VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+                }
+                if (!has_pl)
+                    names[n++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
+                if (!has_gpl)
+                    names[n++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
+                bool chained_gpl = false;
+                for (VkBaseOutStructure *s = (VkBaseOutStructure *)info.pNext; s; s = s->pNext)
+                    if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT) {
+                        ((VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *)s)->graphicsPipelineLibrary = VK_TRUE;
+                        chained_gpl = true;
+                    }
+                if (!chained_gpl) {
+                    gpl_features.graphicsPipelineLibrary = VK_TRUE;
+                    gpl_features.pNext = (void *)info.pNext;
+                    info.pNext = &gpl_features;
+                }
+                enable_gpl = true;
+            }
+        }
         free(list);
         info.enabledLayerCount = 0;
         /* timeline semaphores hand presents to the presenting thread: on whenever the GPU has them. */
@@ -1425,6 +1480,7 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             mvk_load_dispatch(&c->fn, c->gipa, c->instance, gdpa, c->device);
             c->timelines = timeline.timelineSemaphore && c->fn.vkWaitSemaphores && c->fn.vkSignalSemaphore &&
                            c->fn.vkGetSemaphoreCounterValue;
+            c->gpl = enable_gpl;
             mvk_budget_hook(c);
             dump_hook(c);
             if (c->host_import && c->fn.vkCreateBuffer) {
@@ -1732,6 +1788,7 @@ static void device_adopt(MvkConnection *c, MvkDecoder *d, uint64_t id, MvkConnec
     c->device = s->device;
     c->physical_device = s->physical_device;
     c->timelines = s->timelines;
+    c->gpl = s->gpl;
     c->host_import = s->host_import;
     c->pageable = s->pageable;
     c->import_alignment = s->import_alignment;
@@ -2076,6 +2133,7 @@ static void destroy_device(MvkCall *call)
     MvkDeviceGuard idle = MvkDeviceEnter(c);
     c->fn.vkDeviceWaitIdle(c->device);
     MvkDeviceLeave(&idle);
+    mvk_d12pipe_close(c);
     mvk_video_close(c);
     destroy_leftovers(c);
     shader_cache_close(c);
@@ -2176,6 +2234,10 @@ static void allocate_memory(MvkCall *call)
                 info.pNext = &import;
                 info.allocationSize = span;
                 result = c->fn.vkAllocateMemory(c->device, &info, nullptr, &memory);
+#ifdef __linux__
+                if (result == VK_SUCCESS && span >= (256u << 10))
+                    mime_kvm_prefault(c->vm, pa, span);
+#endif
             }
         } else {
             result = c->fn.vkAllocateMemory(c->device, &info, nullptr, &memory);
@@ -2268,7 +2330,7 @@ typedef struct MvkRecord {
     volatile int done;
 } MvkRecord;
 
-#define RECORD_ASIDE_MIN 16384u
+#define RECORD_ASIDE_MIN 4096u
 
 static pthread_mutex_t g_record_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_record_work = PTHREAD_COND_INITIALIZER;
@@ -2382,15 +2444,24 @@ static void drain_records(MvkConnection *c)
     }
 }
 
-static bool records_waited_for(uint32_t op)
+static bool records_waited_for(MvkCall *call, uint32_t op)
 {
+    MvkConnection *c = call->conn;
     switch (op) {
+    case MVK_OP_RESET_COMMAND_BUFFER: {
+        MvkDecoder peek = call->in;
+        VkCommandBuffer buf = (VkCommandBuffer)(uintptr_t)mvk_get_handle(&peek, 1);
+        VkCommandPool pool = buf ? pool_of(c, buf) : VK_NULL_HANDLE;
+        if (!pool)
+            return true;
+        for (MvkRecord *r = c->records; r; r = r->next)
+            if (r->pool == pool)
+                return true;
+        return false;
+    }
     case MVK_OP_QUEUE_SUBMIT:
-    case MVK_OP_QUEUE_SUBMIT2:
-    case MVK_OP_D12_SUBMIT2:
     case MVK_OP_ALLOCATE_COMMAND_BUFFERS:
     case MVK_OP_FREE_COMMAND_BUFFERS:
-    case MVK_OP_RESET_COMMAND_BUFFER:
     case MVK_OP_RESET_COMMAND_POOL:
     case MVK_OP_DESTROY_COMMAND_POOL:
     case MVK_OP_DESTROY_DEVICE:
@@ -2427,7 +2498,25 @@ static void record(MvkCall *call)
     uint64_t total = mvk_get_u64(d);
     if (d->error || !buffer || !c->device || total > (1ull << 31))
         return;
-    uint8_t *stream = malloc(total ? total : 1);
+    VkCommandPool pool = pool_of(c, buffer);
+    bool want_aside = pool && total >= RECORD_ASIDE_MIN && !info.pInheritanceInfo;
+    uint8_t *stream = nullptr;
+    bool owned = false;
+    if (want_aside) {
+        stream = malloc(total ? total : 1);
+        owned = true;
+    } else {
+        size_t need = total ? total : 1;
+        if (need > c->record_scratch_cap) {
+            size_t cap = need < 65536u ? 65536u : need;
+            uint8_t *p = realloc(c->record_scratch, cap);
+            if (!p)
+                return;
+            c->record_scratch = p;
+            c->record_scratch_cap = cap;
+        }
+        stream = c->record_scratch;
+    }
     if (!stream)
         return;
     size_t at = 0;
@@ -2442,25 +2531,27 @@ static void record(MvkCall *call)
         at += n;
         pa = head.next_pa;
     }
-    VkCommandPool pool = pool_of(c, buffer);
     MvkRecord *last = nullptr;
     for (MvkRecord *r = c->records; r && !last; r = r->next)
         if (r->pool == pool)
             last = r;
-    bool aside = pool && at >= RECORD_ASIDE_MIN && !info.pInheritanceInfo && !executes_others(stream, at);
+    bool has_exec = executes_others(stream, at);
+    bool aside = want_aside && at >= RECORD_ASIDE_MIN && !has_exec;
     if (!aside) {
         if (last)
             wait_record(c, last);
-        if (executes_others(stream, at))
+        if (has_exec)
             drain_records(c);
         d->arena_used += record_stream(c, buffer, &info, stream, at, d->arena + d->arena_used, d->arena_size - d->arena_used);
-        free(stream);
+        if (owned)
+            free(stream);
         return;
     }
     MvkRecord *r = calloc(1, sizeof(*r));
     if (!r) {
         d->arena_used += record_stream(c, buffer, &info, stream, at, d->arena + d->arena_used, d->arena_size - d->arena_used);
-        free(stream);
+        if (owned)
+            free(stream);
         return;
     }
     *r = (MvkRecord){.after = last, .conn = c, .buffer = buffer, .pool = pool, .info = info, .stream = stream,
@@ -2654,6 +2745,23 @@ static void queue_submit2(MvkCall *call)
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     VkResult result = VK_ERROR_DEVICE_LOST;
     if (!d->error && queue && call->fn->vkQueueSubmit2) {
+        /* wait only for background recordings of command buffers actually referenced in this submission. */
+        if (c->records) {
+            for (uint32_t i = 0; i < count; i++) {
+                for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; j++) {
+                    VkCommandBuffer cb = submits[i].pCommandBufferInfos[j].commandBuffer;
+                    for (MvkRecord *r = c->records; r; r = r->next) {
+                        if (r->buffer == cb) {
+                            if (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
+                                wait_record(c, r);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
+                drain_records(c);
+        }
         uint64_t lock_begin = call->conn->profile ? mime_now_ns() : 0;
         MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
         uint64_t driver_begin = call->conn->profile ? mime_now_ns() : 0;
@@ -2853,8 +2961,9 @@ static void wait_semaphores(MvkCall *call)
     VkSemaphoreWaitInfo info;
     mvk_get_VkSemaphoreWaitInfo(d, &info);
     uint64_t timeout = mvk_get_u64(d);
-    reply_result(call, d->error || !call->conn->device ? VK_ERROR_DEVICE_LOST
-                                                       : call->fn->vkWaitSemaphores(call->conn->device, &info, timeout));
+    VkResult r = d->error || !call->conn->device ? VK_ERROR_DEVICE_LOST
+                                                 : call->fn->vkWaitSemaphores(call->conn->device, &info, timeout);
+    reply_result(call, r);
 }
 
 static void semaphore_value(MvkCall *call)
@@ -3263,6 +3372,8 @@ typedef struct MvkJob {
     void *infos;
     uint64_t *ids;
     VkPipeline *pipelines; /* shader handles from one creation, all the same size. */
+    MvkD12HostStage *d12_stages;
+    uint32_t d12_stage_count;
     bool libraries; /* linked pipeline libraries must survive until creation finishes. */
     bool cached_shader;
     uint8_t shader_key[32];
@@ -3348,19 +3459,20 @@ static void dump_job(const MvkJob *job, bool finished)
     if (!log)
         return;
     uint32_t serial = __atomic_fetch_add(&g_dump_serial, 1, __ATOMIC_RELAXED);
+    const char *name = job->op < MVK_OP_GENERATED_COUNT ? mvk_generated_names[job->op] : "d12pipe";
     if (finished) {
-        fprintf(log, "done %s of %u: %d\n", mvk_generated_names[job->op], job->count, job->result);
+        fprintf(log, "done %s of %u: %d\n", name, job->count, job->result);
         fclose(log);
         return;
     }
-    fprintf(log, "start %s of %u:", mvk_generated_names[job->op], job->count);
+    fprintf(log, "start %s of %u:", name, job->count);
     uint32_t index = 0;
     for (uint32_t i = 0; i < job->count; i++) {
-        if (job->op == MVK_OP_vkCreateGraphicsPipelines) {
+        if (job->op == MVK_OP_vkCreateGraphicsPipelines || job->op == MVK_OP_D12_CREATE_GRAPHICS_PIPELINE) {
             const VkGraphicsPipelineCreateInfo *info = (const VkGraphicsPipelineCreateInfo *)job->infos + i;
             for (uint32_t k = 0; k < info->stageCount; k++)
                 dump_stage(log, serial, index++, &info->pStages[k]);
-        } else if (job->op == MVK_OP_vkCreateComputePipelines) {
+        } else if (job->op == MVK_OP_vkCreateComputePipelines || job->op == MVK_OP_D12_CREATE_COMPUTE_PIPELINE) {
             dump_stage(log, serial, index++, &((const VkComputePipelineCreateInfo *)job->infos + i)->stage);
         } else {
             const VkShaderCreateInfoEXT *info = (const VkShaderCreateInfoEXT *)job->infos + i;
@@ -3435,6 +3547,12 @@ static void run_job(MvkJob *job)
         else if (job->op == MVK_OP_vkCreateGraphicsPipelines)
             job->result = fn->vkCreateGraphicsPipelines(job->device, job->cache, job->count, job->infos, nullptr,
                                                         job->pipelines);
+        else if (job->op == MVK_OP_D12_CREATE_GRAPHICS_PIPELINE)
+            job->result = mvk_d12pipe_graphics(job->conn, job->device, job->cache, job->infos, job->d12_stage_count,
+                                               job->d12_stages, job->ids[0], job->pipelines);
+        else if (job->op == MVK_OP_D12_CREATE_COMPUTE_PIPELINE)
+            job->result = mvk_d12pipe_compute(job->conn, job->device, job->cache, job->infos, job->d12_stages,
+                                              job->pipelines);
         else
             job->result = fn->vkCreateComputePipelines(job->device, job->cache, job->count, job->infos, nullptr,
                                                        job->pipelines);
@@ -3442,11 +3560,14 @@ static void run_job(MvkJob *job)
             dump_job(job, true);
         MvkConnection *c = job->conn;
         uint64_t took = mime_now_ns() - began;
-        int kind = job->op == MVK_OP_vkCreateShadersEXT ? 0 : job->op == MVK_OP_vkCreateGraphicsPipelines ? 1 : 2;
+        int kind = job->op == MVK_OP_vkCreateShadersEXT ? 0
+                   : (job->op == MVK_OP_vkCreateGraphicsPipelines || job->op == MVK_OP_D12_CREATE_GRAPHICS_PIPELINE) ? 1
+                                                                                                                     : 2;
         __atomic_fetch_add(&g_job_stats[kind].creations, job->count, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_job_stats[kind].ns, took, __ATOMIC_RELAXED);
         if (took > 2000000)
-            mime_debug("vulkan: connection %u: %s of %u took %llu us", c->index, mvk_generated_names[job->op], job->count,
+            mime_debug("vulkan: connection %u: %s of %u took %llu us", c->index,
+                       job->op < MVK_OP_GENERATED_COUNT ? mvk_generated_names[job->op] : "d12pipe", job->count,
                        (unsigned long long)(took / 1000));
         pthread_mutex_lock(&c->job_lock);
         __atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
@@ -3482,6 +3603,9 @@ static void *pool_main(void *arg)
 {
     (void)arg;
     mime_set_thread_name("mime-pipelines");
+#ifndef __APPLE__
+    setpriority(PRIO_PROCESS, 0, 2);
+#endif
     for (;;) {
         pthread_mutex_lock(&g_pool_lock);
         while (!g_pool_first)
@@ -3501,7 +3625,8 @@ static void pool_push(MvkJob *job)
     pthread_mutex_lock(&g_pool_lock);
     if (!g_pool_threads) {
         long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        g_pool_threads = cpus > 4 ? (uint32_t)(cpus / 2 < 8 ? cpus / 2 : 8) : 2;
+        long want = cpus > 4 ? cpus - 4 : 2;
+        g_pool_threads = (uint32_t)(want < 12 ? want : 12);
         for (uint32_t i = 0; i < g_pool_threads; i++) {
             pthread_t thread;
             pthread_create(&thread, nullptr, pool_main, nullptr);
@@ -3539,7 +3664,8 @@ static void finish_job(MvkConnection *c, MvkJob *job)
     job->retired = in_use;
     pthread_mutex_unlock(&c->job_lock);
     if (job->result != VK_SUCCESS)
-        mime_warn("vulkan: %s failed: %d", mvk_generated_names[job->op], job->result);
+        mime_warn("vulkan: %s failed: %d",
+                  job->op < MVK_OP_GENERATED_COUNT ? mvk_generated_names[job->op] : "d12pipe", job->result);
     if (!in_use) {
         free(job->memory);
         free(job);
@@ -3684,6 +3810,110 @@ static void create_pipelines_aside(MvkCall *call)
     /* the ids may be those of pipelines destroyed before: their lookups now wait for this creation. */
     for (uint32_t i = 0; i < job->count; i++)
         table_set(c, job->ids[i], 0);
+    pthread_mutex_lock(&c->job_lock);
+    job->prev = c->last_job;
+    if (c->last_job)
+        c->last_job->next = job;
+    else
+        c->jobs = job;
+    c->last_job = job;
+    pthread_mutex_unlock(&c->job_lock);
+    pool_push(job);
+}
+
+static void get_d12_stage(MvkDecoder *d, MvkD12HostStage *s)
+{
+    s->h0 = mvk_get_u64(d);
+    s->h1 = mvk_get_u64(d);
+    s->stage = mvk_get_u32(d);
+    s->vk_stage = mvk_get_u32(d);
+    s->sample_count = mvk_get_u32(d);
+    s->flags = mvk_get_u32(d);
+    s->inf_nan_widths = mvk_get_u32(d);
+    s->wave_size = mvk_get_u32(d);
+    s->wave_min = mvk_get_u32(d);
+    s->wave_max = mvk_get_u32(d);
+    s->wave_stages = mvk_get_u32(d);
+    s->binding_count = mvk_get_u32(d);
+    s->binding_stride = mvk_get_u32(d);
+    s->dxil_size = mvk_get_u32(d);
+    s->bindings = nullptr;
+    s->dxil = nullptr;
+    if (s->binding_count && s->binding_stride) {
+        size_t bytes = (size_t)s->binding_count * s->binding_stride;
+        if (bytes / s->binding_stride != s->binding_count) {
+            d->error = 1;
+            return;
+        }
+        s->bindings = mvk_take(d, bytes, 4);
+    }
+    if (s->dxil_size)
+        s->dxil = mvk_take(d, s->dxil_size, 4);
+}
+
+static void create_d12_pipeline_aside(MvkCall *call)
+{
+    MvkConnection *c = call->conn;
+    uint32_t op = call->header.op;
+    bool graphics = op == MVK_OP_D12_CREATE_GRAPHICS_PIPELINE;
+    size_t size = (size_t)(call->in.end - call->in.start);
+    size_t arena = 65536;
+    MvkJob *job = calloc(1, sizeof(*job));
+    uint8_t *memory = job ? malloc(size + arena) : nullptr;
+    if (!memory) {
+        free(job);
+        mvk_check(call, VK_ERROR_OUT_OF_HOST_MEMORY, "d12pipe");
+        return;
+    }
+    memcpy(memory, call->in.start, size);
+    MvkDecoder d = {memory, memory, memory + size, 0, c, memory + size, 0, arena};
+    job->conn = c;
+    job->op = op;
+    job->memory = memory;
+    job->device = (VkDevice)mvk_get_handle(&d, 1);
+    job->cache = (VkPipelineCache)mvk_get_handle(&d, 0);
+    job->count = 1;
+    if (graphics) {
+        VkGraphicsPipelineCreateInfo *info = mvk_alloc(&d, sizeof(*info));
+        if (info)
+            mvk_get_VkGraphicsPipelineCreateInfo(&d, info);
+        job->infos = info;
+        uint32_t nstages = mvk_get_u32(&d);
+        if (nstages > 8)
+            d.error = 1;
+        job->d12_stage_count = nstages;
+        job->d12_stages = nstages ? mvk_alloc(&d, sizeof(MvkD12HostStage) * nstages) : nullptr;
+        for (uint32_t i = 0; job->d12_stages && i < nstages && !d.error; i++)
+            get_d12_stage(&d, &job->d12_stages[i]);
+    } else {
+        VkComputePipelineCreateInfo *info = mvk_alloc(&d, sizeof(*info));
+        if (info)
+            mvk_get_VkComputePipelineCreateInfo(&d, info);
+        job->infos = info;
+        job->d12_stage_count = 1;
+        job->d12_stages = mvk_alloc(&d, sizeof(MvkD12HostStage));
+        if (job->d12_stages && !d.error)
+            get_d12_stage(&d, &job->d12_stages[0]);
+    }
+    job->ids = mvk_alloc(&d, sizeof(uint64_t));
+    job->pipelines = mvk_alloc(&d, sizeof(VkPipeline));
+    if (job->ids)
+        job->ids[0] = mvk_get_u64(&d);
+    if (d.error || !job->infos || !job->d12_stages || !job->ids || !job->pipelines) {
+        mvk_malformed(call, "d12pipe");
+        free(memory);
+        free(job);
+        return;
+    }
+    if (graphics ? !c->fn.vkCreateGraphicsPipelines : !c->fn.vkCreateComputePipelines) {
+        mvk_unsupported(call, "d12pipe");
+        free(memory);
+        free(job);
+        return;
+    }
+    table_set(c, job->ids[0], 0);
+    if (graphics)
+        mvk_d12pipe_preregister(c, job->d12_stage_count, job->d12_stages);
     pthread_mutex_lock(&c->job_lock);
     job->prev = c->last_job;
     if (c->last_job)
@@ -4282,8 +4512,21 @@ static void run_call(MvkCall *call)
         if (c->jobs && waits_for_jobs(c, op))
             drain_jobs(c);
     }
-    if (c->records && records_waited_for(op))
+    if (c->records && records_waited_for(call, op))
         drain_records(c);
+    if (op == MVK_OP_vkDestroyPipelineLayout && c->d12pipe) {
+        MvkDecoder peek = call->in;
+        mvk_get_handle(&peek, 1);
+        VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&peek, 0);
+        if (!peek.error && layout)
+            mvk_d12pipe_forget_layout(c, layout);
+    } else if (op == MVK_OP_vkDestroyPipeline && c->d12pipe) {
+        MvkDecoder peek = call->in;
+        mvk_get_handle(&peek, 1);
+        uint64_t pid = mvk_get_u64(&peek);
+        if (!peek.error && pid)
+            mvk_d12pipe_forget_pipeline(c, pid);
+    }
     /* MIME_VK_SYNC_SHADERS=1 serializes shader creation in call order for comparison with worker execution. */
     static int sync_shaders = -1;
     if (sync_shaders < 0)
@@ -4295,6 +4538,8 @@ static void run_call(MvkCall *call)
         shader_layout_create(call);
     else if (c->shader_cache && op == MVK_OP_vkDestroyDescriptorSetLayout)
         shader_layout_destroy(call);
+    else if (op == MVK_OP_D12_CREATE_GRAPHICS_PIPELINE || op == MVK_OP_D12_CREATE_COMPUTE_PIPELINE)
+        create_d12_pipeline_aside(call);
     else if (op > MVK_OP_NONE && op < MVK_OP_GENERATED_COUNT && mvk_generated_commands[op])
         mvk_generated_commands[op](call);
     else if (op >= MVK_OP_HAND && op < MVK_OP_HAND_END)
@@ -4385,9 +4630,19 @@ static void run_stream(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *st
         call.header.reply = MVK_NO_REPLY;
         call.in = (MvkDecoder){stream + at + sizeof(h), stream + at + sizeof(h), stream + at + h.size, 0, c,
                                outer->in.arena + outer->in.arena_used, 0, outer->in.arena_size - outer->in.arena_used};
-        if (h.op > MVK_OP_NONE && h.op < MVK_OP_GENERATED_COUNT && mvk_generated_commands[h.op])
+        if (h.op > MVK_OP_NONE && h.op < MVK_OP_GENERATED_COUNT && mvk_generated_commands[h.op]) {
+            uint64_t bind_pid = 0;
+            if (h.op == MVK_OP_vkCmdBindPipeline && c->d12pipe) {
+                MvkDecoder peek = call.in;
+                uint32_t bp = mvk_get_u32(&peek);
+                uint64_t pid = mvk_get_u64(&peek);
+                if (!peek.error && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && pid)
+                    bind_pid = pid;
+            }
             mvk_generated_commands[h.op](&call);
-        else
+            if (bind_pid)
+                mvk_d12pipe_touch(c, bind_pid);
+        } else
             mime_warn("vulkan: unknown recorded command %#x", h.op);
         /* stop recording after a decode failure: later commands may depend on it and crash the driver. */
         if (call.in.error) {
@@ -4404,16 +4659,23 @@ static void *connection_main(void *arg)
     mime_set_thread_name("mime-vulkan");
     MvkHeader *h = c->header;
     uint64_t get = h->get;
+    uint32_t busy_calls = 0;
     while (!__atomic_load_n(&h->lost, __ATOMIC_ACQUIRE)) {
         uint64_t put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
         if (put == get) {
+            if (busy_calls) {
+                __atomic_store_n(&g_vk_busy, mime_now_ns(), __ATOMIC_RELAXED);
+                busy_calls = 0;
+            }
             /* drain queued calls, including final destructions, before closing. */
             if (__atomic_load_n(&c->closing, __ATOMIC_ACQUIRE))
                 break;
             /* a short spin catches the next call of a busy guest without a kick, and updates pending fence mirrors. */
             uint64_t until = mime_now_ns() + 50000;
-            while (put == get && mime_now_ns() < until) {
+            for (unsigned spin = 0; put == get; spin++) {
                 poll_mirrors(c);
+                if ((spin & 63u) == 63u && mime_now_ns() >= until)
+                    break;
 #if defined(__x86_64__)
                 __builtin_ia32_pause();
 #else
@@ -4462,7 +4724,10 @@ static void *connection_main(void *arg)
                                    c->arena, 0, ARENA_SIZE};
             run_call(&call);
             trim_arena_tail(c->arena, call.in.arena_used);
-            __atomic_store_n(&g_vk_busy, mime_now_ns(), __ATOMIC_RELAXED);
+            if (++busy_calls >= 256u) {
+                __atomic_store_n(&g_vk_busy, mime_now_ns(), __ATOMIC_RELAXED);
+                busy_calls = 0;
+            }
         }
         get += header.size;
         __atomic_store_n(&h->get, get, __ATOMIC_RELEASE);
@@ -4706,6 +4971,7 @@ void mime_vk_close(uint64_t index)
         MvkDeviceGuard idle = MvkDeviceEnter(c);
         c->fn.vkDeviceWaitIdle(c->device);
         MvkDeviceLeave(&idle);
+        mvk_d12pipe_close(c);
         mvk_video_close(c);
         destroy_leftovers(c);
         mime_gpu_teardown_enter();
@@ -4732,6 +4998,7 @@ void mime_vk_close(uint64_t index)
     free(c->arena);
     /* A new connection must not reuse the PIO datamatch while it still targets this eventfd. */
     pthread_mutex_lock(&g_lock);
+    free(c->record_scratch);
     mime_wake_destroy(c->vm, c->kick);
     g_connections[index] = nullptr;
     pthread_mutex_unlock(&g_lock);

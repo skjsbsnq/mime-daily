@@ -243,6 +243,9 @@ void mime_vm_shutdown(MimeVm *vm);
 void *mime_vm_phys(MimeVm *vm, uint64_t pa, uint64_t len);
 void mime_vm_discard(MimeVm *vm, uint64_t pa, uint64_t len);
 void mime_vm_advise(MimeVm *vm, uint64_t pa, uint64_t len, uint32_t advice);
+#ifdef __linux__
+bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size);
+#endif
 void mime_vm_raise_irq(MimeVm *vm, uint32_t bits);
 /* starts the thread that asks the guest for memory back when the host runs short; linux/memory.c, nothing on macOS. */
 void mime_memory_monitor_start(MimeVm *vm);
@@ -272,6 +275,7 @@ void mime_vcpu_kick(MimeVcpu *vcpu);
  * MIME_VK_KICK_PORT, which kvm takes without leaving the kernel.
  */
 typedef struct MimeWake MimeWake;
+MimeWake *mime_wake_create_port(MimeVm *vm, uint16_t port, uint32_t number);
 MimeWake *mime_wake_create(MimeVm *vm, uint32_t number);
 void mime_wake_destroy(MimeVm *vm, MimeWake *wake);
 void mime_wake_signal(MimeWake *wake);

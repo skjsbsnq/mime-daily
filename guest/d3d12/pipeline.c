@@ -111,15 +111,428 @@ static int program_of(const void *bytecode, SIZE_T length)
     return code && size >= 8 ? (int)(code[0] >> 16) : -1;
 }
 
+/* ------------------------------------------------------------------ compile arena & shader cache */
+
+#define D12_ARENA_SIZE (4u << 20)
+#define D12_ARENA_BUMP_MAGIC 0xD12A110C57AC4001ull
+#define D12_ARENA_HEAP_MAGIC 0xD12A110C4EA90002ull
+
+typedef struct D12CompileArena {
+    BYTE *buf;
+    SIZE_T used, cap;
+} D12CompileArena;
+
+static DWORD g_compile_tls = TLS_OUT_OF_INDEXES;
+
+void D12CompileArenaInit(void)
+{
+    if (g_compile_tls == TLS_OUT_OF_INDEXES)
+        g_compile_tls = TlsAlloc();
+}
+
+void D12CompileArenaDetach(void)
+{
+    if (g_compile_tls == TLS_OUT_OF_INDEXES)
+        return;
+    D12CompileArena *a = TlsGetValue(g_compile_tls);
+    if (a) {
+        if (a->buf)
+            VirtualFree(a->buf, 0, MEM_RELEASE);
+        HeapFree(GetProcessHeap(), 0, a);
+        TlsSetValue(g_compile_tls, nullptr);
+    }
+}
+
+void D12CompileArenaShutdown(void)
+{
+    D12CompileArenaDetach();
+    if (g_compile_tls != TLS_OUT_OF_INDEXES) {
+        TlsFree(g_compile_tls);
+        g_compile_tls = TLS_OUT_OF_INDEXES;
+    }
+}
+
+static D12CompileArena *compile_arena_get(void)
+{
+    if (g_compile_tls == TLS_OUT_OF_INDEXES)
+        return nullptr;
+    D12CompileArena *a = TlsGetValue(g_compile_tls);
+    if (!a) {
+        a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*a));
+        if (!a)
+            return nullptr;
+        a->buf = VirtualAlloc(nullptr, D12_ARENA_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (a->buf)
+            a->cap = D12_ARENA_SIZE;
+        TlsSetValue(g_compile_tls, a);
+    }
+    return a;
+}
+
+static void *arena_alloc(void *ctx, size_t size)
+{
+    D12CompileArena *a = ctx;
+    SIZE_T aligned = (size + 15u) & ~(SIZE_T)15u;
+    SIZE_T total = 16u + aligned;
+    if (a && a->buf && total <= a->cap && a->used <= a->cap - total) {
+        BYTE *p = a->buf + a->used;
+        a->used += total;
+        ((UINT64 *)p)[0] = D12_ARENA_BUMP_MAGIC;
+        return p + 16;
+    }
+    BYTE *p = HeapAlloc(GetProcessHeap(), 0, total);
+    if (!p)
+        return nullptr;
+    ((UINT64 *)p)[0] = D12_ARENA_HEAP_MAGIC;
+    return p + 16;
+}
+
+static void arena_free(void *ctx, void *ptr)
+{
+    (void)ctx;
+    if (!ptr)
+        return;
+    BYTE *p = (BYTE *)ptr - 16;
+    if (((UINT64 *)p)[0] == D12_ARENA_HEAP_MAGIC)
+        HeapFree(GetProcessHeap(), 0, p);
+}
+
+#define D12_SHADER_CACHE_MAGIC 0x56505344u /* "DSPV" */
+#define D12_SHADER_CACHE_VERSION 2u
+#define D12_SHADER_CACHE_MAX_RAM (96ull << 20)
+#define D12_SHADER_CACHE_MAX_FILE (768ull << 20)
+#define D12_SHADER_CHUNK_SIZE (2u << 20)
+#define D12_SHADER_WRITE_BUF (128u << 10)
+
+typedef struct D12ShaderDiskRecord {
+    UINT magic;
+    UINT version;
+    UINT64 h0;
+    UINT64 h1;
+    UINT spirv_words;
+    UINT wave_min;
+    UINT wave_max;
+    UINT wave_preferred;
+} D12ShaderDiskRecord;
+
+static void shader_cache_flush_locked(D12ShaderCache *c)
+{
+    if (!c->write_used || c->file == INVALID_HANDLE_VALUE || !c->file)
+        return;
+    LARGE_INTEGER end = {};
+    SetFilePointerEx(c->file, end, nullptr, FILE_END);
+    DWORD written = 0;
+    WriteFile(c->file, c->write_buf, (DWORD)c->write_used, &written, nullptr);
+    c->write_used = 0;
+}
+
+static UINT64 shader_cache_persist(D12ShaderCache *c, UINT64 h0, UINT64 h1, const UINT *spirv, UINT spirv_words,
+                                   UINT wave_min, UINT wave_max, UINT wave_preferred)
+{
+    SIZE_T bytes = (SIZE_T)spirv_words * 4u;
+    SIZE_T total = sizeof(D12ShaderDiskRecord) + bytes;
+    UINT64 data_offset = 0;
+    AcquireSRWLockExclusive(&c->file_lock);
+    if (c->file != INVALID_HANDLE_VALUE && c->file && c->file_bytes + total <= D12_SHADER_CACHE_MAX_FILE) {
+        D12ShaderDiskRecord rec = {D12_SHADER_CACHE_MAGIC, D12_SHADER_CACHE_VERSION, h0, h1,
+                                   spirv_words, wave_min, wave_max, wave_preferred};
+        UINT64 rec_start = c->file_bytes;
+        if (c->write_buf && total <= D12_SHADER_WRITE_BUF) {
+            if (c->write_used + total > D12_SHADER_WRITE_BUF)
+                shader_cache_flush_locked(c);
+            memcpy(c->write_buf + c->write_used, &rec, sizeof(rec));
+            c->write_used += sizeof(rec);
+            memcpy(c->write_buf + c->write_used, spirv, bytes);
+            c->write_used += bytes;
+            c->file_bytes += total;
+            data_offset = rec_start + sizeof(rec);
+        } else {
+            shader_cache_flush_locked(c);
+            LARGE_INTEGER end = {};
+            SetFilePointerEx(c->file, end, nullptr, FILE_END);
+            DWORD w1 = 0, w2 = 0;
+            if (WriteFile(c->file, &rec, sizeof(rec), &w1, nullptr) && w1 == sizeof(rec) &&
+                WriteFile(c->file, spirv, (DWORD)bytes, &w2, nullptr) && w2 == bytes) {
+                c->file_bytes += total;
+                data_offset = rec_start + sizeof(rec);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&c->file_lock);
+    return data_offset;
+}
+
+static UINT *shader_cache_read_disk(D12ShaderCache *c, UINT64 file_offset, UINT spirv_words)
+{
+    if (!file_offset || !spirv_words)
+        return nullptr;
+    SIZE_T bytes = (SIZE_T)spirv_words * 4u;
+    UINT *out = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (!out)
+        return nullptr;
+    BOOL ok = FALSE;
+    AcquireSRWLockExclusive(&c->file_lock);
+    if (c->file != INVALID_HANDLE_VALUE && c->file) {
+        shader_cache_flush_locked(c);
+        LARGE_INTEGER pos;
+        pos.QuadPart = (LONGLONG)file_offset;
+        DWORD got = 0;
+        if (SetFilePointerEx(c->file, pos, nullptr, FILE_BEGIN) &&
+            ReadFile(c->file, out, (DWORD)bytes, &got, nullptr) && got == bytes && out[0] == 0x07230203u)
+            ok = TRUE;
+    }
+    ReleaseSRWLockExclusive(&c->file_lock);
+    if (!ok) {
+        HeapFree(GetProcessHeap(), 0, out);
+        return nullptr;
+    }
+    return out;
+}
+
+static void hash_mix(UINT64 *h0, UINT64 *h1, const void *data, SIZE_T len)
+{
+    const BYTE *p = data;
+    UINT64 a = *h0, b = *h1;
+    while (len >= 8) {
+        UINT64 v;
+        memcpy(&v, p, 8);
+        a ^= v;
+        a *= 0x100000001b3ull;
+        a ^= a >> 31;
+        b ^= v + 0x9e3779b97f4a7c15ull;
+        b *= 0xbf58476d1ce4e5b9ull;
+        b ^= b >> 27;
+        p += 8;
+        len -= 8;
+    }
+    while (len--) {
+        a ^= *p;
+        a *= 0x100000001b3ull;
+        b ^= (UINT64)*p + 0x9e3779b97f4a7c15ull;
+        b *= 0xbf58476d1ce4e5b9ull;
+        p++;
+    }
+    *h0 = a;
+    *h1 = b;
+}
+
+static void shader_cache_key(const D12Device *device, D12Stage stage, const void *bytecode, SIZE_T length,
+                             const DxbcRootBinding *bindings, UINT count, const DxbcCompileOptions *options, UINT64 *o0,
+                             UINT64 *o1)
+{
+    UINT64 h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
+    UINT meta[16] = {
+        D12_SHADER_CACHE_VERSION,
+        (UINT)stage,
+        (UINT)length,
+        (UINT)((UINT64)length >> 32),
+        count,
+        options->sample_count,
+        (UINT)options->dual_source,
+        (UINT)options->nonconstant_offsets,
+        (UINT)options->compute_derivatives,
+        (UINT)options->residency,
+        options->inf_nan_widths,
+        (UINT)device->has_native16,
+        (UINT)device->has_waves,
+        (UINT)device->has_atomic64,
+        (UINT)device->has_shared_atomic64,
+        (UINT)device->has_barycentrics,
+    };
+    hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (count)
+        hash_mix(&h0, &h1, bindings, count * sizeof(*bindings));
+    hash_mix(&h0, &h1, bytecode, length);
+    if (!h0)
+        h0 = 1;
+    *o0 = h0;
+    *o1 = h1;
+}
+
+static BOOL shader_cache_grow(D12ShaderCache *c, UINT want)
+{
+    UINT cap = c->capacity ? c->capacity : 1024;
+    while (cap < want)
+        cap *= 2;
+    D12ShaderEntry *entries = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(*entries));
+    if (!entries)
+        return FALSE;
+    UINT mask = cap - 1;
+    for (UINT i = 0; i < c->capacity; i++) {
+        if (!c->entries[i].h0)
+            continue;
+        UINT slot = (UINT)c->entries[i].h0 & mask;
+        while (entries[slot].h0)
+            slot = (slot + 1) & mask;
+        entries[slot] = c->entries[i];
+    }
+    HeapFree(GetProcessHeap(), 0, c->entries);
+    c->entries = entries;
+    c->capacity = cap;
+    return TRUE;
+}
+
+static const D12ShaderEntry *shader_cache_find_locked(const D12ShaderCache *c, UINT64 h0, UINT64 h1)
+{
+    if (!c->capacity)
+        return nullptr;
+    UINT mask = c->capacity - 1;
+    for (UINT slot = (UINT)h0 & mask; c->entries[slot].h0; slot = (slot + 1) & mask)
+        if (c->entries[slot].h0 == h0 && c->entries[slot].h1 == h1)
+            return &c->entries[slot];
+    return nullptr;
+}
+
+static UINT *shader_cache_alloc_spirv(D12ShaderCache *c, UINT words)
+{
+    SIZE_T bytes = (SIZE_T)words * 4u;
+    SIZE_T aligned = (bytes + 15u) & ~(SIZE_T)15u;
+    if (c->ram_bytes + aligned > D12_SHADER_CACHE_MAX_RAM)
+        return nullptr;
+    D12ShaderBlobChunk *ch = c->chunks;
+    if (!ch || ch->used + aligned > ch->capacity) {
+        SIZE_T cap = aligned > D12_SHADER_CHUNK_SIZE ? ((aligned + 65535u) & ~(SIZE_T)65535u) : D12_SHADER_CHUNK_SIZE;
+        BYTE *mem = VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem)
+            return nullptr;
+        ch = HeapAlloc(GetProcessHeap(), 0, sizeof(*ch));
+        if (!ch) {
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return nullptr;
+        }
+        ch->data = mem;
+        ch->used = 0;
+        ch->capacity = cap;
+        ch->virt = TRUE;
+        ch->next = c->chunks;
+        c->chunks = ch;
+    }
+    UINT *out = (UINT *)(ch->data + ch->used);
+    ch->used += aligned;
+    c->ram_bytes += aligned;
+    return out;
+}
+
+static void shader_cache_put_locked(D12ShaderCache *c, const D12ShaderEntry *e)
+{
+    if ((c->count + 1) * 2 > c->capacity && !shader_cache_grow(c, c->capacity ? c->capacity * 2 : 2048))
+        return;
+    UINT mask = c->capacity - 1;
+    UINT slot = (UINT)e->h0 & mask;
+    while (c->entries[slot].h0) {
+        if (c->entries[slot].h0 == e->h0 && c->entries[slot].h1 == e->h1)
+            return;
+        slot = (slot + 1) & mask;
+    }
+    c->entries[slot] = *e;
+    c->count++;
+}
+
+void D12ShaderCacheInit(D12Device *device)
+{
+    D12ShaderCache *c = &device->shader_cache;
+    InitializeSRWLock(&c->lock);
+    InitializeSRWLock(&c->file_lock);
+    c->file = INVALID_HANDLE_VALUE;
+    c->write_buf = HeapAlloc(GetProcessHeap(), 0, D12_SHADER_WRITE_BUF);
+    WCHAR root[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, MAX_PATH - 48);
+    if (!n || n >= MAX_PATH - 48)
+        return;
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    _snwprintf(dir, MAX_PATH - 1, L"%ls\\Mime", root);
+    dir[MAX_PATH - 1] = 0;
+    CreateDirectoryW(dir, nullptr);
+    _snwprintf(path, MAX_PATH - 1, L"%ls\\d3d12_spirv_v2.cache", dir);
+    path[MAX_PATH - 1] = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    c->file = f;
+    LARGE_INTEGER fsz = {};
+    if (!GetFileSizeEx(f, &fsz) || fsz.QuadPart <= 0 || (UINT64)fsz.QuadPart > D12_SHADER_CACHE_MAX_FILE)
+        return;
+    UINT64 total = (UINT64)fsz.QuadPart;
+    c->file_bytes = total;
+    UINT64 off = 0;
+    while (off + sizeof(D12ShaderDiskRecord) <= total) {
+        D12ShaderDiskRecord rec;
+        DWORD got = 0;
+        LARGE_INTEGER pos;
+        pos.QuadPart = (LONGLONG)off;
+        if (!SetFilePointerEx(f, pos, nullptr, FILE_BEGIN) ||
+            !ReadFile(f, &rec, sizeof(rec), &got, nullptr) || got != sizeof(rec))
+            break;
+        UINT64 data_off = off + sizeof(rec);
+        UINT64 bytes = (UINT64)rec.spirv_words * 4u;
+        if (rec.magic != D12_SHADER_CACHE_MAGIC || rec.version != D12_SHADER_CACHE_VERSION || !rec.h0 ||
+            !rec.spirv_words || bytes > total - data_off)
+            break;
+        UINT *in_ram = shader_cache_alloc_spirv(c, rec.spirv_words);
+        if (in_ram) {
+            DWORD sgot = 0;
+            if (!ReadFile(f, in_ram, (DWORD)bytes, &sgot, nullptr) || sgot != bytes || in_ram[0] != 0x07230203u)
+                break;
+        }
+        D12ShaderEntry e = {rec.h0, rec.h1, data_off, rec.spirv_words, rec.wave_min, rec.wave_max,
+                            rec.wave_preferred, in_ram};
+        shader_cache_put_locked(c, &e);
+        off = data_off + bytes;
+    }
+    if (off < total) {
+        LARGE_INTEGER pos;
+        pos.QuadPart = (LONGLONG)off;
+        if (SetFilePointerEx(f, pos, nullptr, FILE_BEGIN))
+            SetEndOfFile(f);
+        c->file_bytes = off;
+    }
+}
+
+void D12ShaderCacheDestroy(D12Device *device)
+{
+    D12ShaderCache *c = &device->shader_cache;
+    if (c->file != INVALID_HANDLE_VALUE && c->file) {
+        shader_cache_flush_locked(c);
+        CloseHandle(c->file);
+        c->file = INVALID_HANDLE_VALUE;
+    }
+    HeapFree(GetProcessHeap(), 0, c->write_buf);
+    c->write_buf = nullptr;
+    c->write_used = 0;
+    HeapFree(GetProcessHeap(), 0, c->entries);
+    c->entries = nullptr;
+    c->count = c->capacity = 0;
+    HeapFree(GetProcessHeap(), 0, c->sent);
+    c->sent = nullptr;
+    c->sent_count = c->sent_capacity = 0;
+    for (UINT i = 0; i < c->vssig_capacity; i++)
+        HeapFree(GetProcessHeap(), 0, c->vssigs[i]);
+    HeapFree(GetProcessHeap(), 0, c->vssigs);
+    c->vssigs = nullptr;
+    c->vssig_count = c->vssig_capacity = 0;
+    for (D12ShaderBlobChunk *ch = c->chunks; ch;) {
+        D12ShaderBlobChunk *next = ch->next;
+        if (ch->virt)
+            VirtualFree(ch->data, 0, MEM_RELEASE);
+        else
+            HeapFree(GetProcessHeap(), 0, ch->data);
+        HeapFree(GetProcessHeap(), 0, ch);
+        ch = next;
+    }
+    c->chunks = nullptr;
+}
+
 /*
  * with VK_KHR_maintenance5 the SPIR-V goes straight into the pipeline, so no shader module outlives the call while
  * the host compiles the pipeline aside. otherwise a shader module.
  */
 typedef struct D12Shader {
     BOOL present;
+    BOOL cached;
     VkShaderModule module;
     VkShaderModuleCreateInfo code;
-    DxbcShaderInfo info;
+    UINT *owned_spirv;
     /* the size a WaveSize attribute asks for, chained before the code. */
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave;
 } D12Shader;
@@ -142,8 +555,9 @@ static void release_shader(D12Device *device, D12Shader *shader)
 {
     if (shader->module)
         device->vk.vkDestroyShaderModule(device->vk.device, shader->module, nullptr);
-    else if (shader->present)
-        dxbc_free(&shader->info, &g_d12_allocator);
+    else if (shader->owned_spirv)
+        HeapFree(GetProcessHeap(), 0, shader->owned_spirv);
+    shader->owned_spirv = nullptr;
     shader->present = FALSE;
 }
 
@@ -156,10 +570,18 @@ static HRESULT compile_stage(D12Device *device, D12PipelineState *state, D12Stag
         return E_INVALIDARG;
     if (program_of(bytecode, length) != PROGRAMS[stage])
         return E_INVALIDARG;
-    UINT count;
-    DxbcRootBinding *bindings = D12RootBindings(state->root, stage, &count);
+
+    DxbcRootBinding stack_bindings[64];
+    DxbcRootBinding *bindings = state->root->binding_count <= RTL_NUMBER_OF(stack_bindings)
+                                    ? stack_bindings
+                                    : HeapAlloc(GetProcessHeap(), 0, (state->root->binding_count + 1) * sizeof(*bindings));
     if (!bindings)
         return E_OUTOFMEMORY;
+    UINT count = 0;
+    for (UINT i = 0; i < state->root->binding_count; i++)
+        if (state->root->binding_stages[i] & (1u << stage))
+            bindings[count++] = state->root->bindings[i];
+
     options->root_signature = 1;
     options->root = bindings;
     options->root_count = count;
@@ -167,34 +589,129 @@ static HRESULT compile_stage(D12Device *device, D12PipelineState *state, D12Stag
     options->compute_derivatives = device->has_compute_derivatives;
     options->residency = device->tiled_tier >= D3D12_TILED_RESOURCES_TIER_2;
     options->inf_nan_widths = device->inf_nan_widths;
-    DxbcShaderInfo info;
-    int failed = dxil_is(bytecode, length) ? dxil_compile(bytecode, length, options, &info, &g_d12_allocator)
-                                           : dxbc_compile(bytecode, length, options, &info, &g_d12_allocator);
-    HeapFree(GetProcessHeap(), 0, bindings);
-    if (failed) {
-        D12Log("d3d12: shader compilation failed: %s", info.error);
-        dxbc_free(&info, &g_d12_allocator);
-        return E_INVALIDARG;
+
+    BOOL cacheable = !options->so_count && !options->linked_inputs && !options->per_primitive;
+    UINT64 h0 = 0, h1 = 0;
+    const UINT *spirv = nullptr;
+    UINT spirv_words = 0, wave_min = 0, wave_max = 0, wave_preferred = 0;
+    BOOL from_cache = FALSE;
+
+    if (cacheable) {
+        shader_cache_key(device, stage, bytecode, length, bindings, count, options, &h0, &h1);
+        UINT64 disk_off = 0;
+        AcquireSRWLockShared(&device->shader_cache.lock);
+        const D12ShaderEntry *hit = shader_cache_find_locked(&device->shader_cache, h0, h1);
+        if (hit) {
+            spirv = hit->spirv;
+            disk_off = hit->file_offset;
+            spirv_words = hit->spirv_words;
+            wave_min = hit->wave_min;
+            wave_max = hit->wave_max;
+            wave_preferred = hit->wave_preferred;
+            from_cache = hit->spirv != nullptr;
+        }
+        ReleaseSRWLockShared(&device->shader_cache.lock);
+        if (!from_cache && disk_off && spirv_words) {
+            UINT *loaded = shader_cache_read_disk(&device->shader_cache, disk_off, spirv_words);
+            if (loaded) {
+                shader->owned_spirv = loaded;
+                spirv = loaded;
+                from_cache = TRUE;
+            }
+        }
     }
+
+    if (!from_cache) {
+        D12CompileArena *arena = compile_arena_get();
+        if (arena)
+            arena->used = 0;
+        MimeAllocator alloc = arena ? (MimeAllocator){arena_alloc, arena_free, arena} : g_d12_allocator;
+        DxbcShaderInfo info;
+        int failed = dxil_is(bytecode, length) ? dxil_compile(bytecode, length, options, &info, &alloc)
+                                               : dxbc_compile(bytecode, length, options, &info, &alloc);
+        if (failed) {
+            D12Log("d3d12: shader compilation failed: %s", info.error);
+            dxbc_free(&info, &alloc);
+            if (arena)
+                arena->used = 0;
+            if (bindings != stack_bindings)
+                HeapFree(GetProcessHeap(), 0, bindings);
+            return E_INVALIDARG;
+        }
+        spirv_words = (UINT)info.spirv_words;
+        wave_min = info.wave_min;
+        wave_max = info.wave_max;
+        wave_preferred = info.wave_preferred;
+
+        if (cacheable && spirv_words) {
+            D12ShaderCache *c = &device->shader_cache;
+            UINT64 disk_off = shader_cache_persist(c, h0, h1, info.spirv, spirv_words, wave_min, wave_max,
+                                                   wave_preferred);
+            AcquireSRWLockExclusive(&c->lock);
+            const D12ShaderEntry *existing = shader_cache_find_locked(c, h0, h1);
+            if (existing && existing->spirv) {
+                spirv = existing->spirv;
+                from_cache = TRUE;
+            } else if (!existing) {
+                UINT *stored = shader_cache_alloc_spirv(c, spirv_words);
+                if (stored)
+                    memcpy(stored, info.spirv, (SIZE_T)spirv_words * 4u);
+                if (stored || disk_off) {
+                    D12ShaderEntry e = {h0, h1, disk_off, spirv_words, wave_min, wave_max, wave_preferred, stored};
+                    shader_cache_put_locked(c, &e);
+                    if (stored) {
+                        spirv = stored;
+                        from_cache = TRUE;
+                    }
+                }
+            }
+            ReleaseSRWLockExclusive(&c->lock);
+        }
+
+        if (!from_cache && spirv_words) {
+            UINT *copy = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)spirv_words * 4u);
+            if (!copy) {
+                dxbc_free(&info, &alloc);
+                if (arena)
+                    arena->used = 0;
+                if (bindings != stack_bindings)
+                    HeapFree(GetProcessHeap(), 0, bindings);
+                return E_OUTOFMEMORY;
+            }
+            memcpy(copy, info.spirv, (SIZE_T)spirv_words * 4u);
+            shader->owned_spirv = copy;
+            spirv = copy;
+        }
+
+        dxbc_free(&info, &alloc);
+        if (arena)
+            arena->used = 0;
+    }
+
+    if (bindings != stack_bindings)
+        HeapFree(GetProcessHeap(), 0, bindings);
+
     /* WaveSize: the preferred size, else the smallest in the range the gpu runs for the stage. */
-    if (info.wave_min) {
+    if (wave_min) {
         static const VkShaderStageFlags STAGES[D12_STAGES] = {
             [D12_CS] = VK_SHADER_STAGE_COMPUTE_BIT, [D12_AS] = VK_SHADER_STAGE_TASK_BIT_EXT,
             [D12_MS] = VK_SHADER_STAGE_MESH_BIT_EXT};
         BOOL control = (device->wave_stages & STAGES[stage]) != 0;
         UINT size = 0, candidates[8], n = 0;
-        if (info.wave_preferred)
-            candidates[n++] = info.wave_preferred;
-        for (UINT want = info.wave_min; want && want <= info.wave_max && n < RTL_NUMBER_OF(candidates); want *= 2)
+        if (wave_preferred)
+            candidates[n++] = wave_preferred;
+        for (UINT want = wave_min; want && want <= wave_max && n < RTL_NUMBER_OF(candidates); want *= 2)
             candidates[n++] = want;
         for (UINT i = 0; i < n && !size; i++)
             if (candidates[i] == device->wave_size ||
                 (control && candidates[i] >= device->wave_min && candidates[i] <= device->wave_max))
                 size = candidates[i];
         if (!size) {
-            D12Log("d3d12: a shader of waves of %u to %u lanes, which the gpu does not run", info.wave_min,
-                   info.wave_max);
-            dxbc_free(&info, &g_d12_allocator);
+            D12Log("d3d12: a shader of waves of %u to %u lanes, which the gpu does not run", wave_min, wave_max);
+            if (shader->owned_spirv) {
+                HeapFree(GetProcessHeap(), 0, shader->owned_spirv);
+                shader->owned_spirv = nullptr;
+            }
             return E_INVALIDARG;
         }
         /* a gpu with one wave size runs it as is; one with several is told the size where the stage allows it. */
@@ -204,14 +721,17 @@ static HRESULT compile_stage(D12Device *device, D12PipelineState *state, D12Stag
         }
     }
     VkShaderModuleCreateInfo create = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    create.codeSize = info.spirv_words * 4;
-    create.pCode = info.spirv;
+    create.codeSize = (SIZE_T)spirv_words * 4u;
+    create.pCode = spirv;
     if (device->has_maintenance5) {
         shader->code = create;
-        shader->info = info;
+        shader->cached = from_cache;
     } else {
         VkResult vr = device->vk.vkCreateShaderModule(device->vk.device, &create, nullptr, &shader->module);
-        dxbc_free(&info, &g_d12_allocator);
+        if (shader->owned_spirv) {
+            HeapFree(GetProcessHeap(), 0, shader->owned_spirv);
+            shader->owned_spirv = nullptr;
+        }
         if (vr != VK_SUCCESS)
             return E_OUTOFMEMORY;
     }
@@ -262,6 +782,181 @@ static HRESULT finish(D12Device *device, D12PipelineState *state, HRESULT hr, D1
     return S_OK;
 }
 
+static const VkShaderStageFlagBits VK_STAGE_BITS[D12_STAGES] = {
+    [D12_VS] = VK_SHADER_STAGE_VERTEX_BIT,
+    [D12_HS] = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+    [D12_DS] = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+    [D12_GS] = VK_SHADER_STAGE_GEOMETRY_BIT,
+    [D12_PS] = VK_SHADER_STAGE_FRAGMENT_BIT,
+    [D12_CS] = VK_SHADER_STAGE_COMPUTE_BIT,
+    [D12_AS] = VK_SHADER_STAGE_TASK_BIT_EXT,
+    [D12_MS] = VK_SHADER_STAGE_MESH_BIT_EXT,
+};
+
+static BOOL stage_can_offload(const D3D12_SHADER_BYTECODE *code, D12Stage stage)
+{
+    if (!code->pShaderBytecode || !code->BytecodeLength || code->BytecodeLength > (4u << 20))
+        return FALSE;
+    if (dxbc_check(code->pShaderBytecode, code->BytecodeLength))
+        return FALSE;
+    if (program_of(code->pShaderBytecode, code->BytecodeLength) != PROGRAMS[stage])
+        return FALSE;
+    return dxil_is(code->pShaderBytecode, code->BytecodeLength) != 0;
+}
+
+static BOOL dxbc_digest(const void *bytecode, SIZE_T length, UINT64 *d0, UINT64 *d1)
+{
+    if (!bytecode || length < 32)
+        return FALSE;
+    const BYTE *b = bytecode;
+    if (b[0] != 'D' || b[1] != 'X' || b[2] != 'B' || b[3] != 'C')
+        return FALSE;
+    UINT64 a, c;
+    memcpy(&a, b + 4, 8);
+    memcpy(&c, b + 12, 8);
+    if (!a && !c)
+        return FALSE;
+    *d0 = a;
+    *d1 = c;
+    return TRUE;
+}
+
+static void host_stage_hash(const MvkD12Stage *s, UINT64 *o0, UINT64 *o1)
+{
+    UINT64 h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
+    UINT32 meta[6] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths};
+    hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (s->binding_count && s->bindings)
+        hash_mix(&h0, &h1, s->bindings, (SIZE_T)s->binding_count * sizeof(DxbcRootBinding));
+    if (s->dxil_size && s->dxil) {
+        UINT64 d[2];
+        if (dxbc_digest(s->dxil, s->dxil_size, &d[0], &d[1]))
+            hash_mix(&h0, &h1, d, sizeof(d));
+        else
+            hash_mix(&h0, &h1, s->dxil, s->dxil_size);
+    }
+    if (!h0)
+        h0 = 1;
+    *o0 = h0;
+    *o1 = h1;
+}
+
+static BOOL sent_stage_has(D12Device *device, UINT64 h0, UINT64 h1)
+{
+    D12ShaderCache *c = &device->shader_cache;
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&c->sent_lock);
+    if (c->sent_capacity) {
+        UINT mask = c->sent_capacity - 1;
+        for (UINT idx = (UINT)h0 & mask;; idx = (idx + 1) & mask) {
+            UINT64 k0 = c->sent[idx].h0;
+            if (!k0)
+                break;
+            if (k0 == h0 && c->sent[idx].h1 == h1) {
+                found = TRUE;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&c->sent_lock);
+    return found;
+}
+
+static void sent_stage_add(D12Device *device, UINT64 h0, UINT64 h1)
+{
+    D12ShaderCache *c = &device->shader_cache;
+    AcquireSRWLockExclusive(&c->sent_lock);
+    if ((c->sent_count + 1) * 2 > c->sent_capacity) {
+        UINT ncap = c->sent_capacity ? c->sent_capacity * 2 : 2048;
+        D12SentStage *ntab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*ntab));
+        if (!ntab) {
+            ReleaseSRWLockExclusive(&c->sent_lock);
+            return;
+        }
+        UINT nmask = ncap - 1;
+        for (UINT i = 0; i < c->sent_capacity; i++) {
+            if (!c->sent[i].h0)
+                continue;
+            UINT idx = (UINT)c->sent[i].h0 & nmask;
+            while (ntab[idx].h0)
+                idx = (idx + 1) & nmask;
+            ntab[idx] = c->sent[i];
+        }
+        HeapFree(GetProcessHeap(), 0, c->sent);
+        c->sent = ntab;
+        c->sent_capacity = ncap;
+    }
+    UINT mask = c->sent_capacity - 1;
+    UINT idx = (UINT)h0 & mask;
+    for (;; idx = (idx + 1) & mask) {
+        if (!c->sent[idx].h0) {
+            c->sent[idx] = (D12SentStage){h0, h1};
+            c->sent_count++;
+            break;
+        }
+        if (c->sent[idx].h0 == h0 && c->sent[idx].h1 == h1)
+            break;
+    }
+    ReleaseSRWLockExclusive(&c->sent_lock);
+}
+
+static HRESULT fill_host_stage(D12Device *device, D12PipelineState *state, D12Stage stage,
+                               const D3D12_SHADER_BYTECODE *code, UINT sample_count, BOOL dual_source_blend,
+                               BOOL dedup, DxbcRootBinding *stack_buf, UINT stack_cap, DxbcRootBinding **heap_out,
+                               MvkD12Stage *out)
+{
+    *heap_out = nullptr;
+    DxbcRootBinding *bindings = state->root->binding_count <= stack_cap
+                                    ? stack_buf
+                                    : HeapAlloc(GetProcessHeap(), 0, (state->root->binding_count + 1) * sizeof(*bindings));
+    if (!bindings)
+        return E_OUTOFMEMORY;
+    if (bindings != stack_buf)
+        *heap_out = bindings;
+    UINT count = 0;
+    for (UINT i = 0; i < state->root->binding_count; i++)
+        if (state->root->binding_stages[i] & (1u << stage))
+            bindings[count++] = state->root->bindings[i];
+    UINT flags = 0;
+    if (dual_source_blend)
+        flags |= 1u;
+    if (device->has_maintenance8)
+        flags |= 2u;
+    if (device->has_compute_derivatives)
+        flags |= 4u;
+    if (device->tiled_tier >= D3D12_TILED_RESOURCES_TIER_2)
+        flags |= 8u;
+    *out = (MvkD12Stage){
+        .h0 = 0,
+        .h1 = 0,
+        .stage = (uint32_t)stage,
+        .vk_stage = (uint32_t)VK_STAGE_BITS[stage],
+        .dxil = code->pShaderBytecode,
+        .dxil_size = (uint32_t)code->BytecodeLength,
+        .bindings = bindings,
+        .binding_count = count,
+        .binding_stride = (uint32_t)sizeof(DxbcRootBinding),
+        .sample_count = sample_count,
+        .flags = flags,
+        .inf_nan_widths = device->inf_nan_widths,
+        .wave_size = device->wave_size,
+        .wave_min = device->wave_min,
+        .wave_max = device->wave_max,
+        .wave_stages = device->wave_stages,
+    };
+    if (dedup) {
+        host_stage_hash(out, &out->h0, &out->h1);
+        if (sent_stage_has(device, out->h0, out->h1)) {
+            out->dxil = nullptr;
+            out->dxil_size = 0;
+            out->bindings = nullptr;
+            out->binding_count = 0;
+        }
+    }
+    state->stage_mask |= 1u << stage;
+    return S_OK;
+}
+
 HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
                                  D12PipelineState **out)
 {
@@ -273,6 +968,25 @@ HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE
     state->compute = TRUE;
     const D3D12_SHADER_BYTECODE *codes[] = {&desc->CS};
     HRESULT hr = pick_root(device, state, desc->pRootSignature, codes, 1);
+    if (SUCCEEDED(hr) && device->vk.vkMxCreateD12ComputePipeline && device->has_maintenance5 &&
+        stage_can_offload(&desc->CS, D12_CS)) {
+        DxbcRootBinding stack_bindings[64];
+        DxbcRootBinding *heap_bindings = nullptr;
+        MvkD12Stage hs = {};
+        hr = fill_host_stage(device, state, D12_CS, &desc->CS, 0, FALSE, FALSE, stack_bindings,
+                             RTL_NUMBER_OF(stack_bindings), &heap_bindings, &hs);
+        if (SUCCEEDED(hr)) {
+            VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+            info.layout = state->root->layout;
+            if (device->vk.vkMxCreateD12ComputePipeline(device->vk.device, device->pipeline_cache, &info, &hs,
+                                                        &state->pipeline) != VK_SUCCESS)
+                hr = E_INVALIDARG;
+        }
+        if (heap_bindings)
+            HeapFree(GetProcessHeap(), 0, heap_bindings);
+        return finish(device, state, hr, out);
+    }
     if (SUCCEEDED(hr)) {
         DxbcCompileOptions options = {};
         D12Shader shader = {};
@@ -293,17 +1007,121 @@ HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE
 
 /* ------------------------------------------------------------------ graphics */
 
+static const D12VsSigEntry *vssig_find(D12Device *device, UINT64 h0, UINT64 h1)
+{
+    D12ShaderCache *c = &device->shader_cache;
+    const D12VsSigEntry *res = nullptr;
+    AcquireSRWLockShared(&c->vssig_lock);
+    if (c->vssig_capacity) {
+        UINT mask = c->vssig_capacity - 1;
+        for (UINT idx = (UINT)h0 & mask;; idx = (idx + 1) & mask) {
+            D12VsSigEntry *e = c->vssigs[idx];
+            if (!e)
+                break;
+            if (e->h0 == h0 && e->h1 == h1) {
+                res = e;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&c->vssig_lock);
+    return res;
+}
+
+static const D12VsSigEntry *vssig_put(D12Device *device, D12VsSigEntry *entry)
+{
+    D12ShaderCache *c = &device->shader_cache;
+    AcquireSRWLockExclusive(&c->vssig_lock);
+    if ((c->vssig_count + 1) * 2 > c->vssig_capacity) {
+        UINT ncap = c->vssig_capacity ? c->vssig_capacity * 2 : 1024;
+        D12VsSigEntry **ntab = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ncap * sizeof(*ntab));
+        if (!ntab) {
+            ReleaseSRWLockExclusive(&c->vssig_lock);
+            HeapFree(GetProcessHeap(), 0, entry);
+            return nullptr;
+        }
+        UINT nmask = ncap - 1;
+        for (UINT i = 0; i < c->vssig_capacity; i++) {
+            D12VsSigEntry *old = c->vssigs[i];
+            if (!old)
+                continue;
+            UINT idx = (UINT)old->h0 & nmask;
+            while (ntab[idx])
+                idx = (idx + 1) & nmask;
+            ntab[idx] = old;
+        }
+        HeapFree(GetProcessHeap(), 0, c->vssigs);
+        c->vssigs = ntab;
+        c->vssig_capacity = ncap;
+    }
+    UINT mask = c->vssig_capacity - 1;
+    UINT idx = (UINT)entry->h0 & mask;
+    for (;; idx = (idx + 1) & mask) {
+        D12VsSigEntry *cur = c->vssigs[idx];
+        if (!cur) {
+            c->vssigs[idx] = entry;
+            c->vssig_count++;
+            ReleaseSRWLockExclusive(&c->vssig_lock);
+            return entry;
+        }
+        if (cur->h0 == entry->h0 && cur->h1 == entry->h1) {
+            ReleaseSRWLockExclusive(&c->vssig_lock);
+            HeapFree(GetProcessHeap(), 0, entry);
+            return cur;
+        }
+    }
+}
+
 /* maps the input layout onto the vertex shader's inputs. */
-static HRESULT input_layout(D12PipelineState *state, const D3D12_INPUT_LAYOUT_DESC *layout,
+static HRESULT input_layout(D12Device *device, D12PipelineState *state, const D3D12_INPUT_LAYOUT_DESC *layout,
                             const D3D12_SHADER_BYTECODE *vs)
 {
     if (!layout->NumElements)
         return S_OK;
     if (layout->NumElements > 32 || !layout->pInputElementDescs)
         return E_INVALIDARG;
-    DxbcSignature inputs = {};
-    if (dxbc_parse_io(vs->pShaderBytecode, vs->BytecodeLength, 0, &inputs, &g_d12_allocator))
-        return E_INVALIDARG;
+    UINT64 d0 = 0, d1 = 0;
+    BOOL has_digest = dxbc_digest(vs->pShaderBytecode, vs->BytecodeLength, &d0, &d1);
+    if (has_digest && !d0)
+        d0 = 1;
+    const D12VsSigEntry *cached = has_digest ? vssig_find(device, d0, d1) : nullptr;
+    D12VsSigEntry stack_sig;
+    if (!cached) {
+        D12CompileArena *arena = compile_arena_get();
+        if (arena)
+            arena->used = 0;
+        MimeAllocator alloc = arena ? (MimeAllocator){arena_alloc, arena_free, arena} : g_d12_allocator;
+        DxbcSignature inputs = {};
+        if (dxbc_parse_io(vs->pShaderBytecode, vs->BytecodeLength, 0, &inputs, &alloc)) {
+            if (arena)
+                arena->used = 0;
+            return E_INVALIDARG;
+        }
+        BOOL cacheable = has_digest && inputs.count <= 32;
+        for (UINT k = 0; k < inputs.count && cacheable; k++)
+            if (!inputs.elements[k].name || strlen(inputs.elements[k].name) >= 32)
+                cacheable = FALSE;
+        D12VsSigEntry *dst = cacheable ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*dst)) : nullptr;
+        if (!dst) {
+            memset(&stack_sig, 0, sizeof(stack_sig));
+            dst = &stack_sig;
+            cacheable = FALSE;
+        }
+        dst->h0 = d0;
+        dst->h1 = d1;
+        dst->count = D12_MIN(inputs.count, 32u);
+        for (UINT k = 0; k < dst->count; k++) {
+            lstrcpynA(dst->elems[k].name, inputs.elements[k].name ? inputs.elements[k].name : "", 32);
+            dst->elems[k].semantic_index = inputs.elements[k].semantic_index;
+            dst->elems[k].reg = inputs.elements[k].reg;
+        }
+        alloc.free(alloc.ctx, inputs.elements);
+        if (arena)
+            arena->used = 0;
+        cached = cacheable ? vssig_put(device, dst) : dst;
+        if (!cached)
+            return E_OUTOFMEMORY;
+    }
     UINT offsets[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
     HRESULT hr = S_OK;
     for (UINT i = 0; i < layout->NumElements; i++) {
@@ -321,11 +1139,11 @@ static HRESULT input_layout(D12PipelineState *state, const D3D12_INPUT_LAYOUT_DE
         state->instanced[e->InputSlot] = e->InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
         state->step_rate[e->InputSlot] =
             e->InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA ? e->InstanceDataStepRate : 1;
-        const DxbcSignatureElement *input = nullptr;
-        for (UINT k = 0; k < inputs.count && !input; k++)
-            if (!_stricmp(inputs.elements[k].name, e->SemanticName) &&
-                inputs.elements[k].semantic_index == e->SemanticIndex)
-                input = &inputs.elements[k];
+        const D12VsSigElem *input = nullptr;
+        for (UINT k = 0; k < cached->count && !input; k++)
+            if (!_stricmp(cached->elems[k].name, e->SemanticName) &&
+                cached->elems[k].semantic_index == e->SemanticIndex)
+                input = &cached->elems[k];
         if (!input)
             continue;
         VkVertexInputAttributeDescription2EXT *a = &state->attributes[state->attribute_count++];
@@ -335,7 +1153,6 @@ static HRESULT input_layout(D12PipelineState *state, const D3D12_INPUT_LAYOUT_DE
         a->format = f->vk;
         a->offset = offset;
     }
-    g_d12_allocator.free(nullptr, inputs.elements);
     return hr;
 }
 
@@ -523,22 +1340,16 @@ static VkStencilOpState stencil_state(const D3D12_DEPTH_STENCILOP_DESC1 *d)
 
 /* only what Direct3D 12 fixes goes into the pipeline, the rest is dynamic. */
 static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const GraphicsDesc *g,
-                              const D12Shader *shaders)
+                              const D12Shader *shaders, const MvkD12Stage *host_stages, UINT host_stage_count)
 {
     VkPipelineShaderStageCreateInfo stages[D12_STAGES];
     UINT stage_count = 0;
-    static const VkShaderStageFlagBits VK_GRAPHICS[D12_STAGES] = {
-        [D12_VS] = VK_SHADER_STAGE_VERTEX_BIT,
-        [D12_HS] = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-        [D12_DS] = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-        [D12_GS] = VK_SHADER_STAGE_GEOMETRY_BIT,
-        [D12_PS] = VK_SHADER_STAGE_FRAGMENT_BIT,
-        [D12_AS] = VK_SHADER_STAGE_TASK_BIT_EXT,
-        [D12_MS] = VK_SHADER_STAGE_MESH_BIT_EXT,
-    };
-    for (UINT i = 0; i < D12_STAGES; i++)
-        if (shaders[i].present && i != D12_CS)
-            stages[stage_count++] = stage_info(&shaders[i], VK_GRAPHICS[i]);
+    if (!host_stages) {
+        for (UINT i = 0; i < D12_STAGES; i++)
+            if (shaders[i].present && i != D12_CS)
+                stages[stage_count++] = stage_info(&shaders[i], VK_STAGE_BITS[i]);
+    }
+    BOOL has_hs = (state->stage_mask & (1u << D12_HS)) != 0;
 
     VkVertexInputBindingDescription bindings[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
     VkVertexInputBindingDivisorDescriptionKHR divisors[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
@@ -577,7 +1388,7 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
     };
     VkPipelineInputAssemblyStateCreateInfo assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = CLASSES[g->topology <= D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ? g->topology : 0];
-    if (shaders[D12_HS].present)
+    if (has_hs)
         assembly.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
     VkPipelineTessellationStateCreateInfo tessellation = {VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
     tessellation.patchControlPoints = 3;
@@ -662,36 +1473,41 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
         blend.logicOp = LOGIC[g->blend.RenderTarget[0].LogicOp & 15];
     }
 
-    VkDynamicState dynamic[] = {
-        VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,     VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
-        VK_DYNAMIC_STATE_BLEND_CONSTANTS,         VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,      VK_DYNAMIC_STATE_DEPTH_BIAS,
-        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,       VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
-        VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,      VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
-        VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,      VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
-        VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
-        VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT,
-        VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
-    };
-    VkPipelineDynamicStateCreateInfo dynamic_info = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic_info.dynamicStateCount = RTL_NUMBER_OF(dynamic) - 1 - (device->has_patch_points ? 0 : 1);
-    dynamic_info.pDynamicStates = dynamic;
-    if (!state->depth_bounds) {
-        dynamic[13] = dynamic[14];
-        dynamic_info.dynamicStateCount--;
+    VkDynamicState dynamic[24];
+    UINT dyn_count = 0;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_CULL_MODE;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_FRONT_FACE;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_OP;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+    dynamic[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+    if (device->has_depth_bounds) {
+        dynamic[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE;
+        dynamic[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
     }
     /* mesh pipelines have no vertex input: no topology, restart, strides or patches. */
-    if (state->mesh) {
-        UINT kept = 0;
-        for (UINT i = 0; i < dynamic_info.dynamicStateCount; i++)
-            if (dynamic[i] != VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY && dynamic[i] != VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE &&
-                dynamic[i] != VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE &&
-                dynamic[i] != VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT)
-                dynamic[kept++] = dynamic[i];
-        dynamic_info.dynamicStateCount = kept;
+    if (!state->mesh) {
+        dynamic[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
+        dynamic[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
+        dynamic[dyn_count++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+        if (device->has_patch_points)
+            dynamic[dyn_count++] = VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT;
     }
     if (device->vrs_tier)
-        dynamic[dynamic_info.dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+        dynamic[dyn_count++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+    VkPipelineDynamicStateCreateInfo dynamic_info = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic_info.dynamicStateCount = dyn_count;
+    dynamic_info.pDynamicStates = dynamic;
 
     VkFormat colors[8];
     for (UINT i = 0; i < state->rt_count; i++)
@@ -714,11 +1530,11 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
     info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     if (device->vrs_tier >= D3D12_VARIABLE_SHADING_RATE_TIER_2)
         info.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
-    info.stageCount = stage_count;
-    info.pStages = stages;
+    info.stageCount = host_stages ? 0 : stage_count;
+    info.pStages = host_stages ? nullptr : stages;
     info.pVertexInputState = state->mesh ? nullptr : &vertex;
     info.pInputAssemblyState = state->mesh ? nullptr : &assembly;
-    info.pTessellationState = shaders[D12_HS].present ? &tessellation : nullptr;
+    info.pTessellationState = has_hs ? &tessellation : nullptr;
     info.pViewportState = &viewport;
     info.pRasterizationState = &raster;
     info.pMultisampleState = &multisample;
@@ -726,8 +1542,12 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
     info.pColorBlendState = &blend;
     info.pDynamicState = &dynamic_info;
     info.layout = state->root->layout;
-    if (device->vk.vkCreateGraphicsPipelines(device->vk.device, device->pipeline_cache, 1, &info, nullptr,
-                                             &state->pipeline) != VK_SUCCESS)
+    VkResult vr = host_stages
+                      ? device->vk.vkMxCreateD12GraphicsPipeline(device->vk.device, device->pipeline_cache, &info,
+                                                                 host_stage_count, host_stages, &state->pipeline)
+                      : device->vk.vkCreateGraphicsPipelines(device->vk.device, device->pipeline_cache, 1, &info,
+                                                             nullptr, &state->pipeline);
+    if (vr != VK_SUCCESS)
         return E_INVALIDARG;
     return S_OK;
 }
@@ -781,7 +1601,7 @@ static HRESULT create_graphics(D12Device *device, const GraphicsDesc *g, D12Pipe
     state->samples = g->sample.Count ? g->sample.Count : 1;
     state->depth_bounds = g->depth_stencil.DepthBoundsTestEnable && device->has_depth_bounds;
     if (SUCCEEDED(hr) && !mesh)
-        hr = input_layout(state, &g->input, &g->shaders[D12_VS]);
+        hr = input_layout(device, state, &g->input, &g->shaders[D12_VS]);
     DxbcSignature ps_inputs = {}, primitives = {};
     if (SUCCEEDED(hr) && mesh)
         hr = link_mesh(g, &ps_inputs, &primitives);
@@ -801,7 +1621,56 @@ static HRESULT create_graphics(D12Device *device, const GraphicsDesc *g, D12Pipe
         memcpy(state->so_strides, strides, sizeof(strides));
         state->rasterized_stream = g->so.RasterizedStream;
     }
+    BOOL offload = SUCCEEDED(hr) && !mesh && !with_so && device->vk.vkMxCreateD12GraphicsPipeline &&
+                   device->has_maintenance5;
+    if (offload) {
+        UINT present_count = 0;
+        for (UINT stage = 0; stage < D12_STAGES; stage++) {
+            if (!g->shaders[stage].pShaderBytecode || stage == D12_CS)
+                continue;
+            present_count++;
+            if (!stage_can_offload(&g->shaders[stage], (D12Stage)stage)) {
+                offload = FALSE;
+                break;
+            }
+        }
+        if (!present_count)
+            offload = FALSE;
+    }
+
     D12Shader shaders[D12_STAGES] = {};
+    if (offload) {
+        MvkD12Stage host_stages[D12_STAGES];
+        DxbcRootBinding stack_bindings[D12_STAGES][64];
+        DxbcRootBinding *heap_bindings[D12_STAGES] = {};
+        UINT host_count = 0;
+        for (UINT stage = 0; stage < D12_STAGES && SUCCEEDED(hr); stage++) {
+            if (!g->shaders[stage].pShaderBytecode || stage == D12_CS)
+                continue;
+            BOOL ds_blend = stage == D12_PS && dual_source(&g->blend.RenderTarget[0]);
+            hr = fill_host_stage(device, state, (D12Stage)stage, &g->shaders[stage], state->samples, ds_blend, TRUE,
+                                 stack_bindings[stage], RTL_NUMBER_OF(stack_bindings[stage]), &heap_bindings[stage],
+                                 &host_stages[host_count]);
+            if (SUCCEEDED(hr))
+                host_count++;
+        }
+        if (SUCCEEDED(hr)) {
+            hr = build_graphics(device, state, g, shaders, host_stages, host_count);
+            if (SUCCEEDED(hr)) {
+                for (UINT i = 0; i < host_count; i++)
+                    if (host_stages[i].dxil_size)
+                        sent_stage_add(device, host_stages[i].h0, host_stages[i].h1);
+            }
+        }
+        for (UINT stage = 0; stage < D12_STAGES; stage++)
+            if (heap_bindings[stage])
+                HeapFree(GetProcessHeap(), 0, heap_bindings[stage]);
+        HeapFree(GetProcessHeap(), 0, so);
+        g_d12_allocator.free(nullptr, ps_inputs.elements);
+        g_d12_allocator.free(nullptr, primitives.elements);
+        return finish(device, state, hr, out);
+    }
+
     for (UINT stage = 0; stage < D12_STAGES && SUCCEEDED(hr); stage++) {
         if (!g->shaders[stage].pShaderBytecode || stage == D12_CS)
             continue;
@@ -844,7 +1713,7 @@ static HRESULT create_graphics(D12Device *device, const GraphicsDesc *g, D12Pipe
     g_d12_allocator.free(nullptr, ps_inputs.elements);
     g_d12_allocator.free(nullptr, primitives.elements);
     if (SUCCEEDED(hr))
-        hr = build_graphics(device, state, g, shaders);
+        hr = build_graphics(device, state, g, shaders, nullptr, 0);
     for (UINT i = 0; i < D12_STAGES; i++)
         release_shader(device, &shaders[i]);
     return finish(device, state, hr, out);

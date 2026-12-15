@@ -142,6 +142,9 @@ ULONG_PTR NTAPI NtUserCallOneParam(ULONG_PTR param, ULONG routine)
     case MIME_ONEPARAM_GETLAYOUTID:
         r = LayoutCurrentId();
         break;
+    case MIME_ONEPARAM_ISWINEVENTHOOKINSTALLED:
+        r = WinEventInstalled((DWORD)param);
+        break;
     case MIME_ONEPARAM_RESOLVECALLPROC: {
         MIME_CALLPROC_QUERY q;
         if (NT_SUCCESS(MimeCopyFromUser(&q, (PVOID)param, sizeof(q)))) {

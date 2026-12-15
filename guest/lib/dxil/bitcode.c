@@ -31,7 +31,7 @@ typedef struct BlockInfo {
 
 typedef struct Reader {
     const uint8_t *data;
-    size_t bits, pos;
+    size_t bytes, bits, pos;
     BcArena *arena;
     BlockInfo *info;
     uint32_t info_count, info_capacity;
@@ -40,7 +40,7 @@ typedef struct Reader {
 
 #define CHUNK_SIZE (64 << 10)
 
-void *bc_arena_alloc(BcArena *a, size_t size)
+void *bc_arena_alloc_raw(BcArena *a, size_t size)
 {
     size = (size + 15) & ~(size_t)15;
     if ((size_t)(a->end - a->at) < size) {
@@ -55,7 +55,14 @@ void *bc_arena_alloc(BcArena *a, size_t size)
     }
     void *p = a->at;
     a->at += size;
-    __builtin_memset(p, 0, size);
+    return p;
+}
+
+void *bc_arena_alloc(BcArena *a, size_t size)
+{
+    void *p = bc_arena_alloc_raw(a, size);
+    if (p)
+        __builtin_memset(p, 0, size);
     return p;
 }
 
@@ -89,8 +96,8 @@ static void *grow(BcArena *a, void *items, uint32_t count, uint32_t *capacity, s
 {
     if (count < *capacity)
         return items;
-    uint32_t want = *capacity ? *capacity * 2 : 8;
-    void *p = bc_arena_alloc(a, want * size);
+    uint32_t want = *capacity ? *capacity * 2 : 32;
+    void *p = bc_arena_alloc_raw(a, want * size);
     if (!p)
         return nullptr;
     if (items)
@@ -99,24 +106,34 @@ static void *grow(BcArena *a, void *items, uint32_t count, uint32_t *capacity, s
     return p;
 }
 
-static uint64_t fixed(Reader *r, uint32_t width)
+static inline uint64_t fixed(Reader *r, uint32_t width)
 {
     if (!width)
         return 0;
-    if (width > 64 || r->pos + width > r->bits) {
+    size_t pos = r->pos;
+    if (width > 64 || pos + width > r->bits) {
         r->failed = 1;
         r->pos = r->bits;
         return 0;
     }
+    size_t byte = pos >> 3;
+    uint32_t shift = (uint32_t)(pos & 7);
+    r->pos = pos + width;
+    if (byte + 8 <= r->bytes && shift + width <= 64) {
+        uint64_t raw;
+        __builtin_memcpy(&raw, r->data + byte, 8);
+        raw >>= shift;
+        return width == 64 ? raw : (raw & ((1ull << width) - 1));
+    }
     uint64_t v = 0;
     for (uint32_t got = 0; got < width;) {
-        size_t byte = r->pos >> 3;
-        uint32_t shift = r->pos & 7, take = 8 - shift;
+        size_t b = pos >> 3;
+        uint32_t s = (uint32_t)(pos & 7), take = 8 - s;
         if (take > width - got)
             take = width - got;
-        v |= (uint64_t)((r->data[byte] >> shift) & ((1u << take) - 1)) << got;
+        v |= (uint64_t)((r->data[b] >> s) & ((1u << take) - 1)) << got;
         got += take;
-        r->pos += take;
+        pos += take;
     }
     return v;
 }
@@ -234,12 +251,15 @@ static void push(Reader *r, Ops *ops, uint64_t v)
 
 static BcRecord *read_abbreviated(Reader *r, const Abbrev *a)
 {
-    BcRecord *rec = bc_arena_alloc(r->arena, sizeof(BcRecord));
-    Ops ops = {};
+    BcRecord *rec = bc_arena_alloc_raw(r->arena, sizeof(BcRecord));
     if (!rec) {
         r->failed = 1;
         return nullptr;
     }
+    rec->blob = nullptr;
+    rec->blob_size = 0;
+    uint64_t stack_ops[64];
+    Ops ops = {stack_ops, 0, 64};
     for (uint32_t i = 0; i < a->count && !r->failed; i++) {
         const AbbrevOp *op = &a->ops[i];
         if (op->kind == OP_ARRAY) {
@@ -249,8 +269,24 @@ static BcRecord *read_abbreviated(Reader *r, const Abbrev *a)
             }
             uint64_t n = vbr(r, 6);
             const AbbrevOp *element = &a->ops[++i];
+            if (n > (uint64_t)(r->bits - r->pos)) {
+                r->failed = 1;
+                break;
+            }
+            if (ops.count + n > ops.capacity) {
+                uint32_t want = (uint32_t)(ops.count + n);
+                uint64_t *buf = bc_arena_alloc_raw(r->arena, want * sizeof(uint64_t));
+                if (!buf) {
+                    r->failed = 1;
+                    break;
+                }
+                if (ops.count)
+                    __builtin_memcpy(buf, ops.items, ops.count * sizeof(uint64_t));
+                ops.items = buf;
+                ops.capacity = want;
+            }
             for (uint64_t k = 0; k < n && !r->failed; k++)
-                push(r, &ops, scalar(r, element));
+                ops.items[ops.count++] = scalar(r, element);
         } else if (op->kind == OP_BLOB) {
             uint64_t n = vbr(r, 6);
             align32(r);
@@ -263,7 +299,11 @@ static BcRecord *read_abbreviated(Reader *r, const Abbrev *a)
             r->pos += n * 8;
             align32(r);
         } else {
-            push(r, &ops, scalar(r, op));
+            uint64_t val = scalar(r, op);
+            if (ops.count < ops.capacity)
+                ops.items[ops.count++] = val;
+            else
+                push(r, &ops, val);
         }
     }
     if (r->failed || !ops.count) {
@@ -271,18 +311,33 @@ static BcRecord *read_abbreviated(Reader *r, const Abbrev *a)
         return nullptr;
     }
     rec->code = (uint32_t)ops.items[0];
-    rec->ops = ops.items + 1;
     rec->count = ops.count - 1;
+    if (ops.items == stack_ops) {
+        if (rec->count) {
+            rec->ops = bc_arena_alloc_raw(r->arena, rec->count * sizeof(uint64_t));
+            if (!rec->ops) {
+                r->failed = 1;
+                return nullptr;
+            }
+            __builtin_memcpy(rec->ops, stack_ops + 1, rec->count * sizeof(uint64_t));
+        } else {
+            rec->ops = nullptr;
+        }
+    } else {
+        rec->ops = ops.items + 1;
+    }
     return rec;
 }
 
 static BcRecord *read_unabbreviated(Reader *r)
 {
-    BcRecord *rec = bc_arena_alloc(r->arena, sizeof(BcRecord));
+    BcRecord *rec = bc_arena_alloc_raw(r->arena, sizeof(BcRecord));
     if (!rec) {
         r->failed = 1;
         return nullptr;
     }
+    rec->blob = nullptr;
+    rec->blob_size = 0;
     rec->code = (uint32_t)vbr(r, 6);
     uint64_t n = vbr(r, 6);
     if (r->failed || n > (r->bits - r->pos)) {
@@ -290,8 +345,8 @@ static BcRecord *read_unabbreviated(Reader *r)
         return nullptr;
     }
     rec->count = (uint32_t)n;
-    rec->ops = bc_arena_alloc(r->arena, (n ? n : 1) * sizeof(uint64_t));
-    if (!rec->ops) {
+    rec->ops = n ? bc_arena_alloc_raw(r->arena, n * sizeof(uint64_t)) : nullptr;
+    if (n && !rec->ops) {
         r->failed = 1;
         return nullptr;
     }
@@ -322,6 +377,8 @@ static void read_entries(Reader *r, BcBlock *block, uint32_t width, int depth)
 {
     AbbrevList local = {};
     BlockInfo *setting = nullptr;
+    BlockInfo *inherited = block->id == 0 ? nullptr : block_info(r, block->id, 0);
+    uint32_t inherited_count = inherited ? inherited->abbrevs.count : 0;
     Entries entries = {};
     while (!r->failed) {
         if (depth == 0 && r->bits - r->pos < 32)
@@ -343,6 +400,10 @@ static void read_entries(Reader *r, BcBlock *block, uint32_t width, int depth)
             BcBlock *child = read_block(r, sub, sub_width, depth + 1);
             if (child)
                 add_entry(r, &entries, nullptr, child);
+            if (block->id != 0) {
+                inherited = block_info(r, block->id, 0);
+                inherited_count = inherited ? inherited->abbrevs.count : 0;
+            }
             continue;
         }
         if (abbrev == ABBREV_DEFINE) {
@@ -362,8 +423,6 @@ static void read_entries(Reader *r, BcBlock *block, uint32_t width, int depth)
             rec = read_unabbreviated(r);
         } else {
             uint32_t index = abbrev - ABBREV_FIRST;
-            BlockInfo *inherited = block_info(r, block->id, 0);
-            uint32_t inherited_count = inherited ? inherited->abbrevs.count : 0;
             const Abbrev *a = nullptr;
             if (index < inherited_count)
                 a = &inherited->abbrevs.items[index];
@@ -419,7 +478,7 @@ BcBlock *bc_parse(const uint8_t *data, size_t size, BcArena *arena)
     }
     if (size < 4 || data[0] != 'B' || data[1] != 'C' || data[2] != 0xC0 || data[3] != 0xDE || (size & 3))
         return nullptr;
-    Reader r = {data, size * 8, 32, arena, nullptr, 0, 0, 0};
+    Reader r = {data, size, size * 8, 32, arena, nullptr, 0, 0, 0};
     BcBlock *top = bc_arena_alloc(arena, sizeof(BcBlock));
     if (!top)
         return nullptr;

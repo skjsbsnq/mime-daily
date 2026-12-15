@@ -170,6 +170,22 @@ typedef struct Handle {
     uint8_t heap, nonuniform, annotated;
     /* libraries: the register as a spir-v value, instead of index. */
     uint32_t spv_register;
+    /* cached memory record (valid in mem_block, or everywhere when mem_block == labels[0]). */
+    uint32_t mem_block;
+    uint32_t mem_address;
+    uint32_t mem_size;
+    uint32_t mem_counter;
+    uint32_t cbv_block;
+    uint32_t cbv_rows;
+    uint32_t cbv_ptr_u32;
+    uint32_t cbv_ptr_uvec2;
+    uint32_t cbv_ptr_uvec4;
+    /* cached image/sampler descriptor loads (valid in block, or everywhere when block == labels[0]). */
+    uint32_t img_block;
+    uint32_t img_type;
+    uint32_t img_id;
+    uint32_t smp_block;
+    uint32_t smp_id;
 } Handle;
 
 enum { VAL_NONE, VAL_PLAIN, VAL_PARTS, VAL_HANDLE, VAL_POINTER };
@@ -216,6 +232,7 @@ typedef struct Compiler {
     int compute_derivatives;
     /* the shader asks whether its reads are mapped, so image reads are sparse. */
     int residency;
+    int uses_nan_test;
     const char *error;
 
     uint32_t t_void, t_bool, t_f32, t_u32, t_f16, t_u16, t_f64, t_u64;
@@ -262,10 +279,13 @@ typedef struct Compiler {
 
     /* the root signature's objects. */
     uint32_t push;
+    uint32_t push_cache_block;
+    uint32_t push_cache[64];
     uint32_t static_samplers;
     uint32_t sampler_heap;
     uint32_t records;
     uint32_t root_vec4_pointer, root_word_pointer, root_qword_pointer;
+    uint32_t root_vec4_ro_pointer, root_word_ro_pointer, root_qword_ro_pointer;
     uint32_t sample_positions;
     ImageVar images[64];
     uint32_t image_count;

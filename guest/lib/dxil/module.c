@@ -134,10 +134,12 @@ static void *grow(Parser *p, void *items, uint32_t count, uint32_t *capacity, si
 {
     if (count < *capacity)
         return items;
-    uint32_t want = *capacity ? *capacity * 2 : 16;
-    void *n = alloc(p, want * size);
-    if (!n)
+    uint32_t want = *capacity ? *capacity * 2 : 64;
+    void *n = bc_arena_alloc_raw(&p->m->arena, want * size);
+    if (!n) {
+        fail(p, "out of memory");
         return nullptr;
+    }
     if (items)
         __builtin_memcpy(n, items, count * size);
     *capacity = want;
@@ -216,7 +218,18 @@ static void read_types(Parser *p, const BcBlock *b)
         DxType t = {};
         t.element = DX_NONE;
         switch (r->code) {
-        case TYPE_NUMENTRY: continue;
+        case TYPE_NUMENTRY:
+            if (r->count >= 1 && r->ops[0] > p->m->type_capacity && r->ops[0] <= 1u << 20) {
+                uint32_t want = (uint32_t)r->ops[0] + 16;
+                DxType *types = bc_arena_alloc_raw(&p->m->arena, want * sizeof(DxType));
+                if (types) {
+                    if (p->m->types)
+                        __builtin_memcpy(types, p->m->types, p->m->type_count * sizeof(DxType));
+                    p->m->types = types;
+                    p->m->type_capacity = want;
+                }
+            }
+            continue;
         case TYPE_VOID: t.kind = DT_VOID; break;
         case TYPE_HALF: t.kind = DT_HALF; break;
         case TYPE_FLOAT: t.kind = DT_FLOAT; break;

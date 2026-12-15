@@ -319,7 +319,7 @@ static const DxbcRootBinding *root_binding(Compiler *c, uint32_t cls, uint32_t s
 }
 
 /* a push constant dword at a byte offset given as a uint value. */
-static uint32_t push_word(Compiler *c, uint32_t byte_offset)
+static void ensure_push(Compiler *c)
 {
     if (!c->push) {
         uint32_t array = spv_type_array_unique(&c->b, c->t_u32, 64);
@@ -330,6 +330,11 @@ static uint32_t push_word(Compiler *c, uint32_t byte_offset)
         spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
         c->push = dxil_global(c, SpvStorageClassPushConstant, block, 0);
     }
+}
+
+static uint32_t push_word(Compiler *c, uint32_t byte_offset)
+{
+    ensure_push(c);
     /* reads past the 64 dwords are clamped, as vulkan leaves them undefined. */
     uint32_t args[2] = {spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, byte_offset, dxil_uconst(c, 2)),
                         dxil_uconst(c, 63)};
@@ -338,8 +343,28 @@ static uint32_t push_word(Compiler *c, uint32_t byte_offset)
     return spv_load(&c->b, c->t_u32, ptr);
 }
 
+static uint32_t push_word_const(Compiler *c, uint32_t byte_offset)
+{
+    ensure_push(c);
+    uint32_t idx = (byte_offset >> 2) < 63u ? (byte_offset >> 2) : 63u;
+    if (c->b.block) {
+        if (c->push_cache_block != c->b.block) {
+            __builtin_memset(c->push_cache, 0, sizeof(c->push_cache));
+            c->push_cache_block = c->b.block;
+        }
+        if (c->push_cache[idx])
+            return c->push_cache[idx];
+    }
+    uint32_t w[3] = {c->push, dxil_uconst(c, 0), dxil_uconst(c, idx)};
+    uint32_t ptr = spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPushConstant, c->t_u32), w, 3);
+    uint32_t val = spv_load(&c->b, c->t_u32, ptr);
+    if (c->b.block)
+        c->push_cache[idx] = val;
+    return val;
+}
+
 /* a shader record dword, where local root signature arguments live. */
-static uint32_t record_word(Compiler *c, uint32_t byte_offset)
+static void ensure_record(Compiler *c)
 {
     if (!c->record) {
         /* direct3d records are at most 4096 bytes. */
@@ -352,8 +377,22 @@ static uint32_t record_word(Compiler *c, uint32_t byte_offset)
         spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
         c->record = dxil_global(c, SpvStorageClassShaderRecordBufferKHR, block, 0);
     }
+}
+
+static uint32_t record_word(Compiler *c, uint32_t byte_offset)
+{
+    ensure_record(c);
     uint32_t w[3] = {c->record, dxil_uconst(c, 0),
                      spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, byte_offset, dxil_uconst(c, 2))};
+    uint32_t ptr =
+        spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassShaderRecordBufferKHR, c->t_u32), w, 3);
+    return spv_load(&c->b, c->t_u32, ptr);
+}
+
+static uint32_t record_word_const(Compiler *c, uint32_t byte_offset)
+{
+    ensure_record(c);
+    uint32_t w[3] = {c->record, dxil_uconst(c, 0), dxil_uconst(c, byte_offset >> 2)};
     uint32_t ptr =
         spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassShaderRecordBufferKHR, c->t_u32), w, 3);
     return spv_load(&c->b, c->t_u32, ptr);
@@ -365,18 +404,23 @@ static uint32_t root_word(Compiler *c, const DxbcRootBinding *b, uint32_t byte_o
     return b->record ? record_word(c, byte_offset) : push_word(c, byte_offset);
 }
 
+static uint32_t root_word_const(Compiler *c, const DxbcRootBinding *b, uint32_t byte_offset)
+{
+    return b->record ? record_word_const(c, byte_offset) : push_word_const(c, byte_offset);
+}
+
 /* the heap index of a table's first descriptor: a push constant, or a descriptor handle in the shader record. */
 static uint32_t table_start(Compiler *c, const DxbcRootBinding *b)
 {
     if (!b->record)
-        return push_word(c, dxil_uconst(c, b->push_offset));
+        return push_word_const(c, b->push_offset);
     uint32_t bits = c->options->handle_bits, shift = c->options->increment_shift;
-    uint32_t lo = record_word(c, dxil_uconst(c, b->push_offset));
+    uint32_t lo = record_word_const(c, b->push_offset);
     if (bits < 32)
         lo = spv_op2(&c->b, SpvOpBitwiseAnd, c->t_u32, lo, dxil_uconst(c, (1u << bits) - 1));
     uint32_t index = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, lo, dxil_uconst(c, shift));
     if (bits > 32 && shift) {
-        uint32_t hi = record_word(c, dxil_uconst(c, b->push_offset + 4));
+        uint32_t hi = record_word_const(c, b->push_offset + 4);
         hi = spv_op2(&c->b, SpvOpBitwiseAnd, c->t_u32, hi, dxil_uconst(c, (1u << (bits - 32)) - 1));
         hi = spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, hi, dxil_uconst(c, 32 - shift));
         index = spv_op2(&c->b, SpvOpBitwiseOr, c->t_u32, index, hi);
@@ -418,10 +462,20 @@ static uint32_t heap_index(Compiler *c, const Handle *h, const DxbcRootBinding *
         return nonuniform(c, h, handle_register(c, h));
     if (!b)
         return dxil_uconst(c, 0);
+    if (!h->spv_register && (dxil_is_constant(c, h->index) || dxil_is_undef(c, h->index))) {
+        uint32_t reg_val = dxil_is_undef(c, h->index) ? h->r.lower : (uint32_t)dxil_constant(c, h->index, h->r.lower);
+        uint32_t delta = b->offset + (reg_val - b->base);
+        if (b->source != DXBC_SOURCE_TABLE)
+            return nonuniform(c, h, dxil_uconst(c, delta));
+        uint32_t start = table_start(c, b);
+        return nonuniform(c, h, delta ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, start, dxil_uconst(c, delta)) : start);
+    }
     uint32_t reg = handle_register(c, h);
-    uint32_t from_base = spv_op2(&c->b, SpvOpISub, c->t_u32, reg, dxil_uconst(c, b->base));
-    uint32_t start = b->source == DXBC_SOURCE_TABLE ? table_start(c, b) : dxil_uconst(c, 0);
-    uint32_t base = spv_op2(&c->b, SpvOpIAdd, c->t_u32, start, dxil_uconst(c, b->offset));
+    uint32_t from_base = b->base ? spv_op2(&c->b, SpvOpISub, c->t_u32, reg, dxil_uconst(c, b->base)) : reg;
+    if (b->source != DXBC_SOURCE_TABLE)
+        return nonuniform(c, h, b->offset ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, dxil_uconst(c, b->offset), from_base) : from_base);
+    uint32_t start = table_start(c, b);
+    uint32_t base = b->offset ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, start, dxil_uconst(c, b->offset)) : start;
     return nonuniform(c, h, spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, from_base));
 }
 
@@ -566,15 +620,25 @@ static uint32_t image_pointer(Compiler *c, const Handle *h, uint32_t type)
                                    w, 2));
 }
 
-static uint32_t load_image(Compiler *c, const Handle *h, uint32_t type)
+static uint32_t load_image(Compiler *c, Handle *h, uint32_t type)
 {
+    if (h->img_id && h->img_type == type && h->img_block == c->b.block)
+        return h->img_id;
     uint32_t ptr = image_pointer(c, h, type);
-    return ptr ? nonuniform(c, h, spv_load(&c->b, type, ptr)) : 0;
+    uint32_t img = ptr ? nonuniform(c, h, spv_load(&c->b, type, ptr)) : 0;
+    if (img) {
+        h->img_block = c->b.block;
+        h->img_type = type;
+        h->img_id = img;
+    }
+    return img;
 }
 
 /* a heap sampler, or one of the root signature's static samplers. */
-static uint32_t load_sampler(Compiler *c, const Handle *h)
+static uint32_t load_sampler(Compiler *c, Handle *h)
 {
+    if (h->smp_id && h->smp_block == c->b.block)
+        return h->smp_id;
     uint32_t type = spv_type_sampler(&c->b);
     uint32_t ptr_type = spv_type_pointer(&c->b, SpvStorageClassUniformConstant, type);
     const DxbcRootBinding *b = binding_of(c, h);
@@ -602,7 +666,12 @@ static uint32_t load_sampler(Compiler *c, const Handle *h)
         spv_capability(&c->b, SpvCapabilitySampledImageArrayNonUniformIndexing);
     uint32_t w[2] = {var, index};
     uint32_t ptr = nonuniform(c, h, spv_op(&c->b, SpvOpAccessChain, ptr_type, w, 2));
-    return nonuniform(c, h, spv_load(&c->b, type, ptr));
+    uint32_t smp = nonuniform(c, h, spv_load(&c->b, type, ptr));
+    if (smp) {
+        h->smp_block = c->b.block;
+        h->smp_id = smp;
+    }
+    return smp;
 }
 
 /* a uvec2 device address as a physical storage pointer of the type. */
@@ -615,8 +684,8 @@ static uint32_t address_pointer(Compiler *c, uint32_t address, uint32_t pointer_
 
 static uint32_t root_address(Compiler *c, const DxbcRootBinding *b)
 {
-    uint32_t parts[2] = {root_word(c, b, dxil_uconst(c, b->push_offset)),
-                         root_word(c, b, dxil_uconst(c, b->push_offset + 4))};
+    uint32_t parts[2] = {root_word_const(c, b, b->push_offset),
+                         root_word_const(c, b, b->push_offset + 4)};
     return dxil_vector(c, c->t_u32, parts, 2);
 }
 
@@ -636,8 +705,9 @@ static uint32_t heap_record(Compiler *c, uint32_t index, uint32_t half)
         dxil_decorate(c, c->records, SpvDecorationDescriptorSet, DXBC_ROOT_SET_RECORDS);
         dxil_decorate(c, c->records, SpvDecorationBinding, 0);
     }
-    uint32_t at = spv_op2(&c->b, SpvOpIAdd, c->t_u32,
-                          spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, index, dxil_uconst(c, 1)), dxil_uconst(c, half));
+    uint32_t at = spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, index, dxil_uconst(c, 1));
+    if (half)
+        at = spv_op2(&c->b, SpvOpIAdd, c->t_u32, at, dxil_uconst(c, half));
     uint32_t w[3] = {c->records, dxil_uconst(c, 0), at};
     uint32_t ptr = spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassStorageBuffer, v4), w, 3);
     return spv_load(&c->b, v4, ptr);
@@ -650,9 +720,11 @@ static uint32_t uvec2_of(Compiler *c, uint32_t v, uint32_t first)
 }
 
 /* the pointer type of a word or vec4 array at a device address. */
-static uint32_t root_array_pointer(Compiler *c, uint32_t element, uint32_t stride)
+static uint32_t root_array_pointer(Compiler *c, uint32_t element, uint32_t stride, int readonly)
 {
-    uint32_t *cached = stride == 16 ? &c->root_vec4_pointer : stride == 8 ? &c->root_qword_pointer : &c->root_word_pointer;
+    uint32_t *cached = readonly
+        ? (stride == 16 ? &c->root_vec4_ro_pointer : stride == 8 ? &c->root_qword_ro_pointer : &c->root_word_ro_pointer)
+        : (stride == 16 ? &c->root_vec4_pointer : stride == 8 ? &c->root_qword_pointer : &c->root_word_pointer);
     if (*cached)
         return *cached;
     uint32_t array = spv_type_runtime_array_unique(&c->b, element);
@@ -660,6 +732,8 @@ static uint32_t root_array_pointer(Compiler *c, uint32_t element, uint32_t strid
     uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
     uint32_t offset = 0;
     spv_member_decorate(&c->b, block, 0, SpvDecorationOffset, &offset, 1);
+    if (readonly)
+        spv_member_decorate(&c->b, block, 0, SpvDecorationNonWritable, nullptr, 0);
     spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
     return *cached = spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, block);
 }
@@ -673,11 +747,13 @@ typedef struct Memory {
     int constants;
     uint32_t push_offset;
     uint8_t record;
+    uint8_t readonly;
 } Memory;
 
-static int memory_of(Compiler *c, const Handle *h, Memory *out)
+static int memory_of(Compiler *c, Handle *h, Memory *out)
 {
     __builtin_memset(out, 0, sizeof(*out));
+    out->readonly = h->r.cls != CLASS_UAV;
     const DxbcRootBinding *b = binding_of(c, h);
     if (!h->heap && !b)
         return -1;
@@ -687,16 +763,24 @@ static int memory_of(Compiler *c, const Handle *h, Memory *out)
         out->record = b->record;
         return 0;
     }
-    if (b && b->source == DXBC_SOURCE_ADDRESS) {
-        out->address = root_address(c, b);
+    if (h->mem_address && h->mem_block == c->b.block) {
+        out->address = h->mem_address;
+        out->size = h->mem_size;
+        out->counter = h->mem_counter;
         return 0;
     }
-    uint32_t index = heap_index(c, h, b);
-    uint32_t record = heap_record(c, index, 0);
-    out->address = uvec2_of(c, record, 0);
-    out->size = dxil_extract(c, c->t_u32, record, 2);
-    if (h->r.cls == CLASS_UAV)
-        out->counter = uvec2_of(c, heap_record(c, index, 1), 0);
+    if (b && b->source == DXBC_SOURCE_ADDRESS) {
+        out->address = root_address(c, b);
+    } else {
+        uint32_t index = heap_index(c, h, b);
+        uint32_t record = heap_record(c, index, 0);
+        out->address = uvec2_of(c, record, 0);
+        out->size = dxil_extract(c, c->t_u32, record, 2);
+    }
+    h->mem_block = c->b.block;
+    h->mem_address = out->address;
+    h->mem_size = out->size;
+    h->mem_counter = out->counter;
     return 0;
 }
 
@@ -712,9 +796,9 @@ uint32_t dxil_acceleration_structure(Compiler *c, uint32_t handle)
                    spv_type_opaque(&c->b, SpvOpTypeAccelerationStructureKHR), m.address);
 }
 
-static uint32_t word_pointer(Compiler *c, uint32_t address, uint32_t word)
+static uint32_t word_pointer(Compiler *c, uint32_t address, uint32_t word, int readonly)
 {
-    uint32_t ptr = address_pointer(c, address, root_array_pointer(c, c->t_u32, 4));
+    uint32_t ptr = address_pointer(c, address, root_array_pointer(c, c->t_u32, 4, readonly));
     uint32_t w[3] = {ptr, dxil_uconst(c, 0), word};
     return spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, c->t_u32), w, 3);
 }
@@ -738,7 +822,7 @@ static uint32_t read_word(Compiler *c, const Memory *m, uint32_t word)
         in = word_in_bounds(c, m, word);
         word = spv_op3(&c->b, SpvOpSelect, c->t_u32, in, word, dxil_uconst(c, 0));
     }
-    uint32_t w[3] = {word_pointer(c, m->address, word), SpvMemoryAccessAlignedMask, 4};
+    uint32_t w[3] = {word_pointer(c, m->address, word, m->readonly), SpvMemoryAccessAlignedMask, 4};
     uint32_t v = spv_op(&c->b, SpvOpLoad, c->t_u32, w, 3);
     return in ? spv_op3(&c->b, SpvOpSelect, c->t_u32, in, v, dxil_uconst(c, 0)) : v;
 }
@@ -749,7 +833,7 @@ static void write_word(Compiler *c, const Memory *m, uint32_t word, uint32_t val
     uint32_t merge = 0;
     if (m->size)
         dxil_begin_if(c, word_in_bounds(c, m, word), &merge);
-    uint32_t w[4] = {word_pointer(c, m->address, word), value, SpvMemoryAccessAlignedMask, 4};
+    uint32_t w[4] = {word_pointer(c, m->address, word, 0), value, SpvMemoryAccessAlignedMask, 4};
     spv_op_void(&c->b, SpvOpStore, w, 4);
     if (merge)
         dxil_end_if(c, merge);
@@ -947,7 +1031,7 @@ static uint32_t optional_float(Compiler *c, uint32_t id)
     return dxil_convert(c, dxil_value(c, id), dxil_type(c, v->type), c->t_f32);
 }
 
-static uint32_t sampled_image(Compiler *c, const Handle *h, const Handle *s, int depth, uint32_t *type)
+static uint32_t sampled_image(Compiler *c, Handle *h, Handle *s, int depth, uint32_t *type)
 {
     *type = image_type(c, h, depth, 0);
     uint32_t image = load_image(c, h, *type);
@@ -1251,6 +1335,29 @@ static void write_value(Compiler *c, const Memory *m, uint32_t address, uint32_t
     write_word(c, m, word, value);
 }
 
+static uint32_t structured_align(Compiler *c, const Handle *h, uint32_t offset_op)
+{
+    if (h->r.kind != RK_STRUCTURED_BUFFER || !h->r.stride)
+        return 4;
+    if (!dxil_is_constant(c, offset_op) && !dxil_is_undef(c, offset_op))
+        return 4;
+    uint64_t off = dxil_is_undef(c, offset_op) ? 0 : dxil_constant(c, offset_op, 1);
+    if ((h->r.stride & 15) == 0 && (off & 15) == 0)
+        return 16;
+    if ((h->r.stride & 7) == 0 && (off & 7) == 0)
+        return 8;
+    return 4;
+}
+
+static uint32_t word_to_member(Compiler *c, uint32_t wi, uint32_t type)
+{
+    if (type == c->t_u32)
+        return wi;
+    if (type == c->t_bool)
+        return spv_op2(&c->b, SpvOpINotEqual, c->t_bool, wi, dxil_uconst(c, 0));
+    return spv_op1(&c->b, SpvOpBitcast, type, wi);
+}
+
 /* bufferLoad and rawBufferLoad: a typed buffer's texel, or the raw or structured components the call uses. */
 static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
 {
@@ -1270,8 +1377,79 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
         return -1;
     uint32_t base = byte_address(c, h, ins->ops[3], ins->ops[4]);
     uint32_t mask = used_parts(c, ins);
-    if (op == 139)
+    uint32_t align = 4;
+    if (op == 139) {
         mask &= (uint32_t)dxil_constant(c, ins->ops[5], 0xF) | 0x10;
+        if (ins->count > 6 && h->r.kind == RK_STRUCTURED_BUFFER && h->r.stride) {
+            uint32_t a = (uint32_t)dxil_constant(c, ins->ops[6], 4);
+            if (a >= 16 && (h->r.stride & 15) == 0)
+                align = 16;
+            else if (a >= 8 && (h->r.stride & 7) == 0)
+                align = 8;
+        }
+    } else if (op == 68) {
+        align = structured_align(c, h, ins->ops[4]);
+    }
+    uint32_t dx0;
+    member_type(c, ins, 0, &dx0);
+    uint32_t used4 = mask & 0xF;
+    /* fast 128-bit vector load when 16-byte alignment is guaranteed and lane 3 is needed. */
+    if (!m.constants && align >= 16 && (used4 & 0x8) && (used4 & 0x7) && type_bytes(c, dx0) == 4) {
+        uint32_t v4 = c->t_uvec[4], in = 0;
+        uint32_t row = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 4));
+        if (m.size) {
+            in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, row,
+                         spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 4)));
+            row = spv_op3(&c->b, SpvOpSelect, c->t_u32, in, row, dxil_uconst(c, 0));
+        }
+        uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, v4, 16, m.readonly));
+        uint32_t w[3] = {ptr, dxil_uconst(c, 0), row};
+        uint32_t elem =
+            spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v4), w, 3);
+        uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 16};
+        uint32_t v = spv_op(&c->b, SpvOpLoad, v4, l, 3);
+        if (in)
+            v = spv_op3(&c->b, SpvOpSelect, v4, in, v, spv_const_null(&c->b, v4));
+        uint32_t parts[5];
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t dx, type = member_type(c, ins, i, &dx);
+            parts[i] = (used4 & (1u << i)) ? word_to_member(c, dxil_extract(c, c->t_u32, v, i), type)
+                                           : spv_const_null(&c->b, type);
+        }
+        parts[4] = dxil_uconst(c, 0);
+        dxil_set_parts(c, ins->value, parts, 5);
+        return 0;
+    }
+    /* fast 64-bit vector load when 8-byte alignment is guaranteed for lanes 0..1 or 2..3. */
+    if (!m.constants && align >= 8 && (used4 == 0x3 || used4 == 0xC) && type_bytes(c, dx0) == 4) {
+        uint32_t half = used4 == 0xC ? 1 : 0;
+        uint32_t v2 = c->t_uvec[2], in = 0;
+        uint32_t pair = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 3));
+        if (half)
+            pair = spv_op2(&c->b, SpvOpIAdd, c->t_u32, pair, dxil_uconst(c, 1));
+        if (m.size) {
+            in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, pair,
+                         spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 3)));
+            pair = spv_op3(&c->b, SpvOpSelect, c->t_u32, in, pair, dxil_uconst(c, 0));
+        }
+        uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, v2, 8, m.readonly));
+        uint32_t w[3] = {ptr, dxil_uconst(c, 0), pair};
+        uint32_t elem =
+            spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v2), w, 3);
+        uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 8};
+        uint32_t v = spv_op(&c->b, SpvOpLoad, v2, l, 3);
+        if (in)
+            v = spv_op3(&c->b, SpvOpSelect, v2, in, v, spv_const_null(&c->b, v2));
+        uint32_t parts[5];
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t dx, type = member_type(c, ins, i, &dx);
+            parts[i] = (used4 & (1u << i)) ? word_to_member(c, dxil_extract(c, c->t_u32, v, i - half * 2), type)
+                                           : spv_const_null(&c->b, type);
+        }
+        parts[4] = dxil_uconst(c, 0);
+        dxil_set_parts(c, ins->value, parts, 5);
+        return 0;
+    }
     uint32_t parts[5];
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t dx, type = member_type(c, ins, i, &dx);
@@ -1279,7 +1457,7 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
             parts[i] = spv_const_null(&c->b, type);
             continue;
         }
-        uint32_t address = spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, i * type_bytes(c, dx)));
+        uint32_t address = i ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, i * type_bytes(c, dx))) : base;
         parts[i] = read_value(c, &m, address, dx);
     }
     parts[4] = dxil_uconst(c, 0);
@@ -1288,7 +1466,7 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
 }
 
 /* bufferStore and rawBufferStore: the masked components of a value. */
-static int buffer_store(Compiler *c, const DxInst *ins)
+static int buffer_store(Compiler *c, const DxInst *ins, uint32_t op)
 {
     Handle *h = handle_of(c, ins->ops[2]);
     if (!h)
@@ -1305,13 +1483,116 @@ static int buffer_store(Compiler *c, const DxInst *ins)
     if (memory_of(c, h, &m))
         return -1;
     uint32_t base = byte_address(c, h, ins->ops[3], ins->ops[4]);
+    uint32_t align = 4;
+    if (op == 140 && ins->count > 10 && h->r.kind == RK_STRUCTURED_BUFFER && h->r.stride) {
+        uint32_t a = (uint32_t)dxil_constant(c, ins->ops[10], 4);
+        if (a >= 16 && (h->r.stride & 15) == 0)
+            align = 16;
+        else if (a >= 8 && (h->r.stride & 7) == 0)
+            align = 8;
+    } else if (op == 69) {
+        align = structured_align(c, h, ins->ops[4]);
+    }
+    const DxValue *v0 = (mask & 1) ? dx_value(&c->m, c->f, ins->ops[5]) : nullptr;
+    /* fast 128-bit vector store when 16-byte alignment is guaranteed for 4 32-bit components. */
+    if (align >= 16 && (mask & 0xF) == 0xF && v0 && type_bytes(c, v0->type) == 4) {
+        uint32_t vals[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            const DxValue *vi = dx_value(&c->m, c->f, ins->ops[5 + i]);
+            if (!vi)
+                return dxil_fail(c, "a store of nothing");
+            uint32_t type = dxil_type(c, vi->type), val = dxil_value(c, ins->ops[5 + i]);
+            if (type == c->t_bool)
+                val = spv_op3(&c->b, SpvOpSelect, c->t_u32, val, dxil_uconst(c, 1), dxil_uconst(c, 0));
+            else if (type != c->t_u32)
+                val = spv_op1(&c->b, SpvOpBitcast, c->t_u32, val);
+            vals[i] = val;
+        }
+        uint32_t v4 = c->t_uvec[4], merge = 0;
+        uint32_t row = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 4));
+        if (m.size) {
+            uint32_t rows = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 4));
+            dxil_begin_if(c, spv_op2(&c->b, SpvOpULessThan, c->t_bool, row, rows), &merge);
+        }
+        uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, v4, 16, 0));
+        uint32_t w[3] = {ptr, dxil_uconst(c, 0), row};
+        uint32_t elem =
+            spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v4), w, 3);
+        uint32_t st[4] = {elem, dxil_vector(c, c->t_u32, vals, 4), SpvMemoryAccessAlignedMask, 16};
+        spv_op_void(&c->b, SpvOpStore, st, 4);
+        if (merge)
+            dxil_end_if(c, merge);
+        return 0;
+    }
+    /* fast 64-bit vector store when 8-byte alignment is guaranteed for 2 32-bit components. */
+    if (align >= 8 && (mask & 0xF) == 0x3 && v0 && type_bytes(c, v0->type) == 4) {
+        uint32_t vals[2];
+        for (uint32_t i = 0; i < 2; i++) {
+            const DxValue *vi = dx_value(&c->m, c->f, ins->ops[5 + i]);
+            if (!vi)
+                return dxil_fail(c, "a store of nothing");
+            uint32_t type = dxil_type(c, vi->type), val = dxil_value(c, ins->ops[5 + i]);
+            if (type == c->t_bool)
+                val = spv_op3(&c->b, SpvOpSelect, c->t_u32, val, dxil_uconst(c, 1), dxil_uconst(c, 0));
+            else if (type != c->t_u32)
+                val = spv_op1(&c->b, SpvOpBitcast, c->t_u32, val);
+            vals[i] = val;
+        }
+        uint32_t v2 = c->t_uvec[2], merge = 0;
+        uint32_t pair = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 3));
+        if (m.size) {
+            uint32_t pairs = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 3));
+            dxil_begin_if(c, spv_op2(&c->b, SpvOpULessThan, c->t_bool, pair, pairs), &merge);
+        }
+        uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, v2, 8, 0));
+        uint32_t w[3] = {ptr, dxil_uconst(c, 0), pair};
+        uint32_t elem =
+            spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v2), w, 3);
+        uint32_t st[4] = {elem, dxil_vector(c, c->t_u32, vals, 2), SpvMemoryAccessAlignedMask, 8};
+        spv_op_void(&c->b, SpvOpStore, st, 4);
+        if (merge)
+            dxil_end_if(c, merge);
+        return 0;
+    }
+    /* coalesce 2..4 contiguous 32-bit stores under one bounds check to avoid 4x CFG block explosion. */
+    if (m.size && (mask == 0x3 || mask == 0x7 || mask == 0xF) && v0 && type_bytes(c, v0->type) == 4) {
+        uint32_t n = mask == 0xF ? 4 : mask == 0x7 ? 3 : 2;
+        uint32_t vals[4];
+        for (uint32_t i = 0; i < n; i++) {
+            const DxValue *vi = dx_value(&c->m, c->f, ins->ops[5 + i]);
+            if (!vi)
+                return dxil_fail(c, "a store of nothing");
+            uint32_t type = dxil_type(c, vi->type), val = dxil_value(c, ins->ops[5 + i]);
+            if (type == c->t_bool)
+                val = spv_op3(&c->b, SpvOpSelect, c->t_u32, val, dxil_uconst(c, 1), dxil_uconst(c, 0));
+            else if (type != c->t_u32)
+                val = spv_op1(&c->b, SpvOpBitcast, c->t_u32, val);
+            vals[i] = val;
+        }
+        uint32_t word0 = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 2));
+        uint32_t words = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 2));
+        uint32_t last = spv_op2(&c->b, SpvOpIAdd, c->t_u32, word0, dxil_uconst(c, n - 1));
+        uint32_t merge = 0;
+        dxil_begin_if(c, spv_op2(&c->b, SpvOpULessThan, c->t_bool, last, words), &merge);
+        uint32_t base_ptr = address_pointer(c, m.address, root_array_pointer(c, c->t_u32, 4, 0));
+        uint32_t p_u32 = spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, c->t_u32);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t wi = i ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, word0, dxil_uconst(c, i)) : word0;
+            uint32_t ac[3] = {base_ptr, dxil_uconst(c, 0), wi};
+            uint32_t ep = spv_op(&c->b, SpvOpAccessChain, p_u32, ac, 3);
+            uint32_t st[4] = {ep, vals[i], SpvMemoryAccessAlignedMask, 4};
+            spv_op_void(&c->b, SpvOpStore, st, 4);
+        }
+        dxil_end_if(c, merge);
+        return 0;
+    }
     for (uint32_t i = 0; i < 4; i++) {
         if (!(mask & (1u << i)))
             continue;
         const DxValue *v = dx_value(&c->m, c->f, ins->ops[5 + i]);
         if (!v)
             return dxil_fail(c, "a store of nothing");
-        uint32_t address = spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, i * type_bytes(c, v->type)));
+        uint32_t address = i ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, i * type_bytes(c, v->type))) : base;
         write_value(c, &m, address, dxil_value(c, ins->ops[5 + i]), v->type);
     }
     return 0;
@@ -1336,6 +1617,61 @@ static int buffer_vector(Compiler *c, const DxInst *ins, int store)
         return -1;
     uint32_t base = byte_address(c, h, ins->ops[3], ins->ops[4]), parts[4];
     uint32_t value = store ? dxil_value(c, ins->ops[5]) : 0, type = dxil_type(c, dx);
+    uint32_t align_op = store ? 7 : 5;
+    uint32_t align = 4;
+    if (ins->count > align_op && h->r.kind == RK_STRUCTURED_BUFFER && h->r.stride) {
+        uint32_t a = (uint32_t)dxil_constant(c, ins->ops[align_op], 4);
+        if (a >= 16 && (h->r.stride & 15) == 0)
+            align = 16;
+        else if (a >= 8 && (h->r.stride & 7) == 0)
+            align = 8;
+    }
+    uint32_t smask = store && ins->count > 6 ? (uint32_t)dxil_constant(c, ins->ops[6], 0xF) : 0xF;
+    if (!m.constants && type != c->t_bool && type_bytes(c, dx) == 4 &&
+        ((n == 4 && align >= 16 && (!store || (smask & 0xF) == 0xF)) ||
+         (n == 2 && align >= 8 && (!store || (smask & 0x3) == 0x3)))) {
+        uint32_t vt = n == 4 ? c->t_uvec[4] : c->t_uvec[2];
+        uint32_t shift = n == 4 ? 4 : 3;
+        uint32_t stride = n == 4 ? 16 : 8;
+        uint32_t idx = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, shift));
+        if (store) {
+            uint32_t merge = 0;
+            if (m.size) {
+                uint32_t lim = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, shift));
+                dxil_begin_if(c, spv_op2(&c->b, SpvOpULessThan, c->t_bool, idx, lim), &merge);
+            }
+            uint32_t uval = type == c->t_u32 ? value : spv_op1(&c->b, SpvOpBitcast, vt, value);
+            uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, vt, stride, 0));
+            uint32_t w[3] = {ptr, dxil_uconst(c, 0), idx};
+            uint32_t elem =
+                spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, vt), w, 3);
+            uint32_t st[4] = {elem, uval, SpvMemoryAccessAlignedMask, stride};
+            spv_op_void(&c->b, SpvOpStore, st, 4);
+            if (merge)
+                dxil_end_if(c, merge);
+            return 0;
+        } else {
+            uint32_t in = 0;
+            if (m.size) {
+                in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, idx,
+                             spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, shift)));
+                idx = spv_op3(&c->b, SpvOpSelect, c->t_u32, in, idx, dxil_uconst(c, 0));
+            }
+            uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, vt, stride, m.readonly));
+            uint32_t w[3] = {ptr, dxil_uconst(c, 0), idx};
+            uint32_t elem =
+                spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, vt), w, 3);
+            uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, stride};
+            uint32_t v = spv_op(&c->b, SpvOpLoad, vt, l, 3);
+            if (in)
+                v = spv_op3(&c->b, SpvOpSelect, vt, in, v, spv_const_null(&c->b, vt));
+            uint32_t res_t = spv_type_vector(&c->b, type, n);
+            uint32_t out = type == c->t_u32 ? v : spv_op1(&c->b, SpvOpBitcast, res_t, v);
+            uint32_t result[2] = {out, dxil_uconst(c, 0)};
+            dxil_set_parts(c, ins->value, result, 2);
+            return 0;
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t address = spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, i * type_bytes(c, dx)));
         if (store)
@@ -1384,23 +1720,81 @@ static int cbuffer_load(Compiler *c, const DxInst *ins, uint32_t op)
                 words[i] = m.record ? record_word(c, spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, 4 * i)))
                                     : push_word(c, spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, 4 * i)));
     } else if (needed) {
-        uint32_t v4 = c->t_uvec[4], in = 0;
-        if (m.size) {
-            in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, row,
-                         spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 4)));
+        int can_cache = h->cbv_block && h->cbv_block == c->b.block;
+        if (!can_cache) {
+            h->cbv_block = c->b.block;
+            h->cbv_rows = m.size ? spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 4)) : 0;
+            h->cbv_ptr_u32 = 0;
+            h->cbv_ptr_uvec2 = 0;
+            h->cbv_ptr_uvec4 = 0;
+        }
+        int save_ptr = (c->b.block == h->cbv_block);
+        /* every valid D3D12 CBV is >= 256 bytes (16 rows) and null CBVs point to 64 KiB of zeros. */
+        int safe_const = dxil_is_constant(c, ins->ops[3]) && dxil_constant(c, ins->ops[3], 16) < 16;
+        uint32_t in = 0;
+        if (m.size && !safe_const) {
+            in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, row, h->cbv_rows);
             row = spv_op3(&c->b, SpvOpSelect, c->t_u32, in, row, dxil_uconst(c, 0));
         }
-        uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, v4, 16));
-        uint32_t w[3] = {ptr, dxil_uconst(c, 0), row};
-        uint32_t elem =
-            spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v4), w, 3);
-        uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 16};
-        uint32_t v = spv_op(&c->b, SpvOpLoad, v4, l, 3);
-        if (in)
-            v = spv_op3(&c->b, SpvOpSelect, v4, in, v, spv_const_null(&c->b, v4));
-        for (uint32_t i = 0; i < 4; i++)
-            if (needed & (1u << i))
-                words[i] = dxil_extract(c, c->t_u32, v, i);
+        if ((needed & (needed - 1)) == 0) {
+            uint32_t lane = needed == 1 ? 0 : needed == 2 ? 1 : needed == 4 ? 2 : 3;
+            uint32_t ptr = h->cbv_ptr_u32;
+            if (!ptr) {
+                ptr = address_pointer(c, m.address, root_array_pointer(c, c->t_u32, 4, 1));
+                if (save_ptr)
+                    h->cbv_ptr_u32 = ptr;
+            }
+            uint32_t idx = spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, row, dxil_uconst(c, 2));
+            if (lane)
+                idx = spv_op2(&c->b, SpvOpIAdd, c->t_u32, idx, dxil_uconst(c, lane));
+            uint32_t w[3] = {ptr, dxil_uconst(c, 0), idx};
+            uint32_t elem =
+                spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, c->t_u32), w, 3);
+            uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 4};
+            uint32_t v = spv_op(&c->b, SpvOpLoad, c->t_u32, l, 3);
+            if (in)
+                v = spv_op3(&c->b, SpvOpSelect, c->t_u32, in, v, dxil_uconst(c, 0));
+            words[lane] = v;
+        } else if (needed == 0x3 || needed == 0xC) {
+            uint32_t half = needed == 0xC ? 1 : 0;
+            uint32_t v2 = c->t_uvec[2];
+            uint32_t ptr = h->cbv_ptr_uvec2;
+            if (!ptr) {
+                ptr = address_pointer(c, m.address, root_array_pointer(c, v2, 8, 1));
+                if (save_ptr)
+                    h->cbv_ptr_uvec2 = ptr;
+            }
+            uint32_t idx = spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, row, dxil_uconst(c, 1));
+            if (half)
+                idx = spv_op2(&c->b, SpvOpIAdd, c->t_u32, idx, dxil_uconst(c, 1));
+            uint32_t w[3] = {ptr, dxil_uconst(c, 0), idx};
+            uint32_t elem =
+                spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v2), w, 3);
+            uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 8};
+            uint32_t v = spv_op(&c->b, SpvOpLoad, v2, l, 3);
+            if (in)
+                v = spv_op3(&c->b, SpvOpSelect, v2, in, v, spv_const_null(&c->b, v2));
+            words[half * 2] = dxil_extract(c, c->t_u32, v, 0);
+            words[half * 2 + 1] = dxil_extract(c, c->t_u32, v, 1);
+        } else {
+            uint32_t v4 = c->t_uvec[4];
+            uint32_t ptr = h->cbv_ptr_uvec4;
+            if (!ptr) {
+                ptr = address_pointer(c, m.address, root_array_pointer(c, v4, 16, 1));
+                if (save_ptr)
+                    h->cbv_ptr_uvec4 = ptr;
+            }
+            uint32_t w[3] = {ptr, dxil_uconst(c, 0), row};
+            uint32_t elem =
+                spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v4), w, 3);
+            uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 16};
+            uint32_t v = spv_op(&c->b, SpvOpLoad, v4, l, 3);
+            if (in)
+                v = spv_op3(&c->b, SpvOpSelect, v4, in, v, spv_const_null(&c->b, v4));
+            for (uint32_t i = 0; i < 4; i++)
+                if (needed & (1u << i))
+                    words[i] = dxil_extract(c, c->t_u32, v, i);
+        }
     }
     for (uint32_t i = 0; i < count; i++) {
         uint32_t type = member_type(c, ins, i, nullptr);
@@ -1504,7 +1898,7 @@ static uint32_t atomic_opcode(uint32_t op)
 }
 
 /* a pointer to an atomic's target, and its bounds check, 0 when it is always in bounds. */
-static uint32_t atomic_pointer(Compiler *c, const Handle *h, const DxInst *ins, uint32_t first, uint32_t *type,
+static uint32_t atomic_pointer(Compiler *c, Handle *h, const DxInst *ins, uint32_t first, uint32_t *type,
                                uint32_t *in)
 {
     *in = 0;
@@ -1522,7 +1916,7 @@ static uint32_t atomic_pointer(Compiler *c, const Handle *h, const DxInst *ins, 
                 *in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, qword, qwords);
                 qword = spv_op3(&c->b, SpvOpSelect, c->t_u32, *in, qword, dxil_uconst(c, 0));
             }
-            uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, c->t_u64, 8));
+            uint32_t ptr = address_pointer(c, m.address, root_array_pointer(c, c->t_u64, 8, 0));
             uint32_t w[3] = {ptr, dxil_uconst(c, 0), qword};
             return spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, c->t_u64),
                           w, 3);
@@ -1532,7 +1926,7 @@ static uint32_t atomic_pointer(Compiler *c, const Handle *h, const DxInst *ins, 
             *in = word_in_bounds(c, &m, word);
             word = spv_op3(&c->b, SpvOpSelect, c->t_u32, *in, word, dxil_uconst(c, 0));
         }
-        return word_pointer(c, m.address, word);
+        return word_pointer(c, m.address, word, 0);
     }
     uint32_t image, ptr, scalar;
     if (*type == c->t_u64) {
@@ -1598,12 +1992,13 @@ static int update_counter(Compiler *c, const DxInst *ins)
     Handle *h = handle_of(c, ins->ops[2]);
     if (!h)
         return -1;
-    Memory m;
-    if (memory_of(c, h, &m))
+    const DxbcRootBinding *b = binding_of(c, h);
+    if (!h->heap && !b)
         return -1;
-    if (!m.counter)
+    if (b && (b->source == DXBC_SOURCE_ADDRESS || b->source == DXBC_SOURCE_CONSTANTS))
         return dxil_fail(c, "a counter of a root descriptor");
-    uint32_t ptr = word_pointer(c, m.counter, dxil_uconst(c, 0));
+    uint32_t counter = uvec2_of(c, heap_record(c, heap_index(c, h, b), 1), 0);
+    uint32_t ptr = word_pointer(c, counter, dxil_uconst(c, 0), 0);
     uint32_t a[3] = {ptr, dxil_uconst(c, SpvScopeDevice), dxil_uconst(c, 0)};
     uint32_t r;
     if ((int8_t)dxil_constant(c, ins->ops[3], 1) > 0) {
@@ -1808,7 +2203,7 @@ int dxil_resource_op(Compiler *c, const DxInst *ins, uint32_t op)
     case 68:
     case 139: return buffer_load(c, ins, op) ? -1 : 1;
     case 69:
-    case 140: return buffer_store(c, ins) ? -1 : 1;
+    case 140: return buffer_store(c, ins, op) ? -1 : 1;
     case 303:
     case 304: return buffer_vector(c, ins, op == 304) ? -1 : 1;
     case 70: return update_counter(c, ins) ? -1 : 1;

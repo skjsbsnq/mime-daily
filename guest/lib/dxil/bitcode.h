@@ -46,6 +46,7 @@ typedef struct BcMark {
 } BcMark;
 
 void *bc_arena_alloc(BcArena *a, size_t size);
+void *bc_arena_alloc_raw(BcArena *a, size_t size);
 void bc_arena_free(BcArena *a);
 /* releases what was allocated since the mark. */
 BcMark bc_arena_mark(const BcArena *a);

@@ -662,12 +662,10 @@ void mvk_out_VkCooperativeMatrixProperties2EXT(MvkDecoder *d, VkCooperativeMatri
     s->ResultType = (VkComponentTypeKHR)mvk_get_u32(d);
 }
 
-void mvk_out_VkPhysicalDeviceGroupProperties(MvkDecoder *d, VkPhysicalDeviceGroupProperties *s)
+void mvk_out_VkExtensionProperties(MvkDecoder *d, VkExtensionProperties *s)
 {
-    mvk_out_chain(d, (void *)s->pNext);
-    s->physicalDeviceCount = (uint32_t)mvk_get_u32(d);
-    mvk_get_bytes(d, s->physicalDevices, sizeof(s->physicalDevices));
-    s->subsetAllocation = (VkBool32)mvk_get_u32(d);
+    mvk_get_bytes(d, s->extensionName, sizeof(s->extensionName));
+    s->specVersion = (uint32_t)mvk_get_u32(d);
 }
 
 void mvk_out_VkLayerProperties(MvkDecoder *d, VkLayerProperties *s)
@@ -678,10 +676,12 @@ void mvk_out_VkLayerProperties(MvkDecoder *d, VkLayerProperties *s)
     mvk_get_bytes(d, s->description, sizeof(s->description));
 }
 
-void mvk_out_VkExtensionProperties(MvkDecoder *d, VkExtensionProperties *s)
+void mvk_out_VkPhysicalDeviceGroupProperties(MvkDecoder *d, VkPhysicalDeviceGroupProperties *s)
 {
-    mvk_get_bytes(d, s->extensionName, sizeof(s->extensionName));
-    s->specVersion = (uint32_t)mvk_get_u32(d);
+    mvk_out_chain(d, (void *)s->pNext);
+    s->physicalDeviceCount = (uint32_t)mvk_get_u32(d);
+    mvk_get_bytes(d, s->physicalDevices, sizeof(s->physicalDevices));
+    s->subsetAllocation = (VkBool32)mvk_get_u32(d);
 }
 
 void mvk_out_VkPhysicalDeviceDeviceGeneratedCommandsFeaturesNV(MvkDecoder *d, VkPhysicalDeviceDeviceGeneratedCommandsFeaturesNV *s)

@@ -65,9 +65,9 @@ static void reply_VkPerformanceCounterARM(MvkEncoder *e, const VkPerformanceCoun
 static void reply_VkPerformanceCounterDescriptionARM(MvkEncoder *e, const VkPerformanceCounterDescriptionARM *s);
 static void reply_VkShaderInstrumentationMetricDescriptionARM(MvkEncoder *e, const VkShaderInstrumentationMetricDescriptionARM *s);
 static void reply_VkCooperativeMatrixProperties2EXT(MvkEncoder *e, const VkCooperativeMatrixProperties2EXT *s);
-static void reply_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s);
-static void reply_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s);
 static void reply_VkExtensionProperties(MvkEncoder *e, const VkExtensionProperties *s);
+static void reply_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s);
+static void reply_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s);
 static void reply_VkPhysicalDeviceDeviceGeneratedCommandsFeaturesNV(MvkEncoder *e, const VkPhysicalDeviceDeviceGeneratedCommandsFeaturesNV *s);
 static void reply_VkPhysicalDevicePushConstantBankFeaturesNV(MvkEncoder *e, const VkPhysicalDevicePushConstantBankFeaturesNV *s);
 static void reply_VkPhysicalDevicePushConstantBankPropertiesNV(MvkEncoder *e, const VkPhysicalDevicePushConstantBankPropertiesNV *s);
@@ -1123,12 +1123,10 @@ static void reply_VkCooperativeMatrixProperties2EXT(MvkEncoder *e, const VkCoope
     mvk_put_u32(e, (uint32_t)(s->ResultType));
 }
 
-static void reply_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s)
+static void reply_VkExtensionProperties(MvkEncoder *e, const VkExtensionProperties *s)
 {
-    mvk_reply_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->physicalDeviceCount));
-    mvk_put_bytes(e, s->physicalDevices, sizeof(s->physicalDevices));
-    mvk_put_u32(e, (uint32_t)(s->subsetAllocation));
+    mvk_put_bytes(e, s->extensionName, sizeof(s->extensionName));
+    mvk_put_u32(e, (uint32_t)(s->specVersion));
 }
 
 static void reply_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s)
@@ -1139,10 +1137,12 @@ static void reply_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s)
     mvk_put_bytes(e, s->description, sizeof(s->description));
 }
 
-static void reply_VkExtensionProperties(MvkEncoder *e, const VkExtensionProperties *s)
+static void reply_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s)
 {
-    mvk_put_bytes(e, s->extensionName, sizeof(s->extensionName));
-    mvk_put_u32(e, (uint32_t)(s->specVersion));
+    mvk_reply_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->physicalDeviceCount));
+    mvk_put_bytes(e, s->physicalDevices, sizeof(s->physicalDevices));
+    mvk_put_u32(e, (uint32_t)(s->subsetAllocation));
 }
 
 static void reply_VkPhysicalDeviceDeviceGeneratedCommandsFeaturesNV(MvkEncoder *e, const VkPhysicalDeviceDeviceGeneratedCommandsFeaturesNV *s)

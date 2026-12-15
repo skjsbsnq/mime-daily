@@ -117,6 +117,7 @@
     X(vkCmdFillBuffer)                                                                                                 \
     X(vkCmdBindShadersEXT)                                                                                             \
     X(vkCmdBindDescriptorSets)                                                                                         \
+    X(vkCmdPushDescriptorSetKHR)                                                                                       \
     X(vkCmdBindVertexBuffers2)                                                                                         \
     X(vkCmdBindIndexBuffer)                                                                                            \
     X(vkCmdDraw)                                                                                                       \
@@ -279,6 +280,7 @@ enum {
     D3D_HEAP_STORAGE_TEXEL,
     D3D_HEAP_SAMPLER,
     D3D_HEAP_UNIFORM_BUFFER,
+    D3D_HEAP_STORAGE_BUFFER,
     D3D_HEAP_KINDS
 };
 
@@ -304,6 +306,8 @@ void D3dHeapWriteImage(D3dDevice *device, UINT kind, UINT index, VkImageView vie
 void D3dHeapWriteTexel(D3dDevice *device, UINT kind, UINT index, VkBufferView view);
 void D3dHeapWriteSampler(D3dDevice *device, UINT index, VkSampler sampler);
 void D3dHeapWriteBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range);
+void D3dHeapWriteStorageBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset,
+                               VkDeviceSize range);
 /* count uniform buffer descriptors from index, each stride bytes further in the buffer. */
 void D3dHeapWriteBuffers(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize stride,
                          VkDeviceSize range, UINT count);
@@ -321,6 +325,8 @@ struct D3dResource {
     UINT eviction_priority;
     /* the submission after which the gpu no longer reads or writes it. */
     UINT64 last_use;
+    /* unique monotonic id, so context hazard tables never hold dangling pointers. */
+    UINT64 id;
     /* the last recording command list to note its use, so each list notes it once. */
     UINT64 list_mark;
     /* incremented whenever CPU or GPU commands modify a non-shared texture, queried by d2d1.dll. */
@@ -374,7 +380,7 @@ struct D3dResource {
         ID3D11Texture2D1 texture2d;
         ID3D11Texture3D1 texture3d;
     } u;
-    BOOL swapchain;
+    D3dSwapChain *swapchain;
     /* A direct swap chain rotates WSI images under this resource's COM identity. */
     VkImage backing_image;
     SRWLOCK swapchain_views_lock;
@@ -700,6 +706,7 @@ struct D3dDevice {
     BOOL has_divisor, has_zero_divisor, has_statistics, has_precise_occlusion, has_so_queries;
     BOOL has_logic_op, has_depth_bounds, has_geometry, has_tessellation;
     BOOL has_null_descriptor;
+    BOOL has_push_descriptor;
     UINT inf_nan_widths;
     BOOL fast_math;
     BOOL lazy_shader_stages;
@@ -770,6 +777,7 @@ struct D3dDevice {
     D3dHeap heap;
     VkDescriptorSetLayout heap_layout;
     VkDescriptorSetLayout table_layout;
+    VkDescriptorSetLayout cb_layout;
     VkPipelineLayout pipeline_layout;
     VkDescriptorPool heap_pool;
     VkDescriptorPool table_pool;
@@ -943,6 +951,28 @@ struct D3dContext {
     VkImage clear_images[16];
     UINT clear_image_count;
     BOOL state_dirty;
+    /* per-resource hazard table on the immediate context, keyed by resource id. */
+#define D3D_HAZARD_SLOTS 512
+#define D3D_PENDING_CLEARS 16
+    struct D3dHazardEntry {
+        UINT64 id;
+        VkPipelineStageFlags2 write_stages;
+        VkAccessFlags2 write_access;
+        VkPipelineStageFlags2 visible_to;
+        VkPipelineStageFlags2 read_stages;
+        UINT write_sub;
+    } hazards[D3D_HAZARD_SLOTS];
+    USHORT hazard_active[D3D_HAZARD_SLOTS];
+    UINT hazard_count;
+    BOOL rp_wrote_dsv;
+    BOOL rp_wrote_uav;
+    BOOL rp_wrote_so;
+    struct D3dPendingClear {
+        D3dView *view;
+        VkImageAspectFlags aspects;
+        VkClearValue value;
+    } pending_clears[D3D_PENDING_CLEARS];
+    UINT pending_clear_count;
     /* the dynamic state set in the command buffer, so draws set only what changed. */
     struct {
         UINT discard, cull, front, polygon, bias_enable, clamp, clip, topology, restart, points, stream;
@@ -959,9 +989,14 @@ struct D3dContext {
     UINT table_offsets[D3D_STAGES];
     BOOL tables_bound[2];
     BOOL heap_bound[2];
+    struct {
+        VkBuffer buffer;
+        VkDeviceSize offset, range;
+        BOOL valid;
+    } pushed_cb[2][DXBC_DIRECT_CB_BINDINGS];
     BOOL compute_bound;
-    /* the bound geometry shader, maybe a stream output variant made from a vertex shader. */
-    VkShaderEXT bound_gs, bound_ps;
+    /* the bound shaders, to avoid redundant binds. */
+    VkShaderEXT bound_gs, bound_ps, bound_cs;
     BOOL xfb_active;
     UINT render_samples;
     UINT render_color_count;
@@ -1096,7 +1131,7 @@ VkCommandBuffer D3dContextCommands(D3dContext *context, BOOL transfer);
 VkCommandBuffer D3dContextCommandsRaw(D3dContext *context, BOOL transfer);
 VkCommandBuffer D3dContextOverwriteCommands(D3dContext *context, const D3dResource *overwrite);
 VkCommandBuffer D3dContextClearCommands(D3dContext *context, const D3dResource *resource, BOOL full);
-void D3dContextCleared(D3dContext *context, const D3dResource *resource);
+void D3dContextCleared(D3dContext *context, const D3dView *view);
 void D3dContextFlush(D3dContext *context);
 void D3dContextUnbindResource(D3dContext *context, D3dResource *resource);
 void D3dContextRefreshResource(D3dContext *context, D3dResource *resource);
@@ -1121,6 +1156,15 @@ const D3dRingSlice *D3dContextListDiscard(D3dContext *context, D3dResource *reso
 void D3dContextBufferRange(const D3dContext *context, const D3dResource *resource, VkBuffer *buffer,
                            VkDeviceSize *offset);
 void D3dBarrier(VkCommandBuffer cmd, D3dDevice *device);
+void D3dBarrierScoped(VkCommandBuffer cmd, D3dDevice *device, VkPipelineStageFlags2 src_stage,
+                      VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
+void D3dContextFlushClears(D3dContext *context);
+void D3dContextSyncTransfer(D3dContext *context, VkCommandBuffer cmd, D3dResource *src, D3dResource *dst,
+                            UINT dst_sub, VkPipelineStageFlags2 stage);
+void D3dContextMarkTransfer(D3dContext *context, D3dResource *src, D3dResource *dst, UINT dst_sub,
+                            VkPipelineStageFlags2 stage);
+void D3dContextEndRendering(D3dContext *context);
+BOOL D3dContextQueueClear(D3dContext *context, D3dView *view, VkImageAspectFlags aspects, const VkClearValue *value);
 
 /* states.c, shader.c, query.c: creation. */
 HRESULT D3dCreateBlendState(D3dDevice *device, const D3D11_BLEND_DESC1 *desc, D3dBlendState **out);
@@ -1179,6 +1223,7 @@ HRESULT D3dCreateSwapChain(D3dDevice *device, IDXGIFactory *factory, HWND window
                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen, IDXGISwapChain1 **out);
 HRESULT D3dCreateCompositionSwapChain(D3dDevice *device, IDXGIFactory *factory, HANDLE surface,
                                      const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGISwapChain1 **out);
+void D3dSwapChainInternalRelease(D3dSwapChain *sc);
 
 /* video.c: direct3d 11 video over the host's decode queue. */
 void D3dVideoProbe(D3dDevice *device);

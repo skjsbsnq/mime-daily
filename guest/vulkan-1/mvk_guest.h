@@ -28,6 +28,8 @@ struct VkInstance_T {
     struct VkPhysicalDevice_T *physical[16];
 };
 
+typedef struct MvkPhysicalCache MvkPhysicalCache;
+
 struct VkPhysicalDevice_T {
     MvkObject obj;
     VkInstance instance;
@@ -35,6 +37,7 @@ struct VkPhysicalDevice_T {
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     uint32_t memory_known;
+    MvkPhysicalCache *cache;
 };
 
 struct VkQueue_T {
@@ -49,12 +52,14 @@ struct VkQueue_T {
 };
 
 typedef struct MvkStreamPool MvkStreamPool;
+typedef struct MvkDeviceCache MvkDeviceCache;
 
 struct VkDevice_T {
     MvkObject obj;
     VkPhysicalDevice physical;
     struct VkQueue_T *queues;
     MvkStreamPool *streams;
+    MvkDeviceCache *cache;
 };
 
 struct VkCommandBuffer_T {
@@ -123,6 +128,7 @@ typedef struct MvkProc {
     int physical;
 } MvkProc;
 extern const MvkProc mvk_procs[];
+extern const size_t mvk_proc_count;
 /* video.c: private commands. */
 extern const MvkProc mvk_video_procs[];
 /* share.c: memory and semaphores shared with other processes' devices. */
@@ -151,6 +157,38 @@ VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceProperties(VkPhysicalDevic
                                                                  VkPhysicalDeviceProperties *properties);
 VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physical,
                                                                   VkPhysicalDeviceProperties2 *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFeatures(VkPhysicalDevice physical,
+                                                               VkPhysicalDeviceFeatures *features);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physical,
+                                                                VkPhysicalDeviceFeatures2 *features);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physical, VkFormat format,
+                                                                       VkFormatProperties *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physical, VkFormat format,
+                                                                        VkFormatProperties2 *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physical, uint32_t *count,
+                                                                            VkQueueFamilyProperties *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physical, uint32_t *count,
+                                                                             VkQueueFamilyProperties2 *properties);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkGetPhysicalDeviceImageFormatProperties(
+    VkPhysicalDevice physical, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage,
+    VkImageCreateFlags flags, VkImageFormatProperties *properties);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkGetPhysicalDeviceImageFormatProperties2(
+    VkPhysicalDevice physical, const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties(
+    VkPhysicalDevice physical, VkFormat format, VkImageType type, VkSampleCountFlagBits samples,
+    VkImageUsageFlags usage, VkImageTiling tiling, uint32_t *count, VkSparseImageFormatProperties *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties2(
+    VkPhysicalDevice physical, const VkPhysicalDeviceSparseImageFormatInfo2 *info, uint32_t *count,
+    VkSparseImageFormatProperties2 *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceExternalBufferProperties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalBufferInfo *info, VkExternalBufferProperties *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceExternalFenceProperties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalFenceInfo *info, VkExternalFenceProperties *properties);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetPhysicalDeviceExternalSemaphoreProperties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalSemaphoreInfo *info,
+    VkExternalSemaphoreProperties *properties);
+VKAPI_ATTR VkDeviceSize VKAPI_CALL mvk_raw_vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physical,
+                                                                                VkDescriptorType type);
 VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *info,
                                                            const VkAllocationCallbacks *allocator, VkCommandPool *pool);
 VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateDescriptorSetLayout(VkDevice device,
@@ -159,6 +197,51 @@ VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateDescriptorSetLayout(VkDevice devi
                                                                    VkDescriptorSetLayout *layout);
 VKAPI_ATTR void VKAPI_CALL mvk_raw_vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout,
                                                                 const VkAllocationCallbacks *allocator);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info,
+                                                      const VkAllocationCallbacks *allocator, VkBuffer *buffer);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkDestroyBuffer(VkDevice device, VkBuffer buffer,
+                                                   const VkAllocationCallbacks *allocator);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer,
+                                                                 VkMemoryRequirements *requirements);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetBufferMemoryRequirements2(VkDevice device,
+                                                                  const VkBufferMemoryRequirementsInfo2 *info,
+                                                                  VkMemoryRequirements2 *requirements);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDeviceBufferMemoryRequirements(VkDevice device,
+                                                                       const VkDeviceBufferMemoryRequirements *info,
+                                                                       VkMemoryRequirements2 *requirements);
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL mvk_raw_vkGetBufferDeviceAddress(VkDevice device,
+                                                                       const VkBufferDeviceAddressInfo *info);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateImage(VkDevice device, const VkImageCreateInfo *info,
+                                                     const VkAllocationCallbacks *allocator, VkImage *image);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkDestroyImage(VkDevice device, VkImage image,
+                                                  const VkAllocationCallbacks *allocator);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetImageMemoryRequirements(VkDevice device, VkImage image,
+                                                                VkMemoryRequirements *requirements);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetImageMemoryRequirements2(VkDevice device,
+                                                                 const VkImageMemoryRequirementsInfo2 *info,
+                                                                 VkMemoryRequirements2 *requirements);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDeviceImageMemoryRequirements(VkDevice device,
+                                                                      const VkDeviceImageMemoryRequirements *info,
+                                                                      VkMemoryRequirements2 *requirements);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDescriptorSetLayout layout,
+                                                                   VkDeviceSize *size);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice device,
+                                                                            VkDescriptorSetLayout layout,
+                                                                            uint32_t binding, VkDeviceSize *offset);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *info,
+                                                          const VkAllocationCallbacks *allocator,
+                                                          VkRenderPass *render_pass);
+VKAPI_ATTR VkResult VKAPI_CALL mvk_raw_vkCreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2 *info,
+                                                           const VkAllocationCallbacks *allocator,
+                                                           VkRenderPass *render_pass);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkDestroyRenderPass(VkDevice device, VkRenderPass render_pass,
+                                                       const VkAllocationCallbacks *allocator);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetRenderAreaGranularity(VkDevice device, VkRenderPass render_pass,
+                                                              VkExtent2D *granularity);
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heap_index,
+                                                                      uint32_t local_device_index,
+                                                                      uint32_t remote_device_index,
+                                                                      VkPeerMemoryFeatureFlags *features);
 
 
 #endif

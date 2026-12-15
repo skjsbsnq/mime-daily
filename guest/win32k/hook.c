@@ -333,7 +333,7 @@ LRESULT NTAPI NtUserCallNextHookEx(int code, WPARAM wparam, LPARAM lparam, BOOL 
 #define WINEVENT_SKIPOWNPROCESS 0x0002u
 #define WINEVENT_INCONTEXT 0x0004u
 #define WINEVENT_ALL_FLAGS 0x000Fu
-#define WINEVENT_PENDING_MAX 256
+#define WINEVENT_PENDING_MAX 4096 /* per receiving thread */
 
 typedef struct EVENTHOOK {
     USER_OBJECT Header;
@@ -349,7 +349,7 @@ typedef struct EVENTHOOK {
 } EVENTHOOK;
 
 typedef struct PENDING_WINEVENT {
-    W32THREAD *Thread;
+    struct PENDING_WINEVENT *Next;
     HANDLE Hook;
     DWORD Event;
     HWND Hwnd;
@@ -360,8 +360,34 @@ typedef struct PENDING_WINEVENT {
 } PENDING_WINEVENT;
 
 static LIST_ENTRY g_event_hooks = {&g_event_hooks, &g_event_hooks};
-static PENDING_WINEVENT g_event_pending[WINEVENT_PENDING_MAX];
-static ULONG g_event_pending_count;
+
+/* A conservative range query: source filters are applied only when notifying. */
+BOOL WinEventInstalled(DWORD event)
+{
+    for (PLIST_ENTRY e = g_event_hooks.Flink; e != &g_event_hooks; e = e->Flink) {
+        EVENTHOOK *h = CONTAINING_RECORD(e, EVENTHOOK, Links);
+        if (!h->Owner->Destroying && event >= h->EventMin && event <= h->EventMax)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void discard_events(W32THREAD *t, HANDLE hook)
+{
+    PENDING_WINEVENT **link = &t->WinEventHead;
+    t->WinEventTail = nullptr;
+    while (*link) {
+        PENDING_WINEVENT *p = *link;
+        if (!hook || p->Hook == hook) {
+            *link = p->Next;
+            t->WinEventCount--;
+            W32Free(p);
+        } else {
+            t->WinEventTail = p;
+            link = &p->Next;
+        }
+    }
+}
 
 static void destroy_event_hook(EVENTHOOK *h)
 {
@@ -373,11 +399,7 @@ static void destroy_event_hook(EVENTHOOK *h)
 
 static void win_event_remove_thread(W32THREAD *t)
 {
-    ULONG kept = 0;
-    for (ULONG i = 0; i < g_event_pending_count; i++)
-        if (g_event_pending[i].Thread != t)
-            g_event_pending[kept++] = g_event_pending[i];
-    g_event_pending_count = kept;
+    discard_events(t, nullptr);
     for (PLIST_ENTRY e = g_event_hooks.Flink; e != &g_event_hooks;) {
         EVENTHOOK *h = CONTAINING_RECORD(e, EVENTHOOK, Links);
         e = e->Flink;
@@ -410,29 +432,36 @@ void WinEventNotify(DWORD event, HWND hwnd, LONG object, LONG child, DWORD tid)
             continue;
         if ((h->Flags & WINEVENT_SKIPOWNPROCESS) && src_proc && h->Process == src_proc)
             continue;
-        if (g_event_pending_count == WINEVENT_PENDING_MAX)
-            break;
-        g_event_pending[g_event_pending_count++] = (PENDING_WINEVENT){
-            h->Owner, h->Header.Handle, event, hwnd, object, child, src_tid, time,
-        };
-        QueueWake(h->Owner, QS_SENDMESSAGE);
+        W32THREAD *owner = h->Owner;
+        if (owner->WinEventCount >= WINEVENT_PENDING_MAX)
+            continue;
+        PENDING_WINEVENT *p = W32Alloc(sizeof(*p));
+        if (!p)
+            continue;
+        *p = (PENDING_WINEVENT){nullptr, h->Header.Handle, event, hwnd, object, child, src_tid, time};
+        if (owner->WinEventTail)
+            owner->WinEventTail->Next = p;
+        else
+            owner->WinEventHead = p;
+        owner->WinEventTail = p;
+        owner->WinEventCount++;
+        QueueWake(owner, QS_SENDMESSAGE);
     }
 }
 
 void WinEventRunPending(W32THREAD *t)
 {
-    if (!t || t->Destroying || !g_event_pending_count)
+    if (!t || t->Destroying || !t->WinEventHead)
         return;
-    for (;;) {
-        ULONG i = 0;
-        while (i < g_event_pending_count && g_event_pending[i].Thread != t)
-            i++;
-        if (i == g_event_pending_count)
-            return;
-        PENDING_WINEVENT p = g_event_pending[i];
-        memmove(g_event_pending + i, g_event_pending + i + 1,
-                (g_event_pending_count - i - 1) * sizeof(PENDING_WINEVENT));
-        g_event_pending_count--;
+    /* A callback may unhook, re-enter the queue, or produce more events. */
+    for (ULONG left = t->WinEventCount; left && t->WinEventHead && !t->Destroying; left--) {
+        PENDING_WINEVENT *head = t->WinEventHead;
+        PENDING_WINEVENT p = *head;
+        t->WinEventHead = p.Next;
+        if (!p.Next)
+            t->WinEventTail = nullptr;
+        t->WinEventCount--;
+        W32Free(head);
         EVENTHOOK *h = (EVENTHOOK *)UserLookup(p.Hook, USER_TYPE_EVENTHOOK);
         if (!h || h->Header.Destroyed || h->Owner != t || !h->Proc)
             continue;
@@ -517,6 +546,7 @@ BOOL NTAPI NtUserUnhookWinEvent(HANDLE hook)
     W32THREAD *self = W32GetThread();
     EVENTHOOK *h = (EVENTHOOK *)UserLookup(hook, USER_TYPE_EVENTHOOK);
     if (h && h->Owner == self) {
+        discard_events(self, hook);
         destroy_event_hook(h);
         ok = TRUE;
     } else {

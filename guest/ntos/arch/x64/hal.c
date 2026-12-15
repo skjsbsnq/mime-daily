@@ -15,6 +15,9 @@ ULONG64 HalHypercall(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4,
         /* its own port: the host's kernel wakes the thread and the processor never leaves it. */
         __asm__ volatile("outl %%eax, %[port]" : : "a"((ULONG)a1), [port] "i"(MIME_VK_KICK_PORT) : "memory");
         nr = MIME_HC_STATUS_OK;
+    } else if (nr == MIME_HC_GPU_KICK) {
+        __asm__ volatile("outl %%eax, %[port]" : : "a"((ULONG)a1), [port] "i"(MIME_GPU_KICK_PORT) : "memory");
+        nr = MIME_HC_STATUS_OK;
     } else {
         __asm__ volatile("outb %%al, %[port]"
                          : "+a"(nr), "+d"(rdx)

@@ -336,7 +336,7 @@ static DWORD winevent_of_property(int property)
     return 0;
 }
 
-/* tells the windows event hooks of this process about an event of a provider. */
+/* notify interested WinEvent hooks, including those owned by another process. */
 static void raise_winevent(NODE *node, DWORD event)
 {
     if (!event || !IsWinEventHookInstalled(event))

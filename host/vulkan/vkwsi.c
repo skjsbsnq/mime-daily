@@ -2770,8 +2770,23 @@ static VkResult record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target
     }
     if (queries)
         c->fn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, p->gpu_pool, first);
-    blit_in(c, cmd, from, layout, crop, s->extent.width, s->extent.height, dst, area, lit, p->extent.width, p->extent.height,
-            flip);
+    bool direct_copy = !flip && !p->tone.on && s->format == p->format &&
+                       s->extent.width == p->extent.width && s->extent.height == p->extent.height &&
+                       area.left > -0.5 && area.left < 0.5 && area.top > -0.5 && area.top < 0.5 &&
+                       area.right > p->extent.width - 0.5 && area.right < p->extent.width + 0.5 &&
+                       area.bottom > p->extent.height - 0.5 && area.bottom < p->extent.height + 0.5 &&
+                       lit.left <= 0.0 && lit.top <= 0.0 && lit.right >= p->extent.width && lit.bottom >= p->extent.height;
+    if (direct_copy) {
+        VkImageCopy copy = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .extent = {s->extent.width, s->extent.height, 1},
+        };
+        c->fn.vkCmdCopyImage(cmd, from, layout, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    } else {
+        blit_in(c, cmd, from, layout, crop, s->extent.width, s->extent.height, dst, area, lit, p->extent.width,
+                p->extent.height, flip);
+    }
     if (queries)
         c->fn.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, p->gpu_pool, first + 1);
     /* and kept, for captures of the screen. */
@@ -3613,6 +3628,104 @@ static bool mailbox_release_old(MvkConnection *c, Presenter *p, const PresentJob
     return released;
 }
 
+/* keeps the last presented image for captures when the host window is hidden or has no surface. */
+static bool keep_hidden(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family, const Waits *waits,
+                        Swapchain *s, uint32_t index, MimeRect client)
+{
+    if (!s->extent.width || !s->extent.height || !family_graphics(c, family) || !make_frames(c, p, family))
+        return false;
+    uint64_t now = mime_now_ns();
+    bool srgb = is_srgb(s->format);
+    bool submitted = false;
+    if (now < p->want_last_until) {
+        if (make_last(c, p, s->extent, srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM)) {
+            p->tone = (Tone){};
+            MimeMonitorColor ignored;
+            if (s->space && convert_target(c, p, &p->convert, s->extent, SPACE_SDR))
+                p->tone = tone_of(s, display_hdr(&ignored));
+            else if (p->convert.image) {
+                wait_frames(c, p);
+                convert_drop(c, &p->convert);
+            }
+            Frame *f = &p->frames[p->frame];
+            c->fn.vkWaitForFences(c->device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+            p->frame = (p->frame + 1) % FRAMES;
+            VkCommandBuffer cmd = f->cmd;
+            VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                              VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            c->fn.vkBeginCommandBuffer(cmd, &begin);
+            VkImage src = s->images[index], kept = src;
+            bool flip = s->flip;
+            if (p->tone.on) {
+                barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
+                        VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                convert_draw(c, cmd, s, index, &p->convert, p->tone);
+                kept = p->convert.image;
+                flip = false;
+            } else {
+                barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT);
+            }
+            barrier(c, cmd, p->last, p->last_valid ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            blit(c, cmd, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 (Box){0, 0, s->extent.width, s->extent.height}, s->extent.width, s->extent.height,
+                 p->last, (Box){0, 0, p->last_extent.width, p->last_extent.height}, p->last_extent.width,
+                 p->last_extent.height, flip);
+            barrier(c, cmd, p->last, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+            release_source(c, cmd, src, p->tone.on);
+            c->fn.vkEndCommandBuffer(cmd);
+            uint64_t none = 0;
+            VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                                    waits->count, waits->values, 1, &none};
+            VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                   c->timelines ? &values : nullptr,
+                                   waits->count,
+                                   waits->semaphores,
+                                   waits->stages,
+                                   1,
+                                   &cmd,
+                                   1,
+                                   &s->released[index]};
+            c->fn.vkResetFences(c->device, 1, &f->fence);
+            if (submit_locked(c, queue, &submit, f->fence) == VK_SUCCESS) {
+                s->pending[index] = true;
+                p->last_valid = true;
+                submitted = true;
+            } else {
+                VkSubmitInfo empty = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                submit_locked(c, queue, &empty, f->fence);
+                p->last_valid = false;
+            }
+        } else {
+            p->last_valid = false;
+        }
+    } else if (p->last || p->readback) {
+        wait_frames(c, p);
+        drop_last(c, p);
+    }
+    p->last_queue = queue;
+    p->shown_from = s;
+    p->shown_index = index;
+    p->shown_extent = s->extent;
+    p->premultiplied_wanted = s->premultiplied;
+    p->last_client = client;
+    p->last_serial++;
+    pthread_mutex_lock(&p->info_lock);
+    p->info_valid = true;
+    p->info_width = s->extent.width;
+    p->info_height = s->extent.height;
+    p->info_client = client;
+    p->info_serial = p->last_serial;
+    pthread_mutex_unlock(&p->info_lock);
+    return submitted;
+}
+
 /* presents one swapchain, or just releases its image when the window is hidden. */
 static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const Waits *waits, Swapchain *s,
                         uint32_t index, const MvkTarget *t, const PresentJob *job, VkResult *strict)
@@ -3693,7 +3806,14 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
         pthread_mutex_unlock(&g_presenters_lock);
     }
     if (!shown && !MvkReleaseFailed(w->early_acquire)) {
-        if (!release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
+        bool kept = false;
+        if (p) {
+            pthread_mutex_lock(&p->lock);
+            p->last_source = t->source;
+            kept = keep_hidden(c, p, queue, family, waits, s, index, t->client);
+            pthread_mutex_unlock(&p->lock);
+        }
+        if (!kept && !release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
             if (strict)
                 *strict = VK_ERROR_DEVICE_LOST;
             report_direct_present_failure(c, VK_ERROR_DEVICE_LOST);

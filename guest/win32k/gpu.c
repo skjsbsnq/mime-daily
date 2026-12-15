@@ -8,6 +8,8 @@
 
 #include <mime/gpu.h>
 
+NTKERNELAPI PVOID NTAPI PsGetProcessWow64Process(PEPROCESS process);
+
 typedef struct GPU_BLOCK {
     PVOID Kernel;
     ULONG64 Pa;
@@ -56,6 +58,15 @@ static W32GPU *process_gpu(void)
 {
     W32PROCESS *p = PsGetProcessWin32Process(PsGetCurrentProcess());
     return p ? p->Gpu : nullptr;
+}
+
+static NTSTATUS copy_user_ptr(PVOID *dst, PVOID value)
+{
+    if (PsGetProcessWow64Process(PsGetCurrentProcess())) {
+        ULONG v32 = (ULONG)(ULONG_PTR)value;
+        return MimeCopyToUser(dst, &v32, sizeof(v32));
+    }
+    return MimeCopyToUser(dst, &value, sizeof(value));
 }
 
 NTSTATUS NTAPI NtGdiMimeGpuOpen(PVOID *base, PULONG size)
@@ -109,7 +120,7 @@ NTSTATUS NTAPI NtGdiMimeGpuOpen(PVOID *base, PULONG size)
     if (!NT_SUCCESS(status))
         return status;
     ULONG bytes = MIME_GPU_CHANNEL_SIZE;
-    if (!NT_SUCCESS(MimeCopyToUser(base, &user, sizeof(user))) || !NT_SUCCESS(MimeCopyToUser(size, &bytes, sizeof(bytes))))
+    if (!NT_SUCCESS(copy_user_ptr(base, user)) || !NT_SUCCESS(MimeCopyToUser(size, &bytes, sizeof(bytes))))
         return STATUS_ACCESS_VIOLATION;
     return STATUS_SUCCESS;
 }
@@ -145,7 +156,7 @@ NTSTATUS NTAPI NtGdiMimeGpuAddBlock(ULONG size, PVOID *base, PULONG index)
     UserLeave();
     if (!NT_SUCCESS(status))
         return status;
-    if (!NT_SUCCESS(MimeCopyToUser(base, &user, sizeof(user))) || !NT_SUCCESS(MimeCopyToUser(index, &i, sizeof(i))))
+    if (!NT_SUCCESS(copy_user_ptr(base, user)) || !NT_SUCCESS(MimeCopyToUser(index, &i, sizeof(i))))
         return STATUS_ACCESS_VIOLATION;
     return STATUS_SUCCESS;
 }

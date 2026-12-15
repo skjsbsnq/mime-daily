@@ -209,6 +209,7 @@ enum {
     MIME_ONEPARAM_GETKEYBOARDLAYOUT,    /* a MimeKeyboardLayout pointer -> its generation, 0 for the US layout. */
     MIME_ONEPARAM_RESOLVECALLPROC = 0x100,
     MIME_ONEPARAM_GETLAYOUTID,
+    MIME_ONEPARAM_ISWINEVENTHOOKINSTALLED,
 };
 
 enum {

@@ -290,9 +290,10 @@ struct MimeWake {
 };
 
 /* the guest wakes it by hypercall here. */
-MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
+MimeWake *mime_wake_create_port(MimeVm *vm, uint16_t port, uint32_t number)
 {
     (void)vm;
+    (void)port;
     (void)number;
     MimeWake *wake = calloc(1, sizeof(*wake));
     if (wake) {
@@ -300,6 +301,11 @@ MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
         pthread_cond_init(&wake->cond, nullptr);
     }
     return wake;
+}
+
+MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
+{
+    return mime_wake_create_port(vm, 0, number);
 }
 
 void mime_wake_destroy(MimeVm *vm, MimeWake *wake)

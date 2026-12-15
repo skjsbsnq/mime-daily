@@ -159,6 +159,7 @@ static const VkDescriptorType HEAP_TYPES[D3D_HEAP_KINDS] = {
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
     VK_DESCRIPTOR_TYPE_SAMPLER,              VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 };
 
 static void write_one(D3dDevice *device, UINT kind, UINT index, const VkDescriptorImageInfo *image,
@@ -197,6 +198,13 @@ void D3dHeapWriteBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDevice
 {
     VkDescriptorBufferInfo info = {buffer, offset, range};
     write_one(device, D3D_HEAP_UNIFORM_BUFFER, index, nullptr, nullptr, &info);
+}
+
+void D3dHeapWriteStorageBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset,
+                               VkDeviceSize range)
+{
+    VkDescriptorBufferInfo info = {buffer, offset, range};
+    write_one(device, D3D_HEAP_STORAGE_BUFFER, index, nullptr, nullptr, &info);
 }
 
 void D3dHeapWriteBuffers(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize stride,
@@ -295,6 +303,7 @@ static HRESULT null_stand_ins(D3dDevice *device)
     D3dHeapWriteTexel(device, D3D_HEAP_UNIFORM_TEXEL, 0, device->null_texel_views[0]);
     D3dHeapWriteTexel(device, D3D_HEAP_STORAGE_TEXEL, 0, device->null_texel_views[1]);
     D3dHeapWriteBuffer(device, 0, device->null_buffer.buffer, device->null_buffer.offset, NULL_BUFFER_SIZE);
+    D3dHeapWriteStorageBuffer(device, 0, device->null_buffer.buffer, device->null_buffer.offset, NULL_BUFFER_SIZE);
     return S_OK;
 }
 
@@ -309,8 +318,9 @@ HRESULT D3dHeapInit(D3dDevice *device)
         p12.maxDescriptorSetUpdateAfterBindSampledImages, p12.maxDescriptorSetUpdateAfterBindStorageImages,
         p12.maxDescriptorSetUpdateAfterBindSampledImages, p12.maxDescriptorSetUpdateAfterBindStorageImages,
         p12.maxDescriptorSetUpdateAfterBindSamplers,      p12.maxDescriptorSetUpdateAfterBindUniformBuffers,
+        p12.maxDescriptorSetUpdateAfterBindStorageBuffers,
     };
-    static const UINT wanted[D3D_HEAP_KINDS] = {1 << 18, 1 << 16, 1 << 16, 1 << 16, 4096 + 1, 1 << 19};
+    static const UINT wanted[D3D_HEAP_KINDS] = {1 << 18, 1 << 16, 1 << 16, 1 << 16, 4096 + 1, 1 << 18, 1 << 16};
     VkDescriptorSetLayoutBinding bindings[D3D_HEAP_KINDS];
     VkDescriptorBindingFlags flags[D3D_HEAP_KINDS];
     VkDescriptorPoolSize sizes[D3D_HEAP_KINDS];
@@ -366,9 +376,21 @@ HRESULT D3dHeapInit(D3dDevice *device)
     if (vk->vkCreateDescriptorPool(vk->device, &table_pool, nullptr, &device->table_pool) != VK_SUCCESS)
         return E_FAIL;
 
-    VkDescriptorSetLayout sets[2] = {device->heap_layout, device->table_layout};
+    if (device->has_push_descriptor) {
+        VkDescriptorSetLayoutBinding cbs[DXBC_DIRECT_CB_BINDINGS];
+        for (UINT i = 0; i < DXBC_DIRECT_CB_BINDINGS; i++)
+            cbs[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL};
+        VkDescriptorSetLayoutCreateInfo cb_layout = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        cb_layout.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        cb_layout.bindingCount = DXBC_DIRECT_CB_BINDINGS;
+        cb_layout.pBindings = cbs;
+        if (vk->vkCreateDescriptorSetLayout(vk->device, &cb_layout, nullptr, &device->cb_layout) != VK_SUCCESS)
+            device->cb_layout = VK_NULL_HANDLE;
+    }
+
+    VkDescriptorSetLayout sets[3] = {device->heap_layout, device->table_layout, device->cb_layout};
     VkPipelineLayoutCreateInfo pipeline = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pipeline.setLayoutCount = 2;
+    pipeline.setLayoutCount = device->cb_layout ? 3 : 2;
     pipeline.pSetLayouts = sets;
     if (vk->vkCreatePipelineLayout(vk->device, &pipeline, nullptr, &device->pipeline_layout) != VK_SUCCESS)
         return E_FAIL;
@@ -379,6 +401,7 @@ HRESULT D3dHeapInit(D3dDevice *device)
         D3dHeapWriteTexel(device, D3D_HEAP_UNIFORM_TEXEL, 0, VK_NULL_HANDLE);
         D3dHeapWriteTexel(device, D3D_HEAP_STORAGE_TEXEL, 0, VK_NULL_HANDLE);
         D3dHeapWriteBuffer(device, 0, VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+        D3dHeapWriteStorageBuffer(device, 0, VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
     } else if (FAILED(null_stand_ins(device))) {
         return E_FAIL;
     }

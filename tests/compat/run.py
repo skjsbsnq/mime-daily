@@ -167,6 +167,9 @@ CASES = {
     "batch8e-io": ["kernel32", "ntdll", "advapi32"],
     "batch8e-esent": ["kernel32", "esent"],
     "batch8d-lazy-blend": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
+    "u3-d3d11-contract": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
+    "u3-d3d12-contract": ["kernel32", "d3d12"],
+    "u3-vulkan-contract": ["kernel32", "vulkan-1"],
     "batch8d-texture": ["kernel32", "d3d11"],
     "batch8c-message": ["kernel32", "user32", "gdi32", "ntdll"],
     "d3d-child-paint": ["kernel32", "user32"],
@@ -228,7 +231,7 @@ CASES = {
     "wlan-interface": ["kernel32", "iphlpapi", "shell32"],
     "optional-network-exports": ["kernel32"],
     "u1-libraries-contract": ["kernel32", "combase", "ole32"],
-    "u1-winevent-contract": ["kernel32", "user32"],
+    "u1-winevent-contract": ["kernel32", "user32", "ole32", "uiautomationcore"],
     "u1-audio-session": ["kernel32", "ole32", "mmdevapi"],
     "u1-process-contract": ["kernel32", "ntdll"],
     "u1-nls-contract": ["kernel32"],
@@ -405,7 +408,18 @@ def main():
     print((output / "cfb-write.log").read_text(), end="")
     command([sys.executable, HERE / "batch14-storage-host.py", output / "batch14-host"])
     command([sys.executable, HERE / "batch15-codec-host.py", output / "batch15-host"])
+    host = output / "u3-compiler-host"
+    compiler_sources = sorted((ROOT / "guest/lib/hlsl").glob("*.c")) + \
+        sorted((ROOT / "guest/lib/dxbc").glob("*.c")) + sorted((ROOT / "guest/lib/dxil").glob("*.c"))
+    command(["clang", "-std=c23", "-g", "-O1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-I", ROOT / "guest/lib", "-I", ROOT / "third_party/SPIRV-Cross",
+             HERE / "u3-compiler-host.c", *compiler_sources, "-o", host])
+    with (output / "u3-compiler-host.log").open("w") as log:
+        command([host], stdout=log, stderr=subprocess.STDOUT)
+    print((output / "u3-compiler-host.log").read_text(), end="")
     if sys.platform.startswith("linux"):
+        command([sys.executable, HERE / "u2-fallback-host.py", output / "u2-fallback-host"])
+        command([sys.executable, HERE / "u3-sync-host.py", output / "u3-sync-host"])
         host = output / "batch27-host"
         command(["clang", "-std=gnu23", "-g", "-O1", "-fsanitize=undefined", "-pthread",
                  "-I", ROOT / "include", HERE / "batch27-host.c", "-o", host])
@@ -433,7 +447,7 @@ def main():
                             "-I", ROOT / "include", "-I", ROOT / "guest/include", "-I", ROOT / "guest/rtl"]
             if name == "rsa-decode":
                 compile_args.append(rsa_define)
-            if name in ("wsi-alpha-contract", "batch28-vulkan-owner"):
+            if name in ("wsi-alpha-contract", "batch28-vulkan-owner", "u3-vulkan-contract"):
                 compile_args += ["-I", ROOT / "third_party/khronos"]
             command(compile_args + ["-c", HERE / (name + ".c"), "-o", obj])
             objects = [obj]

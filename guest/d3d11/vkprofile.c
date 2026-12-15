@@ -82,6 +82,7 @@ typedef struct Props {
     VkPhysicalDeviceAccelerationStructurePropertiesKHR as;
     VkPhysicalDeviceVulkan13Properties p13;
     VkPhysicalDeviceSubgroupProperties sub;
+    VkPhysicalDevicePushDescriptorPropertiesKHR push_desc;
 } Props;
 
 /*
@@ -172,6 +173,10 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     WANT(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, p->has_vrs = TRUE)
     WANT(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, p->has_maintenance5 = TRUE)
     WANT(VK_EXT_HDR_METADATA_EXTENSION_NAME, (void)0)
+    if (base.properties.apiVersion >= VK_API_VERSION_1_4)
+        p->has_push_descriptor = TRUE;
+    else
+        WANT(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, p->has_push_descriptor = TRUE)
     if (p->has_maintenance5)
         WANT(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME, p->has_dgc = TRUE)
     /*
@@ -321,7 +326,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     p->has_maintenance4 = f13->maintenance4;
     p->has_null_descriptor = r->robust.nullDescriptor;
     p->d3d11 = ok11 && core && r->object.shaderObject && f12->descriptorBindingSampledImageUpdateAfterBind &&
-               f12->descriptorBindingUniformBufferUpdateAfterBind;
+               f12->descriptorBindingUniformBufferUpdateAfterBind &&
+               f12->descriptorBindingStorageBufferUpdateAfterBind;
     /* without null descriptors, direct3d 12 writes stand ins of each view dimension, see its descriptor.c. */
     p->d3d12 = ok12 && core && r->db.descriptorBuffer && r->mutable_type.mutableDescriptorType &&
                f12->bufferDeviceAddress && f12->shaderSampledImageArrayNonUniformIndexing &&
@@ -439,9 +445,13 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         PSET(props.rt, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR);
     if (p->has_rt)
         PSET(props.as, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR);
+    if (p->has_push_descriptor)
+        PSET(props.push_desc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR);
 #undef PSET
     props.base = (VkPhysicalDeviceProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, chain};
     fn->properties2(physical, &props.base);
+    if (p->has_push_descriptor && props.push_desc.maxPushDescriptors < 28)
+        p->has_push_descriptor = FALSE;
     p->db = props.db;
     p->db.pNext = nullptr;
     /* direct3d aligns scratch memory to 256 bytes. */

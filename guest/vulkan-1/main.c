@@ -296,7 +296,7 @@ uint64_t mvk_last_serial(void)
 void mvk_wait_serial(uint64_t serial)
 {
     /* a short spin catches a quick reply without sleeping. */
-    for (int i = 0; i < 20000; i++) {
+    for (int i = 0; i < 2000; i++) {
         if (__atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) >= serial)
             return;
         YieldProcessor();

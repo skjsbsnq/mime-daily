@@ -6,7 +6,16 @@
 
 int _fltused = 0x9875;
 
-BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) { return TRUE; }
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+        D12CompileArenaInit();
+    else if (reason == DLL_THREAD_DETACH)
+        D12CompileArenaDetach();
+    else if (reason == DLL_PROCESS_DETACH)
+        D12CompileArenaShutdown();
+    return TRUE;
+}
 
 void D12Log(const char *format, ...)
 {

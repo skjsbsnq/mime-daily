@@ -180,6 +180,7 @@ void D12BeginQuery(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE ty
     VkQueryPool pool = query_pool(heap, type, &stream);
     if (!pool || index >= heap->desc.Count || type == D3D12_QUERY_TYPE_TIMESTAMP)
         return;
+    D12FlushBarriers(list);
     if (type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
         vk->vkCmdBeginQueryIndexedEXT(list->cmd, pool, index, 0, stream);
     else
@@ -194,6 +195,7 @@ void D12EndQuery(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type
     VkQueryPool pool = query_pool(heap, type, &stream);
     if (!pool || index >= heap->desc.Count)
         return;
+    D12FlushBarriers(list);
     if (type == D3D12_QUERY_TYPE_TIMESTAMP)
         vk->vkCmdWriteTimestamp2(list->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, index);
     else if (type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
@@ -222,7 +224,14 @@ void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYP
         stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
     else if (type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
         stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
-    D12Barrier(device, list->cmd);
+    D12FlushBarriers(list);
+    VkMemoryBarrier2 qb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    qb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    qb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    VkDependencyInfo qdep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    qdep.memoryBarrierCount = 1;
+    qdep.pMemoryBarriers = &qb;
+    vk->vkCmdPipelineBarrier2(list->cmd, &qdep);
     vk->vkCmdCopyQueryPoolResults(list->cmd, pool, start, count, dst->buffer, dst->offset + offset, stride,
                                   VK_QUERY_RESULT_64_BIT);
     vk->vkCmdResetQueryPool(list->cmd, pool, start, count);

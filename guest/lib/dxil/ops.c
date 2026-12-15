@@ -71,6 +71,7 @@ static uint32_t glsl2(Compiler *c, const DxInst *ins, uint32_t instruction)
 
 static uint32_t is_special(Compiler *c, const DxInst *ins, uint32_t op)
 {
+    c->uses_nan_test = 1;
     uint32_t a = arg(c, ins, 0), at = arg_type(c, ins, 0);
     uint32_t type = dxil_type(c, ins->type);
     uint32_t nan = spv_op1(&c->b, SpvOpIsNan, type, a), inf = spv_op1(&c->b, SpvOpIsInf, type, a);
@@ -533,8 +534,12 @@ int dxil_math_op(Compiler *c, const DxInst *ins, uint32_t op)
     case 44:
     case 45: add_with_carry(c, ins, op == 45); return 1;
     case 46:
-        r = spv_op2(&c->b, SpvOpFAdd, type, spv_op2(&c->b, SpvOpFMul, type, arg(c, ins, 0), arg(c, ins, 1)), arg(c, ins, 2));
-        break;
+        if (ins->flags & DX_INST_PRECISE) {
+            r = spv_op2(&c->b, SpvOpFAdd, type, spv_op2(&c->b, SpvOpFMul, type, arg(c, ins, 0), arg(c, ins, 1)),
+                        arg(c, ins, 2));
+            break;
+        }
+        /* fall through to hardware FMA when not precise. */
     case 47: {
         uint32_t a[3] = {arg(c, ins, 0), arg(c, ins, 1), arg(c, ins, 2)};
         r = spv_glsl(&c->b, type, GLSLstd450Fma, a, 3);

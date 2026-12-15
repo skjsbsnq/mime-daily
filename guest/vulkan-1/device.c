@@ -181,6 +181,8 @@ static VkResult create_device(VkPhysicalDevice physical, const VkDeviceCreateInf
     return VK_SUCCESS;
 }
 
+static void free_device_cache(MvkDeviceCache *c);
+
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                               const VkAllocationCallbacks *allocator, VkDevice *out)
 {
@@ -198,7 +200,6 @@ VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d12_device(VkPhysicalDevice physical
 {
     return create_device(physical, info, out, MVK_D3D12_PRESENT_HINT);
 }
-
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator)
 {
     if (!device)
@@ -214,6 +215,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCa
         device->queues = q->next;
         zfree(q);
     }
+    free_device_cache(device->cache);
     zfree(device);
 }
 
@@ -938,6 +940,7 @@ static VkResult result_call(MvkEncoder *e)
     return r;
 }
 
+
 static void fence_idle(VkQueue queue);
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue)
@@ -1507,7 +1510,7 @@ static VkResult wait_semaphores(VkDevice device, const VkSemaphoreWaitInfo *info
         if (!timeout)
             return VK_TIMEOUT;
         /* a short spin catches work about to finish without sleeping. */
-        for (int i = 0; i < 20000; i++) {
+        for (int i = 0; i < 2000; i++) {
             YieldProcessor();
             if (slots_reached(info, slots))
                 return VK_SUCCESS;
@@ -1596,6 +1599,7 @@ static VkResult get_semaphore_value(VkDevice device, VkSemaphore semaphore, uint
     mvk_call_done(d);
     return r;
 }
+
 
 /* the union's target crosses the wire, with ids for the sampler and view; the host returns its driver's bytes. */
 VKAPI_ATTR void VKAPI_CALL vkGetDescriptorEXT(VkDevice device, const VkDescriptorGetInfoEXT *info, size_t size,
@@ -1769,9 +1773,19 @@ typedef struct Counts {
     } of[POOL_TYPES];
 } Counts;
 
+typedef struct BindingOffset {
+    uint32_t binding;
+    VkDeviceSize offset;
+} BindingOffset;
+
 typedef struct SetLayout {
     BOOL counted;
     Counts needs;
+    SRWLOCK meta_lock;
+    uint8_t size_known;
+    VkDeviceSize layout_size;
+    BindingOffset *offsets;
+    uint32_t offset_count, offset_cap;
 } SetLayout;
 
 typedef struct SetPool {
@@ -1835,9 +1849,78 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(VkDevice device, cons
 VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout,
                                                         const VkAllocationCallbacks *allocator)
 {
-    if (layout)
-        zfree(map_take(&g_set_layouts, (uint64_t)layout));
+    if (layout) {
+        SetLayout *l = map_take(&g_set_layouts, (uint64_t)layout);
+        if (l) {
+            zfree(l->offsets);
+            zfree(l);
+        }
+    }
     mvk_raw_vkDestroyDescriptorSetLayout(device, layout, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDescriptorSetLayout layout,
+                                                           VkDeviceSize *size)
+{
+    SetLayout *l = map_get(&g_set_layouts, (uint64_t)layout);
+    if (l) {
+        AcquireSRWLockShared(&l->meta_lock);
+        if (l->size_known) {
+            *size = l->layout_size;
+            ReleaseSRWLockShared(&l->meta_lock);
+            return;
+        }
+        ReleaseSRWLockShared(&l->meta_lock);
+    }
+    mvk_raw_vkGetDescriptorSetLayoutSizeEXT(device, layout, size);
+    if (l) {
+        AcquireSRWLockExclusive(&l->meta_lock);
+        l->layout_size = *size;
+        l->size_known = 1;
+        ReleaseSRWLockExclusive(&l->meta_lock);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice device, VkDescriptorSetLayout layout,
+                                                                    uint32_t binding, VkDeviceSize *offset)
+{
+    SetLayout *l = map_get(&g_set_layouts, (uint64_t)layout);
+    if (l) {
+        AcquireSRWLockShared(&l->meta_lock);
+        for (uint32_t i = 0; i < l->offset_count; i++) {
+            if (l->offsets[i].binding == binding) {
+                *offset = l->offsets[i].offset;
+                ReleaseSRWLockShared(&l->meta_lock);
+                return;
+            }
+        }
+        ReleaseSRWLockShared(&l->meta_lock);
+    }
+    mvk_raw_vkGetDescriptorSetLayoutBindingOffsetEXT(device, layout, binding, offset);
+    if (l) {
+        AcquireSRWLockExclusive(&l->meta_lock);
+        BOOL dup = FALSE;
+        for (uint32_t i = 0; i < l->offset_count; i++)
+            if (l->offsets[i].binding == binding)
+                dup = TRUE;
+        if (!dup) {
+            if (l->offset_count == l->offset_cap) {
+                uint32_t cap = l->offset_cap ? l->offset_cap * 2 : 16;
+                BindingOffset *list = zalloc(cap * sizeof(*list));
+                if (list) {
+                    if (l->offsets) {
+                        memcpy(list, l->offsets, l->offset_count * sizeof(*list));
+                        zfree(l->offsets);
+                    }
+                    l->offsets = list;
+                    l->offset_cap = cap;
+                }
+            }
+            if (l->offset_count < l->offset_cap)
+                l->offsets[l->offset_count++] = (BindingOffset){binding, *offset};
+        }
+        ReleaseSRWLockExclusive(&l->meta_lock);
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *info,
@@ -1990,4 +2073,567 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
     }
     mvk_call_done(d);
     return r;
+}
+
+/* ------------------------------------------------------------------ immutable resource & device query cache */
+
+#define REQ_SLOTS 2048
+
+typedef struct BufReqKey {
+    uint32_t flags;
+    uint32_t usage;
+    uint32_t sharing_mode;
+    uint32_t pad;
+    uint64_t size;
+} BufReqKey;
+
+typedef struct BufReqEntry {
+    uint8_t used;
+    BufReqKey key;
+    VkMemoryRequirements req;
+} BufReqEntry;
+
+typedef struct ImgReqKey {
+    uint32_t flags;
+    uint32_t image_type;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mip_levels;
+    uint32_t array_layers;
+    uint32_t samples;
+    uint32_t tiling;
+    uint32_t usage;
+    uint32_t sharing_mode;
+    uint32_t initial_layout;
+} ImgReqKey;
+
+typedef struct ImgReqEntry {
+    uint8_t used;
+    ImgReqKey key;
+    VkMemoryRequirements req;
+} ImgReqEntry;
+
+typedef struct PeerMemEntry {
+    uint32_t heap_index;
+    uint32_t local_index;
+    uint32_t remote_index;
+    VkPeerMemoryFeatureFlags features;
+} PeerMemEntry;
+
+#define BUF_RULE_SLOTS 256
+
+typedef struct BufReqRule {
+    uint8_t state; /* 0 = empty, 1 = one sample, 2 = verified linear, 3 = non-linear */
+    uint32_t flags;
+    uint32_t usage;
+    uint32_t sharing_mode;
+    uint64_t sample_size;
+    uint64_t alignment;
+    uint32_t memory_type_bits;
+} BufReqRule;
+
+struct MvkDeviceCache {
+    SRWLOCK lock;
+    BufReqEntry *buf_reqs;
+    uint32_t buf_reqs_used;
+    BufReqRule *buf_rules;
+    ImgReqEntry *img_reqs;
+    uint32_t img_reqs_used;
+    PeerMemEntry *peer_mem;
+    uint32_t peer_mem_count, peer_mem_cap;
+};
+
+static SRWLOCK g_dev_cache_lock = SRWLOCK_INIT;
+
+static MvkDeviceCache *device_cache(VkDevice device)
+{
+    MvkDeviceCache *c = __atomic_load_n(&device->cache, __ATOMIC_ACQUIRE);
+    if (c)
+        return c;
+    AcquireSRWLockExclusive(&g_dev_cache_lock);
+    c = device->cache;
+    if (!c) {
+        c = zalloc(sizeof(*c));
+        if (c) {
+            InitializeSRWLock(&c->lock);
+            __atomic_store_n(&device->cache, c, __ATOMIC_RELEASE);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dev_cache_lock);
+    return c;
+}
+
+static void free_device_cache(MvkDeviceCache *c)
+{
+    if (!c)
+        return;
+    zfree(c->buf_reqs);
+    zfree(c->buf_rules);
+    zfree(c->img_reqs);
+    zfree(c->peer_mem);
+    zfree(c);
+}
+
+static uint32_t hash_bytes(const void *data, size_t n)
+{
+    const uint32_t *p = data;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n / 4; i++)
+        h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+typedef struct BufferRecord {
+    uint8_t key_valid;
+    uint8_t sparse;
+    uint8_t req_known;
+    uint8_t addr_known;
+    BufReqKey key;
+    VkMemoryRequirements req;
+    VkDeviceAddress addr;
+} BufferRecord;
+
+typedef struct ImageRecord {
+    uint8_t key_valid;
+    uint8_t req_known;
+    ImgReqKey key;
+    VkMemoryRequirements req;
+} ImageRecord;
+
+typedef struct RenderPassRecord {
+    uint8_t gran_known;
+    VkExtent2D gran;
+} RenderPassRecord;
+
+static Map g_buffers, g_images, g_render_passes;
+
+static BOOL buf_key_of(const VkBufferCreateInfo *info, BufReqKey *key)
+{
+    if (!info || info->pNext || (info->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE)
+        return FALSE;
+    *key = (BufReqKey){info->flags, info->usage, (uint32_t)info->sharingMode, 0, info->size};
+    return TRUE;
+}
+
+static uint32_t buf_rule_hash(uint32_t flags, uint32_t usage, uint32_t sharing_mode)
+{
+    uint32_t triple[3] = {flags, usage, sharing_mode};
+    return hash_bytes(triple, sizeof(triple));
+}
+
+static BOOL buf_req_lookup(MvkDeviceCache *c, const BufReqKey *key, VkMemoryRequirements *out)
+{
+    uint32_t rh = buf_rule_hash(key->flags, key->usage, key->sharing_mode);
+    uint32_t h = hash_bytes(key, sizeof(*key));
+    BOOL hit = FALSE;
+    AcquireSRWLockShared(&c->lock);
+    if (c->buf_rules && key->size > 0) {
+        for (uint32_t step = 0; step < 16; step++) {
+            BufReqRule *r = &c->buf_rules[(rh + step) & (BUF_RULE_SLOTS - 1)];
+            if (!r->state)
+                break;
+            if (r->flags == key->flags && r->usage == key->usage && r->sharing_mode == key->sharing_mode) {
+                if (r->state == 2) {
+                    uint64_t aligned = (key->size + r->alignment - 1) & ~(r->alignment - 1);
+                    if (aligned >= key->size) {
+                        out->size = aligned;
+                        out->alignment = r->alignment;
+                        out->memoryTypeBits = r->memory_type_bits;
+                        hit = TRUE;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (!hit && c->buf_reqs) {
+        for (uint32_t step = 0; step < 32; step++) {
+            BufReqEntry *e = &c->buf_reqs[(h + step) & (REQ_SLOTS - 1)];
+            if (!e->used)
+                break;
+            if (memcmp(&e->key, key, sizeof(*key)) == 0) {
+                *out = e->req;
+                hit = TRUE;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&c->lock);
+    return hit;
+}
+
+static void buf_req_store(MvkDeviceCache *c, const BufReqKey *key, const VkMemoryRequirements *req)
+{
+    uint32_t rh = buf_rule_hash(key->flags, key->usage, key->sharing_mode);
+    uint32_t h = hash_bytes(key, sizeof(*key));
+    BOOL pow2 = req->alignment > 0 && (req->alignment & (req->alignment - 1)) == 0;
+    uint64_t aligned = pow2 ? ((key->size + req->alignment - 1) & ~(req->alignment - 1)) : 0;
+    BOOL linear = pow2 && key->size > 0 && aligned >= key->size && req->size == aligned;
+    AcquireSRWLockExclusive(&c->lock);
+    if (!c->buf_rules)
+        c->buf_rules = zalloc(BUF_RULE_SLOTS * sizeof(*c->buf_rules));
+    if (c->buf_rules) {
+        for (uint32_t step = 0; step < 16; step++) {
+            BufReqRule *r = &c->buf_rules[(rh + step) & (BUF_RULE_SLOTS - 1)];
+            if (!r->state) {
+                r->flags = key->flags;
+                r->usage = key->usage;
+                r->sharing_mode = key->sharing_mode;
+                if (linear) {
+                    r->state = 1;
+                    r->sample_size = key->size;
+                    r->alignment = req->alignment;
+                    r->memory_type_bits = req->memoryTypeBits;
+                } else {
+                    r->state = 3;
+                }
+                break;
+            }
+            if (r->flags == key->flags && r->usage == key->usage && r->sharing_mode == key->sharing_mode) {
+                if (r->state == 1 && key->size != r->sample_size) {
+                    if (linear && req->alignment == r->alignment && req->memoryTypeBits == r->memory_type_bits)
+                        r->state = 2;
+                    else
+                        r->state = 3;
+                }
+                break;
+            }
+        }
+    }
+    if (!c->buf_reqs)
+        c->buf_reqs = zalloc(REQ_SLOTS * sizeof(*c->buf_reqs));
+    if (c->buf_reqs) {
+        if (c->buf_reqs_used >= REQ_SLOTS / 2) {
+            memset(c->buf_reqs, 0, REQ_SLOTS * sizeof(*c->buf_reqs));
+            c->buf_reqs_used = 0;
+        }
+        for (uint32_t step = 0; step < 32; step++) {
+            BufReqEntry *e = &c->buf_reqs[(h + step) & (REQ_SLOTS - 1)];
+            if (!e->used || memcmp(&e->key, key, sizeof(*key)) == 0) {
+                if (!e->used)
+                    c->buf_reqs_used++;
+                e->used = 1;
+                e->key = *key;
+                e->req = *req;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info,
+                                              const VkAllocationCallbacks *allocator, VkBuffer *buffer)
+{
+    VkResult r = mvk_raw_vkCreateBuffer(device, info, allocator, buffer);
+    if (r == VK_SUCCESS && *buffer) {
+        BufferRecord *rec = zalloc(sizeof(*rec));
+        if (rec) {
+            rec->sparse = (info->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0;
+            rec->key_valid = buf_key_of(info, &rec->key) ? 1 : 0;
+            map_put(&g_buffers, (uint64_t)*buffer, rec);
+        }
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator)
+{
+    if (buffer)
+        zfree(map_take(&g_buffers, (uint64_t)buffer));
+    mvk_raw_vkDestroyBuffer(device, buffer, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer,
+                                                         VkMemoryRequirements *out)
+{
+    BufferRecord *rec = map_get(&g_buffers, (uint64_t)buffer);
+    if (rec && __atomic_load_n(&rec->req_known, __ATOMIC_ACQUIRE)) {
+        *out = rec->req;
+        return;
+    }
+    MvkDeviceCache *c = rec && rec->key_valid ? device_cache(device) : nullptr;
+    if (c && buf_req_lookup(c, &rec->key, out)) {
+        rec->req = *out;
+        __atomic_store_n(&rec->req_known, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    mvk_raw_vkGetBufferMemoryRequirements(device, buffer, out);
+    if (rec) {
+        rec->req = *out;
+        __atomic_store_n(&rec->req_known, 1, __ATOMIC_RELEASE);
+        if (c)
+            buf_req_store(c, &rec->key, out);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2 *info,
+                                                          VkMemoryRequirements2 *out)
+{
+    if (!info->pNext && !out->pNext) {
+        vkGetBufferMemoryRequirements(device, info->buffer, &out->memoryRequirements);
+        return;
+    }
+    mvk_raw_vkGetBufferMemoryRequirements2(device, info, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(VkDevice device,
+                                                               const VkDeviceBufferMemoryRequirements *info,
+                                                               VkMemoryRequirements2 *out)
+{
+    BufReqKey key;
+    if (!info->pNext && !out->pNext && buf_key_of(info->pCreateInfo, &key)) {
+        MvkDeviceCache *c = device_cache(device);
+        if (c && buf_req_lookup(c, &key, &out->memoryRequirements))
+            return;
+        mvk_raw_vkGetDeviceBufferMemoryRequirements(device, info, out);
+        if (c)
+            buf_req_store(c, &key, &out->memoryRequirements);
+        return;
+    }
+    mvk_raw_vkGetDeviceBufferMemoryRequirements(device, info, out);
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo *info)
+{
+    if (!info->pNext) {
+        BufferRecord *rec = map_get(&g_buffers, (uint64_t)info->buffer);
+        if (rec && !rec->sparse && __atomic_load_n(&rec->addr_known, __ATOMIC_ACQUIRE))
+            return rec->addr;
+        VkDeviceAddress addr = mvk_raw_vkGetBufferDeviceAddress(device, info);
+        if (rec && !rec->sparse && addr) {
+            rec->addr = addr;
+            __atomic_store_n(&rec->addr_known, 1, __ATOMIC_RELEASE);
+        }
+        return addr;
+    }
+    return mvk_raw_vkGetBufferDeviceAddress(device, info);
+}
+
+static BOOL img_key_of(const VkImageCreateInfo *info, ImgReqKey *key)
+{
+    if (!info || info->pNext || (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE)
+        return FALSE;
+    *key = (ImgReqKey){
+        info->flags,        (uint32_t)info->imageType, (uint32_t)info->format,       info->extent.width,
+        info->extent.height, info->extent.depth,        info->mipLevels,              info->arrayLayers,
+        (uint32_t)info->samples, (uint32_t)info->tiling, info->usage,                 (uint32_t)info->sharingMode,
+        (uint32_t)info->initialLayout,
+    };
+    return TRUE;
+}
+
+static BOOL img_req_lookup(MvkDeviceCache *c, const ImgReqKey *key, VkMemoryRequirements *out)
+{
+    uint32_t h = hash_bytes(key, sizeof(*key));
+    BOOL hit = FALSE;
+    AcquireSRWLockShared(&c->lock);
+    if (c->img_reqs) {
+        for (uint32_t step = 0; step < 32; step++) {
+            ImgReqEntry *e = &c->img_reqs[(h + step) & (REQ_SLOTS - 1)];
+            if (!e->used)
+                break;
+            if (memcmp(&e->key, key, sizeof(*key)) == 0) {
+                *out = e->req;
+                hit = TRUE;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&c->lock);
+    return hit;
+}
+
+static void img_req_store(MvkDeviceCache *c, const ImgReqKey *key, const VkMemoryRequirements *req)
+{
+    uint32_t h = hash_bytes(key, sizeof(*key));
+    AcquireSRWLockExclusive(&c->lock);
+    if (!c->img_reqs)
+        c->img_reqs = zalloc(REQ_SLOTS * sizeof(*c->img_reqs));
+    if (c->img_reqs) {
+        if (c->img_reqs_used >= REQ_SLOTS / 2) {
+            memset(c->img_reqs, 0, REQ_SLOTS * sizeof(*c->img_reqs));
+            c->img_reqs_used = 0;
+        }
+        for (uint32_t step = 0; step < 32; step++) {
+            ImgReqEntry *e = &c->img_reqs[(h + step) & (REQ_SLOTS - 1)];
+            if (!e->used || memcmp(&e->key, key, sizeof(*key)) == 0) {
+                if (!e->used)
+                    c->img_reqs_used++;
+                e->used = 1;
+                e->key = *key;
+                e->req = *req;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreateInfo *info,
+                                             const VkAllocationCallbacks *allocator, VkImage *image)
+{
+    VkResult r = mvk_raw_vkCreateImage(device, info, allocator, image);
+    if (r == VK_SUCCESS && *image) {
+        ImageRecord *rec = zalloc(sizeof(*rec));
+        if (rec) {
+            rec->key_valid = img_key_of(info, &rec->key) ? 1 : 0;
+            map_put(&g_images, (uint64_t)*image, rec);
+        }
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator)
+{
+    if (image)
+        zfree(map_take(&g_images, (uint64_t)image));
+    mvk_raw_vkDestroyImage(device, image, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequirements *out)
+{
+    ImageRecord *rec = map_get(&g_images, (uint64_t)image);
+    if (rec && __atomic_load_n(&rec->req_known, __ATOMIC_ACQUIRE)) {
+        *out = rec->req;
+        return;
+    }
+    MvkDeviceCache *c = rec && rec->key_valid ? device_cache(device) : nullptr;
+    if (c && img_req_lookup(c, &rec->key, out)) {
+        rec->req = *out;
+        __atomic_store_n(&rec->req_known, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    mvk_raw_vkGetImageMemoryRequirements(device, image, out);
+    if (rec) {
+        rec->req = *out;
+        __atomic_store_n(&rec->req_known, 1, __ATOMIC_RELEASE);
+        if (c)
+            img_req_store(c, &rec->key, out);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 *info,
+                                                         VkMemoryRequirements2 *out)
+{
+    if (!info->pNext && !out->pNext) {
+        vkGetImageMemoryRequirements(device, info->image, &out->memoryRequirements);
+        return;
+    }
+    mvk_raw_vkGetImageMemoryRequirements2(device, info, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(VkDevice device,
+                                                              const VkDeviceImageMemoryRequirements *info,
+                                                              VkMemoryRequirements2 *out)
+{
+    ImgReqKey key;
+    if (!info->pNext && !out->pNext && img_key_of(info->pCreateInfo, &key)) {
+        MvkDeviceCache *c = device_cache(device);
+        if (c && img_req_lookup(c, &key, &out->memoryRequirements))
+            return;
+        mvk_raw_vkGetDeviceImageMemoryRequirements(device, info, out);
+        if (c)
+            img_req_store(c, &key, &out->memoryRequirements);
+        return;
+    }
+    mvk_raw_vkGetDeviceImageMemoryRequirements(device, info, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *info,
+                                                  const VkAllocationCallbacks *allocator, VkRenderPass *render_pass)
+{
+    VkResult r = mvk_raw_vkCreateRenderPass(device, info, allocator, render_pass);
+    if (r == VK_SUCCESS && *render_pass) {
+        RenderPassRecord *rec = zalloc(sizeof(*rec));
+        if (rec)
+            map_put(&g_render_passes, (uint64_t)*render_pass, rec);
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2 *info,
+                                                   const VkAllocationCallbacks *allocator, VkRenderPass *render_pass)
+{
+    VkResult r = mvk_raw_vkCreateRenderPass2(device, info, allocator, render_pass);
+    if (r == VK_SUCCESS && *render_pass) {
+        RenderPassRecord *rec = zalloc(sizeof(*rec));
+        if (rec)
+            map_put(&g_render_passes, (uint64_t)*render_pass, rec);
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(VkDevice device, VkRenderPass render_pass,
+                                               const VkAllocationCallbacks *allocator)
+{
+    if (render_pass)
+        zfree(map_take(&g_render_passes, (uint64_t)render_pass));
+    mvk_raw_vkDestroyRenderPass(device, render_pass, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice device, VkRenderPass render_pass,
+                                                      VkExtent2D *granularity)
+{
+    RenderPassRecord *rec = map_get(&g_render_passes, (uint64_t)render_pass);
+    if (rec && __atomic_load_n(&rec->gran_known, __ATOMIC_ACQUIRE)) {
+        *granularity = rec->gran;
+        return;
+    }
+    mvk_raw_vkGetRenderAreaGranularity(device, render_pass, granularity);
+    if (rec) {
+        rec->gran = *granularity;
+        __atomic_store_n(&rec->gran_known, 1, __ATOMIC_RELEASE);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heap_index,
+                                                              uint32_t local_device_index, uint32_t remote_device_index,
+                                                              VkPeerMemoryFeatureFlags *features)
+{
+    MvkDeviceCache *c = device_cache(device);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        for (uint32_t i = 0; i < c->peer_mem_count; i++) {
+            const PeerMemEntry *e = &c->peer_mem[i];
+            if (e->heap_index == heap_index && e->local_index == local_device_index &&
+                e->remote_index == remote_device_index) {
+                *features = e->features;
+                ReleaseSRWLockShared(&c->lock);
+                return;
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+    }
+    mvk_raw_vkGetDeviceGroupPeerMemoryFeatures(device, heap_index, local_device_index, remote_device_index, features);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        BOOL dup = FALSE;
+        for (uint32_t i = 0; i < c->peer_mem_count; i++)
+            if (c->peer_mem[i].heap_index == heap_index && c->peer_mem[i].local_index == local_device_index &&
+                c->peer_mem[i].remote_index == remote_device_index)
+                dup = TRUE;
+        if (!dup && c->peer_mem_count < 64) {
+            if (c->peer_mem_count == c->peer_mem_cap) {
+                uint32_t cap = c->peer_mem_cap ? c->peer_mem_cap * 2 : 16;
+                PeerMemEntry *list = zalloc(cap * sizeof(*list));
+                if (list) {
+                    if (c->peer_mem) {
+                        memcpy(list, c->peer_mem, c->peer_mem_count * sizeof(*list));
+                        zfree(c->peer_mem);
+                    }
+                    c->peer_mem = list;
+                    c->peer_mem_cap = cap;
+                }
+            }
+            if (c->peer_mem_count < c->peer_mem_cap)
+                c->peer_mem[c->peer_mem_count++] =
+                    (PeerMemEntry){heap_index, local_device_index, remote_device_index, *features};
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
 }

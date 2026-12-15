@@ -231,6 +231,8 @@ typedef struct D12Vk {
     VkResult (VKAPI_PTR *submit2)(VkQueue, uint32_t, const VkSubmitInfo2 *, uint32_t, VkBool32);
     VkResult (VKAPI_PTR *present)(VkQueue, const VkPresentInfoKHR *, uint32_t);
     VkResult (VKAPI_PTR *wait_semaphores)(VkDevice, const VkSemaphoreWaitInfo *, uint64_t, HANDLE);
+    PFN_vkMxCreateD12GraphicsPipeline vkMxCreateD12GraphicsPipeline;
+    PFN_vkMxCreateD12ComputePipeline vkMxCreateD12ComputePipeline;
 } D12Vk;
 
 /* ------------------------------------------------------------------ objects */
@@ -485,6 +487,15 @@ typedef struct D12TargetView {
     BOOL read_only_depth, read_only_stencil;
 } D12TargetView;
 
+typedef struct D12PendingClear {
+    D12TargetView target;
+    BOOL is_depth;
+    D3D12_CLEAR_FLAGS dflags;
+    VkClearColorValue color;
+    FLOAT color_f[4];
+    VkClearDepthStencilValue ds;
+} D12PendingClear;
+
 #define D12_STAGE_SLOTS 32
 
 typedef struct D12DescriptorHeap {
@@ -623,6 +634,12 @@ typedef struct D12PipelineState {
 
 HRESULT D12CreateGraphicsPipeline(D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
                                   D12PipelineState **out);
+void D12ShaderCacheInit(D12Device *device);
+void D12ShaderCacheDestroy(D12Device *device);
+void D12CompileArenaInit(void);
+void D12CompileArenaDetach(void);
+void D12CompileArenaShutdown(void);
+
 HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
                                  D12PipelineState **out);
 HRESULT D12CreatePipelineFromStream(D12Device *device, const D3D12_PIPELINE_STATE_STREAM_DESC *desc,
@@ -706,16 +723,25 @@ typedef struct D12Queue {
     /* the queue's own timeline: what was submitted and what the gpu finished. */
     VkSemaphore timeline;
     UINT64 next_serial;
+    UINT64 seen_init_serial;
+    BOOL unsignaled_work;
     /* the tile mapping serial the next submission must wait for, since Vulkan does not order them. */
     UINT64 bind_serial;
     /* what the queue got after a wait for a value nothing signals yet, see queue.c. */
     struct D12QueueOp *held, **held_tail;
+    /* pending waits and command buffers coalesced into the next submission under submit_lock. */
+    BOOL need_boundary;
+    VkSemaphoreSubmitInfo pending_waits[8];
+    UINT pending_wait_count;
+    VkCommandBuffer pending_cmds[64];
+    UINT pending_cmd_count;
     struct D12Queue *next;
     /* its slot among the queues staged descriptor heaps upload for, and the command buffers of its uploads. */
     int stage_slot;
     VkCommandPool upload_pool;
     struct D12Upload *uploads;
     UINT upload_count, upload_capacity;
+    UINT64 upload_completed;
 } D12Queue;
 
 typedef struct D12QueueOp D12QueueOp;
@@ -734,8 +760,10 @@ D12Queue *D12QueueFrom(ID3D12CommandQueue *iface);
 UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
                       UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count);
 VkResult D12QueueWaitIdle(D12Queue *queue);
-/* lets what the queue holds back go to vulkan first, for work that goes there at once. */
-void D12QueueSettle(D12Queue *queue);
+/* Drain held and pending work, keeping submit_lock until the caller has ordered its own operation.
+ * Pass the returned list (even NULL) to Unlock so fence references are released outside the lock. */
+D12QueueOp *D12QueueLock(D12Queue *queue, BOOL need_serial);
+void D12QueueUnlock(D12Queue *queue, D12QueueOp *done);
 void D12UpdateTileMappings(D12Queue *queue, D12Resource *resource, UINT region_count,
                            const D3D12_TILED_RESOURCE_COORDINATE *starts, const D3D12_TILE_REGION_SIZE *sizes,
                            struct D12Heap *heap, UINT range_count, const D3D12_TILE_RANGE_FLAGS *flags,
@@ -852,6 +880,21 @@ typedef struct D12CommandList {
     FLOAT depth_bias[3];
     BOOL depth_bias_set;
     BOOL state_dirty;
+    /* last dynamic state emitted to this command buffer, to skip redundant vkCmdSet* calls. */
+    BOOL dyn_valid;
+    VkCullModeFlags dyn_cull;
+    VkFrontFace dyn_front;
+    VkBool32 dyn_discard;
+    VkBool32 dyn_bias_enable;
+    FLOAT dyn_bias[3];
+    VkBool32 dyn_depth_test, dyn_depth_write, dyn_depth_bounds_enable, dyn_stencil_test;
+    VkCompareOp dyn_depth_cmp;
+    VkStencilOp dyn_sf_fail, dyn_sf_pass, dyn_sf_dfail, dyn_sb_fail, dyn_sb_pass, dyn_sb_dfail;
+    VkCompareOp dyn_sf_cmp, dyn_sb_cmp;
+    UINT dyn_sf_rmask, dyn_sb_rmask, dyn_sf_wmask, dyn_sb_wmask;
+    UINT dyn_sf_ref, dyn_sb_ref;
+    FLOAT dyn_blend[4];
+    FLOAT dyn_depth_bounds[2];
     D12TargetView rtv[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT rtv_count;
     D12TargetView dsv;
@@ -859,16 +902,34 @@ typedef struct D12CommandList {
     BOOL rendering;
     /* images written by attachments or clears since the last barrier ordering them. */
     VkImage written[16];
+    BOOL written_depth[16];
     UINT written_count;
+    BOOL gfx_uav_dirty;
+    BOOL cs_uav_needs_gfx;
+    /* deferred memory and image-reinit barriers coalesced across consecutive barrier/discard calls. */
+    VkMemoryBarrier2 pending_mem;
+    BOOL has_pending_mem;
+    VkImageMemoryBarrier2 pending_img[64];
+    UINT pending_img_count;
+    D12PendingClear pending_clears[8];
+    UINT pending_clear_count;
     BOOL targets_dirty;
     /* variable rate shading: the rate, its two combiners and the rate image. */
     UINT shading_rate, rate_combiners[2];
     D12Resource *rate_image;
     BOOL rate_dirty;
     UINT render_samples;
-    /* the current render pass, for its resolves at the end. */
+    /* the current render pass, for its load ops and resolves at the end. */
     D3D12_RENDER_PASS_RENDER_TARGET_DESC pass_targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT pass_count;
+    BOOL pass_active;
+    VkAttachmentLoadOp pass_rtv_load[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    VkClearColorValue pass_rtv_clear[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    BOOL pass_rtv_clear_pending[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    VkAttachmentLoadOp pass_dsv_load, pass_stencil_load;
+    VkClearDepthStencilValue pass_dsv_clear;
+    D3D12_CPU_DESCRIPTOR_HANDLE pass_dsv_handle;
+    BOOL pass_dsv_clear_pending, pass_stencil_clear_pending;
 
     /* stream output and predication. */
     D3D12_STREAM_OUTPUT_BUFFER_VIEW so[D3D12_SO_BUFFER_SLOT_COUNT];
@@ -879,6 +940,7 @@ typedef struct D12CommandList {
 HRESULT D12CreateCommandList(D12Device *device, D3D12_COMMAND_LIST_TYPE type, D12CommandAllocator *allocator,
                              D12PipelineState *initial, D12CommandList **out);
 D12CommandList *D12CommandListFrom(ID3D12CommandList *iface);
+void D12FlushBarriers(D12CommandList *list);
 
 /* ------------------------------------------------------------------ the device */
 
@@ -894,6 +956,7 @@ typedef struct D12TexelEntry {
     VkDeviceSize range;
     VkFormat format;
     BYTE storage;
+    BYTE used;
     BYTE descriptor[64];
 } D12TexelEntry;
 
@@ -908,6 +971,56 @@ typedef struct D12AccelerationStructure {
     D3D12_GPU_VIRTUAL_ADDRESS va;
     VkAccelerationStructureKHR handle;
 } D12AccelerationStructure;
+
+typedef struct D12ShaderEntry {
+    UINT64 h0, h1;
+    UINT64 file_offset;
+    UINT spirv_words;
+    UINT wave_min, wave_max, wave_preferred;
+    const UINT *spirv;
+} D12ShaderEntry;
+
+typedef struct D12ShaderBlobChunk {
+    struct D12ShaderBlobChunk *next;
+    BYTE *data;
+    SIZE_T used, capacity;
+    BOOL virt;
+} D12ShaderBlobChunk;
+
+typedef struct D12SentStage {
+    UINT64 h0, h1;
+} D12SentStage;
+
+typedef struct D12VsSigElem {
+    char name[32];
+    UINT semantic_index;
+    UINT reg;
+} D12VsSigElem;
+
+typedef struct D12VsSigEntry {
+    UINT64 h0, h1;
+    UINT count;
+    D12VsSigElem elems[32];
+} D12VsSigEntry;
+
+typedef struct D12ShaderCache {
+    SRWLOCK lock;
+    SRWLOCK file_lock;
+    D12ShaderEntry *entries;
+    UINT count, capacity;
+    D12ShaderBlobChunk *chunks;
+    UINT64 ram_bytes;
+    HANDLE file;
+    UINT64 file_bytes;
+    BYTE *write_buf;
+    SIZE_T write_used;
+    SRWLOCK sent_lock;
+    D12SentStage *sent;
+    UINT sent_count, sent_capacity;
+    SRWLOCK vssig_lock;
+    D12VsSigEntry **vssigs;
+    UINT vssig_count, vssig_capacity;
+} D12ShaderCache;
 
 struct D12Device {
     ID3D12Device14 iface;
@@ -958,6 +1071,7 @@ struct D12Device {
     D3D12_GPU_VIRTUAL_ADDRESS_RANGE *as_regions;
     UINT as_region_count, as_region_capacity;
     VkPipelineCache pipeline_cache;
+    D12ShaderCache shader_cache;
     UINT family;
     UINT queue_count;
     VkQueue queues[16];

@@ -283,6 +283,10 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
         (PFN_vkMxShareExportSemaphore)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportSemaphore");
     vk->vkMxShareImportSemaphore =
         (PFN_vkMxShareImportSemaphore)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareImportSemaphore");
+    vk->vkMxCreateD12GraphicsPipeline =
+        (PFN_vkMxCreateD12GraphicsPipeline)vk->vkGetDeviceProcAddr(vk->device, "vkMxCreateD12GraphicsPipeline");
+    vk->vkMxCreateD12ComputePipeline =
+        (PFN_vkMxCreateD12ComputePipeline)vk->vkGetDeviceProcAddr(vk->device, "vkMxCreateD12ComputePipeline");
 #define COPY(field) device->field = p->field
     COPY(has_depth_clip);
     COPY(has_custom_border);
@@ -396,6 +400,7 @@ static HRESULT init_device(D12Device *device, IDXGIAdapter *adapter)
     VkPipelineCacheCreateInfo cache = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     if (vk->vkCreatePipelineCache(vk->device, &cache, nullptr, &device->pipeline_cache) != VK_SUCCESS)
         return E_FAIL;
+    D12ShaderCacheInit(device);
     if (device->has_rt_pipeline && FAILED(D12RaysInit(device)))
         device->has_rt_pipeline = FALSE;
     device->waiter_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -418,6 +423,7 @@ static void destroy_device(D12Device *device)
         D12RaysDestroy(device);
         D12DescriptorsDestroy(device);
         D12MemoryDestroy(device);
+        D12ShaderCacheDestroy(device);
         vk->vkDestroyPipelineCache(vk->device, device->pipeline_cache, nullptr);
         vk->vkDestroyCommandPool(vk->device, device->init_pool, nullptr);
         vk->vkDestroySemaphore(vk->device, device->init_timeline, nullptr);

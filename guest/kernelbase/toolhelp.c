@@ -656,11 +656,13 @@ static void synthetic_volume_name(WCHAR letter, LPWSTR out)
     out[28] = out[46] = hex[letter & 15];
 }
 
-static BOOL volume_name(WCHAR letter, LPWSTR out)
+static void volume_name(WCHAR letter, LPWSTR out)
 {
     WCHAR dos[4] = {letter, L':', 0, 0}, device[64] = {};
-    if (!QueryDosDeviceW(dos, device, RTL_NUMBER_OF(device)))
-        return FALSE;
+    if (!QueryDosDeviceW(dos, device, RTL_NUMBER_OF(device))) {
+        synthetic_volume_name(letter, out);
+        return;
+    }
     USHORT dev_bytes = (USHORT)(wcslen(device) * sizeof(WCHAR));
     HANDLE mgr = CreateFileW(L"\\\\.\\MountPointManager", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                              OPEN_EXISTING, 0, nullptr);
@@ -686,14 +688,13 @@ static BOOL volume_name(WCHAR letter, LPWSTR out)
                         out[1] = L'\\';
                         out[48] = L'\\';
                         out[49] = 0;
-                        return TRUE;
+                        return;
                     }
                 }
             }
         }
     }
     synthetic_volume_name(letter, out);
-    return TRUE;
 }
 
 static DWORD volume_letters(void)

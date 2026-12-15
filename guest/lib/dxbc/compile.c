@@ -116,7 +116,12 @@ typedef struct Compiler {
 
     uint32_t table;
     uint32_t cb_heap;
+    uint32_t direct_cb[14];
     uint32_t sampler_heap;
+    struct {
+        uint32_t var;
+        uint32_t block;
+    } ssbo_heap[2][3];
     struct {
         uint32_t image_type, binding;
         uint32_t var;
@@ -476,6 +481,7 @@ static uint32_t nonuniform(Compiler *c, uint32_t id, uint32_t binding)
         [DXBC_HEAP_STORAGE_TEXEL] = SpvCapabilityStorageTexelBufferArrayNonUniformIndexing,
         [DXBC_HEAP_SAMPLER] = SpvCapabilitySampledImageArrayNonUniformIndexing,
         [DXBC_HEAP_UNIFORM_BUFFER] = SpvCapabilityUniformBufferArrayNonUniformIndexing,
+        [DXBC_HEAP_STORAGE_BUFFER] = SpvCapabilityStorageBufferArrayNonUniformIndexing,
     };
     spv_capability(&c->b, SpvCapabilityShaderNonUniform);
     spv_capability(&c->b, capabilities[binding]);
@@ -652,6 +658,29 @@ static uint32_t cb_load(Compiler *c, uint32_t slot, uint32_t element, const Dxbc
         uint32_t cond = spv_op(&c->b, SpvOpCompositeConstruct, c->t_bvec[4], (uint32_t[]){in, in, in, in}, 4);
         return spv_op3(&c->b, SpvOpSelect, v4, cond, v, splat_const(c, K_FLOAT, 4, 0));
     }
+    if (c->options && c->options->direct_cb && !op->nonuniform && !op->index[0].relative &&
+        (!c->sm51 || !op->index[1].relative)) {
+        uint32_t reg = c->sm51 ? lower : slot;
+        int binding = dxbc_direct_cb_binding(c->program, reg);
+        if (binding >= 0 && reg < 14) {
+            if (!c->direct_cb[reg]) {
+                uint32_t array = spv_type_array_unique(&c->b, v4, 4096);
+                decorate1(c, array, SpvDecorationArrayStride, 16);
+                uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
+                uint32_t offset = 0;
+                spv_member_decorate(&c->b, block, 0, SpvDecorationOffset, &offset, 1);
+                spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
+                c->direct_cb[reg] = global(c, SpvStorageClassUniform, block, 0);
+                decorate1(c, c->direct_cb[reg], SpvDecorationDescriptorSet, DXBC_SET_CB);
+                decorate1(c, c->direct_cb[reg], SpvDecorationBinding, (uint32_t)binding);
+                c->info->direct_cb_mask |= 1u << reg;
+            }
+            uint32_t indices[2] = {uconst(c, 0), element};
+            uint32_t ptr = spv_access(&c->b, spv_type_pointer(&c->b, SpvStorageClassUniform, v4),
+                                      c->direct_cb[reg], indices, 2);
+            return spv_load(&c->b, v4, ptr);
+        }
+    }
     if (!c->cb_heap) {
         uint32_t array = spv_type_array_unique(&c->b, v4, 4096);
         decorate1(c, array, SpvDecorationArrayStride, 16);
@@ -721,6 +750,80 @@ static uint32_t root_word_pointer(Compiler *c, uint32_t address, uint32_t word)
     uint32_t ptr = address_pointer(c, address, root_array_pointer(c, c->t_u32, 4));
     uint32_t indices[2] = {uconst(c, 0), word};
     return spv_access(&c->b, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, c->t_u32), ptr, indices, 2);
+}
+
+/* direct3d 11 raw and structured views live in the storage buffer heap, aliased by vector width. */
+static int d3d11_ssbo(Compiler *c, const DxbcOperand *resource)
+{
+    if (c->options && c->options->root_signature)
+        return 0;
+    if (resource->type == OPERAND_UNORDERED_ACCESS_VIEW) {
+        const Resource *r = &c->uav[resource->index[0].immediate & 63];
+        return r->raw || r->structured;
+    }
+    if (resource->type == OPERAND_RESOURCE) {
+        const Resource *r = &c->srv[resource->index[0].immediate & 127];
+        return r->raw || r->structured;
+    }
+    return 0;
+}
+
+static uint32_t ssbo_heap_var(Compiler *c, int rw, uint32_t width_idx, uint32_t *block_out)
+{
+    int ri = rw ? 1 : 0;
+    if (!c->ssbo_heap[ri][width_idx].var) {
+        uint32_t lanes = 1u << width_idx;
+        uint32_t elem = lanes == 1 ? c->t_u32 : c->t_vec[K_UINT][lanes];
+        uint32_t array = spv_type_runtime_array_unique(&c->b, elem);
+        decorate1(c, array, SpvDecorationArrayStride, lanes * 4);
+        uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
+        uint32_t offset = 0;
+        spv_member_decorate(&c->b, block, 0, SpvDecorationOffset, &offset, 1);
+        if (!rw)
+            spv_member_decorate(&c->b, block, 0, SpvDecorationNonWritable, nullptr, 0);
+        spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
+        c->ssbo_heap[ri][width_idx].block = block;
+        c->ssbo_heap[ri][width_idx].var =
+            global(c, SpvStorageClassStorageBuffer, spv_type_runtime_array(&c->b, block), 0);
+        decorate1(c, c->ssbo_heap[ri][width_idx].var, SpvDecorationDescriptorSet, DXBC_SET_HEAP);
+        decorate1(c, c->ssbo_heap[ri][width_idx].var, SpvDecorationBinding, DXBC_HEAP_STORAGE_BUFFER);
+    }
+    if (block_out)
+        *block_out = c->ssbo_heap[ri][width_idx].block;
+    return c->ssbo_heap[ri][width_idx].var;
+}
+
+static uint32_t ssbo_index(Compiler *c, const DxbcOperand *resource)
+{
+    int uav = resource->type == OPERAND_UNORDERED_ACCESS_VIEW;
+    uint32_t slot = resource->index[0].immediate & (uav ? 63u : 127u);
+    const Resource *r = uav ? &c->uav[slot] : &c->srv[slot];
+    uint32_t idx = heap_index(c, uav ? DXBC_BIND_UAV : DXBC_BIND_SRV,
+                              (uav ? DXBC_TABLE_UAV : DXBC_TABLE_SRV) + slot, r->space, r->lower, resource);
+    return resource->nonuniform ? nonuniform(c, idx, DXBC_HEAP_STORAGE_BUFFER) : idx;
+}
+
+static uint32_t ssbo_elem_ptr(Compiler *c, const DxbcOperand *resource, uint32_t idx, uint32_t width_idx,
+                              uint32_t elem_index)
+{
+    int rw = resource->type == OPERAND_UNORDERED_ACCESS_VIEW;
+    uint32_t var = ssbo_heap_var(c, rw, width_idx, nullptr);
+    uint32_t lanes = 1u << width_idx;
+    uint32_t elem = lanes == 1 ? c->t_u32 : c->t_vec[K_UINT][lanes];
+    uint32_t indices[3] = {idx, uconst(c, 0), elem_index};
+    uint32_t ptr = spv_access(&c->b, spv_type_pointer(&c->b, SpvStorageClassStorageBuffer, elem), var, indices, 3);
+    return resource->nonuniform ? nonuniform(c, ptr, DXBC_HEAP_STORAGE_BUFFER) : ptr;
+}
+
+static uint32_t ssbo_length_words(Compiler *c, const DxbcOperand *resource, uint32_t idx)
+{
+    int rw = resource->type == OPERAND_UNORDERED_ACCESS_VIEW;
+    uint32_t block;
+    uint32_t var = ssbo_heap_var(c, rw, 0, &block);
+    uint32_t bp = spv_access(&c->b, spv_type_pointer(&c->b, SpvStorageClassStorageBuffer, block), var, &idx, 1);
+    if (resource->nonuniform)
+        bp = nonuniform(c, bp, DXBC_HEAP_STORAGE_BUFFER);
+    return spv_op2(&c->b, SpvOpArrayLength, c->t_u32, bp, 0);
 }
 
 /* ------------------------------------------------------------------ operands */
@@ -1844,7 +1947,9 @@ static int prepass(Compiler *c)
             s->lower = c->sm51 ? op->index[1].immediate : slot;
             s->space = c->sm51 && ins.extra_count ? x[ins.extra_count - 1] : 0;
             c->info->srv_mask[slot / 32] |= 1u << (slot % 32);
-            c->info->srv_kind[slot] = s->dim == RES_BUFFER || s->raw || s->structured ? DXBC_SLOT_BUFFER : DXBC_SLOT_IMAGE;
+            c->info->srv_kind[slot] = (s->raw || s->structured) ? DXBC_SLOT_STORAGE_BUFFER
+                                      : s->dim == RES_BUFFER    ? DXBC_SLOT_BUFFER
+                                                                : DXBC_SLOT_IMAGE;
             break;
         }
         case OP_DCL_UAV_TYPED:
@@ -1868,7 +1973,9 @@ static int prepass(Compiler *c)
             c->info->uav_mask |= 1ull << slot;
             if (u->counter)
                 c->info->uav_counter_mask |= 1ull << slot;
-            c->info->uav_kind[slot] = u->dim == RES_BUFFER || u->raw || u->structured ? DXBC_SLOT_BUFFER : DXBC_SLOT_IMAGE;
+            c->info->uav_kind[slot] = (u->raw || u->structured) ? DXBC_SLOT_STORAGE_BUFFER
+                                      : u->dim == RES_BUFFER    ? DXBC_SLOT_BUFFER
+                                                                : DXBC_SLOT_IMAGE;
             break;
         }
         case OP_DCL_INPUT:
@@ -2855,6 +2962,9 @@ static void bufinfo(Compiler *c, const DxbcInstruction *ins)
     if (root_buffer(c, resource, &rb)) {
         /* a record has the size in bytes; root descriptors have none. */
         size = rb.size ? rb.size : uconst(c, 0);
+    } else if (d3d11_ssbo(c, resource)) {
+        uint32_t words = ssbo_length_words(c, resource, ssbo_index(c, resource));
+        size = spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, words, uconst(c, 2));
     } else {
         spv_capability(&c->b, SpvCapabilityImageQuery);
         uint32_t image_type, image;
@@ -2951,6 +3061,10 @@ static uint32_t read_word(Compiler *c, const DxbcOperand *resource, uint32_t wor
         uint32_t v = spv_op(&c->b, SpvOpLoad, c->t_u32, w, 3);
         return in ? spv_op3(&c->b, SpvOpSelect, c->t_u32, in, v, uconst(c, 0)) : v;
     }
+    if (d3d11_ssbo(c, resource)) {
+        uint32_t ptr = ssbo_elem_ptr(c, resource, ssbo_index(c, resource), 0, word);
+        return spv_load(&c->b, c->t_u32, ptr);
+    }
     uint32_t image_type, image;
     if (resource->type == OPERAND_UNORDERED_ACCESS_VIEW) {
         uint32_t ptr = uav_pointer(c, resource, &image_type);
@@ -2983,6 +3097,11 @@ static void write_word(Compiler *c, const DxbcOperand *resource, uint32_t word, 
         }
         return;
     }
+    if (d3d11_ssbo(c, resource)) {
+        uint32_t ptr = ssbo_elem_ptr(c, resource, ssbo_index(c, resource), 0, word);
+        spv_store(&c->b, ptr, value);
+        return;
+    }
     uint32_t image_type;
     uint32_t ptr = uav_pointer(c, resource, &image_type);
     uint32_t image = spv_load(&c->b, image_type, ptr);
@@ -3002,12 +3121,178 @@ static uint32_t stride_of(Compiler *c, const DxbcOperand *resource)
     return slot < 128 ? c->srv[slot].stride : 0;
 }
 
+static uint32_t static_word_align(const DxbcOperand *addr, const DxbcOperand *off, uint32_t stride, int structured,
+                                  uint32_t *off_bytes_out, int *has_off_out)
+{
+    *off_bytes_out = 0;
+    *has_off_out = 0;
+    if (structured) {
+        if (off && off->type == OPERAND_IMMEDIATE32) {
+            uint32_t ob = off->immediate[off->swizzle[0]];
+            *off_bytes_out = ob;
+            *has_off_out = 1;
+            if (addr->type == OPERAND_IMMEDIATE32) {
+                uint32_t total = addr->immediate[addr->swizzle[0]] * stride + ob;
+                return (total % 16 == 0) ? 4 : (total % 8 == 0) ? 2 : 1;
+            }
+            if (stride % 16 == 0 && ob % 16 == 0)
+                return 4;
+            if (stride % 8 == 0 && ob % 8 == 0)
+                return 2;
+        }
+        return 1;
+    }
+    if (addr->type == OPERAND_IMMEDIATE32) {
+        uint32_t ab = addr->immediate[addr->swizzle[0]];
+        return (ab % 16 == 0) ? 4 : (ab % 8 == 0) ? 2 : 1;
+    }
+    return 1;
+}
+
+static uint32_t ssbo_vec_cond(Compiler *c, const DxbcOperand *resource, uint32_t idx, uint32_t base, uint32_t lanes,
+                              int statically_aligned)
+{
+    uint32_t len = ssbo_length_words(c, resource, idx);
+    uint32_t ok_len = spv_op2(&c->b, SpvOpUGreaterThanEqual, c->t_bool, len, uconst(c, lanes));
+    uint32_t max_base = spv_op2(&c->b, SpvOpISub, c->t_u32, len, uconst(c, lanes));
+    uint32_t in_range = spv_op2(&c->b, SpvOpULessThanEqual, c->t_bool, base, max_base);
+    uint32_t cond = spv_op2(&c->b, SpvOpLogicalAnd, c->t_bool, ok_len, in_range);
+    if (!statically_aligned) {
+        uint32_t rem = spv_op2(&c->b, SpvOpBitwiseAnd, c->t_u32, base, uconst(c, lanes - 1));
+        uint32_t aligned = spv_op2(&c->b, SpvOpIEqual, c->t_bool, rem, uconst(c, 0));
+        cond = spv_op2(&c->b, SpvOpLogicalAnd, c->t_bool, aligned, cond);
+    }
+    return cond;
+}
+
+static uint32_t ssbo_load_vec_dyn(Compiler *c, const DxbcOperand *resource, uint32_t idx, uint32_t base,
+                                  uint32_t width_idx, int statically_aligned)
+{
+    uint32_t lanes = 1u << width_idx;
+    uint32_t vec_t = c->t_vec[K_UINT][lanes];
+    uint32_t cond = ssbo_vec_cond(c, resource, idx, base, lanes, statically_aligned);
+    uint32_t yes = spv_id(&c->b), no = spv_id(&c->b), merge = spv_id(&c->b);
+    uint32_t sel[2] = {merge, 0};
+    spv_op_void(&c->b, SpvOpSelectionMerge, sel, 2);
+    spv_branch_conditional(&c->b, cond, yes, no);
+    spv_label(&c->b, yes);
+    uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, width_idx));
+    uint32_t v_yes = spv_load(&c->b, vec_t, ssbo_elem_ptr(c, resource, idx, width_idx, elem));
+    uint32_t yes_end = c->b.block;
+    spv_branch(&c->b, merge);
+    spv_label(&c->b, no);
+    uint32_t s[4];
+    for (uint32_t k = 0; k < lanes; k++) {
+        uint32_t w = k ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, k)) : base;
+        s[k] = spv_load(&c->b, c->t_u32, ssbo_elem_ptr(c, resource, idx, 0, w));
+    }
+    uint32_t v_no = spv_op(&c->b, SpvOpCompositeConstruct, vec_t, s, lanes);
+    uint32_t no_end = c->b.block;
+    spv_branch(&c->b, merge);
+    spv_label(&c->b, merge);
+    uint32_t phi[4] = {v_yes, yes_end, v_no, no_end};
+    return spv_op(&c->b, SpvOpPhi, vec_t, phi, 4);
+}
+
+static void ssbo_store_vec_dyn(Compiler *c, const DxbcOperand *resource, uint32_t idx, uint32_t base,
+                               uint32_t width_idx, const uint32_t *vals, int statically_aligned)
+{
+    uint32_t lanes = 1u << width_idx;
+    uint32_t vec_t = c->t_vec[K_UINT][lanes];
+    uint32_t cond = ssbo_vec_cond(c, resource, idx, base, lanes, statically_aligned);
+    uint32_t yes = spv_id(&c->b), no = spv_id(&c->b), merge = spv_id(&c->b);
+    uint32_t sel[2] = {merge, 0};
+    spv_op_void(&c->b, SpvOpSelectionMerge, sel, 2);
+    spv_branch_conditional(&c->b, cond, yes, no);
+    spv_label(&c->b, yes);
+    uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, width_idx));
+    uint32_t vec = spv_op(&c->b, SpvOpCompositeConstruct, vec_t, vals, lanes);
+    spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, width_idx, elem), vec);
+    spv_branch(&c->b, merge);
+    spv_label(&c->b, no);
+    for (uint32_t k = 0; k < lanes; k++) {
+        uint32_t w = k ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, k)) : base;
+        spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 0, w), vals[k]);
+    }
+    spv_branch(&c->b, merge);
+    spv_label(&c->b, merge);
+}
+
 /* ld_raw and ld_structured: reads the words the resource swizzle names. */
 static void load_words(Compiler *c, const DxbcInstruction *ins, int structured)
 {
     const DxbcOperand *resource = &ins->operands[structured ? 3 : 2];
-    uint32_t base = word_index(c, &ins->operands[1], structured ? &ins->operands[2] : nullptr, stride_of(c, resource));
+    uint32_t stride = stride_of(c, resource);
+    const DxbcOperand *addr = &ins->operands[1];
+    const DxbcOperand *off = structured ? &ins->operands[2] : nullptr;
+    uint32_t base = word_index(c, addr, off, stride);
     uint8_t mask = dst_mask(&ins->operands[0]);
+    if (d3d11_ssbo(c, resource)) {
+        uint8_t used = 0;
+        for (uint32_t i = 0; i < 4; i++)
+            if (mask & (1 << i))
+                used |= (uint8_t)(1u << resource->swizzle[i]);
+        uint32_t off_bytes;
+        int has_off;
+        uint32_t align = static_word_align(addr, off, stride, structured, &off_bytes, &has_off);
+        uint32_t idx = ssbo_index(c, resource);
+        uint32_t words[4] = {0, 0, 0, 0};
+        int struct_safe4 = structured && align == 4 && stride % 16 == 0 && has_off && off_bytes + 16 <= stride;
+        int struct_safe2 = structured && align >= 2 && stride % 8 == 0 && has_off;
+        if (used == 0xF || (struct_safe4 && popcount(used) >= 3)) {
+            if (struct_safe4) {
+                uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 2));
+                uint32_t v4 = spv_load(&c->b, c->t_vec[K_UINT][4], ssbo_elem_ptr(c, resource, idx, 2, elem));
+                for (uint32_t k = 0; k < 4; k++)
+                    words[k] = extract(c, c->t_u32, v4, k);
+            } else if (struct_safe2 && off_bytes + 16 <= stride) {
+                uint32_t e0 = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 1));
+                uint32_t e1 = spv_op2(&c->b, SpvOpIAdd, c->t_u32, e0, uconst(c, 1));
+                uint32_t v0 = spv_load(&c->b, c->t_vec[K_UINT][2], ssbo_elem_ptr(c, resource, idx, 1, e0));
+                uint32_t v1 = spv_load(&c->b, c->t_vec[K_UINT][2], ssbo_elem_ptr(c, resource, idx, 1, e1));
+                words[0] = extract(c, c->t_u32, v0, 0);
+                words[1] = extract(c, c->t_u32, v0, 1);
+                words[2] = extract(c, c->t_u32, v1, 0);
+                words[3] = extract(c, c->t_u32, v1, 1);
+            } else {
+                uint32_t v4 = ssbo_load_vec_dyn(c, resource, idx, base, 2, align == 4);
+                for (uint32_t k = 0; k < 4; k++)
+                    words[k] = extract(c, c->t_u32, v4, k);
+            }
+        } else if (used == 0x3 || used == 0xC) {
+            uint32_t first = used == 0xC ? 2u : 0u;
+            uint32_t wb = first ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, first)) : base;
+            uint32_t v2;
+            if (struct_safe2 && off_bytes + first * 4 + 8 <= stride) {
+                uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, wb, uconst(c, 1));
+                v2 = spv_load(&c->b, c->t_vec[K_UINT][2], ssbo_elem_ptr(c, resource, idx, 1, elem));
+            } else {
+                v2 = ssbo_load_vec_dyn(c, resource, idx, wb, 1, align >= 2);
+            }
+            words[first] = extract(c, c->t_u32, v2, 0);
+            words[first + 1] = extract(c, c->t_u32, v2, 1);
+        } else if (used == 0x7 && struct_safe2 && off_bytes + 8 <= stride) {
+            uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 1));
+            uint32_t v2 = spv_load(&c->b, c->t_vec[K_UINT][2], ssbo_elem_ptr(c, resource, idx, 1, elem));
+            words[0] = extract(c, c->t_u32, v2, 0);
+            words[1] = extract(c, c->t_u32, v2, 1);
+            uint32_t w2 = spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, 2));
+            words[2] = spv_load(&c->b, c->t_u32, ssbo_elem_ptr(c, resource, idx, 0, w2));
+        } else {
+            for (uint32_t k = 0; k < 4; k++)
+                if (used & (1u << k)) {
+                    uint32_t w = k ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, k)) : base;
+                    words[k] = spv_load(&c->b, c->t_u32, ssbo_elem_ptr(c, resource, idx, 0, w));
+                }
+        }
+        uint32_t parts[4], n = 0;
+        for (uint32_t i = 0; i < 4; i++)
+            if (mask & (1 << i))
+                parts[n++] = words[resource->swizzle[i]];
+        uint32_t v = n == 1 ? parts[0] : spv_op(&c->b, SpvOpCompositeConstruct, vec_type(c, K_UINT, n), parts, n);
+        store(c, ins, &ins->operands[0], v, K_UINT);
+        return;
+    }
     uint32_t parts[4], n = 0;
     for (uint32_t i = 0; i < 4; i++)
         if (mask & (1 << i)) {
@@ -3022,9 +3307,67 @@ static void load_words(Compiler *c, const DxbcInstruction *ins, int structured)
 static void store_words(Compiler *c, const DxbcInstruction *ins, int structured)
 {
     const DxbcOperand *resource = &ins->operands[0];
-    uint32_t base = word_index(c, &ins->operands[1], structured ? &ins->operands[2] : nullptr, stride_of(c, resource));
+    uint32_t stride = stride_of(c, resource);
+    const DxbcOperand *addr = &ins->operands[1];
+    const DxbcOperand *off = structured ? &ins->operands[2] : nullptr;
+    uint32_t base = word_index(c, addr, off, stride);
     const DxbcOperand *value = &ins->operands[structured ? 3 : 2];
     uint8_t mask = dst_mask(resource);
+    if (d3d11_ssbo(c, resource)) {
+        uint32_t vals[4] = {0, 0, 0, 0};
+        for (uint32_t i = 0; i < 4; i++)
+            if (mask & (1 << i))
+                vals[i] = load_scalar(c, value, value->swizzle[i], K_UINT);
+        uint32_t off_bytes;
+        int has_off;
+        uint32_t align = static_word_align(addr, off, stride, structured, &off_bytes, &has_off);
+        uint32_t idx = ssbo_index(c, resource);
+        int struct_safe4 = structured && align == 4 && stride % 16 == 0 && has_off && off_bytes + 16 <= stride;
+        int struct_safe2 = structured && align >= 2 && stride % 8 == 0 && has_off;
+        if (mask == 0xF) {
+            if (struct_safe4) {
+                uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 2));
+                uint32_t v4 = spv_op(&c->b, SpvOpCompositeConstruct, c->t_vec[K_UINT][4], vals, 4);
+                spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 2, elem), v4);
+            } else if (struct_safe2 && off_bytes + 16 <= stride) {
+                uint32_t e0 = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 1));
+                uint32_t e1 = spv_op2(&c->b, SpvOpIAdd, c->t_u32, e0, uconst(c, 1));
+                uint32_t v0 = spv_op(&c->b, SpvOpCompositeConstruct, c->t_vec[K_UINT][2], &vals[0], 2);
+                uint32_t v1 = spv_op(&c->b, SpvOpCompositeConstruct, c->t_vec[K_UINT][2], &vals[2], 2);
+                spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 1, e0), v0);
+                spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 1, e1), v1);
+            } else {
+                ssbo_store_vec_dyn(c, resource, idx, base, 2, vals, align == 4);
+            }
+            return;
+        }
+        if (mask == 0x3 || mask == 0xC) {
+            uint32_t first = mask == 0xC ? 2u : 0u;
+            uint32_t wb = first ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, first)) : base;
+            if (struct_safe2 && off_bytes + first * 4 + 8 <= stride) {
+                uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, wb, uconst(c, 1));
+                uint32_t v2 = spv_op(&c->b, SpvOpCompositeConstruct, c->t_vec[K_UINT][2], &vals[first], 2);
+                spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 1, elem), v2);
+            } else {
+                ssbo_store_vec_dyn(c, resource, idx, wb, 1, &vals[first], align >= 2);
+            }
+            return;
+        }
+        if (mask == 0x7 && struct_safe2 && off_bytes + 8 <= stride) {
+            uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 1));
+            uint32_t v2 = spv_op(&c->b, SpvOpCompositeConstruct, c->t_vec[K_UINT][2], &vals[0], 2);
+            spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 1, elem), v2);
+            uint32_t w2 = spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, 2));
+            spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 0, w2), vals[2]);
+            return;
+        }
+        for (uint32_t i = 0; i < 4; i++)
+            if (mask & (1 << i)) {
+                uint32_t w = i ? spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, i)) : base;
+                spv_store(&c->b, ssbo_elem_ptr(c, resource, idx, 0, w), vals[i]);
+            }
+        return;
+    }
     for (uint32_t i = 0; i < 4; i++)
         if (mask & (1 << i)) {
             uint32_t word = spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, i));
@@ -3099,6 +3442,13 @@ static uint32_t atomic_pointer(Compiler *c, const DxbcOperand *resource, const D
             word = spv_op3(&c->b, SpvOpSelect, c->t_u32, *in, word, uconst(c, 0));
         }
         return root_word_pointer(c, rb.address, word);
+    }
+    if (d3d11_ssbo(c, resource)) {
+        DxbcOperand offset = *address;
+        offset.swizzle[0] = address->swizzle[1];
+        *scope = SpvScopeDevice;
+        uint32_t word = r->structured ? word_index(c, address, &offset, r->stride) : word_index(c, address, nullptr, 0);
+        return ssbo_elem_ptr(c, resource, ssbo_index(c, resource), 0, word);
     }
     uint32_t image_type;
     uint32_t image_ptr = uav_pointer(c, resource, &image_type);

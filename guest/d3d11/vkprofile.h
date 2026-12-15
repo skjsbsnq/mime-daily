@@ -27,6 +27,7 @@ typedef struct MimeVkProfile {
     BOOL has_video;
     /* descriptors may be null; else direct3d 11 writes zeroed stand-ins into its unbound slots. */
     BOOL has_null_descriptor;
+    BOOL has_push_descriptor;
 
     BOOL has_conservative, has_patch_points, has_unused_attachments;
     /* shader model 6: 16-bit arithmetic, wave operations in every stage, mesh and amplification shaders. */

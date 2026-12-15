@@ -155,11 +155,12 @@ void D3dCtxUnmap(D3dContext *c, ID3D11Resource *resource, UINT sub)
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     VkBufferImageCopy regions[2];
     UINT count;
     D3dImageCopyRegions(r, sub, base, regions, &count);
     device->vk.vkCmdCopyBufferToImage(cmd, source, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, count, regions);
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     if (c->type != D3D11_DEVICE_CONTEXT_DEFERRED)
         r->tex.dirty--;
     D3dContextUse(c, r);
@@ -218,6 +219,7 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     if (!(offset % 4) && !(size % 4) && size <= 65536) {
         /* small updates travel in the command stream itself. */
         device->vk.vkCmdUpdateBuffer(cmd, r->buf.buffer, r->buf.offset + offset, size, data);
@@ -229,7 +231,7 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
         VkBufferCopy copy = {slice.offset, r->buf.offset + offset, size};
         device->vk.vkCmdCopyBuffer(cmd, slice.buffer, r->buf.buffer, 1, &copy);
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, r);
 }
 
@@ -279,8 +281,9 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
         VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
         if (!cmd)
             return;
+        D3dContextSyncTransfer(c, cmd, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
         device->vk.vkCmdCopyBufferToImage(cmd, packed.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 2, copies);
-        c->pending_barrier = D3D_BARRIER_FULL;
+        D3dContextMarkTransfer(c, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
         D3dContextUse(c, r);
         return;
     }
@@ -295,6 +298,7 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
     VkCommandBuffer cmd = D3dContextOverwriteCommands(c, whole ? r : nullptr);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     VkBufferImageCopy copy = {};
     copy.bufferOffset = slice.offset;
     copy.imageSubresource = (VkImageSubresourceLayers){r->tex.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, mip, layer, 1};
@@ -303,7 +307,7 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
     copy.imageOffset = (VkOffset3D){b.left, b.top, b.front};
     copy.imageExtent = (VkExtent3D){width, height, depth};
     device->vk.vkCmdCopyBufferToImage(cmd, slice.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, r);
 }
 
@@ -351,6 +355,7 @@ static void copy_planar(D3dContext *c, D3dResource *dst, UINT dst_sub, D3dResour
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, src, dst, dst_sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     UINT dst_mip, dst_layer, src_mip, src_layer;
     D3dSubresourceDecompose(dst, dst_sub, &dst_mip, &dst_layer);
     D3dSubresourceDecompose(src, src_sub, &src_mip, &src_layer);
@@ -382,7 +387,7 @@ static void copy_planar(D3dContext *c, D3dResource *dst, UINT dst_sub, D3dResour
                              D3D_MIN(src->tex.sub_slice_pitch[src_sub], dst->tex.sub_slice_pitch[dst_sub])};
         vk->vkCmdCopyBuffer(cmd, src->tex.staging.buffer, dst->tex.staging.buffer, 1, &copy);
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, src, dst, dst_sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, src);
     D3dContextUse(c, dst);
     D3dResourceMarkWritten(dst);
@@ -420,6 +425,7 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
     VkCommandBuffer cmd = D3dContextOverwriteCommands(c, whole ? dst : nullptr);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, src, dst, dst_sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     VkImageAspectFlags aspect = src->tex.aspect & dst->tex.aspect;
     if (!aspect)
         aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -459,7 +465,7 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
                 vk->vkCmdCopyBuffer(cmd, src->tex.staging.buffer, dst->tex.staging.buffer, 1, &copy);
             }
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, src, dst, dst_sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, src);
     D3dContextUse(c, dst);
     D3dResourceMarkWritten(dst);
@@ -476,6 +482,7 @@ static void copy_buffer(D3dContext *c, D3dResource *dst, UINT x, D3dResource *sr
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     VkDeviceSize from = src->buf.offset + left, to = dst->buf.offset + x;
     if (src->buf.buffer == dst->buf.buffer && from < to + size && to < from + size) {
         /* overlapping ranges go through the ring. */
@@ -484,13 +491,14 @@ static void copy_buffer(D3dContext *c, D3dResource *dst, UINT x, D3dResource *sr
             return;
         VkBufferCopy first = {from, slice.offset, size}, second = {slice.offset, to, size};
         device->vk.vkCmdCopyBuffer(cmd, src->buf.buffer, slice.buffer, 1, &first);
-        D3dBarrier(cmd, device);
+        D3dBarrierScoped(cmd, device, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         device->vk.vkCmdCopyBuffer(cmd, slice.buffer, dst->buf.buffer, 1, &second);
     } else {
         VkBufferCopy copy = {from, to, size};
         device->vk.vkCmdCopyBuffer(cmd, src->buf.buffer, dst->buf.buffer, 1, &copy);
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, src);
     D3dContextUse(c, dst);
     D3dResourceMarkWritten(dst);
@@ -517,6 +525,29 @@ void D3dCtxCopyResource(D3dContext *c, ID3D11Resource *dst, ID3D11Resource *src)
         copy_buffer(c, d, 0, s, nullptr);
         return;
     }
+    if (!((s->tex.fmt->flags | d->tex.fmt->flags) & D3D_FORMAT_PLANAR) && s->tex.image && d->tex.image &&
+        s->tex.mips == d->tex.mips && s->tex.layers == d->tex.layers && s->tex.mips <= 16) {
+        VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
+        if (!cmd)
+            return;
+        D3dContextSyncTransfer(c, cmd, s, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+        VkImageAspectFlags aspect = s->tex.aspect & d->tex.aspect;
+        if (!aspect)
+            aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkImageCopy copies[16];
+        for (UINT mip = 0; mip < s->tex.mips; mip++) {
+            VkExtent3D se = D3dMipExtent(s, mip), de = D3dMipExtent(d, mip);
+            VkExtent3D ext = {D3D_MIN(se.width, de.width), D3D_MIN(se.height, de.height), D3D_MIN(se.depth, de.depth)};
+            copies[mip] = (VkImageCopy){{aspect, mip, 0, s->tex.layers}, {0, 0, 0},
+                                        {aspect, mip, 0, d->tex.layers}, {0, 0, 0}, ext};
+        }
+        c->child.device->vk.vkCmdCopyImage(cmd, s->tex.image, VK_IMAGE_LAYOUT_GENERAL, d->tex.image,
+                                           VK_IMAGE_LAYOUT_GENERAL, s->tex.mips, copies);
+        D3dContextMarkTransfer(c, s, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+        D3dContextUse(c, s);
+        D3dContextUse(c, d);
+        return;
+    }
     UINT count = D3D_MIN(D3dSubresourceCount(d), D3dSubresourceCount(s));
     for (UINT i = 0; i < count; i++)
         copy_texture(c, d, i, 0, 0, 0, s, i, nullptr);
@@ -531,9 +562,10 @@ void D3dCtxCopyStructureCount(D3dContext *c, ID3D11Buffer *dst, UINT offset, ID3
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, v->resource, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     VkBufferCopy copy = {v->counter.offset, d->buf.offset + offset, 4};
     c->child.device->vk.vkCmdCopyBuffer(cmd, v->counter.buffer, d->buf.buffer, 1, &copy);
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, v->resource, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, d);
 }
 
@@ -574,8 +606,11 @@ static void clear_attachment(D3dContext *c, D3dView *view, const VkClearValue *v
             bound = TRUE;
     }
     D3dResource *r = view->resource;
+    D3dResourceMarkWritten(view->resource);
     BOOL full = !rects && aspects == r->tex.aspect && view->range.levelCount == r->tex.mips &&
                 view->range.layerCount == r->tex.layers;
+    if (!bound && !rects && !rect_count && D3dContextQueueClear(c, view, aspects, value))
+        return;
     VkCommandBuffer cmd = bound ? c->cmd->buffer : D3dContextClearCommands(c, r, full);
     if (!cmd)
         return;
@@ -597,12 +632,19 @@ static void clear_attachment(D3dContext *c, D3dView *view, const VkClearValue *v
         clear_rects[i] = (VkClearRect){r, 0, view->range.layerCount};
     }
     VkClearAttachment attachment = {aspects, index, *value};
-    D3dResourceMarkWritten(view->resource);
     if (bound) {
         vk->vkCmdClearAttachments(cmd, 1, &attachment, count, clear_rects);
+        if (view->kind == D3D_VIEW_DSV)
+            c->rp_wrote_dsv = TRUE;
         return;
     }
+    VkPipelineStageFlags2 st =
+        view->kind == D3D_VIEW_RTV
+            ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+            : (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
+    D3dContextSyncTransfer(c, cmd, nullptr, view->resource, ~0u, st);
     VkRenderingAttachmentInfo info = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkRenderingAttachmentInfo st_info = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     info.imageView = view->image_view;
     info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     BOOL full_clear = !rects && aspects == view->range.aspectMask;
@@ -616,16 +658,21 @@ static void clear_attachment(D3dContext *c, D3dView *view, const VkClearValue *v
         rendering.colorAttachmentCount = 1;
         rendering.pColorAttachments = &info;
     } else {
+        st_info = info;
+        if (!rects && !rect_count) {
+            info.loadOp = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            st_info.loadOp = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
         if (view->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
             rendering.pDepthAttachment = &info;
         if (view->range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
-            rendering.pStencilAttachment = &info;
+            rendering.pStencilAttachment = &st_info;
     }
     vk->vkCmdBeginRendering(cmd, &rendering);
     if (!full_clear)
         vk->vkCmdClearAttachments(cmd, 1, &attachment, count, clear_rects);
     vk->vkCmdEndRendering(cmd);
-    D3dContextCleared(c, view->resource);
+    D3dContextCleared(c, view);
     D3dContextUse(c, view->resource);
 }
 
@@ -717,6 +764,8 @@ static void clear_uav(D3dContext *c, D3dView *view, const UINT *uints, const FLO
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    VkPipelineStageFlags2 st = VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, st);
     if (r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
         D3dViewRefresh(view);
         fill_pattern(c, cmd, r->buf.buffer, r->buf.offset + view->buffer_offset, view->buffer_size, element, size);
@@ -726,7 +775,7 @@ static void clear_uav(D3dContext *c, D3dView *view, const UINT *uints, const FLO
             return;
         device->vk.vkCmdClearColorImage(cmd, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &view->range);
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, nullptr, r, ~0u, st);
     D3dContextUse(c, r);
     D3dResourceMarkWritten(r);
 }
@@ -771,6 +820,7 @@ static void clear_uav_view(D3dContext *c, D3dView *view, const FLOAT color[4], c
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT);
     if (r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
         D3dViewRefresh(view);
         UINT elements = view->buffer_size / size;
@@ -810,7 +860,7 @@ static void clear_uav_view(D3dContext *c, D3dView *view, const FLOAT color[4], c
             }
         }
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT);
     D3dContextUse(c, r);
     D3dResourceMarkWritten(r);
 }
@@ -845,8 +895,12 @@ void D3dCtxGenerateMips(D3dContext *c, ID3D11ShaderResourceView *iface)
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, r, r, ~0u, VK_PIPELINE_STAGE_2_BLIT_BIT);
     UINT first = view->range.baseMipLevel, count = view->range.levelCount;
     for (UINT mip = first + 1; mip < first + count; mip++) {
+        if (mip > first + 1)
+            D3dBarrierScoped(cmd, device, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         VkExtent3D s = D3dMipExtent(r, mip - 1), d = D3dMipExtent(r, mip);
         VkImageBlit blit = {};
         blit.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, mip - 1,
@@ -857,9 +911,8 @@ void D3dCtxGenerateMips(D3dContext *c, ID3D11ShaderResourceView *iface)
         blit.dstOffsets[1] = (VkOffset3D){d.width, d.height, d.depth};
         device->vk.vkCmdBlitImage(cmd, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1,
                                   &blit, VK_FILTER_LINEAR);
-        D3dBarrier(cmd, device);
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, r, r, ~0u, VK_PIPELINE_STAGE_2_BLIT_BIT);
     D3dContextUse(c, r);
     D3dResourceMarkWritten(r);
 }
@@ -871,22 +924,22 @@ void D3dCtxResolveSubresource(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, 
     if (!d || !s || !d->tex.image || !s->tex.image || dst_sub >= D3dSubresourceCount(d) ||
         src_sub >= D3dSubresourceCount(s))
         return;
+    if (s->tex.samples <= 1) {
+        copy_texture(c, d, dst_sub, 0, 0, 0, s, src_sub, nullptr);
+        return;
+    }
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, s, d, dst_sub, VK_PIPELINE_STAGE_2_RESOLVE_BIT);
     UINT dm, dl, sm, sl;
     D3dSubresourceDecompose(d, dst_sub, &dm, &dl);
     D3dSubresourceDecompose(s, src_sub, &sm, &sl);
     VkImageResolve resolve = {{VK_IMAGE_ASPECT_COLOR_BIT, sm, sl, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, dm, dl, 1},
                               {0, 0, 0}, D3dMipExtent(d, dm)};
-    if (s->tex.samples > 1) {
-        c->child.device->vk.vkCmdResolveImage(cmd, s->tex.image, VK_IMAGE_LAYOUT_GENERAL, d->tex.image,
-                                              VK_IMAGE_LAYOUT_GENERAL, 1, &resolve);
-        D3dResourceMarkWritten(d);
-    } else {
-        copy_texture(c, d, dst_sub, 0, 0, 0, s, src_sub, nullptr);
-    }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    c->child.device->vk.vkCmdResolveImage(cmd, s->tex.image, VK_IMAGE_LAYOUT_GENERAL, d->tex.image,
+                                          VK_IMAGE_LAYOUT_GENERAL, 1, &resolve);
+    D3dContextMarkTransfer(c, s, d, dst_sub, VK_PIPELINE_STAGE_2_RESOLVE_BIT);
     D3dContextUse(c, s);
     D3dContextUse(c, d);
     D3dResourceMarkWritten(d);
@@ -914,6 +967,7 @@ void D3dCtxBlit(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, const RECT *ds
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    D3dContextSyncTransfer(c, cmd, s, d, dst_sub, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
     D3dVk *vk = &c->child.device->vk;
     VkImageAspectFlags aspect = s->tex.aspect & d->tex.aspect;
     if (!aspect)
@@ -938,7 +992,7 @@ void D3dCtxBlit(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, const RECT *ds
     } else {
         D3dLog("d3d11: no blit between multisampled images of other sizes");
     }
-    c->pending_barrier = D3D_BARRIER_FULL;
+    D3dContextMarkTransfer(c, s, d, dst_sub, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
     D3dContextUse(c, s);
     D3dContextUse(c, d);
     D3dResourceMarkWritten(d);

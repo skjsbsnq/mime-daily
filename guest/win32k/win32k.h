@@ -723,6 +723,8 @@ typedef struct W32THREAD {
     HWND MouseWindow;    /* window under the mouse for leave tracking. */
     TRACKMOUSEEVENT Track;
     ULONG CallbackDepth;
+    struct PENDING_WINEVENT *WinEventHead, *WinEventTail;
+    ULONG WinEventCount;
     ULONG LastRead;          /* tick of the last time the thread looked at its queue. */
     BOOLEAN InWait;          /* sleeping in a message wait or in a send, serving its queue. */
     SENT_MESSAGE *Sending;   /* the message it waits to have answered, the innermost when sends nest. */
@@ -1225,6 +1227,7 @@ void HookRemoveThread(W32THREAD *t);
 
 #define EVENT_SYSTEM_FOREGROUND 0x0003u
 void WinEventNotify(DWORD event, HWND hwnd, LONG object, LONG child, DWORD tid);
+BOOL WinEventInstalled(DWORD event);
 void WinEventRunPending(W32THREAD *t);
 
 /* input. */

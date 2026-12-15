@@ -603,15 +603,17 @@ void mime_vcpu_kick(MimeVcpu *vcpu)
 
 struct MimeWake {
     int fd;
+    uint16_t port;
     uint32_t number;
     bool in_kernel;
 };
 
-MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
+MimeWake *mime_wake_create_port(MimeVm *vm, uint16_t port, uint32_t number)
 {
     MimeWake *wake = calloc(1, sizeof(*wake));
     if (!wake)
         return nullptr;
+    wake->port = port;
     wake->number = number;
     wake->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake->fd < 0) {
@@ -619,17 +621,22 @@ MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
         return nullptr;
     }
     /* without it the write leaves kvm for handle_io, which wakes as well. */
-    struct kvm_ioeventfd kick = {.datamatch = number, .addr = MIME_VK_KICK_PORT, .len = 4, .fd = wake->fd,
+    struct kvm_ioeventfd kick = {.datamatch = number, .addr = port, .len = 4, .fd = wake->fd,
                                  .flags = KVM_IOEVENTFD_FLAG_PIO | KVM_IOEVENTFD_FLAG_DATAMATCH};
     wake->in_kernel = ioctl(vm->vm_fd, KVM_IOEVENTFD, &kick) == 0;
     return wake;
+}
+
+MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
+{
+    return mime_wake_create_port(vm, MIME_VK_KICK_PORT, number);
 }
 
 void mime_wake_destroy(MimeVm *vm, MimeWake *wake)
 {
     if (!wake)
         return;
-    struct kvm_ioeventfd kick = {.datamatch = wake->number, .addr = MIME_VK_KICK_PORT, .len = 4, .fd = wake->fd,
+    struct kvm_ioeventfd kick = {.datamatch = wake->number, .addr = wake->port, .len = 4, .fd = wake->fd,
                                  .flags = KVM_IOEVENTFD_FLAG_PIO | KVM_IOEVENTFD_FLAG_DATAMATCH |
                                           KVM_IOEVENTFD_FLAG_DEASSIGN};
     if (wake->in_kernel)
@@ -798,6 +805,12 @@ static bool handle_io(MimeVcpu *vcpu)
                 uint32_t connection;
                 memcpy(&connection, data, sizeof(connection));
                 mime_vk_kick(connection);
+            }
+        } else if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == MIME_GPU_KICK_PORT && run->io.size == 4) {
+            for (uint32_t i = 0; i < run->io.count; i++, data += run->io.size) {
+                uint32_t channel;
+                memcpy(&channel, data, sizeof(channel));
+                mime_gpu_kick(channel);
             }
         } else {
             bool write = run->io.direction == KVM_EXIT_IO_OUT;

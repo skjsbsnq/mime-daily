@@ -126,6 +126,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *info
     return VK_SUCCESS;
 }
 
+static void free_physical_cache(MvkPhysicalCache *c);
+
 VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *allocator)
 {
     if (!instance)
@@ -135,6 +137,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance, const VkAlloca
     mvk_call_end(e);
     mvk_free_id(instance->obj.id);
     for (uint32_t i = 0; i < instance->physical_count; i++) {
+        free_physical_cache(instance->physical[i]->cache);
         HeapFree(GetProcessHeap(), 0, instance->physical[i]);
     }
     HeapFree(GetProcessHeap(), 0, instance);
@@ -229,6 +232,221 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDeviceGroups(VkInstance instan
     return n < instance->physical_count ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
+/* ------------------------------------------------------------------ physical device query cache */
+
+#define CORE_FORMATS 256
+#define IMG_FMT_SLOTS 2048
+#define CORE_DESC_TYPES 32
+
+typedef struct ChainEntry {
+    VkStructureType sType;
+    size_t size;
+    uint8_t *bytes;
+} ChainEntry;
+
+typedef struct ChainCache {
+    ChainEntry *items;
+    uint32_t count, cap;
+} ChainCache;
+
+typedef struct ExtFmtEntry {
+    VkFormat format;
+    uint8_t has_fmt, has_fmt3;
+    VkFormatProperties fmt;
+    VkFormatProperties3 fmt3;
+} ExtFmtEntry;
+
+typedef struct ImgFmtKey {
+    VkFormat format;
+    VkImageType type;
+    VkImageTiling tiling;
+    VkImageUsageFlags usage;
+    VkImageCreateFlags flags;
+} ImgFmtKey;
+
+typedef struct ImgFmtEntry {
+    uint8_t used;
+    ImgFmtKey key;
+    VkResult result;
+    VkImageFormatProperties props;
+} ImgFmtEntry;
+
+typedef struct SparseFmtEntry {
+    VkFormat format;
+    VkImageType type;
+    VkSampleCountFlagBits samples;
+    VkImageUsageFlags usage;
+    VkImageTiling tiling;
+    uint32_t count;
+    VkSparseImageFormatProperties *items;
+} SparseFmtEntry;
+
+typedef struct ExtBufEntry {
+    VkBufferCreateFlags flags;
+    VkBufferUsageFlags usage;
+    VkExternalMemoryHandleTypeFlagBits handle_type;
+    VkExternalMemoryProperties props;
+} ExtBufEntry;
+
+typedef struct ExtSyncEntry {
+    uint32_t handle_type;
+    VkExternalFenceProperties fence;
+    VkExternalSemaphoreProperties sem;
+} ExtSyncEntry;
+
+typedef struct DescSizeExtEntry {
+    VkDescriptorType type;
+    VkDeviceSize size;
+} DescSizeExtEntry;
+
+struct MvkPhysicalCache {
+    SRWLOCK lock;
+    uint8_t features_known;
+    VkPhysicalDeviceFeatures features;
+    ChainCache features_chain;
+    ChainCache props_chain;
+
+    uint8_t fmt_known[CORE_FORMATS];
+    VkFormatProperties fmt[CORE_FORMATS];
+    uint8_t fmt3_known[CORE_FORMATS];
+    VkFormatProperties3 fmt3[CORE_FORMATS];
+    ExtFmtEntry *ext_fmt;
+    uint32_t ext_fmt_count, ext_fmt_cap;
+
+    uint8_t queues_known;
+    uint32_t queue_count;
+    VkQueueFamilyProperties *queues;
+
+    ImgFmtEntry *img_fmt;
+    uint32_t img_fmt_used;
+
+    SparseFmtEntry *sparse_fmt;
+    uint32_t sparse_fmt_count, sparse_fmt_cap;
+
+    ExtBufEntry *ext_buf;
+    uint32_t ext_buf_count, ext_buf_cap;
+    ExtSyncEntry *ext_fence;
+    uint32_t ext_fence_count, ext_fence_cap;
+    ExtSyncEntry *ext_sem;
+    uint32_t ext_sem_count, ext_sem_cap;
+
+    uint8_t desc_size_known[CORE_DESC_TYPES];
+    VkDeviceSize desc_size[CORE_DESC_TYPES];
+    DescSizeExtEntry *desc_size_ext;
+    uint32_t desc_size_ext_count, desc_size_ext_cap;
+};
+
+static MvkPhysicalCache *physical_cache(VkPhysicalDevice physical)
+{
+    MvkPhysicalCache *c = __atomic_load_n(&physical->cache, __ATOMIC_ACQUIRE);
+    if (c)
+        return c;
+    AcquireSRWLockExclusive(&g_lock);
+    c = physical->cache;
+    if (!c) {
+        c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
+        if (c) {
+            InitializeSRWLock(&c->lock);
+            __atomic_store_n(&physical->cache, c, __ATOMIC_RELEASE);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return c;
+}
+
+static void free_chain_cache(ChainCache *cc)
+{
+    for (uint32_t i = 0; i < cc->count; i++)
+        HeapFree(GetProcessHeap(), 0, cc->items[i].bytes);
+    if (cc->items)
+        HeapFree(GetProcessHeap(), 0, cc->items);
+}
+
+static void free_physical_cache(MvkPhysicalCache *c)
+{
+    if (!c)
+        return;
+    free_chain_cache(&c->features_chain);
+    free_chain_cache(&c->props_chain);
+    if (c->ext_fmt)
+        HeapFree(GetProcessHeap(), 0, c->ext_fmt);
+    if (c->queues)
+        HeapFree(GetProcessHeap(), 0, c->queues);
+    if (c->img_fmt)
+        HeapFree(GetProcessHeap(), 0, c->img_fmt);
+    for (uint32_t i = 0; i < c->sparse_fmt_count; i++)
+        if (c->sparse_fmt[i].items)
+            HeapFree(GetProcessHeap(), 0, c->sparse_fmt[i].items);
+    if (c->sparse_fmt)
+        HeapFree(GetProcessHeap(), 0, c->sparse_fmt);
+    if (c->ext_buf)
+        HeapFree(GetProcessHeap(), 0, c->ext_buf);
+    if (c->ext_fence)
+        HeapFree(GetProcessHeap(), 0, c->ext_fence);
+    if (c->ext_sem)
+        HeapFree(GetProcessHeap(), 0, c->ext_sem);
+    if (c->desc_size_ext)
+        HeapFree(GetProcessHeap(), 0, c->desc_size_ext);
+    HeapFree(GetProcessHeap(), 0, c);
+}
+
+static const ChainEntry *chain_find(const ChainCache *cc, VkStructureType sType)
+{
+    for (uint32_t i = 0; i < cc->count; i++)
+        if (cc->items[i].sType == sType)
+            return &cc->items[i];
+    return nullptr;
+}
+
+static void chain_put(ChainCache *cc, const VkBaseOutStructure *s)
+{
+    size_t sz = mvk_struct_flat_size(s->sType);
+    if (!sz || chain_find(cc, s->sType))
+        return;
+    if (cc->count == cc->cap) {
+        uint32_t n = cc->cap ? cc->cap * 2 : 16;
+        ChainEntry *list = HeapAlloc(GetProcessHeap(), 0, n * sizeof(*list));
+        if (!list)
+            return;
+        if (cc->items) {
+            memcpy(list, cc->items, cc->count * sizeof(*list));
+            HeapFree(GetProcessHeap(), 0, cc->items);
+        }
+        cc->items = list;
+        cc->cap = n;
+    }
+    uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, sz);
+    if (!copy)
+        return;
+    memcpy(copy, s, sz);
+    cc->items[cc->count++] = (ChainEntry){s->sType, sz, copy};
+}
+
+static BOOL chain_try_fill(const ChainCache *cc, VkBaseOutStructure *next)
+{
+    for (VkBaseOutStructure *s = next; s; s = s->pNext) {
+        if (!mvk_struct_size(s->sType))
+            continue;
+        if (!mvk_struct_flat_size(s->sType) || !chain_find(cc, s->sType))
+            return FALSE;
+    }
+    size_t hdr = sizeof(VkBaseOutStructure);
+    for (VkBaseOutStructure *s = next; s; s = s->pNext) {
+        if (!mvk_struct_size(s->sType))
+            continue;
+        const ChainEntry *e = chain_find(cc, s->sType);
+        if (e && e->size > hdr)
+            memcpy((uint8_t *)s + hdr, e->bytes + hdr, e->size - hdr);
+    }
+    return TRUE;
+}
+
+static void chain_store_all(ChainCache *cc, const VkBaseOutStructure *next)
+{
+    for (const VkBaseOutStructure *s = next; s; s = s->pNext)
+        chain_put(cc, s);
+}
+
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
 {
     *out = physical->properties;
@@ -236,8 +454,670 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *out)
 {
+    if (!out->pNext) {
+        out->properties = physical->properties;
+        return;
+    }
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        BOOL hit = chain_try_fill(&c->props_chain, out->pNext);
+        ReleaseSRWLockShared(&c->lock);
+        if (hit) {
+            out->properties = physical->properties;
+            return;
+        }
+    }
     mvk_raw_vkGetPhysicalDeviceProperties2(physical, out);
     out->properties.apiVersion = physical->properties.apiVersion;
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        chain_store_all(&c->props_chain, out->pNext);
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice physical, VkPhysicalDeviceFeatures *out)
+{
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        BOOL hit = c->features_known != 0;
+        if (hit)
+            *out = c->features;
+        ReleaseSRWLockShared(&c->lock);
+        if (hit)
+            return;
+    }
+    mvk_raw_vkGetPhysicalDeviceFeatures(physical, out);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        c->features = *out;
+        c->features_known = 1;
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2 *out)
+{
+    if (!out->pNext) {
+        vkGetPhysicalDeviceFeatures(physical, &out->features);
+        return;
+    }
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        BOOL hit = c->features_known && chain_try_fill(&c->features_chain, out->pNext);
+        if (hit)
+            out->features = c->features;
+        ReleaseSRWLockShared(&c->lock);
+        if (hit)
+            return;
+    }
+    mvk_raw_vkGetPhysicalDeviceFeatures2(physical, out);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        c->features = out->features;
+        c->features_known = 1;
+        chain_store_all(&c->features_chain, out->pNext);
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+static ExtFmtEntry *ext_fmt_find(MvkPhysicalCache *c, VkFormat format)
+{
+    for (uint32_t i = 0; i < c->ext_fmt_count; i++)
+        if (c->ext_fmt[i].format == format)
+            return &c->ext_fmt[i];
+    return nullptr;
+}
+
+static ExtFmtEntry *ext_fmt_get_or_add(MvkPhysicalCache *c, VkFormat format)
+{
+    ExtFmtEntry *e = ext_fmt_find(c, format);
+    if (e)
+        return e;
+    if (c->ext_fmt_count == c->ext_fmt_cap) {
+        uint32_t n = c->ext_fmt_cap ? c->ext_fmt_cap * 2 : 32;
+        ExtFmtEntry *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n * sizeof(*list));
+        if (!list)
+            return nullptr;
+        if (c->ext_fmt) {
+            memcpy(list, c->ext_fmt, c->ext_fmt_count * sizeof(*list));
+            HeapFree(GetProcessHeap(), 0, c->ext_fmt);
+        }
+        c->ext_fmt = list;
+        c->ext_fmt_cap = n;
+    }
+    e = &c->ext_fmt[c->ext_fmt_count++];
+    memset(e, 0, sizeof(*e));
+    e->format = format;
+    return e;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physical, VkFormat format,
+                                                               VkFormatProperties *out)
+{
+    MvkPhysicalCache *c = physical_cache(physical);
+    uint32_t f = (uint32_t)format;
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        BOOL hit = FALSE;
+        if (f < CORE_FORMATS) {
+            if (c->fmt_known[f]) {
+                *out = c->fmt[f];
+                hit = TRUE;
+            }
+        } else {
+            ExtFmtEntry *e = ext_fmt_find(c, format);
+            if (e && e->has_fmt) {
+                *out = e->fmt;
+                hit = TRUE;
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+        if (hit)
+            return;
+    }
+    mvk_raw_vkGetPhysicalDeviceFormatProperties(physical, format, out);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        if (f < CORE_FORMATS) {
+            c->fmt[f] = *out;
+            c->fmt_known[f] = 1;
+        } else {
+            ExtFmtEntry *e = ext_fmt_get_or_add(c, format);
+            if (e) {
+                e->fmt = *out;
+                e->has_fmt = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physical, VkFormat format,
+                                                                VkFormatProperties2 *out)
+{
+    if (!out->pNext) {
+        vkGetPhysicalDeviceFormatProperties(physical, format, &out->formatProperties);
+        return;
+    }
+    VkFormatProperties3 *fp3 = out->pNext;
+    if (fp3->sType != VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 || fp3->pNext) {
+        mvk_raw_vkGetPhysicalDeviceFormatProperties2(physical, format, out);
+        return;
+    }
+    MvkPhysicalCache *c = physical_cache(physical);
+    uint32_t f = (uint32_t)format;
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        BOOL hit = FALSE;
+        if (f < CORE_FORMATS) {
+            if (c->fmt_known[f] && c->fmt3_known[f]) {
+                out->formatProperties = c->fmt[f];
+                fp3->linearTilingFeatures = c->fmt3[f].linearTilingFeatures;
+                fp3->optimalTilingFeatures = c->fmt3[f].optimalTilingFeatures;
+                fp3->bufferFeatures = c->fmt3[f].bufferFeatures;
+                hit = TRUE;
+            }
+        } else {
+            ExtFmtEntry *e = ext_fmt_find(c, format);
+            if (e && e->has_fmt && e->has_fmt3) {
+                out->formatProperties = e->fmt;
+                fp3->linearTilingFeatures = e->fmt3.linearTilingFeatures;
+                fp3->optimalTilingFeatures = e->fmt3.optimalTilingFeatures;
+                fp3->bufferFeatures = e->fmt3.bufferFeatures;
+                hit = TRUE;
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+        if (hit)
+            return;
+    }
+    mvk_raw_vkGetPhysicalDeviceFormatProperties2(physical, format, out);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        if (f < CORE_FORMATS) {
+            c->fmt[f] = out->formatProperties;
+            c->fmt_known[f] = 1;
+            c->fmt3[f] = *fp3;
+            c->fmt3_known[f] = 1;
+        } else {
+            ExtFmtEntry *e = ext_fmt_get_or_add(c, format);
+            if (e) {
+                e->fmt = out->formatProperties;
+                e->has_fmt = 1;
+                e->fmt3 = *fp3;
+                e->has_fmt3 = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+static BOOL load_queue_families(VkPhysicalDevice physical, MvkPhysicalCache *c)
+{
+    AcquireSRWLockShared(&c->lock);
+    BOOL known = c->queues_known != 0;
+    ReleaseSRWLockShared(&c->lock);
+    if (known)
+        return TRUE;
+    uint32_t n = 0;
+    mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
+    VkQueueFamilyProperties *list = n ? HeapAlloc(GetProcessHeap(), 0, n * sizeof(*list)) : nullptr;
+    if (n && !list)
+        return FALSE;
+    if (n)
+        mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, list);
+    AcquireSRWLockExclusive(&c->lock);
+    if (!c->queues_known) {
+        c->queues = list;
+        c->queue_count = n;
+        c->queues_known = 1;
+        list = nullptr;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    if (list)
+        HeapFree(GetProcessHeap(), 0, list);
+    return TRUE;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physical, uint32_t *count,
+                                                                    VkQueueFamilyProperties *out)
+{
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (!c || !load_queue_families(physical, c)) {
+        mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties(physical, count, out);
+        return;
+    }
+    if (!out) {
+        *count = c->queue_count;
+        return;
+    }
+    uint32_t n = *count < c->queue_count ? *count : c->queue_count;
+    if (n)
+        memcpy(out, c->queues, n * sizeof(*out));
+    *count = n;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physical, uint32_t *count,
+                                                                     VkQueueFamilyProperties2 *out)
+{
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (out) {
+        for (uint32_t i = 0; i < *count; i++)
+            if (out[i].pNext) {
+                mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties2(physical, count, out);
+                return;
+            }
+    }
+    if (!c || !load_queue_families(physical, c)) {
+        mvk_raw_vkGetPhysicalDeviceQueueFamilyProperties2(physical, count, out);
+        return;
+    }
+    if (!out) {
+        *count = c->queue_count;
+        return;
+    }
+    uint32_t n = *count < c->queue_count ? *count : c->queue_count;
+    for (uint32_t i = 0; i < n; i++)
+        out[i].queueFamilyProperties = c->queues[i];
+    *count = n;
+}
+
+static uint32_t hash_img_fmt(const ImgFmtKey *k)
+{
+    uint32_t h = 2166136261u;
+    const uint32_t v[5] = {(uint32_t)k->format, (uint32_t)k->type, (uint32_t)k->tiling, k->usage, k->flags};
+    for (int i = 0; i < 5; i++)
+        h = (h ^ v[i]) * 16777619u;
+    return h;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(
+    VkPhysicalDevice physical, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage,
+    VkImageCreateFlags flags, VkImageFormatProperties *out)
+{
+    MvkPhysicalCache *c = physical_cache(physical);
+    ImgFmtKey key = {format, type, tiling, usage, flags};
+    uint32_t h = hash_img_fmt(&key);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        if (c->img_fmt) {
+            for (uint32_t step = 0; step < 32; step++) {
+                ImgFmtEntry *e = &c->img_fmt[(h + step) & (IMG_FMT_SLOTS - 1)];
+                if (!e->used)
+                    break;
+                if (memcmp(&e->key, &key, sizeof(key)) == 0) {
+                    VkResult r = e->result;
+                    if (out && r == VK_SUCCESS)
+                        *out = e->props;
+                    ReleaseSRWLockShared(&c->lock);
+                    return r;
+                }
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+    }
+    VkImageFormatProperties props = {};
+    VkResult r = mvk_raw_vkGetPhysicalDeviceImageFormatProperties(physical, format, type, tiling, usage, flags, &props);
+    if (out && r == VK_SUCCESS)
+        *out = props;
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        if (!c->img_fmt)
+            c->img_fmt = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, IMG_FMT_SLOTS * sizeof(*c->img_fmt));
+        if (c->img_fmt) {
+            if (c->img_fmt_used >= IMG_FMT_SLOTS / 2) {
+                memset(c->img_fmt, 0, IMG_FMT_SLOTS * sizeof(*c->img_fmt));
+                c->img_fmt_used = 0;
+            }
+            for (uint32_t step = 0; step < 32; step++) {
+                ImgFmtEntry *e = &c->img_fmt[(h + step) & (IMG_FMT_SLOTS - 1)];
+                if (!e->used || memcmp(&e->key, &key, sizeof(key)) == 0) {
+                    if (!e->used)
+                        c->img_fmt_used++;
+                    e->used = 1;
+                    e->key = key;
+                    e->result = r;
+                    e->props = props;
+                    break;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties2(
+    VkPhysicalDevice physical, const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *out)
+{
+    if (!info->pNext && !out->pNext)
+        return vkGetPhysicalDeviceImageFormatProperties(physical, info->format, info->type, info->tiling, info->usage,
+                                                        info->flags, &out->imageFormatProperties);
+    return mvk_raw_vkGetPhysicalDeviceImageFormatProperties2(physical, info, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(
+    VkPhysicalDevice physical, VkFormat format, VkImageType type, VkSampleCountFlagBits samples,
+    VkImageUsageFlags usage, VkImageTiling tiling, uint32_t *count, VkSparseImageFormatProperties *out)
+{
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        for (uint32_t i = 0; i < c->sparse_fmt_count; i++) {
+            const SparseFmtEntry *e = &c->sparse_fmt[i];
+            if (e->format == format && e->type == type && e->samples == samples && e->usage == usage &&
+                e->tiling == tiling) {
+                if (!out) {
+                    *count = e->count;
+                } else {
+                    uint32_t n = *count < e->count ? *count : e->count;
+                    if (n)
+                        memcpy(out, e->items, n * sizeof(*out));
+                    *count = n;
+                }
+                ReleaseSRWLockShared(&c->lock);
+                return;
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+    }
+    uint32_t total = 0;
+    mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties(physical, format, type, samples, usage, tiling, &total,
+                                                           nullptr);
+    VkSparseImageFormatProperties *items = total ? HeapAlloc(GetProcessHeap(), 0, total * sizeof(*items)) : nullptr;
+    if (total && items)
+        mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties(physical, format, type, samples, usage, tiling, &total,
+                                                               items);
+    if (!out) {
+        *count = total;
+    } else if (items || !total) {
+        uint32_t n = *count < total ? *count : total;
+        if (n)
+            memcpy(out, items, n * sizeof(*out));
+        *count = n;
+    } else {
+        mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties(physical, format, type, samples, usage, tiling, count,
+                                                               out);
+    }
+    if (c && (items || !total)) {
+        AcquireSRWLockExclusive(&c->lock);
+        BOOL dup = FALSE;
+        for (uint32_t i = 0; i < c->sparse_fmt_count; i++) {
+            const SparseFmtEntry *e = &c->sparse_fmt[i];
+            if (e->format == format && e->type == type && e->samples == samples && e->usage == usage &&
+                e->tiling == tiling) {
+                dup = TRUE;
+                break;
+            }
+        }
+        if (!dup && c->sparse_fmt_count < 256) {
+            if (c->sparse_fmt_count == c->sparse_fmt_cap) {
+                uint32_t cap = c->sparse_fmt_cap ? c->sparse_fmt_cap * 2 : 16;
+                SparseFmtEntry *list = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*list));
+                if (list) {
+                    if (c->sparse_fmt) {
+                        memcpy(list, c->sparse_fmt, c->sparse_fmt_count * sizeof(*list));
+                        HeapFree(GetProcessHeap(), 0, c->sparse_fmt);
+                    }
+                    c->sparse_fmt = list;
+                    c->sparse_fmt_cap = cap;
+                }
+            }
+            if (c->sparse_fmt_count < c->sparse_fmt_cap) {
+                c->sparse_fmt[c->sparse_fmt_count++] = (SparseFmtEntry){format, type, samples, usage, tiling, total, items};
+                items = nullptr;
+            }
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+    if (items)
+        HeapFree(GetProcessHeap(), 0, items);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties2(
+    VkPhysicalDevice physical, const VkPhysicalDeviceSparseImageFormatInfo2 *info, uint32_t *count,
+    VkSparseImageFormatProperties2 *out)
+{
+    if (info->pNext) {
+        mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties2(physical, info, count, out);
+        return;
+    }
+    if (out) {
+        for (uint32_t i = 0; i < *count; i++)
+            if (out[i].pNext) {
+                mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties2(physical, info, count, out);
+                return;
+            }
+    }
+    if (!out) {
+        vkGetPhysicalDeviceSparseImageFormatProperties(physical, info->format, info->type, info->samples, info->usage,
+                                                       info->tiling, count, nullptr);
+        return;
+    }
+    uint32_t cap = *count;
+    VkSparseImageFormatProperties stack[16];
+    VkSparseImageFormatProperties *tmp = cap <= 16 ? stack : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*tmp));
+    if (!tmp) {
+        mvk_raw_vkGetPhysicalDeviceSparseImageFormatProperties2(physical, info, count, out);
+        return;
+    }
+    vkGetPhysicalDeviceSparseImageFormatProperties(physical, info->format, info->type, info->samples, info->usage,
+                                                   info->tiling, count, tmp);
+    for (uint32_t i = 0; i < *count; i++)
+        out[i].properties = tmp[i];
+    if (tmp != stack)
+        HeapFree(GetProcessHeap(), 0, tmp);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalBufferProperties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalBufferInfo *info, VkExternalBufferProperties *out)
+{
+    if (info->pNext || out->pNext) {
+        mvk_raw_vkGetPhysicalDeviceExternalBufferProperties(physical, info, out);
+        return;
+    }
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        for (uint32_t i = 0; i < c->ext_buf_count; i++) {
+            const ExtBufEntry *e = &c->ext_buf[i];
+            if (e->flags == info->flags && e->usage == info->usage && e->handle_type == info->handleType) {
+                out->externalMemoryProperties = e->props;
+                ReleaseSRWLockShared(&c->lock);
+                return;
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+    }
+    mvk_raw_vkGetPhysicalDeviceExternalBufferProperties(physical, info, out);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        BOOL dup = FALSE;
+        for (uint32_t i = 0; i < c->ext_buf_count; i++)
+            if (c->ext_buf[i].flags == info->flags && c->ext_buf[i].usage == info->usage &&
+                c->ext_buf[i].handle_type == info->handleType)
+                dup = TRUE;
+        if (!dup && c->ext_buf_count < 256) {
+            if (c->ext_buf_count == c->ext_buf_cap) {
+                uint32_t cap = c->ext_buf_cap ? c->ext_buf_cap * 2 : 16;
+                ExtBufEntry *list = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*list));
+                if (list) {
+                    if (c->ext_buf) {
+                        memcpy(list, c->ext_buf, c->ext_buf_count * sizeof(*list));
+                        HeapFree(GetProcessHeap(), 0, c->ext_buf);
+                    }
+                    c->ext_buf = list;
+                    c->ext_buf_cap = cap;
+                }
+            }
+            if (c->ext_buf_count < c->ext_buf_cap)
+                c->ext_buf[c->ext_buf_count++] = (ExtBufEntry){info->flags, info->usage, info->handleType,
+                                                               out->externalMemoryProperties};
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFenceProperties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalFenceInfo *info, VkExternalFenceProperties *out)
+{
+    if (info->pNext || out->pNext) {
+        mvk_raw_vkGetPhysicalDeviceExternalFenceProperties(physical, info, out);
+        return;
+    }
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        for (uint32_t i = 0; i < c->ext_fence_count; i++) {
+            if (c->ext_fence[i].handle_type == (uint32_t)info->handleType) {
+                out->exportFromImportedHandleTypes = c->ext_fence[i].fence.exportFromImportedHandleTypes;
+                out->compatibleHandleTypes = c->ext_fence[i].fence.compatibleHandleTypes;
+                out->externalFenceFeatures = c->ext_fence[i].fence.externalFenceFeatures;
+                ReleaseSRWLockShared(&c->lock);
+                return;
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+    }
+    mvk_raw_vkGetPhysicalDeviceExternalFenceProperties(physical, info, out);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        BOOL dup = FALSE;
+        for (uint32_t i = 0; i < c->ext_fence_count; i++)
+            if (c->ext_fence[i].handle_type == (uint32_t)info->handleType)
+                dup = TRUE;
+        if (!dup && c->ext_fence_count < 32) {
+            if (c->ext_fence_count == c->ext_fence_cap) {
+                uint32_t cap = c->ext_fence_cap ? c->ext_fence_cap * 2 : 8;
+                ExtSyncEntry *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(*list));
+                if (list) {
+                    if (c->ext_fence) {
+                        memcpy(list, c->ext_fence, c->ext_fence_count * sizeof(*list));
+                        HeapFree(GetProcessHeap(), 0, c->ext_fence);
+                    }
+                    c->ext_fence = list;
+                    c->ext_fence_cap = cap;
+                }
+            }
+            if (c->ext_fence_count < c->ext_fence_cap) {
+                ExtSyncEntry *e = &c->ext_fence[c->ext_fence_count++];
+                e->handle_type = (uint32_t)info->handleType;
+                e->fence = *out;
+            }
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalSemaphoreProperties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalSemaphoreInfo *info, VkExternalSemaphoreProperties *out)
+{
+    if (info->pNext || out->pNext) {
+        mvk_raw_vkGetPhysicalDeviceExternalSemaphoreProperties(physical, info, out);
+        return;
+    }
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        for (uint32_t i = 0; i < c->ext_sem_count; i++) {
+            if (c->ext_sem[i].handle_type == (uint32_t)info->handleType) {
+                out->exportFromImportedHandleTypes = c->ext_sem[i].sem.exportFromImportedHandleTypes;
+                out->compatibleHandleTypes = c->ext_sem[i].sem.compatibleHandleTypes;
+                out->externalSemaphoreFeatures = c->ext_sem[i].sem.externalSemaphoreFeatures;
+                ReleaseSRWLockShared(&c->lock);
+                return;
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+    }
+    mvk_raw_vkGetPhysicalDeviceExternalSemaphoreProperties(physical, info, out);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        BOOL dup = FALSE;
+        for (uint32_t i = 0; i < c->ext_sem_count; i++)
+            if (c->ext_sem[i].handle_type == (uint32_t)info->handleType)
+                dup = TRUE;
+        if (!dup && c->ext_sem_count < 32) {
+            if (c->ext_sem_count == c->ext_sem_cap) {
+                uint32_t cap = c->ext_sem_cap ? c->ext_sem_cap * 2 : 8;
+                ExtSyncEntry *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof(*list));
+                if (list) {
+                    if (c->ext_sem) {
+                        memcpy(list, c->ext_sem, c->ext_sem_count * sizeof(*list));
+                        HeapFree(GetProcessHeap(), 0, c->ext_sem);
+                    }
+                    c->ext_sem = list;
+                    c->ext_sem_cap = cap;
+                }
+            }
+            if (c->ext_sem_count < c->ext_sem_cap) {
+                ExtSyncEntry *e = &c->ext_sem[c->ext_sem_count++];
+                e->handle_type = (uint32_t)info->handleType;
+                e->sem = *out;
+            }
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+}
+
+VKAPI_ATTR VkDeviceSize VKAPI_CALL vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physical,
+                                                                        VkDescriptorType type)
+{
+    MvkPhysicalCache *c = physical_cache(physical);
+    uint32_t t = (uint32_t)type;
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        if (t < CORE_DESC_TYPES && c->desc_size_known[t]) {
+            VkDeviceSize sz = c->desc_size[t];
+            ReleaseSRWLockShared(&c->lock);
+            return sz;
+        }
+        if (t >= CORE_DESC_TYPES) {
+            for (uint32_t i = 0; i < c->desc_size_ext_count; i++) {
+                if (c->desc_size_ext[i].type == type) {
+                    VkDeviceSize sz = c->desc_size_ext[i].size;
+                    ReleaseSRWLockShared(&c->lock);
+                    return sz;
+                }
+            }
+        }
+        ReleaseSRWLockShared(&c->lock);
+    }
+    VkDeviceSize sz = mvk_raw_vkGetPhysicalDeviceDescriptorSizeEXT(physical, type);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        if (t < CORE_DESC_TYPES) {
+            c->desc_size[t] = sz;
+            c->desc_size_known[t] = 1;
+        } else {
+            BOOL dup = FALSE;
+            for (uint32_t i = 0; i < c->desc_size_ext_count; i++)
+                if (c->desc_size_ext[i].type == type)
+                    dup = TRUE;
+            if (!dup && c->desc_size_ext_count < 32) {
+                if (c->desc_size_ext_count == c->desc_size_ext_cap) {
+                    uint32_t cap = c->desc_size_ext_cap ? c->desc_size_ext_cap * 2 : 8;
+                    DescSizeExtEntry *list = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*list));
+                    if (list) {
+                        if (c->desc_size_ext) {
+                            memcpy(list, c->desc_size_ext, c->desc_size_ext_count * sizeof(*list));
+                            HeapFree(GetProcessHeap(), 0, c->desc_size_ext);
+                        }
+                        c->desc_size_ext = list;
+                        c->desc_size_ext_cap = cap;
+                    }
+                }
+                if (c->desc_size_ext_count < c->desc_size_ext_cap)
+                    c->desc_size_ext[c->desc_size_ext_count++] = (DescSizeExtEntry){type, sz};
+            }
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+    }
+    return sz;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physical,
@@ -376,6 +1256,22 @@ static uint32_t VKAPI_CALL boot_adapter_index(VkPhysicalDevice physical)
     return physical->boot_index;
 }
 
+static const MvkProc *bsearch_proc(const char *name)
+{
+    size_t lo = 0, hi = mvk_proc_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int cmp = strcmp(mvk_procs[mid].name, name);
+        if (cmp == 0)
+            return &mvk_procs[mid];
+        if (cmp < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return nullptr;
+}
+
 static PFN_vkVoidFunction find_proc(const char *name)
 {
     if (!name)
@@ -400,9 +1296,9 @@ static PFN_vkVoidFunction find_proc(const char *name)
         return (PFN_vkVoidFunction)mvk_d12_present;
     if (!strcmp(name, MVK_BOOT_ADAPTER_INDEX))
         return (PFN_vkVoidFunction)boot_adapter_index;
-    for (const MvkProc *p = mvk_procs; p->name; p++)
-        if (!strcmp(p->name, name))
-            return p->fn;
+    const MvkProc *hit = bsearch_proc(name);
+    if (hit)
+        return hit->fn;
     for (const MvkProc *p = mvk_video_procs; p->name; p++)
         if (!strcmp(p->name, name))
             return p->fn;
@@ -458,8 +1354,6 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInsta
 {
     if (!name)
         return nullptr;
-    for (const MvkProc *p = mvk_procs; p->name; p++)
-        if (p->physical && !strcmp(p->name, name))
-            return p->fn;
-    return nullptr;
+    const MvkProc *hit = bsearch_proc(name);
+    return hit && hit->physical ? hit->fn : nullptr;
 }

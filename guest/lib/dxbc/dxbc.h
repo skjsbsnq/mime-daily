@@ -27,11 +27,14 @@ enum {
     DXBC_HEAP_STORAGE_TEXEL,
     DXBC_HEAP_SAMPLER,
     DXBC_HEAP_UNIFORM_BUFFER,
+    DXBC_HEAP_STORAGE_BUFFER,
     DXBC_HEAP_BINDINGS
 };
 
 #define DXBC_SET_HEAP 0
 #define DXBC_SET_TABLE 1
+#define DXBC_SET_CB 2
+#define DXBC_DIRECT_CB_BINDINGS 28
 
 /* the full table layout: where each kind of slot starts, in dwords. */
 #define DXBC_TABLE_CB 0
@@ -52,6 +55,27 @@ typedef enum DxbcProgram {
     DXBC_DOMAIN = 4,
     DXBC_COMPUTE = 5,
 } DxbcProgram;
+
+/* set 2 binding of a direct3d 11 constant buffer slot, or -1 to use the heap. */
+static inline int dxbc_direct_cb_binding(DxbcProgram program, uint32_t slot)
+{
+    switch (program) {
+    case DXBC_COMPUTE:
+        return slot < 14 ? (int)slot : -1;
+    case DXBC_VERTEX:
+        return slot < 8 ? (int)slot : -1;
+    case DXBC_PIXEL:
+        return slot < 8 ? (int)(8 + slot) : -1;
+    case DXBC_GEOMETRY:
+        return slot < 4 ? (int)(16 + slot) : -1;
+    case DXBC_HULL:
+        return slot < 4 ? (int)(20 + slot) : -1;
+    case DXBC_DOMAIN:
+        return slot < 4 ? (int)(24 + slot) : -1;
+    default:
+        return -1;
+    }
+}
 
 /* an element of an ISGN, OSGN or PCSG chunk or one of their variants. */
 typedef struct DxbcSignatureElement {
@@ -169,6 +193,8 @@ typedef struct DxbcCompileOptions {
      * decorate_precise.
      */
     int fast_math;
+    /* direct3d 11 constant buffers bound directly in set 2 via push descriptors instead of the heap. */
+    int direct_cb;
 } DxbcCompileOptions;
 
 /* what a stage slot holds, as the shader declares it. */
@@ -176,6 +202,7 @@ enum {
     DXBC_SLOT_NONE,
     DXBC_SLOT_IMAGE,
     DXBC_SLOT_BUFFER,
+    DXBC_SLOT_STORAGE_BUFFER,
 };
 
 typedef struct DxbcShaderInfo {
@@ -185,6 +212,7 @@ typedef struct DxbcShaderInfo {
 
     /* slots the code uses. */
     uint32_t cb_mask;
+    uint32_t direct_cb_mask;
     uint32_t sampler_mask;
     uint32_t srv_mask[4];
     uint64_t uav_mask;

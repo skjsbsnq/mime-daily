@@ -225,18 +225,27 @@ VkCommandBuffer D3dTakeInitCommands(D3dDevice *device)
     return c->buffer;
 }
 
-/* a full memory barrier: earlier writes are visible to everything after. */
-void D3dBarrier(VkCommandBuffer cmd, D3dDevice *device)
+/* a scoped memory barrier between specific pipeline stages and accesses. */
+void D3dBarrierScoped(VkCommandBuffer cmd, D3dDevice *device, VkPipelineStageFlags2 src_stage,
+                      VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
 {
     VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier.srcStageMask = src_stage;
+    barrier.srcAccessMask = src_access;
+    barrier.dstStageMask = dst_stage;
+    barrier.dstAccessMask = dst_access;
     VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &barrier;
     device->vk.vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+/* a full memory barrier: earlier writes are visible to everything after. */
+void D3dBarrier(VkCommandBuffer cmd, D3dDevice *device)
+{
+    D3dBarrierScoped(cmd, device, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 }
 
 /* ------------------------------------------------------------------ creation */
@@ -289,6 +298,9 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
     COPY(has_geometry);
     COPY(has_tessellation);
     COPY(has_null_descriptor);
+    COPY(has_push_descriptor);
+    if (!vk->vkCmdPushDescriptorSetKHR)
+        device->has_push_descriptor = FALSE;
     COPY(inf_nan_widths);
     COPY(has_video);
     COPY(has_vrs);
@@ -410,6 +422,8 @@ static void destroy_device(D3dDevice *device)
         vk->vkDestroyPipelineLayout(vk->device, device->pipeline_layout, nullptr);
         vk->vkDestroyDescriptorSetLayout(vk->device, device->heap_layout, nullptr);
         vk->vkDestroyDescriptorSetLayout(vk->device, device->table_layout, nullptr);
+        if (device->cb_layout)
+            vk->vkDestroyDescriptorSetLayout(vk->device, device->cb_layout, nullptr);
         vk->vkDestroyCommandPool(vk->device, device->init_pool, nullptr);
         vk->vkDestroySemaphore(vk->device, device->timeline, nullptr);
         release_vulkan_device(device);

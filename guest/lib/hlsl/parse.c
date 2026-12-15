@@ -998,6 +998,10 @@ static void parse_cbuffer(Parser *p, bool tbuffer)
         last = p->pos;
         if (accept_punct(p, ';'))
             continue;
+        if (at_ident(p, p->k.k_typedef)) {
+            parse_typedef_or_struct(p);
+            continue;
+        }
         uint32_t before = p->pos;
         Specifiers s = {};
         parse_specifiers(p, &s);
@@ -1007,6 +1011,8 @@ static void parse_cbuffer(Parser *p, bool tbuffer)
                 next(p);
             continue;
         }
+        if (accept_punct(p, ';'))
+            continue;
         if (s.storage & ST_STATIC) {
             hl_error(h, s.loc, 3047, "static variables cannot be declared in a constant buffer");
         }
