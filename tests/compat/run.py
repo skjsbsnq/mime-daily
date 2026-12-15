@@ -170,6 +170,7 @@ CASES = {
     "u3-d3d11-contract": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
     "u3-d3d12-contract": ["kernel32", "d3d12"],
     "u3-vulkan-contract": ["kernel32", "vulkan-1"],
+    "vk-descriptor-pool-ids": ["kernel32", "vulkan-1"],
     "u4-kernel-vfs": ["kernel32", "ntdll"],
     "u4-pipe-socket": ["kernel32", "ntdll", "ws2_32"],
     "batch8d-texture": ["kernel32", "d3d11"],
@@ -449,7 +450,7 @@ def main():
                             "-I", ROOT / "include", "-I", ROOT / "guest/include", "-I", ROOT / "guest/rtl"]
             if name == "rsa-decode":
                 compile_args.append(rsa_define)
-            if name in ("wsi-alpha-contract", "batch28-vulkan-owner", "u3-vulkan-contract"):
+            if name in ("wsi-alpha-contract", "batch28-vulkan-owner", "u3-vulkan-contract", "vk-descriptor-pool-ids"):
                 compile_args += ["-I", ROOT / "third_party/khronos"]
             command(compile_args + ["-c", HERE / (name + ".c"), "-o", obj])
             objects = [obj]

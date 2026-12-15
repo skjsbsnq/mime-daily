@@ -100,6 +100,17 @@ static void *map_take(Map *m, uint64_t id)
     return v;
 }
 
+static void map_reset(Map *m)
+{
+    AcquireSRWLockExclusive(&m->lock);
+    if (m->entries)
+        HeapFree(GetProcessHeap(), 0, m->entries);
+    m->entries = nullptr;
+    m->size = 0;
+    m->used = 0;
+    ReleaseSRWLockExclusive(&m->lock);
+}
+
 static void *zalloc(size_t n)
 {
     return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n);
@@ -1794,9 +1805,74 @@ typedef struct SetPool {
     BOOL exact;
     uint32_t max_sets, sets;
     Counts sizes, used;
+    /* ids of the sets live in this pool, returned when the pool is reset or destroyed. */
+    SRWLOCK lock;
+    uint64_t *set_ids;
+    uint32_t set_count, set_cap;
+    Map set_index;
 } SetPool;
 
 static Map g_set_layouts, g_set_pools;
+
+static void pool_track_add(SetPool *p, uint64_t id)
+{
+    if (!p || !id)
+        return;
+    AcquireSRWLockExclusive(&p->lock);
+    if (p->set_count == p->set_cap) {
+        uint32_t cap = p->set_cap ? p->set_cap * 2 : 64;
+        uint64_t *list = HeapAlloc(GetProcessHeap(), 0, (size_t)cap * sizeof(*list));
+        if (list) {
+            if (p->set_ids) {
+                memcpy(list, p->set_ids, (size_t)p->set_count * sizeof(*list));
+                HeapFree(GetProcessHeap(), 0, p->set_ids);
+            }
+            p->set_ids = list;
+            p->set_cap = cap;
+        }
+    }
+    if (p->set_count < p->set_cap) {
+        uint32_t index = p->set_count++;
+        p->set_ids[index] = id;
+        map_put(&p->set_index, id, (void *)(uintptr_t)(index + 1));
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
+static void pool_track_remove(SetPool *p, uint64_t id)
+{
+    if (!p || !id)
+        return;
+    AcquireSRWLockExclusive(&p->lock);
+    uintptr_t encoded = (uintptr_t)map_get(&p->set_index, id);
+    if (encoded && encoded <= p->set_count) {
+        uint32_t index = (uint32_t)(encoded - 1);
+        uint64_t last = p->set_ids[--p->set_count];
+        if (index < p->set_count) {
+            p->set_ids[index] = last;
+            map_put(&p->set_index, last, (void *)(uintptr_t)(index + 1));
+        }
+        map_take(&p->set_index, id);
+    }
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
+static void pool_track_clear(SetPool *p)
+{
+    if (!p)
+        return;
+    AcquireSRWLockExclusive(&p->lock);
+    uint32_t count = p->set_count;
+    uint64_t *ids = p->set_ids;
+    p->set_ids = nullptr;
+    p->set_count = p->set_cap = 0;
+    map_reset(&p->set_index);
+    ReleaseSRWLockExclusive(&p->lock);
+    for (uint32_t i = 0; i < count; i++)
+        mvk_free_id(ids[i]);
+    if (ids)
+        HeapFree(GetProcessHeap(), 0, ids);
+}
 
 static BOOL counts_add(Counts *c, VkDescriptorType type, uint32_t count)
 {
@@ -1942,23 +2018,29 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device, const VkD
 VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool pool,
                                                    const VkAllocationCallbacks *allocator)
 {
-    if (pool)
-        zfree(map_take(&g_set_pools, (uint64_t)pool));
+    if (!pool)
+        return;
     destroy_object(MVK_OP_DESTROY_DESCRIPTOR_POOL, (uint64_t)pool);
+    SetPool *p = map_take(&g_set_pools, (uint64_t)pool);
+    if (p) {
+        pool_track_clear(p);
+        zfree(p);
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice device, VkDescriptorPool pool,
                                                      VkDescriptorPoolResetFlags flags)
 {
     SetPool *p = map_get(&g_set_pools, (uint64_t)pool);
+    MvkEncoder *e = mvk_call_begin(MVK_OP_RESET_DESCRIPTOR_POOL);
+    mvk_put_u64(e, (uint64_t)pool);
+    mvk_call_end(e);
     if (p) {
         p->sets = 0;
         p->used = (Counts){};
         p->exact = TRUE;
+        pool_track_clear(p);
     }
-    MvkEncoder *e = mvk_call_begin(MVK_OP_RESET_DESCRIPTOR_POOL);
-    mvk_put_u64(e, (uint64_t)pool);
-    mvk_call_end(e);
     return VK_SUCCESS;
 }
 
@@ -2030,6 +2112,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice device, const V
     } else if (p) {
         p->exact = FALSE;
     }
+    if (p)
+        for (uint32_t i = 0; i < info->descriptorSetCount; i++)
+            pool_track_add(p, (uint64_t)sets[i]);
     return VK_SUCCESS;
 }
 
@@ -2045,8 +2130,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkFreeDescriptorSets(VkDevice device, VkDescripto
     for (uint32_t i = 0; i < count; i++)
         mvk_put_u64(e, (uint64_t)sets[i]);
     mvk_call_end(e);
-    for (uint32_t i = 0; i < count; i++)
+    for (uint32_t i = 0; i < count; i++) {
+        if (p)
+            pool_track_remove(p, (uint64_t)sets[i]);
         mvk_free_id((uint64_t)sets[i]);
+    }
     return VK_SUCCESS;
 }
 
