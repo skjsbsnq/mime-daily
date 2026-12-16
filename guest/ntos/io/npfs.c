@@ -75,6 +75,8 @@ typedef struct NP_QUEUE {
     ULONG Messages;
     ULONG Quota;
     ULONG PendingWriters;
+    NP_DATA *Wake;
+    ULONG WakeBytes;
     LIST_ENTRY Readers;
     BOOLEAN Consumed; /* something was read since the instance connected. */
 } NP_QUEUE;
@@ -182,6 +184,8 @@ static void init_queue(NP_QUEUE *q, ULONG quota)
     InitializeListHead(&q->Readers);
     q->Quota = quota;
     q->Bytes = q->Messages = q->PendingWriters = 0;
+    q->Wake = nullptr;
+    q->WakeBytes = 0;
 }
 
 static void free_data(NP_DATA *d)
@@ -294,25 +298,94 @@ static void finish_writer(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
 /* Once a whole write fits in the buffered prefix, its caller no longer has to wait for the bytes to be read. */
 static void wake_buffered_writers(NP_QUEUE *q)
 {
-    ULONG room = q->Quota;
-    for (PLIST_ENTRY l = q->Data.Flink; q->PendingWriters && l != &q->Data; l = l->Flink) {
-        NP_DATA *d = CONTAINING_RECORD(l, NP_DATA, Links);
-        ULONG left = d->Length - d->Offset;
-        if (left > room)
-            break;
-        room -= left;
-        if (d->Writer)
-            finish_writer(q, d, STATUS_SUCCESS);
+    while (q->Wake && q->WakeBytes <= q->Quota) {
+        NP_DATA *d = q->Wake;
+        finish_writer(q, d, STATUS_SUCCESS);
+        ULONG gap = 0;
+        NP_DATA *next = nullptr;
+        for (PLIST_ENTRY l = d->Links.Flink; l != &q->Data; l = l->Flink) {
+            NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
+            gap += c->Length - c->Offset;
+            if (c->Writer) {
+                next = c;
+                break;
+            }
+        }
+        if (next) {
+            q->Wake = next;
+            q->WakeBytes += gap;
+        } else {
+            q->Wake = nullptr;
+            q->WakeBytes = 0;
+        }
     }
 }
 
 static void release_data(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
 {
+    ULONG remaining = d->Length - d->Offset;
+    BOOLEAN at_head = q->Data.Flink == &d->Links;
+    BOOLEAN was_wake = q->Wake == d;
+    PLIST_ENTRY after = d->Links.Flink;
     RemoveEntryList(&d->Links);
-    q->Bytes -= d->Length - d->Offset;
+    q->Bytes -= remaining;
     q->Messages--;
     if (d->Writer)
         finish_writer(q, d, status);
+    if (!q->PendingWriters) {
+        q->Wake = nullptr;
+        q->WakeBytes = 0;
+    } else if (at_head) {
+        q->WakeBytes -= remaining;
+        if (was_wake) {
+            ULONG gap = 0;
+            NP_DATA *next = nullptr;
+            for (PLIST_ENTRY l = after; l != &q->Data; l = l->Flink) {
+                NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
+                gap += c->Length - c->Offset;
+                if (c->Writer) {
+                    next = c;
+                    break;
+                }
+            }
+            if (next) {
+                q->Wake = next;
+                q->WakeBytes += gap;
+            } else {
+                q->Wake = nullptr;
+                q->WakeBytes = 0;
+            }
+        }
+    } else if (was_wake) {
+        q->WakeBytes -= remaining;
+        ULONG gap = 0;
+        NP_DATA *next = nullptr;
+        for (PLIST_ENTRY l = after; l != &q->Data; l = l->Flink) {
+            NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
+            gap += c->Length - c->Offset;
+            if (c->Writer) {
+                next = c;
+                break;
+            }
+        }
+        if (next) {
+            q->Wake = next;
+            q->WakeBytes += gap;
+        } else {
+            q->Wake = nullptr;
+            q->WakeBytes = 0;
+        }
+    } else {
+        ULONG sum = 0;
+        for (PLIST_ENTRY l = q->Data.Flink; l != &q->Data; l = l->Flink) {
+            NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
+            sum += c->Length - c->Offset;
+            if (c == q->Wake) {
+                q->WakeBytes = sum;
+                break;
+            }
+        }
+    }
     free_data(d);
 }
 
@@ -589,6 +662,8 @@ static NTSTATUS take_data(NP_INSTANCE *in, NP_QUEUE *q, ULONG mode, PEPROCESS pr
         done += n;
         d->Offset += n;
         q->Bytes -= n;
+        if (q->PendingWriters)
+            q->WakeBytes -= n;
         if (d->Offset == d->Length) {
             release_data(q, d, STATUS_SUCCESS);
             if (mode == FILE_PIPE_MESSAGE_MODE)
@@ -932,6 +1007,8 @@ static void host_pump(NP_INSTANCE *in)
         }
         d->Offset += (ULONG)sent;
         out->Bytes -= (ULONG)sent;
+        if (out->PendingWriters)
+            out->WakeBytes -= (ULONG)sent;
         if (d->Offset == d->Length) {
             release_data(out, d, STATUS_SUCCESS);
         }
@@ -1479,6 +1556,7 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
             }
             set_writer(in, d, server);
             d->Writer = writer;
+            BOOLEAN first_pending = writer && !q->PendingWriters;
             if (writer) {
                 q->PendingWriters++;
                 writer->Data = d;
@@ -1489,6 +1567,10 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
             InsertTailList(&q->Data, &d->Links);
             q->Bytes += length;
             q->Messages++;
+            if (first_pending) {
+                q->Wake = d;
+                q->WakeBytes = q->Bytes;
+            }
             serve_readers(in, q, reader_mode(in, q));
             if (in->Host)
                 host_pump(in);
