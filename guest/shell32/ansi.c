@@ -64,7 +64,7 @@ static void to_wide(WCHAR *out, int out_chars, const CHAR *in, int in_chars)
  */
 SHSTDAPI BOOL WINAPI Shell_NotifyIconA(DWORD message, PNOTIFYICONDATAA data)
 {
-    if (!data) {
+    if (!data || data->cbSize < offsetof(NOTIFYICONDATAA, szTip) + 64) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

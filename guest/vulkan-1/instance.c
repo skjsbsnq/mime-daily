@@ -301,6 +301,12 @@ typedef struct DescSizeExtEntry {
 
 struct MvkPhysicalCache {
     SRWLOCK lock;
+    VkExtensionProperties *extensions;
+    uint32_t extension_count;
+    BOOL budget_known;
+    ULONGLONG budget_tick;
+    LONG budget_generation;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
     uint8_t features_known;
     VkPhysicalDeviceFeatures features;
     ChainCache features_chain;
@@ -368,6 +374,8 @@ static void free_physical_cache(MvkPhysicalCache *c)
         return;
     free_chain_cache(&c->features_chain);
     free_chain_cache(&c->props_chain);
+    if (c->extensions)
+        HeapFree(GetProcessHeap(), 0, c->extensions);
     if (c->ext_fmt)
         HeapFree(GetProcessHeap(), 0, c->ext_fmt);
     if (c->queues)
@@ -1132,14 +1140,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice 
  */
 #define BUDGET_AGE_MS 30
 
-static SRWLOCK g_budget_lock = SRWLOCK_INIT;
 static LONG g_memory_generation;
-static struct {
-    VkPhysicalDevice physical;
-    ULONGLONG tick;
-    LONG generation;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
-} g_budget;
 
 void mvk_memory_changed(void)
 {
@@ -1154,15 +1155,15 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice
         budget = nullptr;
     ULONGLONG now = GetTickCount64();
     LONG generation = InterlockedCompareExchange(&g_memory_generation, 0, 0);
-    if (budget) {
-        AcquireSRWLockShared(&g_budget_lock);
-        BOOL fresh = g_budget.physical == physical && g_budget.generation == generation &&
-                     now - g_budget.tick < BUDGET_AGE_MS;
+    MvkPhysicalCache *c = budget ? physical_cache(physical) : nullptr;
+    if (c) {
+        AcquireSRWLockShared(&c->lock);
+        BOOL fresh = c->budget_known && c->budget_generation == generation && now - c->budget_tick < BUDGET_AGE_MS;
         if (fresh) {
-            memcpy(budget->heapBudget, g_budget.budget.heapBudget, sizeof(budget->heapBudget));
-            memcpy(budget->heapUsage, g_budget.budget.heapUsage, sizeof(budget->heapUsage));
+            memcpy(budget->heapBudget, c->budget.heapBudget, sizeof(budget->heapBudget));
+            memcpy(budget->heapUsage, c->budget.heapUsage, sizeof(budget->heapUsage));
         }
-        ReleaseSRWLockShared(&g_budget_lock);
+        ReleaseSRWLockShared(&c->lock);
         if (fresh) {
             out->memoryProperties = physical->memory;
             return;
@@ -1171,13 +1172,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice
     /* the chain, such as the memory budget, comes from the host; the types are the guest's view. */
     mvk_raw_vkGetPhysicalDeviceMemoryProperties2(physical, out);
     out->memoryProperties = physical->memory;
-    if (budget) {
-        AcquireSRWLockExclusive(&g_budget_lock);
-        g_budget.physical = physical;
-        g_budget.tick = now;
-        g_budget.generation = generation;
-        g_budget.budget = *budget;
-        ReleaseSRWLockExclusive(&g_budget_lock);
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        c->budget_known = TRUE;
+        c->budget_tick = now;
+        c->budget_generation = generation;
+        c->budget = *budget;
+        ReleaseSRWLockExclusive(&c->lock);
     }
 }
 
@@ -1206,19 +1207,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDe
 /* host device extensions the protocol carries, queried once per physical device. */
 VkResult mvk_device_extensions(VkPhysicalDevice physical, VkExtensionProperties **out, uint32_t *count)
 {
-    static struct {
-        VkPhysicalDevice physical;
-        VkExtensionProperties *list;
-        uint32_t count;
-    } cache[16];
-    AcquireSRWLockExclusive(&g_lock);
-    for (int i = 0; i < 16; i++) {
-        if (cache[i].physical == physical) {
-            *out = cache[i].list;
-            *count = cache[i].count;
-            ReleaseSRWLockExclusive(&g_lock);
-            return VK_SUCCESS;
-        }
+    MvkPhysicalCache *c = physical_cache(physical);
+    if (!c)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    AcquireSRWLockExclusive(&c->lock);
+    if (c->extensions) {
+        *out = c->extensions;
+        *count = c->extension_count;
+        ReleaseSRWLockExclusive(&c->lock);
+        return VK_SUCCESS;
     }
     MvkEncoder *e = mvk_call_begin(MVK_OP_DEVICE_EXTENSIONS);
     mvk_put_u64(e, physical->obj.id);
@@ -1234,18 +1231,12 @@ VkResult mvk_device_extensions(VkPhysicalDevice physical, VkExtensionProperties 
     }
     mvk_call_done(d);
     if (r == VK_SUCCESS && list) {
-        for (int i = 0; i < 16; i++) {
-            if (!cache[i].physical) {
-                cache[i].physical = physical;
-                cache[i].list = list;
-                cache[i].count = n;
-                break;
-            }
-        }
+        c->extensions = list;
+        c->extension_count = n;
         *out = list;
         *count = n;
     }
-    ReleaseSRWLockExclusive(&g_lock);
+    ReleaseSRWLockExclusive(&c->lock);
     return r == VK_SUCCESS && !list ? VK_ERROR_OUT_OF_HOST_MEMORY : r;
 }
 

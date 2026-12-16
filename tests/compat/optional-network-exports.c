@@ -80,6 +80,16 @@ void mainCRTStartup(void)
         check(p_QOSRemoveSocketFromFlow && p_QOSRemoveSocketFromFlow(handle, (SOCKET)1, flow, 0),
               "QOSRemoveSocketFromFlow accepts a valid handle");
         check(p_QOSCloseHandle && p_QOSCloseHandle(handle), "QOSCloseHandle closes a valid handle");
+        HANDLE other = nullptr;
+        version.MinorVersion = 0;
+        check(p_QOSCreateHandle && p_QOSCreateHandle(&version, &other) && other && other != handle,
+              "new qWAVE handle does not alias the closed one");
+        flow = 0;
+        check(p_QOSAddSocketToFlow && !p_QOSAddSocketToFlow(handle, (SOCKET)1, nullptr,
+                  QOSTrafficTypeBestEffort, 0, &flow) && GetLastError() == ERROR_INVALID_HANDLE && !flow,
+              "stale handle cannot allocate a new flow");
+        check(p_QOSCloseHandle && !p_QOSCloseHandle(handle) && GetLastError() == ERROR_INVALID_HANDLE &&
+              p_QOSCloseHandle(other), "double close leaves the new handle intact");
     }
     check(!failures, "OPTIONAL NETWORK EXPORTS REGRESSION PASS");
     ExitProcess(failures ? 1 : 0);

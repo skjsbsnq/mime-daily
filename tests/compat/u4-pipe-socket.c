@@ -26,6 +26,23 @@ static void pipes(void)
     DWORD n = 0;
     OVERLAPPED ov = {};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    OVERLAPPED next = {.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    check(!WriteFile(s, data, sizeof(data), &n, &ov) && GetLastError() == ERROR_IO_PENDING &&
+          !WriteFile(s, data, 8, &n, &next) && GetLastError() == ERROR_IO_PENDING,
+          "queue two over-quota writes");
+    check(ReadFile(c, recvbuf, 95, &n, nullptr) && n == 95 && WaitForSingleObject(ov.hEvent, 0) == WAIT_TIMEOUT,
+          "one byte over quota still blocks");
+    check(ReadFile(c, recvbuf, 1, &n, nullptr) && n == 1 && GetOverlappedResult(s, &ov, &n, FALSE) && n == 128 &&
+          WaitForSingleObject(next.hEvent, 0) == WAIT_TIMEOUT,
+          "only the buffered prefix completes, reporting original write length");
+    check(ReadFile(c, recvbuf, 8, &n, nullptr) && n == 8 && GetOverlappedResult(s, &next, &n, FALSE) && n == 8 &&
+          ReadFile(c, recvbuf, 32, &n, nullptr) && n == 32 && recvbuf[24] == 42,
+          "next writer wakes in FIFO order without discarding unread data");
+    check(!WriteFile(s, data, sizeof(data), &n, &ov) && GetLastError() == ERROR_IO_PENDING &&
+          !WriteFile(s, data, 8, &n, &next) && GetLastError() == ERROR_IO_PENDING && CancelIoEx(s, &ov) &&
+          GetOverlappedResult(s, &next, &n, FALSE) && n == 8 && ReadFile(c, recvbuf, 8, &n, nullptr) && n == 8,
+          "cancelling the first writer releases quota to its successor");
+    CloseHandle(next.hEvent);
     for (int i = 0; i < 3; i++) {
         ResetEvent(ov.hEvent);
         BOOL immediate = WriteFile(s, data, sizeof(data), &n, &ov);

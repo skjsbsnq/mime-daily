@@ -17,8 +17,10 @@ typedef struct _SP_CLASSIMAGELIST_DATA_LOCAL {
 
 WINSETUPAPI BOOL WINAPI SetupDiGetClassImageList(PSP_CLASSIMAGELIST_DATA_LOCAL data)
 {
-    if (!data)
+    if (!data || data->cbSize != sizeof(*data)) {
+        SetLastError(data ? ERROR_INVALID_USER_BUFFER : ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
     data->ImageList = nullptr;
     data->Reserved = 0;
     return TRUE;

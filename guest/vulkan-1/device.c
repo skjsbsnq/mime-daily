@@ -2020,8 +2020,9 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorPool(VkDevice device, VkDescriptor
 {
     if (!pool)
         return;
-    destroy_object(MVK_OP_DESTROY_DESCRIPTOR_POOL, (uint64_t)pool);
+    /* destroy_object returns the id for immediate reuse on another thread. */
     SetPool *p = map_take(&g_set_pools, (uint64_t)pool);
+    destroy_object(MVK_OP_DESTROY_DESCRIPTOR_POOL, (uint64_t)pool);
     if (p) {
         pool_track_clear(p);
         zfree(p);

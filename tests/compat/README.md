@@ -4,7 +4,7 @@ These tests exercise the generic Windows API fixes without Autodesk binaries, pr
 
 ## Build and run the host-only test
 
-Build Mime first using the repository's normal instructions. The runner needs Python 3, Clang with C23 support, LLD, and OpenSSL.
+Build Mime first using the repository's normal instructions. Build the default `all` target, not just `mime`: the tests also need import libraries such as `ktmw32`. The runner needs Python 3, Clang with C23 support, LLD, and OpenSSL.
 
 ```sh
 python3 -I tests/compat/run.py --build build
@@ -60,21 +60,22 @@ The automatic runtime guard currently supports Linux. A test VM is left running 
 | `adapter-device-name.c` | Actual win32k display name resolves to the same DXGI/KMT LUID and memory information; unknown/null names fail without altering outputs; case folding and adapter reference closure. Arbitrary unregistered PnP links are not claimed to work. |
 | `iphlpapi-startup.c` | Real IPv4/IPv6 loopback connections and TCP6 basic/extended table layout, ordering, buffer guards and visible connections; eight startup exports; EStats explicitly unsupported; ICMP endpoint is real if host permits it, but echo remains explicitly unsupported without fictional replies. |
 | `wlan-interface.c` | Open and close WLAN clients, confirm interface identifiers and Wi-Fi link state match IP Helper, and reject queries for nonexistent links or location-sensitive association metadata. Optional argument: absolute path to a candidate WLAN DLL. |
-| `optional-network-exports.c` | Legacy IP Helper mutation remains explicitly unsupported; qWAVE exports resolve, create and close handles, assign flow IDs for valid requests, keep unsupported queries non-mutating and reject invalid handles. |
+| `optional-network-exports.c` | Legacy IP Helper mutation remains explicitly unsupported; qWAVE exports resolve, create and close handles, assign flow IDs, keep unsupported queries non-mutating and reject stale handles after re-opening. |
 | `u1-winevent-contract.c` | WinEvent argument validation, skip-own-process, unhooking, source and callback thread identity, and an independent provider process delivering 512 ordered notifications then a UIA property change. |
 | `u2-fallback-host.py` | Linux ASan/UBSan fault injection for volume identity, reverse lookup, enumeration and SchRandom failure propagation. Runs production functions with stubbed OS calls, not a live provider. |
 | `u1-libraries-contract.c` | qWAVE/cabinet exports, nvapi/nvapi64 entry points and init/unload, Windows.Globalization factory and views, and x64 SAPI voice/token-category COM activation. |
-| `u1-audio-session.c` | IAudioClient initialization with a session grouping GUID, GetService for IAudioSessionControl2, display name/icon/grouping round trips, process ID, notification registration and QueryInterface. |
+| `u1-audio-session.c` | Audio session grouping, display name, icon, PID, QueryInterface, notification reference ownership, duplicate registration after a slot is freed, and cleanup at client destruction. |
 | `u1-process-contract.c` | NtCreateUserProcess PS_CREATE_INFO initial/success states: InitFlags success-state handles, parameter and PEB fields, no-output path, invalid state rejection for x64 and WOW64 callers. |
 | `u1-nls-contract.c` | Embedded activeCodePage UTF-8 manifest selects UTF-8 process code pages; CP_ACP/CP_THREAD_ACP accept table composition flags for pseudo code pages, while explicit CP_UTF8 retains strict flag and invalid-byte validation. |
 | `u2-secur32-contract.c` | QueryContextAttributesExW/A exports and invalid-context status, SeciAllocateAndSetCallTarget/IPAddress/flags/free behavior, SAM-compatible and account-only name formats, and ERROR_NONE_MAPPED for unknown/directory formats. |
 | `u2-display-shell-contract.c` | EnumDisplayMonitors/MonitorFromPoint through shcore GetDpiForMonitor effective/raw/angular and error statuses, GetScaleFactorForMonitor, shcore ordinal 190 SHWindowsPolicy, and stock icon resource locations from the imageres table. |
-| `u2-setupapi-contract.c` | SetupDiGetClassImageList/GetClassImageIndex/DestroyClassImageList exports, empty-list initialization, null handling and retained SetupDiGetClassDescriptionA export. |
+| `u2-setupapi-contract.c` | SetupDiGetClassImageList/GetClassImageIndex/DestroyClassImageList exports, empty-list initialization, null and short-buffer handling and retained SetupDiGetClassDescriptionA export. |
 | `u2-windowscodecs-contract.c` | Built-in PNG decoder and encoder creation accepts a foreign vendor GUID after the U2 WIC vendor policy update. |
-| `u3-sync-host.py` | Linux ASan/UBSan with production D3D recorders and mock Vulkan sinks. Checks output binding changes, clear counts and access masks, sparse timeline ordering, full wait arrays and rejected submissions. Run separately with `python3 -I tests/compat/u3-sync-host.py OUTPUT_DIRECTORY`. No VM required. |
+| `u3-sync-host.py` | Linux ASan/UBSan with production D3D recorders and mock Vulkan sinks. Checks output binding changes, clear counts and access masks, sparse timeline ordering, full wait arrays, rejected submissions, immediate descriptor pool ID reuse and physical device cache lifetime. Run separately with `python3 -I tests/compat/u3-sync-host.py OUTPUT_DIRECTORY`. No VM required. |
 | `u3-d3d11-contract.c`, `u3-d3d12-contract.c`, `u3-vulkan-contract.c` | Guest pixel and buffer readback, rectangular clears, CBV subranges, typed descriptor creation, queue and fence behavior. Host-only checks do not substitute for VM execution. |
 | `u4-kernel-vfs.c` | Embedded-NUL atom, working set and object type lengths, class 38 file ID layout, short-buffer retry, case and Unicode enumeration. |
-| `u4-pipe-socket.c` | Named pipe quota, drain, cancellation and peer close; loopback socket IOCTL sizes, invalid flags and exactly one overlapped DisconnectEx completion. |
+| `u4-pipe-socket.c` | Named pipe quota, partial drain, FIFO writer wakeups, cancellation and peer close; loopback socket IOCTL sizes, invalid flags and exactly one overlapped DisconnectEx completion. |
+| `u5-message-window.c` | Message-only vs. desktop searches and Z order, SetParent transitions and destruction during the synchronous hide callback. |
 | `section-image-mapping.c` (U4) | Nonzero image offsets, out-of-range and misaligned views, one-page mapping and relocation using a table outside the view. |
 | `designmode.c` | Both Windows.ApplicationModel.DesignMode statics are available from one factory; normal desktop execution is not design mode, writes only a WinRT Boolean, and cannot activate an instance. |
 | `winrt-radio.c` | Exact Radio statics and parameterized IIDs, agile factory, completed enumeration and empty view/iterator behavior when no guest Radio backend exists. Unsupported selector, lookup and access requests fail without exposing hardware or granting access. |

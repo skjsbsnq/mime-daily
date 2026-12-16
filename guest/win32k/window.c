@@ -2321,7 +2321,7 @@ void WndActivate(WND *w, BOOLEAN click)
 {
     if (w)
         w = WndTopLevel(w);
-    if (!w || w == g_desktop || (w->Flags & WNDF_DESTROYING))
+    if (!w || w == g_desktop || is_message_window(w) || (w->Flags & WNDF_DESTROYING))
         return;
     WND *old = InputForeground;
     if (old == w) {
@@ -3468,11 +3468,18 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         UserLeave();
         return nullptr;
     }
-    if (can_touch(w) && p && p != w && !WndIsChildOf(p, w)) {
+    if (can_touch(w) && !w->InDestroy && p && !p->InDestroy && p != w && !WndIsChildOf(p, w)) {
+        /* Hiding and showing can synchronously destroy or reparent either window. */
+        UserReference(&w->Header);
+        UserReference(&p->Header);
         old = WndHandle(w->Parent);
         BOOLEAN visible = (w->Style & WS_VISIBLE) != 0;
         if (visible)
             WndSetPos(w, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!alive(w) || !alive(p) || w->InDestroy || p->InDestroy || WndHandle(w->Parent) != old || WndIsChildOf(p, w)) {
+            old = nullptr;
+            goto release;
+        }
         RECT r = w->WindowRect;
         screen_to_parent(w, &r);
         WND *old_parent = w->Parent;
@@ -3499,7 +3506,7 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         if (alive(w))
             ScreenLayersChanged(w);
         /* the window takes the monitor of its new parent, and tells its program when the dpi is not the same. */
-        if (alive(w) && w->Awareness >= DPI_AWARE_PER_MONITOR) {
+        if (alive(w) && alive(p) && w->Parent == p && w->Awareness >= DPI_AWARE_PER_MONITOR) {
             if (p == g_desktop && !to_message) {
                 WndCheckMonitorDpi(w);
             } else if (p != g_desktop && p->Awareness >= DPI_AWARE_PER_MONITOR && p->Dpi && p->Dpi != w->Dpi) {
@@ -3508,6 +3515,9 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
                 WndNotifyDpiChanged(w, before, nullptr);
             }
         }
+    release:
+        UserDereference(&p->Header);
+        UserDereference(&w->Header);
     }
     UserLeave();
     return old;
@@ -3732,17 +3742,19 @@ HWND NTAPI NtUserFindWindowEx(HWND parent_h, HWND after_h, PUNICODE_STRING user_
     }
     UserEnter();
     HWND result = nullptr;
-    WND *parent = parent_h ? WndLookup(parent_h) : WndDesktop();
-    if (parent_h == HWND_MESSAGE)
-        parent = WndDesktop();
+    BOOLEAN message_only = parent_h == HWND_MESSAGE;
+    WND *parent = parent_h && !message_only ? WndLookup(parent_h) : WndDesktop();
     if (parent) {
         WND *c = parent->FirstChild;
         if (after_h) {
             WND *a = WndLookup(after_h);
-            c = a && a->Parent == parent ? a->Next : nullptr;
+            c = a && a->Parent == parent && is_message_window(a) == message_only ? a->Next : nullptr;
         }
         for (; c; c = c->Next) {
             if (c->Flags & WNDF_DESTROYING)
+                continue;
+            /* Only the all-NULL parent/after search spans both desktop lists. */
+            if ((parent_h || after_h) && is_message_window(c) != message_only)
                 continue;
             if (have_class && !class_name_matches(c, class_name, atom))
                 continue;
@@ -4078,24 +4090,33 @@ ULONG_PTR NTAPI NtUserCallHwnd(HWND hwnd, ULONG routine)
     return r;
 }
 
+/* Message-only windows share the desktop's backing list, not its public Z order. */
+static WND *window_in_band(WND *c, BOOLEAN message_only, BOOLEAN reverse)
+{
+    while (c && is_message_window(c) != message_only)
+        c = reverse ? c->Prev : c->Next;
+    return c;
+}
+
 static WND *get_window_rel(WND *w, UINT cmd)
 {
     switch (cmd) {
     case GW_HWNDFIRST:
-        return w->Parent ? w->Parent->FirstChild : nullptr;
+        return w->Parent ? window_in_band(w->Parent->FirstChild, is_message_window(w), FALSE) : nullptr;
     case GW_HWNDLAST:
-        return w->Parent ? w->Parent->LastChild : nullptr;
+        return w->Parent ? window_in_band(w->Parent->LastChild, is_message_window(w), TRUE) : nullptr;
     case GW_HWNDNEXT:
-        return w->Next;
+        return window_in_band(w->Next, is_message_window(w), FALSE);
     case GW_HWNDPREV:
-        return w->Prev;
+        return window_in_band(w->Prev, is_message_window(w), TRUE);
     case GW_OWNER:
         return w->Owner;
     case GW_CHILD:
-        return w->FirstChild;
+        return window_in_band(w->FirstChild, FALSE, FALSE);
     case GW_ENABLEDPOPUP: {
         for (WND *c = g_desktop->FirstChild; c; c = c->Next)
-            if (c->Owner == w && (c->Style & WS_VISIBLE) && !(c->Style & WS_DISABLED) && (c->Style & WS_POPUP))
+            if (!is_message_window(c) && c->Owner == w && (c->Style & WS_VISIBLE) && !(c->Style & WS_DISABLED) &&
+                (c->Style & WS_POPUP))
                 return c;
         return nullptr;
     }

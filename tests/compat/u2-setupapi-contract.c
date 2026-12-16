@@ -31,7 +31,13 @@ void mainCRTStartup(void)
     check(module && get_list && get_index && destroy, "class image list exports resolve");
 
     SP_CLASSIMAGELIST_DATA_LOCAL data = {sizeof(SP_CLASSIMAGELIST_DATA_LOCAL), (HANDLE)(ULONG_PTR)0x1234, 0x5678};
-    check(get_list && !get_list(nullptr), "SetupDiGetClassImageList rejects null");
+    check(get_list && !get_list(nullptr) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "SetupDiGetClassImageList rejects null");
+    data.cbSize = sizeof(DWORD);
+    check(get_list && !get_list(&data) && GetLastError() == ERROR_INVALID_USER_BUFFER &&
+          data.ImageList == (HANDLE)(ULONG_PTR)0x1234 && data.Reserved == 0x5678,
+          "class image list rejects a short structure without touching the output");
+    data.cbSize = sizeof(data);
     check(get_list && get_list(&data) && data.ImageList == nullptr && data.Reserved == 0,
           "SetupDiGetClassImageList initializes an empty list");
     static const GUID guid = {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
@@ -41,10 +47,7 @@ void mainCRTStartup(void)
     check(!get_index || (get_index(&data, &guid, nullptr) && TRUE), "SetupDiGetClassImageIndex tolerates null output");
     check(destroy && destroy(&data) && destroy(nullptr), "SetupDiDestroyClassImageList is idempotent");
 
-    HMODULE check_module = module;
-    BOOL desc = TRUE;
-    (void)desc;
-    check(check_module && GetProcAddress(check_module, "SetupDiGetClassDescriptionA") != nullptr,
+    check(module && GetProcAddress(module, "SetupDiGetClassDescriptionA") != nullptr,
           "SetupDiGetClassDescriptionA remains exported");
     if (module)
         FreeLibrary(module);

@@ -51,7 +51,7 @@ typedef struct CLIENT {
     BOOL mute;
     WCHAR *display_name, *icon_path;
     GUID grouping;
-    void *session_events[MAX_SESSION_EVENTS];
+    IUnknown *session_events[MAX_SESSION_EVENTS];
 } CLIENT;
 
 #define FROM(field, This) ((CLIENT *)((BYTE *)(This) - offsetof(CLIENT, field)))
@@ -154,7 +154,7 @@ static DWORD WINAPI event_thread(void *arg)
 }
 
 static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERENCE_TIME duration,
-                          const WAVEFORMATEX *format)
+                          const WAVEFORMATEX *format, LPCGUID session)
 {
     FORMAT f;
     if (!format)
@@ -220,6 +220,8 @@ static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERE
     c->ring_frames = ring_frames;
     c->buffer_frames = (UINT32)frames;
     memcpy(&c->format, format, format->wFormatTag == WAVE_FORMAT_EXTENSIBLE ? sizeof(WAVEFORMATEXTENSIBLE) : sizeof(WAVEFORMATEX));
+    if (session)
+        c->grouping = *session;
     c->initialized = TRUE;
     ReleaseSRWLockExclusive(&c->lock);
     return S_OK;
@@ -247,6 +249,13 @@ static ULONG STDMETHODCALLTYPE client_release(void *This)
     }
     if (c->initialized)
         NtGdiMimeAudioControl(c->slot, MIME_AUDIO_CLOSE);
+    for (int i = 0; i < MAX_SESSION_EVENTS; i++) {
+        IUnknown *sink = c->session_events[i];
+        if (sink) {
+            c->session_events[i] = nullptr;
+            sink->lpVtbl->Release(sink);
+        }
+    }
     if (c->scratch)
         HeapFree(heap(), 0, c->scratch);
     if (c->display_name)
@@ -261,11 +270,7 @@ static HRESULT STDMETHODCALLTYPE client_initialize(void *This, AUDCLNT_SHAREMODE
                                                    REFERENCE_TIME duration, REFERENCE_TIME period,
                                                    const WAVEFORMATEX *format, LPCGUID session)
 {
-    CLIENT *c = FROM(client, This);
-    HRESULT hr = initialize(c, mode, flags, duration, format);
-    if (SUCCEEDED(hr) && session)
-        c->grouping = *session;
-    return hr;
+    return initialize(FROM(client, This), mode, flags, duration, format, session);
 }
 
 static HRESULT STDMETHODCALLTYPE client_buffer_size(void *This, UINT32 *frames)
@@ -494,7 +499,7 @@ static HRESULT STDMETHODCALLTYPE client_current_period(void *This, WAVEFORMATEX 
 static HRESULT STDMETHODCALLTYPE client_init_shared(void *This, DWORD flags, UINT32 period, const WAVEFORMATEX *format,
                                                     LPCGUID session)
 {
-    return initialize(FROM(client, This), AUDCLNT_SHAREMODE_SHARED, flags, 0, format);
+    return initialize(FROM(client, This), AUDCLNT_SHAREMODE_SHARED, flags, 0, format, session);
 }
 
 static const IAudioClient3Vtbl client_vtbl = {
@@ -925,7 +930,10 @@ static HRESULT STDMETHODCALLTYPE session_get_state(void *This, int *state)
 {
     if (!state)
         return E_POINTER;
-    *state = FROM(session, This)->started ? 1 : 0;
+    CLIENT *c = FROM(session, This);
+    AcquireSRWLockShared(&c->lock);
+    *state = c->started ? 1 : 0;
+    ReleaseSRWLockShared(&c->lock);
     return S_OK;
 }
 
@@ -992,21 +1000,28 @@ static HRESULT STDMETHODCALLTYPE session_register(void *This, void *notification
     if (!notifications)
         return E_POINTER;
     CLIENT *c = FROM(session, This);
-    HRESULT hr = E_OUTOFMEMORY;
+    IUnknown *sink = notifications;
+    /* COM callbacks may reenter the client. Balance the speculative reference outside the lock. */
+    sink->lpVtbl->AddRef(sink);
+    int slot = -1;
     AcquireSRWLockExclusive(&c->lock);
     for (int i = 0; i < MAX_SESSION_EVENTS; i++) {
-        if (c->session_events[i] == notifications) {
-            hr = S_OK;
-            break;
+        if (c->session_events[i] == sink) {
+            ReleaseSRWLockExclusive(&c->lock);
+            sink->lpVtbl->Release(sink);
+            return S_OK;
         }
-        if (!c->session_events[i]) {
-            c->session_events[i] = notifications;
-            hr = S_OK;
-            break;
-        }
+        if (!c->session_events[i] && slot < 0)
+            slot = i;
     }
+    if (slot >= 0)
+        c->session_events[slot] = sink;
     ReleaseSRWLockExclusive(&c->lock);
-    return hr;
+    if (slot < 0) {
+        sink->lpVtbl->Release(sink);
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE session_unregister(void *This, void *notifications)
@@ -1014,17 +1029,18 @@ static HRESULT STDMETHODCALLTYPE session_unregister(void *This, void *notificati
     if (!notifications)
         return E_POINTER;
     CLIENT *c = FROM(session, This);
-    HRESULT hr = E_INVALIDARG;
+    IUnknown *sink = notifications;
     AcquireSRWLockExclusive(&c->lock);
     for (int i = 0; i < MAX_SESSION_EVENTS; i++) {
-        if (c->session_events[i] == notifications) {
+        if (c->session_events[i] == sink) {
             c->session_events[i] = nullptr;
-            hr = S_OK;
-            break;
+            ReleaseSRWLockExclusive(&c->lock);
+            sink->lpVtbl->Release(sink);
+            return S_OK;
         }
     }
     ReleaseSRWLockExclusive(&c->lock);
-    return hr;
+    return E_INVALIDARG;
 }
 
 static HRESULT STDMETHODCALLTYPE session_get_id(void *This, LPWSTR *id)

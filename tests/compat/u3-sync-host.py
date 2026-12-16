@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the guest D3D recorders with fake Vulkan sinks, without starting a VM."""
+"""Exercise guest D3D recorders and Vulkan lifetimes with fake sinks, without starting a VM."""
 from pathlib import Path
 import subprocess
 import sys
@@ -23,12 +23,13 @@ start = queue.index('static BOOL submit(')
 end = queue.index('static HRESULT STDMETHODCALLTYPE queue_query(', start)
 (shim / 'u3-queue.inc').write_text(f'#line {queue.count(chr(10), 0, start) + 1} "queue.c"\n' + queue[start:end])
 
-for api in ('d3d11', 'd3d12'):
+for api in ('d3d11', 'd3d12', 'vulkan-1'):
     name = f'u3-{api}-sync-host'
     subprocess.run(['clang', '-std=c23', '-fms-extensions', '-fshort-wchar', '-D_WIN64', '-D_WIN32', '-Wno-ignored-attributes',
                     '-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
                     '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', '-I', out / 'include',
                     '-I', root / 'guest/include', '-I', root / 'include', '-I', root / 'guest/rtl',
                     '-I', root / 'guest/lib', '-I', root / 'third_party/khronos', '-I', root / 'guest' / api,
+                    '-I', root / 'gen/vulkan',
                     here / (name + '.c'), '-o', out / name], check=True)
     subprocess.run([out / name], check=True, timeout=20)

@@ -77,6 +77,12 @@ void mainCRTStartup(void)
     check(shcore && policy, "shcore ordinal 190 resolves");
     check(policy && policy(nullptr) == 0, "SHWindowsPolicy reports unset policy");
 
+    NOTIFYICONDATAA icon;
+    zero(&icon, sizeof(icon));
+    icon.cbSize = sizeof(DWORD);
+    check(!Shell_NotifyIconA(NIM_ADD, &icon) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "ANSI tray icon rejects structures shorter than version 1");
+
     SHSTOCKICONINFO stock;
     zero(&stock, sizeof(stock));
     stock.cbSize = sizeof(stock);

@@ -28,8 +28,18 @@ typedef struct SESSION {
     const IAudioSessionControl2Vtbl *lpVtbl;
 } SESSION;
 
+typedef struct SINK {
+    IUnknown iface;
+    LONG refs;
+} SINK;
+
+static ULONG STDMETHODCALLTYPE sink_addref(IUnknown *self) { return InterlockedIncrement(&((SINK *)self)->refs); }
+static ULONG STDMETHODCALLTYPE sink_release(IUnknown *self) { return InterlockedDecrement(&((SINK *)self)->refs); }
+static const IUnknownVtbl sink_vtbl = {.AddRef = sink_addref, .Release = sink_release};
+
 void mainCRTStartup(void)
 {
+    SINK a = {{&sink_vtbl}, 1}, b = {{&sink_vtbl}, 1};
     check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)), "initialize COM");
     ENUMERATOR *enumerator = nullptr;
     HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, nullptr, CLSCTX_INPROC_SERVER,
@@ -98,14 +108,21 @@ void mainCRTStartup(void)
               "session QueryInterface");
         if (same)
             same->lpVtbl->Release(same);
-        check(session->lpVtbl->RegisterAudioSessionNotification(session, (void *)(ULONG_PTR)0x1234) == S_OK,
-              "register session notification");
-        check(session->lpVtbl->UnregisterAudioSessionNotification(session, (void *)(ULONG_PTR)0x1234) == S_OK,
-              "unregister session notification");
+        check(session->lpVtbl->RegisterAudioSessionNotification(session, &a.iface) == S_OK &&
+              session->lpVtbl->RegisterAudioSessionNotification(session, &b.iface) == S_OK && a.refs == 2 && b.refs == 2,
+              "registration holds one reference per sink");
+        check(session->lpVtbl->UnregisterAudioSessionNotification(session, &a.iface) == S_OK && a.refs == 1 &&
+              session->lpVtbl->RegisterAudioSessionNotification(session, &b.iface) == S_OK && b.refs == 2 &&
+              session->lpVtbl->UnregisterAudioSessionNotification(session, &b.iface) == S_OK && b.refs == 1 &&
+              session->lpVtbl->UnregisterAudioSessionNotification(session, &b.iface) == E_INVALIDARG,
+              "a hole before a registered sink must not duplicate it");
+        check(session->lpVtbl->RegisterAudioSessionNotification(session, &a.iface) == S_OK && a.refs == 2,
+              "keep one notification through client destruction");
         session->lpVtbl->Release(session);
     }
     if (client)
         client->lpVtbl->Release(client);
+    check(a.refs == 1 && b.refs == 1, "client destruction releases remaining notifications");
     if (device)
         device->lpVtbl->Release(device);
     if (enumerator)

@@ -8,7 +8,7 @@
  * copies into the caller's address space, writes its i/o status block,
  * signals its event and posts its completion packet. synchronous callers
  * sleep until their request completes. a write beyond the queue quota
- * stays attached to its data until read, cancelled or disconnected.
+ * stays attached to its data until the remainder fits, or it is cancelled or disconnected.
  */
 #include "../ntos.h"
 #include "../se/se.h"
@@ -73,6 +73,8 @@ typedef struct NP_QUEUE {
     LIST_ENTRY Data;
     ULONG Bytes;
     ULONG Messages;
+    ULONG Quota;
+    ULONG PendingWriters;
     LIST_ENTRY Readers;
     BOOLEAN Consumed; /* something was read since the instance connected. */
 } NP_QUEUE;
@@ -174,11 +176,12 @@ static void unlock(void)
     ExReleaseFastMutex(&g_lock);
 }
 
-static void init_queue(NP_QUEUE *q)
+static void init_queue(NP_QUEUE *q, ULONG quota)
 {
     InitializeListHead(&q->Data);
     InitializeListHead(&q->Readers);
-    q->Bytes = q->Messages = 0;
+    q->Quota = quota;
+    q->Bytes = q->Messages = q->PendingWriters = 0;
 }
 
 static void free_data(NP_DATA *d)
@@ -278,18 +281,39 @@ static NTSTATUS pin_rpc_identity(NP_INSTANCE *in)
 
 static void complete_request(NP_REQUEST *r, NTSTATUS status, ULONG_PTR information);
 
-static void release_data(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
+static void finish_writer(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
 {
     NP_REQUEST *writer = d->Writer;
+    d->Writer = nullptr;
+    q->PendingWriters--;
+    writer->Data = nullptr;
+    writer->Queue = nullptr;
+    complete_request(writer, status, NT_SUCCESS(status) ? writer->Length : 0);
+}
+
+/* Once a whole write fits in the buffered prefix, its caller no longer has to wait for the bytes to be read. */
+static void wake_buffered_writers(NP_QUEUE *q)
+{
+    ULONG room = q->Quota;
+    for (PLIST_ENTRY l = q->Data.Flink; q->PendingWriters && l != &q->Data; l = l->Flink) {
+        NP_DATA *d = CONTAINING_RECORD(l, NP_DATA, Links);
+        ULONG left = d->Length - d->Offset;
+        if (left > room)
+            break;
+        room -= left;
+        if (d->Writer)
+            finish_writer(q, d, STATUS_SUCCESS);
+    }
+}
+
+static void release_data(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
+{
     RemoveEntryList(&d->Links);
     q->Bytes -= d->Length - d->Offset;
     q->Messages--;
+    if (d->Writer)
+        finish_writer(q, d, status);
     free_data(d);
-    if (writer) {
-        writer->Data = nullptr;
-        writer->Queue = nullptr;
-        complete_request(writer, status, NT_SUCCESS(status) ? writer->Length : 0);
-    }
 }
 
 static void flush_queue(NP_QUEUE *q, NTSTATUS status)
@@ -298,10 +322,22 @@ static void flush_queue(NP_QUEUE *q, NTSTATUS status)
         release_data(q, CONTAINING_RECORD(q->Data.Flink, NP_DATA, Links), status);
 }
 
-static ULONG quota_available(NP_INSTANCE *in, NP_QUEUE *q)
+static ULONG quota_available(NP_QUEUE *q)
 {
-    ULONG quota = q == &in->ToServer ? in->Pipe->InQuota : in->Pipe->OutQuota;
-    return quota > q->Bytes ? quota - q->Bytes : 0;
+    return q->Quota > q->Bytes ? q->Quota - q->Bytes : 0;
+}
+
+/* A nonblocking writer can also transfer bytes straight to reads already waiting on this end. */
+static ULONG write_room(NP_QUEUE *q, ULONG length)
+{
+    ULONG room = quota_available(q);
+    for (PLIST_ENTRY l = q->Readers.Flink; room < length && l != &q->Readers; l = l->Flink) {
+        NP_REQUEST *r = CONTAINING_RECORD(l, NP_REQUEST, Links);
+        if (r->Length >= length - room)
+            return length;
+        room += r->Length;
+    }
+    return room;
 }
 
 static ULONG end_index(PFILE_OBJECT file)
@@ -484,7 +520,9 @@ static NTSTATUS pending(NP_REQUEST *r)
         /* the thread is ending, and a pipe wait must not hold that up: it leaves. */
         lock();
         if (!r->Completed && r->Data) {
-            release_data(r->Queue, r->Data, STATUS_CANCELLED);
+            NP_QUEUE *q = r->Queue;
+            release_data(q, r->Data, STATUS_CANCELLED);
+            wake_buffered_writers(q);
         } else if (!r->Completed) {
             RemoveEntryList(&r->Links);
             complete_request(r, STATUS_CANCELLED, 0);
@@ -543,8 +581,10 @@ static NTSTATUS take_data(NP_INSTANCE *in, NP_QUEUE *q, ULONG mode, PEPROCESS pr
         ULONG n = d->Length - d->Offset;
         if (n > length - done)
             n = length - done;
-        if (!NT_SUCCESS(copy_to_process(process, buffer + done, d->Data + d->Offset, n)))
-            return STATUS_ACCESS_VIOLATION;
+        if (!NT_SUCCESS(copy_to_process(process, buffer + done, d->Data + d->Offset, n))) {
+            status = STATUS_ACCESS_VIOLATION;
+            break;
+        }
         read_identity(in, q, d);
         done += n;
         d->Offset += n;
@@ -560,13 +600,14 @@ static NTSTATUS take_data(NP_INSTANCE *in, NP_QUEUE *q, ULONG mode, PEPROCESS pr
         }
     }
     /* an empty message completes a message mode read with no bytes. */
-    if (mode == FILE_PIPE_MESSAGE_MODE && !done && !IsListEmpty(&q->Data)) {
+    if (mode == FILE_PIPE_MESSAGE_MODE && !length && !IsListEmpty(&q->Data)) {
         NP_DATA *d = CONTAINING_RECORD(q->Data.Flink, NP_DATA, Links);
         if (d->Length == 0) {
             read_identity(in, q, d);
             release_data(q, d, STATUS_SUCCESS);
         }
     }
+    wake_buffered_writers(q);
     *moved = done;
     return status;
 }
@@ -782,8 +823,8 @@ static NTSTATUS create_server(PFILE_OBJECT file, const NP_CREATE *c, SD_BLOB *cr
     in->State = !context || (context->DesiredAccess & 0xF2000003) ? FILE_PIPE_LISTENING_STATE
                                                                : FILE_PIPE_DISCONNECTED_STATE;
     in->ServerOpen = TRUE;
-    init_queue(&in->ToServer);
-    init_queue(&in->ToClient);
+    init_queue(&in->ToServer, p->InQuota);
+    init_queue(&in->ToClient, p->OutQuota);
     InitializeListHead(&in->Listeners);
     in->ReadMode[0] = c->ReadMode;
     in->ReadMode[1] = FILE_PIPE_BYTE_STREAM_MODE;
@@ -895,6 +936,8 @@ static void host_pump(NP_INSTANCE *in)
             release_data(out, d, STATUS_SUCCESS);
         }
     }
+    if (!broken)
+        wake_buffered_writers(out);
     while (!broken) {
         ULONG64 got = 0;
         LONG e = host_call(MIME_HC_NET_RECV, in->Host, HalPhysicalOf(g_host_buffer), sizeof(g_host_buffer), &got);
@@ -961,8 +1004,8 @@ static NTSTATUS open_host(PFILE_OBJECT file, PCUNICODE_STRING name, ULONG index)
     in->ServerOpen = TRUE;
     in->ClientOpen = TRUE;
     in->Client = file;
-    init_queue(&in->ToServer);
-    init_queue(&in->ToClient);
+    init_queue(&in->ToServer, p->InQuota);
+    init_queue(&in->ToClient, p->OutQuota);
     InitializeListHead(&in->Listeners);
     in->ProcessId[1] = (ULONG)(ULONG_PTR)PsCurrentProcess()->UniqueProcessId;
     in->SessionId[1] = PsCurrentProcess()->SessionId;
@@ -1191,7 +1234,7 @@ static NTSTATUS NTAPI np_query(PDEVICE_OBJECT device, PIRP irp)
             p->InboundQuota = in->Pipe->InQuota;
             p->OutboundQuota = in->Pipe->OutQuota;
             p->ReadDataAvailable = read_queue(in, file)->Bytes;
-            p->WriteQuotaAvailable = quota_available(in, write_queue(in, file));
+            p->WriteQuotaAvailable = quota_available(write_queue(in, file));
             p->NamedPipeState = in->State;
             p->NamedPipeEnd = file->FsContext2 == END_SERVER ? FILE_PIPE_SERVER_END : FILE_PIPE_CLIENT_END;
             status = STATUS_SUCCESS;
@@ -1405,9 +1448,10 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
         NP_QUEUE *q = write_queue(in, file);
         /* byte streams without readers skip empty writes; messages keep them. */
         if (length || in->Pipe->Type == FILE_PIPE_MESSAGE_TYPE) {
-            ULONG room = quota_available(in, q);
+            BOOLEAN nowait = in->CompletionMode[end_index(file)] == FILE_PIPE_COMPLETE_OPERATION;
+            ULONG room = nowait ? write_room(q, length) : quota_available(q);
             BOOLEAN full = length > room;
-            if (full && in->CompletionMode[end_index(file)] == FILE_PIPE_COMPLETE_OPERATION && IsListEmpty(&q->Readers)) {
+            if (full && nowait) {
                 if (!room || in->Pipe->Type == FILE_PIPE_MESSAGE_TYPE) {
                     unlock();
                     ExFreePool(copy);
@@ -1436,6 +1480,7 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
             set_writer(in, d, server);
             d->Writer = writer;
             if (writer) {
+                q->PendingWriters++;
                 writer->Data = d;
                 writer->Queue = q;
             }
@@ -1857,6 +1902,8 @@ NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc
                 found = STATUS_SUCCESS;
             }
         }
+        if (found == STATUS_SUCCESS)
+            wake_buffered_writers(q);
         LIST_ENTRY *lists[3] = {&in->ToServer.Readers, &in->ToClient.Readers, &in->Listeners};
         for (int i = 0; i < 3; i++) {
             PLIST_ENTRY l = lists[i]->Flink;
