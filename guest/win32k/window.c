@@ -129,10 +129,12 @@ WND *WndTopLevel(WND *w)
     return w;
 }
 
+static BOOLEAN is_message_window(const WND *w);
+
 BOOLEAN WndIsVisible(WND *w)
 {
     for (; w && w != g_desktop; w = w->Parent)
-        if (!(w->Style & WS_VISIBLE))
+        if (!(w->Style & WS_VISIBLE) || is_message_window(w))
             return FALSE;
     return w != nullptr;
 }
@@ -1883,6 +1885,11 @@ static BOOLEAN fits(const WND *w, LONG cx, LONG cy)
     return dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2;
 }
 
+static BOOLEAN overflows(const WND *w, LONG cx, LONG cy)
+{
+    return (w->WindowRect.right - w->WindowRect.left) > cx + 2 || (w->WindowRect.bottom - w->WindowRect.top) > cy + 2;
+}
+
 /*
  * a window the host does not place has a made up position, and one the host made larger must not hang off the
  * screen: the pointer stops at the edge of the screen and would never reach the border there.
@@ -1928,13 +1935,17 @@ void WndHostSize(WND *w, LONG width, LONG height)
     if (alive(w))
         keep_on_monitor(w);
     /*
-     * a maximized window that keeps the size of the work area, as FL Studio's does, does not fit the place the
+     * a maximized window that keeps the size of the work area, as FL Studio's does, overflows a smaller place the
      * compositor gave it, a tile. it is restored there, as a maximized window dragged off the top of the screen is.
+     * one clamped smaller by its own ptMaxTrackSize fits inside the maximized area and stays maximized.
      */
-    if (alive(w) && (w->Style & WS_MAXIMIZE) && !fits(w, cx, cy)) {
+    if (alive(w) && (w->Style & WS_MAXIMIZE) && overflows(w, cx, cy)) {
         MsgSend(w, WM_SYSCOMMAND, SC_RESTORE, 0);
-        if (alive(w) && !(w->Style & (WS_MAXIMIZE | WS_MINIMIZE)) && !fits(w, cx, cy))
+        if (alive(w) && !(w->Style & (WS_MAXIMIZE | WS_MINIMIZE)) && !fits(w, cx, cy)) {
             WndSetPos(w, nullptr, 0, 0, cx, cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if (alive(w))
+                keep_on_monitor(w);
+        }
     }
     UserDereference(&w->Header);
 }
@@ -2643,6 +2654,7 @@ void WndDestroy(WND *w)
             WndDestroy(owned);
         }
     }
+    w->InDestroy = TRUE;
     if (w->Style & WS_VISIBLE) {
         BOOLEAN was_fg = WndIsTopLevel(w) && InputForeground == w;
         WndSetPos(w, nullptr, 0, 0, 0, 0,
@@ -2860,10 +2872,8 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
             parent = p;
         else
             owner = p == desktop ? nullptr : WndTopLevel(p);
-    } else if (style & WS_CHILD) {
-        if (!message_only)
-            goto out; /* children need a parent. */
-        style &= ~WS_CHILD;
+    } else if ((style & WS_CHILD) && !message_only) {
+        goto out; /* children need a parent. */
     }
     /*
      * xxxCreateWindowEx: a child takes the right to left layout of a parent that lets it, and a window with neither
@@ -3139,8 +3149,12 @@ BOOL NTAPI NtUserShowWindow(HWND hwnd, int cmd)
     WND *w = WndLookup(hwnd);
     BOOL was = FALSE;
     if (can_touch(w)) {
-        was = (w->Style & WS_VISIBLE) != 0;
-        WndShow(w, cmd);
+        if (w->InDestroy) {
+            W32SetLastError(ERROR_INVALID_PARAMETER);
+        } else {
+            was = (w->Style & WS_VISIBLE) != 0;
+            WndShow(w, cmd);
+        }
     }
     UserLeave();
     return was;
@@ -3228,16 +3242,20 @@ BOOL NTAPI NtUserSetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int c
     WND *w = WndLookup(hwnd);
     BOOL ok = FALSE;
     if (can_touch(w)) {
-        POINT at = {x, y}, size = {cx, cy};
-        /* a top level window is placed on the screen and a child in its parent. */
-        if (WndIsTopLevel(w))
-            point_from_caller(w, &at);
-        else
-            size_from_caller(w, &at);
-        size_from_caller(w, &size);
-        if ((flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) || !host_takes_drag(w, at, size, flags))
-            WndSetPos(w, (WND *)after, at.x, at.y, size.x, size.y, flags);
-        ok = TRUE;
+        if (w->InDestroy) {
+            W32SetLastError(ERROR_INVALID_PARAMETER);
+        } else {
+            POINT at = {x, y}, size = {cx, cy};
+            /* a top level window is placed on the screen and a child in its parent. */
+            if (WndIsTopLevel(w))
+                point_from_caller(w, &at);
+            else
+                size_from_caller(w, &at);
+            size_from_caller(w, &size);
+            if ((flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE) || !host_takes_drag(w, at, size, flags))
+                WndSetPos(w, (WND *)after, at.x, at.y, size.x, size.y, flags);
+            ok = TRUE;
+        }
     }
     UserLeave();
     return ok;
@@ -3439,7 +3457,8 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
 {
     UserEnter();
     WND *w = WndLookup(hwnd);
-    WND *p = parent_h ? WndLookup(parent_h) : WndDesktop();
+    BOOLEAN to_message = parent_h == HWND_MESSAGE;
+    WND *p = to_message || !parent_h ? WndDesktop() : WndLookup(parent_h);
     HWND old = nullptr;
     /* a window of the same program cannot go under one of another awareness unless the parent hosts mixed ones. */
     if (w && p && p != g_desktop && w->Thread && p->Thread && w->Thread->Process == p->Thread->Process &&
@@ -3458,14 +3477,18 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         screen_to_parent(w, &r);
         WND *old_parent = w->Parent;
         unlink_window(w);
-        if (old_parent == g_desktop && p != g_desktop && w->Surface) {
+        if (to_message)
+            w->ExStyle |= 0x80000000u;
+        else
+            w->ExStyle &= ~0x80000000u;
+        if (old_parent == g_desktop && (p != g_desktop || to_message) && w->Surface) {
             HostWindowDestroy(w);
             w->Flags &= ~WNDF_HOST_WINDOW;
             PaintRetireSurface(w->Surface);
             w->Surface = nullptr;
         }
         link_window(p, w, HWND_TOP);
-        w->HostOwner = p == g_desktop && old_parent != g_desktop ? WndTopLevel(old_parent) : nullptr;
+        w->HostOwner = p == g_desktop && !to_message && old_parent != g_desktop ? WndTopLevel(old_parent) : nullptr;
         /* keep the position relative to the new parent. */
         RECT nr = r;
         parent_to_screen(p, w->Awareness, &nr);
@@ -3473,11 +3496,13 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         WndBumpVisSerial();
         if (visible)
             WndSetPos(w, nullptr, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        if (alive(w))
+            ScreenLayersChanged(w);
         /* the window takes the monitor of its new parent, and tells its program when the dpi is not the same. */
         if (alive(w) && w->Awareness >= DPI_AWARE_PER_MONITOR) {
-            if (p == g_desktop) {
+            if (p == g_desktop && !to_message) {
                 WndCheckMonitorDpi(w);
-            } else if (p->Awareness >= DPI_AWARE_PER_MONITOR && p->Dpi && p->Dpi != w->Dpi) {
+            } else if (p != g_desktop && p->Awareness >= DPI_AWARE_PER_MONITOR && p->Dpi && p->Dpi != w->Dpi) {
                 UINT before = w->Dpi;
                 set_tree_dpi(w, p->Dpi);
                 WndNotifyDpiChanged(w, before, nullptr);

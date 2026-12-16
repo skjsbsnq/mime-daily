@@ -21,10 +21,12 @@ typedef struct TRIGGER {
 static BOOL webview2_present(WCHAR drive);
 static BOOL netfx_present(WCHAR drive);
 static BOOL powershell_present(WCHAR drive);
+static BOOL catalogs_present(WCHAR drive);
 
 static const FEATURE g_powershell = {MIME_FEATURE_POWERSHELL, powershell_present};
 static const FEATURE g_webview2 = {MIME_FEATURE_WEBVIEW2, webview2_present};
 static const FEATURE g_netfx = {MIME_FEATURE_NETFX4, netfx_present};
+static const FEATURE g_catalogs = {MIME_FEATURE_SYSTEM_CATALOGS, catalogs_present};
 
 /* The folders programs look into for what a feature holds. The assemblies of the shell come before the Framework's cache. */
 static const TRIGGER g_triggers[] = {
@@ -34,6 +36,7 @@ static const TRIGGER g_triggers[] = {
     {L"\\Program Files (x86)\\Microsoft\\EdgeWebView\\", &g_webview2},
     {L"\\Windows\\Microsoft.NET\\", &g_netfx},
     {L"\\Windows\\assembly\\", &g_netfx},
+    {L"\\Windows\\System32\\CatRoot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9457.1.0.cat", &g_catalogs},
 };
 
 static WCHAR fold(WCHAR c)
@@ -155,6 +158,18 @@ static BOOL powershell_present(WCHAR drive)
         return FALSE;
     NtClose(directory);
     return TRUE;
+}
+
+static BOOL catalogs_present(WCHAR drive)
+{
+    WCHAR path[MAX_PATH];
+    UINT length = 0;
+    path[length++] = drive;
+    path[length++] = L':';
+    for (PCWSTR p = L"\\Windows\\System32\\CatRoot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9457.1.0.cat"; *p; p++)
+        path[length++] = *p;
+    path[length] = 0;
+    return native_open(path, FALSE, nullptr);
 }
 
 static PCWSTR skip_prefix(PCWSTR path)

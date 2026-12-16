@@ -2,6 +2,32 @@
 
 #include "image_trust.h"
 
+/* Windows signing level dominance matrix: returns TRUE if first satisfies second. */
+BOOLEAN NTAPI SeCompareSigningLevels(UCHAR first, UCHAR second)
+{
+    static const USHORT allowed[16] = {
+        [0] = 0x0001u,  /* UNCHECKED */
+        [1] = 0x0003u,  /* UNSIGNED */
+        [2] = 0x0007u,  /* ENTERPRISE */
+        [3] = 0x000Bu,  /* DEVELOPER / CUSTOM_1 */
+        [4] = 0x0013u,  /* AUTHENTICODE */
+        [5] = 0x0023u,  /* CUSTOM_2 */
+        [6] = 0x0053u,  /* STORE */
+        [7] = 0x0093u,  /* ANTIMALWARE */
+        [8] = 0x0153u,  /* MICROSOFT */
+        [9] = 0x0203u,  /* CUSTOM_4 */
+        [10] = 0x0403u, /* CUSTOM_5 */
+        [11] = 0x0813u, /* DYNAMIC_CODEGEN */
+        [12] = 0x11D7u, /* WINDOWS */
+        [13] = 0x2003u, /* CUSTOM_7 */
+        [14] = 0x51D7u, /* WINDOWS_TCB */
+        [15] = 0x8003u, /* CUSTOM_6 */
+    };
+    if (first >= 16 || second >= 16)
+        return FALSE;
+    return (allowed[first] & (1u << second)) != 0;
+}
+
 static NTSTATUS query(PFILE_OBJECT file, PULONG flags, PUCHAR level, PUCHAR thumbprint,
                       PULONG thumbprint_size, PULONG algorithm, KPROCESSOR_MODE mode)
 {

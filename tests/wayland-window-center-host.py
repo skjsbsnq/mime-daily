@@ -49,6 +49,7 @@ typedef struct {
     void *output;
     int x, y, width, height;
     int work_x, work_y, work_width, work_height;
+    int usable_w, usable_h;
     double scale;
     double refresh;
     char name[32];
@@ -69,6 +70,7 @@ typedef struct Output {
     bool logical;
     int lx, ly, lw, lh;
     int work_x, work_y, work_w, work_h;
+    int usable_w, usable_h;
     bool work_have;
     char name[32];
     bool listed;

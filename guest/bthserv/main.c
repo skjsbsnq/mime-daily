@@ -4,7 +4,7 @@
 
 static SERVICE_STATUS_HANDLE g_handle;
 static SERVICE_STATUS g_status;
-static BOOL g_rpc_registered, g_control_registered;
+static BOOL g_rpc_registered, g_gatt_registered, g_control_registered;
 static HANDLE g_stop_event;
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
@@ -21,9 +21,16 @@ static void update_status(void)
 static RPC_STATUS start_rpc(void)
 {
     RPC_STATUS status = local_rpc_listen(L"BthServ", L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x12019b;;;AU)");
-    if (!status)
+    if (!status) {
         status = I_RpcMimeRegisterLocalInterface(BthServ_s_ifspec, L"BthServ", 1048576, local_rpc_authorize);
-    g_rpc_registered = !status;
+        if (!status)
+            g_rpc_registered = TRUE;
+    }
+    if (!status) {
+        status = I_RpcMimeRegisterLocalInterface(BthGatt_s_ifspec, L"BthServ", 1048576, local_rpc_authorize);
+        if (!status)
+            g_gatt_registered = TRUE;
+    }
     if (!status)
         status = local_rpc_publish(BthServ_s_ifspec, L"BthServ", TRUE);
     if (!status) {
@@ -42,6 +49,10 @@ static void stop_rpc(void)
     if (!g_rpc_registered)
         return;
     local_rpc_publish(BthServ_s_ifspec, L"BthServ", FALSE);
+    if (g_gatt_registered) {
+        RpcServerUnregisterIfEx(BthGatt_s_ifspec, nullptr, 1);
+        g_gatt_registered = FALSE;
+    }
     RpcServerUnregisterIfEx(BthServ_s_ifspec, nullptr, 1);
     g_rpc_registered = FALSE;
 }

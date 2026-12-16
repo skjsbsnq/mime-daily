@@ -354,7 +354,7 @@ static void corner(int32_t *x, int32_t *y)
     MIME_MONITOR_INFO m;
     if (MonitorGet(0, &m)) {
         *x = m.Work.right - 16;
-        *y = m.Work.bottom - 16;
+        *y = m.Work.bottom - 1;
     } else {
         *x = *y = 0;
     }
@@ -374,8 +374,14 @@ void TrayHostEvent(const MimeInputEvent *ev)
         InputCursorPos = t->Anchor;
         InputCursorByProgram = FALSE;
     }
+    bool host_pos = ev->x || ev->y;
+    bool anchored = t->HasAnchor && t->AnchorGeneration == MonitorGeneration();
     int32_t x, y;
-    if (t->HasAnchor && t->AnchorGeneration == MonitorGeneration()) {
+    if (host_pos) {
+        POINT pt = InputClampCursor((POINT){ev->x, ev->y});
+        x = pt.x;
+        y = pt.y;
+    } else if (anchored) {
         POINT pt = t->Anchor;
         WND *w = WndLookup(t->Window);
         if (w)
@@ -387,9 +393,13 @@ void TrayHostEvent(const MimeInputEvent *ev)
     }
     switch (ev->flags) {
     case MIME_TRAY_EVENT_ACTIVATE:
+        if (host_pos || !anchored)
+            InputCursorPos = InputClampCursor((POINT){x, y});
         click(t, NIN_SELECT, 0, WM_LBUTTONDOWN, WM_LBUTTONUP, x, y);
         break;
     case MIME_TRAY_EVENT_CONTEXT:
+        if (host_pos || !anchored)
+            InputCursorPos = InputClampCursor((POINT){x, y});
         g_menu.State = 4; /* direct SNI click; learn whether this window uses TrackPopupMenu. */
         g_menu.HostId = t->HostId;
         g_menu.Process = t->Process;
@@ -398,11 +408,15 @@ void TrayHostEvent(const MimeInputEvent *ev)
         click(t, 0, WM_CONTEXTMENU, WM_RBUTTONDOWN, WM_RBUTTONUP, x, y);
         break;
     case MIME_TRAY_EVENT_SECONDARY:
+        if (host_pos || !anchored)
+            InputCursorPos = InputClampCursor((POINT){x, y});
         callback(t, WM_MBUTTONDOWN, x, y);
         callback(t, WM_MBUTTONUP, x, y);
         break;
     case MIME_TRAY_EVENT_MENU_REQUEST:
         /* send a right-click request and forward the resulting popup menu to the host. */
+        if (host_pos || !anchored)
+            InputCursorPos = InputClampCursor((POINT){x, y});
         g_menu.State = 1;
         g_menu.HostId = t->HostId;
         g_menu.Process = t->Process;

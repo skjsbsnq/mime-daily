@@ -341,6 +341,8 @@ uint64_t mime_window_map(MimeVm *vm, int file, bool writable, uint64_t *ipa_out)
                       MAP_SHARED | MAP_FIXED, file, 0);
     if (host == MAP_FAILED)
         return errno == ENOMEM ? MIME_HC_STATUS_NO_MEMORY : errno == EACCES ? MIME_HC_STATUS_ACCESS_DENIED : MIME_HC_STATUS_IO_ERROR;
+    if (size >= (16ull << 20))
+        madvise(host, size, MADV_RANDOM);
     memmove(&vm->windows[at + 1], &vm->windows[at], (vm->window_count - at) * sizeof(MimeFileWindow));
     static uint64_t next_id;
     vm->windows[at] = (MimeFileWindow){ipa, size, ++next_id, -1, -1, size};
@@ -431,7 +433,7 @@ void mime_window_warm(MimeVm *vm, uint64_t ipa)
 {
     MimeFileWindow *w = find_window_containing(vm, ipa, nullptr);
     uint64_t size = (w && w->ipa == ipa) ? w->size : 0;
-    if (!size)
+    if (!size || size > (64ull << 20))
         return;
     pthread_mutex_lock(&g_warm_lock);
     if (g_warm_tail - g_warm_head < WARM_QUEUE) {

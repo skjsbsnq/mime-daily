@@ -925,6 +925,10 @@ scan_posted:
         BOOLEAN rescan = FALSE;
         for (PLIST_ENTRY e = t->Input.Flink; e != &t->Input;) {
             QUEUED_MESSAGE *qm = CONTAINING_RECORD(e, QUEUED_MESSAGE, Links);
+            if (qm->InUse) {
+                e = e->Flink;
+                continue;
+            }
             e = e->Flink;
             BOOLEAN consumed = FALSE;
             if (qm->Input.type == MIME_INPUT_WINDOW_STATE || qm->Input.type == MIME_INPUT_MOUSE_LEAVE) {
@@ -938,7 +942,9 @@ scan_posted:
             }
             if (!(kinds & QS_INPUT) && is_input(qm->Input.type))
                 continue;
+            qm->InUse = TRUE;
             BOOLEAN got = InputTranslate(t, qm, out, hwnd, min, max, remove, &consumed);
+            qm->InUse = FALSE;
             if (got) {
                 /* the source GetCurrentInputMessageSource tells while the thread handles the message. */
                 UINT type = qm->Input.type;

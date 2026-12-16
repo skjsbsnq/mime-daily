@@ -102,6 +102,12 @@ static void vis_destroy(DcObject *object)
     for (UINT i = 0; i < v->pending.child_count; i++)
         if (v->pending.children[i]->parent == v)
             v->pending.children[i]->parent = nullptr;
+    if (v->shared_content)
+        DcContentUnref(v->shared_content);
+    if (v->shared_data)
+        UnmapViewOfFile(v->shared_data);
+    if (v->shared_section)
+        CloseHandle(v->shared_section);
     state_free(&v->pending);
     state_free(&v->committed);
     HeapFree(GetProcessHeap(), 0, v);
@@ -662,6 +668,16 @@ static void tg_destroy(DcObject *object)
     DcTargetDropDirect(t);
     assign_visual(&t->root_pending, nullptr);
     assign_visual(&t->root_committed, nullptr);
+    if (t->shared_data) {
+        if (t->shared_data->target_pid == GetCurrentProcessId() && t->shared_data->target_id == (UINT64)(ULONG_PTR)t) {
+            t->shared_data->target_id = 0;
+            t->shared_data->source_hwnd = 0;
+            InterlockedIncrement(&t->shared_data->seq);
+        }
+        UnmapViewOfFile(t->shared_data);
+    }
+    if (t->shared_section)
+        CloseHandle(t->shared_section);
     DcOutputRelease(&t->output);
     HeapFree(GetProcessHeap(), 0, t);
 }
@@ -743,4 +759,161 @@ BOOL DcTargetShared(const DcTarget *target)
         shared = other != target && other->hwnd == target->hwnd;
     LeaveCriticalSection(&g_targets_lock);
     return shared;
+}
+
+HRESULT DcVisualMakeShared(DcVisual *v)
+{
+    if (v->shared_section)
+        return S_OK;
+    HANDLE section =
+        CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(DcSharedVisualData), nullptr);
+    if (!section)
+        return E_OUTOFMEMORY;
+    DcSharedVisualData *data = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(DcSharedVisualData));
+    if (!data) {
+        CloseHandle(section);
+        return E_OUTOFMEMORY;
+    }
+    memset(data, 0, sizeof(*data));
+    data->magic = DC_SHARED_VISUAL_MAGIC;
+    data->owner_pid = GetCurrentProcessId();
+    data->visual_id = (UINT64)(ULONG_PTR)v;
+    data->scale_x = 1.0f;
+    data->scale_y = 1.0f;
+    DcDeviceLock(v->base.device);
+    v->shared_section = section;
+    v->shared_data = data;
+    DcDeviceUnlock(v->base.device);
+    return S_OK;
+}
+
+HRESULT DcVisualOpenSharedHandle(DcVisual *v, HANDLE *handle)
+{
+    if (!handle)
+        return E_INVALIDARG;
+    *handle = nullptr;
+    if (!v->shared_section)
+        return E_INVALIDARG;
+    if (!DuplicateHandle(GetCurrentProcess(), v->shared_section, GetCurrentProcess(), handle, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS))
+        return E_HANDLE_HR;
+    return S_OK;
+}
+
+HRESULT DcCreateSharedTarget(DcDevice *device, HANDLE handle, IDCompositionTarget **out)
+{
+    if (!out)
+        return E_INVALIDARG;
+    *out = nullptr;
+    if (!handle || handle == INVALID_HANDLE_VALUE)
+        return E_HANDLE_HR;
+    HANDLE dup = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return E_HANDLE_HR;
+    DcSharedVisualData *data = MapViewOfFile(dup, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(DcSharedVisualData));
+    if (!data || data->magic != DC_SHARED_VISUAL_MAGIC) {
+        if (data)
+            UnmapViewOfFile(data);
+        CloseHandle(dup);
+        return E_HANDLE_HR;
+    }
+    InitOnceExecuteOnce(&g_targets_once, targets_init, nullptr, nullptr);
+    DcTarget *t = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*t));
+    if (!t) {
+        UnmapViewOfFile(data);
+        CloseHandle(dup);
+        return E_OUTOFMEMORY;
+    }
+    t->iface.lpVtbl = &tg_vtbl;
+    t->shared_section = dup;
+    t->shared_data = data;
+    EnterCriticalSection(&g_targets_lock);
+    t->next_global = g_targets;
+    g_targets = t;
+    LeaveCriticalSection(&g_targets_lock);
+    DcObjectInit(&t->base, device, &tg_class);
+    data->target_pid = GetCurrentProcessId();
+    data->target_id = (UINT64)(ULONG_PTR)t;
+    InterlockedIncrement(&data->seq);
+    DcDeviceLock(device);
+    t->next_in_device = device->targets;
+    device->targets = t;
+    DcObjectDirty(&t->base);
+    DcDeviceUnlock(device);
+    *out = &t->iface;
+    return S_OK;
+}
+
+DcTarget *DcTargetTryRefById(UINT64 id)
+{
+    if (!id)
+        return nullptr;
+    InitOnceExecuteOnce(&g_targets_once, targets_init, nullptr, nullptr);
+    EnterCriticalSection(&g_targets_lock);
+    DcTarget *found = nullptr;
+    for (DcTarget *t = g_targets; t; t = t->next_global)
+        if ((UINT64)(ULONG_PTR)t == id) {
+            LONG r = t->base.refs;
+            while (r > 0) {
+                LONG prev = InterlockedCompareExchange(&t->base.refs, r + 1, r);
+                if (prev == r) {
+                    found = t;
+                    break;
+                }
+                r = prev;
+            }
+            break;
+        }
+    LeaveCriticalSection(&g_targets_lock);
+    return found;
+}
+
+static BOOL visual_shared_size(const DcVisual *v, INT32 *width, INT32 *height, UINT depth)
+{
+    if (!v || depth > 32)
+        return FALSE;
+    const DcVisualState *s = &v->committed;
+    if (s->content && s->content->kind == DCC_HWND && s->content->hwnd) {
+        RECT r = {};
+        if (GetClientRect(s->content->hwnd, &r) && r.right > r.left && r.bottom > r.top) {
+            *width = r.right - r.left;
+            *height = r.bottom - r.top;
+            return TRUE;
+        }
+    }
+    if (v->shared_data) {
+        const DcSharedVisualData *sd = v->shared_data;
+        if (sd->target_pid == GetCurrentProcessId() && sd->target_id) {
+            DcTarget *remote = DcTargetTryRefById(sd->target_id);
+            if (remote) {
+                DcDevice *rdev = remote->base.device;
+                BOOL diff = rdev != v->base.device;
+                if (diff)
+                    DcDeviceLock(rdev);
+                BOOL ok = visual_shared_size(remote->root_committed, width, height, depth + 1);
+                if (diff)
+                    DcDeviceUnlock(rdev);
+                DcObjectRelease(&remote->base);
+                if (ok)
+                    return TRUE;
+            }
+        } else if (sd->source_hwnd) {
+            RECT r = {};
+            HWND hwnd = (HWND)(ULONG_PTR)sd->source_hwnd;
+            if (IsWindow(hwnd) && GetClientRect(hwnd, &r) && r.right > r.left && r.bottom > r.top) {
+                *width = r.right - r.left;
+                *height = r.bottom - r.top;
+                return TRUE;
+            }
+        }
+    }
+    for (UINT i = 0; i < s->child_count; i++)
+        if (visual_shared_size(s->children[i], width, height, depth + 1))
+            return TRUE;
+    return FALSE;
+}
+
+BOOL DcVisualSharedSize(DcVisual *visual, INT32 *width, INT32 *height)
+{
+    return visual_shared_size(visual, width, height, 0);
 }

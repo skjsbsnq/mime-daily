@@ -5,8 +5,13 @@
  */
 #include "dcomp_private.h"
 #include <mime/d3d11_mime.h>
+#include <mime/ntuser.h>
 
 static const GUID IID_ID3D11Texture2D_ = {0x6F15AAF2, 0xD208, 0x4E89, {0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C}};
+static const GUID IID_ID3D11Multithread_ = {0x9B7E4E00, 0x342C, 0x4106, {0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0}};
+
+#define DC_STATUS_TIMEOUT 0x00000102L
+#define DC_STATUS_BUFFER_TOO_SMALL ((LONG)0xC0000023L)
 
 #define MAX_TEXTURE 16384
 #define MAX_VIRTUAL 0x1000000
@@ -795,6 +800,46 @@ HRESULT DcCreateSurfaceFromHandle(DcDevice *device, HANDLE handle, IUnknown **ou
     return S_OK;
 }
 
+typedef struct DcHwndSurface {
+    IUnknown iface;
+    DcObject base;
+    HWND hwnd;
+} DcHwndSurface;
+
+static void hw_destroy(DcObject *object) { HeapFree(GetProcessHeap(), 0, CONTAINING_RECORD(object, DcHwndSurface, base)); }
+static const DcClass hw_class = {DC_HWND_SURFACE, surf_commit, hw_destroy};
+
+static HRESULT STDMETHODCALLTYPE hw_query(IUnknown *iface, REFIID riid, void **out)
+{
+    return DcQuery(&CONTAINING_RECORD(iface, DcHwndSurface, iface)->base, nullptr, 0, riid, out);
+}
+
+static ULONG STDMETHODCALLTYPE hw_add_ref(IUnknown *iface)
+{
+    return DcObjectAddRef(&CONTAINING_RECORD(iface, DcHwndSurface, iface)->base);
+}
+
+static ULONG STDMETHODCALLTYPE hw_release(IUnknown *iface)
+{
+    return DcObjectRelease(&CONTAINING_RECORD(iface, DcHwndSurface, iface)->base);
+}
+
+static const IUnknownVtbl hw_vtbl = {hw_query, hw_add_ref, hw_release};
+
+HRESULT DcCreateSurfaceFromHwnd(DcDevice *device, HWND hwnd, IUnknown **out)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return E_HANDLE_HR;
+    DcHwndSurface *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*h));
+    if (!h)
+        return E_OUTOFMEMORY;
+    h->iface.lpVtbl = &hw_vtbl;
+    h->hwnd = hwnd;
+    DcObjectInit(&h->base, device, &hw_class);
+    *out = &h->iface;
+    return S_OK;
+}
+
 /* ------------------------------------------------------------------ content */
 
 DcContent *DcContentRef(DcContent *content)
@@ -839,8 +884,39 @@ void DcContentUnref(DcContent *content)
     }
     if (content->object)
         DcObjectRelease(content->object);
+    if (content->capture_handle)
+        NtUserMimeCapture(MIME_CAPOP_CLOSE, content->capture_handle, nullptr, nullptr, 0);
+    if (content->capture_pixels)
+        HeapFree(GetProcessHeap(), 0, content->capture_pixels);
+    if (content->copy)
+        content->copy->lpVtbl->Release(content->copy);
     clear_cached_frame(content);
     HeapFree(GetProcessHeap(), 0, content);
+}
+
+HRESULT DcContentForHwnd(DcDevice *device, HWND hwnd, DcContent **out)
+{
+    *out = nullptr;
+    if (!hwnd || !IsWindow(hwnd))
+        return E_HANDLE_HR;
+    void *identity = (void *)(ULONG_PTR)hwnd;
+    for (DcContent *c = device->contents; c; c = c->next)
+        if (c->kind == DCC_HWND && c->identity == identity) {
+            *out = DcContentRef(c);
+            return S_OK;
+        }
+    DcContent *c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
+    if (!c)
+        return E_OUTOFMEMORY;
+    c->refs = 1;
+    c->device = device;
+    c->kind = DCC_HWND;
+    c->identity = identity;
+    c->hwnd = hwnd;
+    c->next = device->contents;
+    device->contents = c;
+    *out = c;
+    return S_OK;
 }
 
 /* Buffer zero has a stable meaning across Present for a one-buffer
@@ -906,13 +982,18 @@ HRESULT DcContentForObject(DcDevice *device, IUnknown *object, DcContent **out)
     if (own) {
         DcKind k = own->cls->kind;
         if (own->device != device || (k != DC_SURFACE && k != DC_TEXTURE && k != DC_DYNAMIC_TEXTURE &&
-                                      k != DC_HANDLE_SURFACE)) {
+                                      k != DC_HANDLE_SURFACE && k != DC_HWND_SURFACE)) {
             DcObjectRelease(own);
             return E_INVALIDARG;
         }
         if (k == DC_HANDLE_SURFACE) {
             DcObjectRelease(own);
             return S_FALSE;
+        }
+        if (k == DC_HWND_SURFACE) {
+            HWND hwnd = CONTAINING_RECORD(own, DcHwndSurface, base)->hwnd;
+            DcObjectRelease(own);
+            return DcContentForHwnd(device, hwnd, out);
         }
         kind = k == DC_SURFACE ? DCC_SURFACE : k == DC_TEXTURE ? DCC_TEXTURE : DCC_DYNAMIC;
         identity = own;
@@ -1186,6 +1267,130 @@ HRESULT DcContentFrame(DcContent *c, ID3D11Device *d3d, UINT64 serial, DcFrame *
         f->alpha = t->alpha;
         break;
     }
+    case DCC_HWND: {
+        if (!c->hwnd || !IsWindow(c->hwnd)) {
+            if (c->capture_handle) {
+                NtUserMimeCapture(MIME_CAPOP_CLOSE, c->capture_handle, nullptr, nullptr, 0);
+                c->capture_handle = 0;
+            }
+            return FALSE;
+        }
+        if (!c->capture_handle) {
+            MIME_CAPTURE_OPEN open = {};
+            open.Monitor = (ULONG)(ULONG_PTR)c->hwnd;
+            open.Flags = MIME_CAPTURE_WINDOW_TARGET | MIME_CAPTURE_TARGET_CLIENT | MIME_CAPTURE_TARGET_RAW;
+            if (NtUserMimeCapture(MIME_CAPOP_OPEN, 0, (PUCHAR)&open, nullptr, 0) < 0)
+                return FALSE;
+            c->capture_handle = open.Handle;
+        }
+        MIME_CAPTURE_FRAME frame = {};
+        LONG status = DC_STATUS_BUFFER_TOO_SMALL;
+        for (int attempt = 0; attempt < 2 && status == DC_STATUS_BUFFER_TOO_SMALL; attempt++) {
+            status = NtUserMimeCapture(MIME_CAPOP_FRAME, c->capture_handle, (PUCHAR)&frame, c->capture_pixels,
+                                       (ULONG)c->capture_size);
+            if (status == DC_STATUS_BUFFER_TOO_SMALL) {
+                SIZE_T need = (SIZE_T)frame.Width * frame.Height * 4;
+                BYTE *pixels = HeapAlloc(GetProcessHeap(), 0, need);
+                if (!pixels)
+                    return FALSE;
+                if (c->capture_pixels)
+                    HeapFree(GetProcessHeap(), 0, c->capture_pixels);
+                c->capture_pixels = pixels;
+                c->capture_size = need;
+            }
+        }
+        if (status < 0) {
+            NtUserMimeCapture(MIME_CAPOP_CLOSE, c->capture_handle, nullptr, nullptr, 0);
+            c->capture_handle = 0;
+            return FALSE;
+        }
+        BOOL need_new_tex = FALSE;
+        if (c->copy) {
+            ID3D11Device *copy_dev = nullptr;
+            c->copy->lpVtbl->GetDevice(c->copy, &copy_dev);
+            D3D11_TEXTURE2D_DESC cd = {};
+            c->copy->lpVtbl->GetDesc(c->copy, &cd);
+            if (copy_dev != d3d || (status == 0 && (cd.Width != frame.Width || cd.Height != frame.Height)))
+                need_new_tex = TRUE;
+            if (copy_dev)
+                copy_dev->lpVtbl->Release(copy_dev);
+        } else {
+            need_new_tex = TRUE;
+        }
+        if (status == 0) {
+            c->capture_width = frame.Width;
+            c->capture_height = frame.Height;
+            c->capture_seq++;
+        } else if (status == DC_STATUS_TIMEOUT) {
+            if (!c->capture_width || !c->capture_height || !c->capture_pixels)
+                return FALSE;
+        }
+        if (need_new_tex) {
+            if (c->copy) {
+                c->copy->lpVtbl->Release(c->copy);
+                c->copy = nullptr;
+            }
+            if (!c->capture_width || !c->capture_height)
+                return FALSE;
+            D3D11_TEXTURE2D_DESC nd = {};
+            nd.Width = c->capture_width;
+            nd.Height = c->capture_height;
+            nd.MipLevels = 1;
+            nd.ArraySize = 1;
+            nd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            nd.SampleDesc.Count = 1;
+            nd.Usage = D3D11_USAGE_DEFAULT;
+            nd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(d3d->lpVtbl->CreateTexture2D(d3d, &nd, nullptr, &c->copy)))
+                return FALSE;
+        }
+        if ((status == 0 || need_new_tex) && c->capture_pixels) {
+            ID3D11DeviceContext *imm = nullptr;
+            ID3D11Multithread *mt = nullptr;
+            d3d->lpVtbl->GetImmediateContext(d3d, &imm);
+            if (imm) {
+                imm->lpVtbl->QueryInterface(imm, &IID_ID3D11Multithread_, (void **)&mt);
+                if (mt)
+                    mt->lpVtbl->Enter(mt);
+                RECT rects[128];
+                UINT count = 0;
+                if (status == 0 && !need_new_tex) {
+                    count = frame.DirtyBytes / sizeof(RECT);
+                    if (count > 128)
+                        count = 128;
+                    if (!count || NtUserMimeCapture(MIME_CAPOP_DIRTY, c->capture_handle, nullptr, (PUCHAR)rects,
+                                                    count * sizeof(RECT)) < 0)
+                        count = 0;
+                }
+                if (!count) {
+                    rects[0] = (RECT){0, 0, (LONG)c->capture_width, (LONG)c->capture_height};
+                    count = 1;
+                }
+                UINT pitch = c->capture_width * 4;
+                for (UINT i = 0; i < count; i++) {
+                    D3D11_BOX box = {(UINT)rects[i].left, (UINT)rects[i].top, 0, (UINT)rects[i].right,
+                                     (UINT)rects[i].bottom, 1};
+                    imm->lpVtbl->UpdateSubresource(imm, (ID3D11Resource *)c->copy, 0, &box,
+                                                   c->capture_pixels + (SIZE_T)rects[i].top * pitch +
+                                                       (SIZE_T)rects[i].left * 4,
+                                                   pitch, 0);
+                }
+                if (mt) {
+                    mt->lpVtbl->Leave(mt);
+                    mt->lpVtbl->Release(mt);
+                }
+                imm->lpVtbl->Release(imm);
+            }
+        }
+        texture = c->copy;
+        texture->lpVtbl->AddRef(texture);
+        format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        f->width = c->capture_width;
+        f->height = c->capture_height;
+        f->source = (RECT){0, 0, (LONG)c->capture_width, (LONG)c->capture_height};
+        f->alpha = DXGI_ALPHA_MODE_IGNORE;
+        break;
+    }
     }
     ID3D11Device *owner;
     texture->lpVtbl->GetDevice(texture, &owner);
@@ -1215,6 +1420,7 @@ HRESULT DcContentFrame(DcContent *c, ID3D11Device *d3d, UINT64 serial, DcFrame *
         f->view = c->view;
         if (c->ordinary)
             c->sample_serial = serial;
+        f->scrgb = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         return S_OK;
     }
     return c->ordinary ? E_FAIL : S_FALSE;

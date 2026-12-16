@@ -4,6 +4,7 @@
  * org.freedesktop.Notifications. a dedicated bus thread ensures a slow tray never blocks vCPUs.
  */
 #include "ui_internal.h"
+#include "wayland.h"
 
 #ifndef MIME_HAVE_SDBUS
 
@@ -55,6 +56,9 @@ typedef struct Item {
     uint32_t notification;    /* the server's number for the balloon on show, 0 for none. */
     bool balloon_clicked;
     bool balloon_pending;
+    bool no_menu;
+    bool has_pos;
+    int32_t last_x, last_y;
 } Item;
 
 typedef struct Command {
@@ -176,8 +180,11 @@ static int item_property(sd_bus *bus, const char *path, const char *interface, c
         return sd_bus_message_append(reply, "b", 0);
     if (!strcmp(property, "Menu"))
         /* AboutToShow has no pointer position. Until a Win32 HMENU has actually been seen,
-         * request ContextMenu(x,y): the program may instead open its own window (e.g. Qt). */
-        return sd_bus_message_append(reply, "o", item->menu_count ? MENU_PATH : "/NO_DBUSMENU");
+         * request ContextMenu(x,y): the program may instead open its own window (e.g. Qt).
+         * With wlr-layer-shell the menu is placed by the host itself, so no DBusMenu is needed. */
+        return sd_bus_message_append(reply, "o",
+                                     (!item->no_menu && !mime_wl_has_layer_shell() && item->menu_count) ? MENU_PATH
+                                                                                                        : "/NO_DBUSMENU");
     return -ENOENT;
 }
 
@@ -189,7 +196,17 @@ static int item_click(sd_bus_message *m, void *userdata, sd_bus_error *error, ui
     if (r < 0)
         return r;
     int32_t gx = 0, gy = 0;
+    mime_ui_tray_clicked();
     bool positioned = mime_ui_desktop_point(x, y, &gx, &gy);
+    if (positioned) {
+        item->last_x = gx;
+        item->last_y = gy;
+        item->has_pos = true;
+    } else if (item->has_pos) {
+        gx = item->last_x;
+        gy = item->last_y;
+        positioned = true;
+    }
     mime_ui_tray_click(positioned && kind == MIME_TRAY_EVENT_CONTEXT, x, y, gx, gy);
     emit_event(item, kind, gx, gy, positioned);
     return sd_bus_reply_method_return(m, nullptr);
@@ -496,7 +513,9 @@ static int menu_about_to_show(sd_bus_message *m, void *userdata, sd_bus_error *e
     item->asking = sd_bus_message_ref(m);
     item->asking_deadline = now_ms() + ASK_TIMEOUT_MS;
     item->closed_deadline = 0;
-    emit_event(item, MIME_TRAY_EVENT_MENU_REQUEST, 0, 0, 0);
+    mime_ui_tray_clicked();
+    emit_event(item, MIME_TRAY_EVENT_MENU_REQUEST, item->has_pos ? item->last_x : 0, item->has_pos ? item->last_y : 0,
+               0);
     return 1;
 }
 
@@ -574,8 +593,22 @@ static void create_item_bus(Item *item)
         return;
     }
     sd_bus_add_object_vtable(item->bus, &item->item_slot, ITEM_PATH, "org.kde.StatusNotifierItem", item_vtable, item);
-    sd_bus_add_object_vtable(item->bus, &item->menu_slot, MENU_PATH, "com.canonical.dbusmenu", menu_vtable, item);
+    if (!item->no_menu)
+        sd_bus_add_object_vtable(item->bus, &item->menu_slot, MENU_PATH, "com.canonical.dbusmenu", menu_vtable, item);
     register_item(item);
+}
+
+static void reopen_item_bus(Item *item)
+{
+    if (item->bus) {
+        sd_bus_slot_unref(item->item_slot);
+        sd_bus_slot_unref(item->menu_slot);
+        sd_bus_flush_close_unref(item->bus);
+        item->item_slot = nullptr;
+        item->menu_slot = nullptr;
+        item->bus = nullptr;
+    }
+    create_item_bus(item);
 }
 
 static void destroy_item(Item *item)
@@ -838,6 +871,11 @@ static uint64_t run_timers(void)
                 sd_bus_reply_method_return(i->asking, "b", 0);
                 sd_bus_message_unref(i->asking);
                 i->asking = nullptr;
+                emit_event(i, MIME_TRAY_EVENT_MENU_CLOSED, 0, 0, 0);
+                if (!i->no_menu) {
+                    i->no_menu = true;
+                    reopen_item_bus(i);
+                }
             } else if (i->asking_deadline < next) {
                 next = i->asking_deadline;
             }

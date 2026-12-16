@@ -8,6 +8,8 @@ static SERVICE_STATUS_HANDLE g_handle;
 static SERVICE_STATUS g_status;
 static HANDLE g_stop_event;
 static BOOL g_rpc_registered;
+static BOOL g_catdb_registered;
+static BOOL g_catdb_ep_registered;
 
 #define ACCEPTED_CONTROLS (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
 
@@ -47,19 +49,47 @@ static DWORD WINAPI control_handler(DWORD control, DWORD event_type, LPVOID even
 static RPC_STATUS start_rpc(void)
 {
     RPC_STATUS status = local_rpc_listen(L"keysvc", L"D:(A;;GA;;;SY)(A;;GA;;;NS)(A;;0x12019b;;;AU)");
-    if (!status)
+    if (!status) {
         status = I_RpcMimeRegisterLocalInterface(keysvc_s_ifspec, L"keysvc", 1048576, local_rpc_authorize);
-    g_rpc_registered = !status;
+        if (!status)
+            g_rpc_registered = TRUE;
+    }
+    if (!status) {
+        status = I_RpcMimeRegisterLocalInterface(catdb_s_ifspec, L"keysvc", 1048576, local_rpc_authorize);
+        if (!status)
+            g_catdb_registered = TRUE;
+    }
+    if (!status) {
+        RPC_BINDING_VECTOR *bindings = nullptr;
+        if (RpcServerInqBindings(&bindings) == RPC_S_OK && bindings) {
+            if (RpcEpRegisterW(catdb_s_ifspec, bindings, nullptr, (RPC_WSTR)L"Catalog Database Service") == RPC_S_OK)
+                g_catdb_ep_registered = TRUE;
+            RpcBindingVectorFree(&bindings);
+        }
+    }
     return status;
 }
 
 /* the stop event fired: the interface goes, then the service is down. */
 static void stopped(DWORD error)
 {
+    if (g_catdb_ep_registered) {
+        RPC_BINDING_VECTOR *bindings = nullptr;
+        if (RpcServerInqBindings(&bindings) == RPC_S_OK && bindings) {
+            RpcEpUnregister(catdb_s_ifspec, bindings, nullptr);
+            RpcBindingVectorFree(&bindings);
+        }
+        g_catdb_ep_registered = FALSE;
+    }
+    if (g_catdb_registered) {
+        RpcServerUnregisterIfEx(catdb_s_ifspec, nullptr, 1);
+        g_catdb_registered = FALSE;
+    }
     if (g_rpc_registered) {
         RpcServerUnregisterIfEx(keysvc_s_ifspec, nullptr, 1);
         g_rpc_registered = FALSE;
     }
+    CatDbCleanup();
     if (g_stop_event)
         CloseHandle(g_stop_event);
     g_stop_event = nullptr;

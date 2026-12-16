@@ -753,25 +753,25 @@ static MIDL_STUB_DESC BthServ_StubDesc = {
 static const SERVER_ROUTINE BthServ_ServerRoutineTable[] = {
     (SERVER_ROUTINE)(void *)BthServ_Open_s,
     (SERVER_ROUTINE)(void *)BthServ_Close_s,
-    nullptr,
-    nullptr,
-    nullptr,
+    (SERVER_ROUTINE)(void *)BthServ_RegisterAuthenticationEvent_s,
+    (SERVER_ROUTINE)(void *)BthServ_DeregisterAuthenticationEvent_s,
+    (SERVER_ROUTINE)(void *)BthServ_GetAuthRequest_s,
     (SERVER_ROUTINE)(void *)BthServ_GetDeviceInfo_s,
     (SERVER_ROUTINE)(void *)BthServ_SetDeviceName_s,
-    nullptr,
+    (SERVER_ROUTINE)(void *)BthServ_GetDeviceList_s,
     (SERVER_ROUTINE)(void *)BthServ_ActivateService_s,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr
+    (SERVER_ROUTINE)(void *)BthServ_UpdateService_s,
+    (SERVER_ROUTINE)(void *)BthServ_GetSdpRecord_s,
+    (SERVER_ROUTINE)(void *)BthServ_SetSdpRecord_s,
+    (SERVER_ROUTINE)(void *)BthServ_SetSdpRecordWithInfo_s,
+    (SERVER_ROUTINE)(void *)BthServ_RemoveSdpRecord_s,
+    (SERVER_ROUTINE)(void *)BthServ_EnableDiscovery_s,
+    (SERVER_ROUTINE)(void *)BthServ_EnableIncomingConnections_s,
+    (SERVER_ROUTINE)(void *)BthServ_UninstallDevice_s,
+    (SERVER_ROUTINE)(void *)BthServ_EirGetRecords_s,
+    (SERVER_ROUTINE)(void *)BthServ_EirSetRecord_s,
+    (SERVER_ROUTINE)(void *)BthServ_EirUpdateRecord_s,
+    (SERVER_ROUTINE)(void *)BthServ_EirRemoveRecord_s,
 };
 
 int (*BthServ_hook)(PRPC_MESSAGE);
@@ -790,15 +790,21 @@ static void __RPC_STUB BthServ_dispatch_1(PRPC_MESSAGE m)
 }
 static void __RPC_STUB BthServ_dispatch_2(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_3(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_4(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_5(PRPC_MESSAGE m)
 {
@@ -814,7 +820,9 @@ static void __RPC_STUB BthServ_dispatch_6(PRPC_MESSAGE m)
 }
 static void __RPC_STUB BthServ_dispatch_7(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_8(PRPC_MESSAGE m)
 {
@@ -824,51 +832,75 @@ static void __RPC_STUB BthServ_dispatch_8(PRPC_MESSAGE m)
 }
 static void __RPC_STUB BthServ_dispatch_9(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_10(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_11(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_12(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_13(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_14(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_15(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_16(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_17(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_18(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_19(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static void __RPC_STUB BthServ_dispatch_20(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    if (BthServ_hook && BthServ_hook(m))
+        return;
+    NdrServerCall2(m);
 }
 static RPC_DISPATCH_FUNCTION BthServ_DispatchFunctions[] = {
 BthServ_dispatch_0, BthServ_dispatch_1, BthServ_dispatch_2, BthServ_dispatch_3, BthServ_dispatch_4, BthServ_dispatch_5, BthServ_dispatch_6, BthServ_dispatch_7, BthServ_dispatch_8, BthServ_dispatch_9, BthServ_dispatch_10, BthServ_dispatch_11, BthServ_dispatch_12, BthServ_dispatch_13, BthServ_dispatch_14, BthServ_dispatch_15, BthServ_dispatch_16, BthServ_dispatch_17, BthServ_dispatch_18, BthServ_dispatch_19, BthServ_dispatch_20

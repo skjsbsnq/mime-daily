@@ -34,6 +34,7 @@ prefix = r'''
 #define MIME_WIN_MAXIMIZED 4u
 #define MIME_WIN_FULLSCREEN 8u
 #define MIME_WIN_ACTIVATE 16u
+#define MIME_WIN_NOACTIVATE (1u << 16)
 
 typedef struct { uint32_t flags; } MimeWinConfig;
 typedef struct { bool minimized; } MockWayland;
@@ -42,7 +43,7 @@ typedef struct {
     MimeWinConfig config;
     MockWayland *window;
     uint32_t id;
-    bool vk, shown, configured, popup, maximized, says_maximized;
+    bool vk, shown, configured, popup, layer, maximized, says_maximized;
     uint64_t shown_ms;
     int geometry_w, geometry_h;
 } UiWindow;

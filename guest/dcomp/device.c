@@ -164,7 +164,8 @@ static HRESULT STDMETHODCALLTYPE dev_query(void *This, REFIID riid, void **out)
     else if (IsEqualGUID(riid, &IID_IMimeDCompositionDevice))
         found = &d->mime;
     else if (d->version >= 1 && (IsEqualGUID(riid, &IID_IDCompositionDevice2) ||
-                                 IsEqualGUID(riid, &IID_IDCompositionDesktopDevice)))
+                                 IsEqualGUID(riid, &IID_IDCompositionDesktopDevice) ||
+                                 IsEqualGUID(riid, &IID_IDCompositionDesktopDevicePartner)))
         found = &d->desktop;
     else if (d->version >= 1 && IsEqualGUID(riid, &IID_IDCompositionDeviceDebug))
         found = &d->debug;
@@ -198,6 +199,13 @@ HRESULT DcDeviceCommit(DcDevice *d)
     }
     d->commit_count++;
     /* a changed transform, clip or effect may sit under any target. */
+    if (changed)
+        for (DcTarget *t = d->targets; t; t = t->next_in_device) {
+            if (t->shared_data)
+                DcTargetPublishShared(t);
+            else
+                t->needs_compose = TRUE;
+        }
     HRESULT hr = DcComposeAll(d, changed);
     DcDeviceUnlock(d);
     return hr;
@@ -315,14 +323,65 @@ static HRESULT STDMETHODCALLTYPE dev_create_surface_from_handle(void *This, HAND
     return DcCreateSurfaceFromHandle(dev(This), handle, out);
 }
 
-/* window contents are not offered as a surface. */
 static HRESULT STDMETHODCALLTYPE dev_create_surface_from_hwnd(void *This, HWND hwnd, IUnknown **out)
 {
     if (!out)
         return E_INVALIDARG;
     *out = nullptr;
-    return IsWindow(hwnd) ? E_NOTIMPL : E_HANDLE_HR;
+    return DcCreateSurfaceFromHwnd(dev(This), hwnd, out);
 }
+
+static HRESULT STDMETHODCALLTYPE dev_create_shared_resource(void *This, REFIID iid, void **out)
+{
+    if (!out)
+        return E_INVALIDARG;
+    *out = nullptr;
+    if (!iid || (!IsEqualGUID(iid, &IID_IDCompositionVisual) && !IsEqualGUID(iid, &IID_IDCompositionVisual2) &&
+                 !IsEqualGUID(iid, &IID_IDCompositionVisual3)))
+        return E_INVALIDARG;
+    IDCompositionVisual3 *vis = nullptr;
+    HRESULT hr = DcCreateVisual(dev(This), &vis);
+    if (FAILED(hr))
+        return hr;
+    hr = DcVisualMakeShared(CONTAINING_RECORD(vis, DcVisual, iface));
+    if (FAILED(hr)) {
+        vis->lpVtbl->Release(vis);
+        return hr;
+    }
+    *out = vis;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dev_open_shared_resource_handle(void *This, IUnknown *resource, HANDLE *handle)
+{
+    if (!handle)
+        return E_INVALIDARG;
+    *handle = nullptr;
+    if (!resource)
+        return E_INVALIDARG;
+    DcObject *object = DcObjectFrom(resource);
+    if (!object || object->device != dev(This) || object->cls->kind != DC_VISUAL) {
+        if (object)
+            DcObjectRelease(object);
+        return E_INVALIDARG;
+    }
+    HRESULT hr = DcVisualOpenSharedHandle(CONTAINING_RECORD(object, DcVisual, base), handle);
+    DcObjectRelease(object);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE dev_open_shared_resource(void *This, HANDLE handle, REFIID iid, void **out)
+{
+    if (!out)
+        return E_INVALIDARG;
+    *out = nullptr;
+    if (!iid || !IsEqualGUID(iid, &IID_IDCompositionTarget))
+        return E_INVALIDARG;
+    return DcCreateSharedTarget(dev(This), handle, (IDCompositionTarget **)out);
+}
+
+static HRESULT STDMETHODCALLTYPE dev_partner_notimpl(void *This) { return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE dev_partner_ok(void *This) { return S_OK; }
 
 /* ------------------------------------------------------------------ transforms, clips, effects and animations */
 
@@ -480,11 +539,23 @@ const IDCompositionDeviceVtbl g_device1_vtbl = {
         VTBL_FN(dev_create_matrix3d), VTBL_FN(dev_create_transform3d_group), VTBL_FN(dev_create_effect_group),         \
         VTBL_FN(dev_create_rectangle_clip), VTBL_FN(dev_create_animation)
 
-const IDCompositionDesktopDeviceVtbl g_desktop_vtbl = {
-    DEVICE2_METHODS,
-    VTBL_FN(dev_create_target_for_hwnd),
-    VTBL_FN(dev_create_surface_from_handle),
-    VTBL_FN(dev_create_surface_from_hwnd),
+const IDCompositionDesktopDevicePartnerVtbl g_desktop_vtbl = {
+    {
+        DEVICE2_METHODS,
+        VTBL_FN(dev_create_target_for_hwnd),
+        VTBL_FN(dev_create_surface_from_handle),
+        VTBL_FN(dev_create_surface_from_hwnd),
+    },
+    VTBL_FN(dev_create_shared_resource),
+    VTBL_FN(dev_open_shared_resource_handle),
+    VTBL_FN(dev_open_shared_resource),
+    VTBL_FN(dev_partner_notimpl),
+    VTBL_FN(dev_partner_notimpl),
+    VTBL_FN(dev_partner_ok),
+    VTBL_FN(dev_partner_ok),
+    VTBL_FN(dev_partner_ok),
+    VTBL_FN(dev_partner_ok),
+    VTBL_FN(dev_partner_ok),
 };
 
 const IDCompositionDevice5Vtbl g_device5_vtbl = {

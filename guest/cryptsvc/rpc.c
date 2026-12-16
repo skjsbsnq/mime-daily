@@ -158,15 +158,39 @@ static DWORD initialize_roots(handle_t binding)
     return error;
 }
 
+typedef DWORD(WINAPI *SRV_PROTECT)(handle_t h, DWORD id, DWORD flags, LPCWSTR in, BYTE *data, DWORD size,
+                                   BYTE **out, DWORD *out_size, void *(WINAPI *alloc)(size_t),
+                                   void(WINAPI *free)(void *));
+
+#define CERT_PROT_INIT_ROOTS 1
+#define CERT_PROT_REGISTER_NOTIFICATION 1002
+
+/*
+ * like cryptsvc.dll of windows 26300, the functions below 1000 go to crypt32's own server side: the roots of the
+ * machine, the protected roots and the auto update of AuthRoot. functions above 1000 have no answer: the notification
+ * of a change of the roots, as the roots of mime change only by the caller's hand, and the url cache, which is not
+ * here.
+ */
 unsigned long WINAPI keysvc_SSCertProtectFunction_s(handle_t h, unsigned long id, unsigned long flags,
                                                     unsigned short *name, byte *data, unsigned long bytes,
                                                     byte **output, unsigned long *size)
 {
+    static SRV_PROTECT srv;
     *output = nullptr;
     *size = 0;
-    if (id != 1)
+    if (id == CERT_PROT_INIT_ROOTS) {
+        if (flags || bytes || (name && *name))
+            return ERROR_INVALID_PARAMETER;
+        return initialize_roots(h);
+    }
+    if (id >= 1000)
         return ERROR_CALL_NOT_IMPLEMENTED;
-    if (flags || bytes || (name && *name))
-        return ERROR_INVALID_PARAMETER;
-    return initialize_roots(h);
+    if (!srv) {
+        HMODULE crypt32 = LoadLibraryW(L"crypt32.dll");
+        srv = crypt32 ? (SRV_PROTECT)GetProcAddress(crypt32, "I_CertSrvProtectFunction") : nullptr;
+        if (!srv)
+            return GetLastError();
+    }
+    return srv(h, id, flags, (LPCWSTR)name, data, bytes, output, (DWORD *)size, MIDL_user_allocate,
+               MIDL_user_free);
 }

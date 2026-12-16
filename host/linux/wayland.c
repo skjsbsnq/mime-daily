@@ -30,6 +30,7 @@
 #include "xdg-output-unstable-v1.h"
 #include "xdg-shell.h"
 #include "xdg-toplevel-icon-v1.h"
+#include "wlr-layer-shell-unstable-v1.h"
 
 #define MAX_BUFFERS 3
 #define MAX_ENTERED 8
@@ -71,6 +72,7 @@ typedef struct Output {
     int lx, ly, lw, lh;
     int work_x, work_y, work_w, work_h;
     bool work_have;
+    int usable_w, usable_h;
     char name[32];
     bool listed;
 } Output;
@@ -83,6 +85,15 @@ struct MimeWlWindow {
     struct xdg_surface *xdg;
     struct xdg_toplevel *toplevel;
     struct xdg_popup *popup;
+    struct zwlr_layer_surface_v1 *layer;
+    uint32_t layer_output;
+    uint32_t layer_anchor;
+    int layer_margin[4];
+    bool layer_overlay;
+    bool layer_interactive;
+    bool layer_noinput;
+    bool layer_dismiss;    /* transient popup menu: catch outside clicks with a backdrop and keep exclusive focus. */
+    bool layer_take_focus; /* start EXCLUSIVE so the compositor focuses on map, then drop to ON_DEMAND. */
     struct wp_viewport *viewport;
     struct wp_fractional_scale_v1 *fractional;
     struct ext_background_effect_surface_v1 *effect;
@@ -138,6 +149,13 @@ typedef struct WorkHint {
     bool used;
 } WorkHint;
 
+typedef struct Backdrop {
+    struct Backdrop *next;
+    struct wl_surface *surface;
+    struct wp_viewport *viewport;
+    struct zwlr_layer_surface_v1 *layer;
+} Backdrop;
+
 static struct {
     MimeWlHandlers h;
     struct wl_display *display;
@@ -148,6 +166,7 @@ static struct {
     struct wl_seat *seat;
     uint32_t seat_version;
     struct xdg_wm_base *base;
+    struct zwlr_layer_shell_v1 *layer_shell;
     struct cutefish_window_hints_v1 *window_hints;
     struct wp_viewporter *viewporter;
     struct wp_fractional_scale_manager_v1 *fractional;
@@ -167,6 +186,9 @@ static struct {
     bool outputs_posted, outputs_listed;
 
     MimeWlWindow *windows;
+    MimeWlWindow *backdrop_owner;
+    Backdrop *backdrops;
+    bool backdrop_pointer;
     struct wl_pointer *pointer;
     struct zwp_relative_pointer_v1 *relative;
     struct wp_cursor_shape_device_v1 *shape_device;
@@ -191,6 +213,8 @@ static struct {
     bool played;
     struct xkb_compose_table *compose_table;
     struct xkb_compose_state *compose;
+    xkb_keysym_t compose_syms[4];
+    int compose_count;
     int repeat_rate, repeat_delay;
     uint32_t repeat_key;
     uint64_t repeat_due;
@@ -300,10 +324,14 @@ static Output *output_by_id(uint32_t id)
     return nullptr;
 }
 
+static void probe_outputs_usable(void);
+
 static void outputs_main(void *arg)
 {
     bool listed = g.outputs_listed;
     g.outputs_posted = g.outputs_listed = false;
+    if (listed)
+        probe_outputs_usable();
     if (g.h.outputs)
         g.h.outputs(listed);
 }
@@ -490,6 +518,8 @@ static void output_info(const Output *o, MimeWlOutput *out)
     }
     if (out->scale < 1.0)
         out->scale = 1.0;
+    out->usable_w = o->usable_w > 0 && o->usable_w <= out->width ? o->usable_w : out->width;
+    out->usable_h = o->usable_h > 0 && o->usable_h <= out->height ? o->usable_h : out->height;
     out->work_x = out->x;
     out->work_y = out->y;
     if (valid_work_size(o->work_w, o->work_h, out->width, out->height)) {
@@ -726,7 +756,7 @@ static MimeRect rect_or(MimeRect a, MimeRect b)
 bool mime_wl_window_frame(MimeWlWindow *w, const MimeRect *damage, MimeWlFrame *frame)
 {
     /* a popup the compositor took away is mapped again by its next frame. */
-    if (w->shown && !w->xdg && w->kind != MIME_WL_BARE)
+    if (w->shown && !w->xdg && !w->layer && w->kind != MIME_WL_BARE)
         map(w);
     if (!w->shown || !w->configured || !w->surface)
         return false;
@@ -842,7 +872,7 @@ void mime_wl_window_commit_state(MimeWlWindow *w)
 
 bool mime_wl_window_commit_clear(MimeWlWindow *w)
 {
-    if (w->shown && !w->xdg && w->kind != MIME_WL_BARE)
+    if (w->shown && !w->xdg && !w->layer && w->kind != MIME_WL_BARE)
         map(w);
     if (!w->shown || !w->configured || !w->surface || !w->viewport)
         return false;
@@ -1296,11 +1326,194 @@ static void apply_icon(MimeWlWindow *w)
     xdg_toplevel_icon_v1_destroy(icon);
 }
 
+static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface, uint32_t serial, uint32_t width,
+                            uint32_t height)
+{
+    MimeWlWindow *w = data;
+    bool first = !w->configured;
+    w->configured = true;
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+    if (first && g.h.resized)
+        g.h.resized(w, false);
+    else if (!first)
+        wl_surface_commit(w->surface);
+}
+
+static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface)
+{
+    MimeWlWindow *w = data;
+    bool shown = w->shown;
+    unmap_ex(w, false);
+    w->shown = shown;
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_listener = {layer_configure, layer_closed};
+
+static bool ensure_clear_buffer(void)
+{
+    if (g.clear_buffer)
+        return true;
+    uint8_t *map_ptr = nullptr;
+    size_t size = 0;
+    g.clear_buffer = shm_buffer(1, 1, &map_ptr, &size);
+    if (!g.clear_buffer)
+        return false;
+    memset(map_ptr, 0, size);
+    munmap(map_ptr, size);
+    return true;
+}
+
+static void destroy_backdrops(void)
+{
+    while (g.backdrops) {
+        Backdrop *b = g.backdrops;
+        g.backdrops = b->next;
+        if (b->layer)
+            zwlr_layer_surface_v1_destroy(b->layer);
+        if (b->viewport)
+            wp_viewport_destroy(b->viewport);
+        if (b->surface)
+            wl_surface_destroy(b->surface);
+        free(b);
+    }
+    g.backdrop_owner = nullptr;
+    g.backdrop_pointer = false;
+}
+
+static bool is_backdrop_surface(const struct wl_surface *surface)
+{
+    for (const Backdrop *b = g.backdrops; b; b = b->next)
+        if (b->surface == surface)
+            return true;
+    return false;
+}
+
+static void backdrop_configure(void *data, struct zwlr_layer_surface_v1 *surface, uint32_t serial, uint32_t width,
+                               uint32_t height)
+{
+    Backdrop *b = data;
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+    if (!g.clear_buffer || !b->viewport || !width || !height)
+        return;
+    wl_surface_attach(b->surface, g.clear_buffer, 0, 0);
+    wp_viewport_set_destination(b->viewport, (int32_t)width, (int32_t)height);
+    wl_surface_damage_buffer(b->surface, 0, 0, 1, 1);
+    wl_surface_commit(b->surface);
+}
+
+static void backdrop_closed(void *data, struct zwlr_layer_surface_v1 *surface)
+{
+}
+
+static const struct zwlr_layer_surface_v1_listener backdrop_listener = {backdrop_configure, backdrop_closed};
+
+static void create_backdrops(MimeWlWindow *w)
+{
+    destroy_backdrops();
+    if (!g.layer_shell || !g.viewporter || !ensure_clear_buffer())
+        return;
+    g.backdrop_owner = w;
+    for (const Output *o = g.outputs; o; o = o->next) {
+        if (!o->listed || o->mode_w <= 0)
+            continue;
+        Backdrop *b = calloc(1, sizeof(*b));
+        if (!b)
+            continue;
+        b->surface = wl_compositor_create_surface(g.compositor);
+        b->viewport = wp_viewporter_get_viewport(g.viewporter, b->surface);
+        b->layer = zwlr_layer_shell_v1_get_layer_surface(g.layer_shell, b->surface, o->output,
+                                                         ZWLR_LAYER_SHELL_V1_LAYER_TOP, "mime-dismiss");
+        zwlr_layer_surface_v1_add_listener(b->layer, &backdrop_listener, b);
+        zwlr_layer_surface_v1_set_anchor(b->layer, MIME_WL_ANCHOR_TOP | MIME_WL_ANCHOR_BOTTOM | MIME_WL_ANCHOR_LEFT |
+                                                       MIME_WL_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_size(b->layer, 0, 0);
+        zwlr_layer_surface_v1_set_exclusive_zone(b->layer, -1);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(b->layer,
+                                                         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        wl_surface_commit(b->surface);
+        b->next = g.backdrops;
+        g.backdrops = b;
+    }
+}
+
+static void apply_layer(MimeWlWindow *w);
+
+static void backdrop_timeout(void *arg)
+{
+    MimeWlWindow *w = arg;
+    if (g.backdrop_owner != w || !window_alive(w))
+        return;
+    destroy_backdrops();
+    w->layer_dismiss = false;
+    w->layer_take_focus = false;
+    if (w->layer) {
+        apply_layer(w);
+        wl_surface_commit(w->surface);
+        wl_display_flush(g.display);
+    }
+}
+
+static void apply_input_region(MimeWlWindow *w, bool noinput)
+{
+    if (noinput) {
+        struct wl_region *empty = wl_compositor_create_region(g.compositor);
+        wl_surface_set_input_region(w->surface, empty);
+        wl_region_destroy(empty);
+    } else {
+        wl_surface_set_input_region(w->surface, nullptr);
+    }
+}
+
+static void apply_layer(MimeWlWindow *w)
+{
+    if (!w->layer)
+        return;
+    bool dismiss = w->layer_dismiss && w->layer_interactive && !w->layer_noinput;
+    zwlr_layer_surface_v1_set_size(w->layer, (uint32_t)MIME_MAX(w->width, 1), (uint32_t)MIME_MAX(w->height, 1));
+    zwlr_layer_surface_v1_set_anchor(w->layer, w->layer_anchor);
+    zwlr_layer_surface_v1_set_exclusive_zone(w->layer, 0);
+    zwlr_layer_surface_v1_set_margin(w->layer, w->layer_margin[0], w->layer_margin[1], w->layer_margin[2],
+                                     w->layer_margin[3]);
+    if (zwlr_layer_surface_v1_get_version(w->layer) >= ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION)
+        zwlr_layer_surface_v1_set_layer(w->layer, (w->layer_overlay || dismiss) ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
+                                                                                : ZWLR_LAYER_SHELL_V1_LAYER_TOP);
+    uint32_t kb = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+    if (w->layer_interactive && !w->layer_noinput &&
+        zwlr_layer_surface_v1_get_version(w->layer) >=
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION)
+        kb = w->layer_take_focus ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+                                 : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(w->layer, kb);
+}
+
 static void map(MimeWlWindow *w)
 {
-    if (w->xdg || w->kind == MIME_WL_BARE || !g.base)
+    if (w->xdg || w->layer || w->kind == MIME_WL_BARE)
         return;
-    if (w->kind != MIME_WL_TOPLEVEL && (!w->parent || !w->parent->xdg)) {
+    if (w->kind == MIME_WL_LAYER) {
+        if (!g.layer_shell)
+            return;
+        bool dismiss = w->layer_dismiss && w->layer_interactive && !w->layer_noinput;
+        if (dismiss)
+            create_backdrops(w);
+        const Output *o = w->layer_output ? output_by_id(w->layer_output) : nullptr;
+        uint32_t layer = (w->layer_overlay || dismiss) ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
+                                                       : ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+        w->layer = zwlr_layer_shell_v1_get_layer_surface(g.layer_shell, w->surface, o ? o->output : nullptr, layer,
+                                                         "mime");
+        zwlr_layer_surface_v1_add_listener(w->layer, &layer_listener, w);
+        w->layer_take_focus = w->layer_interactive && !w->layer_noinput &&
+                              zwlr_layer_surface_v1_get_version(w->layer) >=
+                                  ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION;
+        apply_input_region(w, w->layer_noinput);
+        apply_layer(w);
+        wl_surface_commit(w->surface);
+        wl_display_flush(g.display);
+        return;
+    }
+    if (!g.base)
+        return;
+    if (w->kind != MIME_WL_TOPLEVEL && (!w->parent || (!w->parent->xdg && !w->parent->layer))) {
         mime_warn("a popup has no window to hang from");
         return;
     }
@@ -1323,7 +1536,12 @@ static void map(MimeWlWindow *w)
         apply_icon(w);
     } else {
         struct xdg_positioner *p = positioner_of(w);
-        w->popup = xdg_surface_get_popup(w->xdg, w->parent->xdg, p);
+        if (w->parent->layer) {
+            w->popup = xdg_surface_get_popup(w->xdg, nullptr, p);
+            zwlr_layer_surface_v1_get_popup(w->parent->layer, w->popup);
+        } else {
+            w->popup = xdg_surface_get_popup(w->xdg, w->parent->xdg, p);
+        }
         xdg_positioner_destroy(p);
         xdg_popup_add_listener(w->popup, &popup_listener, w);
     }
@@ -1346,7 +1564,7 @@ static void unmap_ex(MimeWlWindow *w, bool keep_popup_buffers)
     pointer_focus_lost(w);
     /* its popups go first, as the protocol has it. */
     for (MimeWlWindow *o = g.windows; o; o = o->next)
-        if (o->parent == w && o->kind != MIME_WL_TOPLEVEL && o->kind != MIME_WL_BARE && o->xdg) {
+        if (o->parent == w && (o->kind == MIME_WL_POPUP || o->kind == MIME_WL_TOOLTIP) && o->xdg) {
             bool shown = o->shown;
             unmap_ex(o, true);
             o->shown = shown;
@@ -1357,9 +1575,15 @@ static void unmap_ex(MimeWlWindow *w, bool keep_popup_buffers)
         xdg_toplevel_destroy(w->toplevel);
     if (w->xdg)
         xdg_surface_destroy(w->xdg);
+    if (g.backdrop_owner == w)
+        destroy_backdrops();
+    if (w->layer)
+        zwlr_layer_surface_v1_destroy(w->layer);
     w->popup = nullptr;
     w->toplevel = nullptr;
     w->xdg = nullptr;
+    w->layer = nullptr;
+    w->layer_take_focus = false;
     w->shown = false;
     if (w->kind != MIME_WL_BARE)
         w->configured = false;
@@ -1404,7 +1628,7 @@ void mime_wl_window_prepare(MimeWlWindow *w)
 
 void mime_wl_window_hide(MimeWlWindow *w)
 {
-    if (w->shown || w->xdg)
+    if (w->shown || w->xdg || w->layer)
         unmap_ex(w, true);
 }
 
@@ -1549,6 +1773,61 @@ void mime_wl_window_position(MimeWlWindow *w, int x, int y)
     w->x = x;
     w->y = y;
     reposition(w);
+}
+
+void mime_wl_window_layer(MimeWlWindow *w, uint32_t output, uint32_t anchor, int top, int right, int bottom, int left,
+                          bool overlay, bool interactive, bool noinput, bool dismiss_outside)
+{
+    if (w->kind != MIME_WL_LAYER)
+        return;
+    bool output_changed = w->layer_output != output;
+    bool overlay_changed = w->layer_overlay != overlay;
+    bool noinput_changed = w->layer_noinput != noinput;
+    bool state_changed = w->layer_anchor != anchor || w->layer_margin[0] != top || w->layer_margin[1] != right ||
+                         w->layer_margin[2] != bottom || w->layer_margin[3] != left || overlay_changed ||
+                         w->layer_interactive != interactive || w->layer_dismiss != dismiss_outside;
+    w->layer_output = output;
+    w->layer_anchor = anchor;
+    w->layer_margin[0] = top;
+    w->layer_margin[1] = right;
+    w->layer_margin[2] = bottom;
+    w->layer_margin[3] = left;
+    w->layer_overlay = overlay;
+    w->layer_interactive = interactive;
+    w->layer_noinput = noinput;
+    w->layer_dismiss = dismiss_outside;
+    if (!interactive || noinput) {
+        w->layer_take_focus = false;
+        if (g.backdrop_owner == w)
+            destroy_backdrops();
+    }
+    if (!w->scale_told && output) {
+        const Output *o = output_by_id(output);
+        if (o) {
+            MimeWlOutput info;
+            output_info(o, &info);
+            w->scale = g.fractional && w->viewport ? info.scale : ceil(info.scale);
+        }
+    }
+    if (!w->layer)
+        return;
+    if (output_changed ||
+        (overlay_changed && zwlr_layer_surface_v1_get_version(w->layer) < ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION)) {
+        bool shown = w->shown;
+        unmap_ex(w, false);
+        if (shown)
+            mime_wl_window_show(w);
+        return;
+    }
+    if (!state_changed && !noinput_changed)
+        return;
+    if (noinput_changed)
+        apply_input_region(w, noinput);
+    apply_layer(w);
+    if (w->configured) {
+        wl_surface_commit(w->surface);
+        wl_display_flush(g.display);
+    }
 }
 
 void mime_wl_window_minimize(MimeWlWindow *w)
@@ -1778,6 +2057,11 @@ bool mime_wl_has_text_input(void)
     return g.text_manager != nullptr;
 }
 
+bool mime_wl_has_layer_shell(void)
+{
+    return g.layer_shell != nullptr;
+}
+
 /* ------------------------------------------------------------------ cursor. */
 
 static const struct {
@@ -1951,13 +2235,23 @@ void mime_wl_cursor_set(MimeWlCursor *cursor, uint32_t shape)
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface,
                           wl_fixed_t x, wl_fixed_t y)
 {
+    g.enter_serial = serial;
+    g.pointer_x = wl_fixed_to_double(x);
+    g.pointer_y = wl_fixed_to_double(y);
+    if (surface && is_backdrop_surface(surface)) {
+        if (g.pointer_focus)
+            pointer_focus_lost(g.pointer_focus);
+        g.pointer_focus = nullptr;
+        g.backdrop_pointer = true;
+        if (g.shape_device)
+            wp_cursor_shape_device_v1_set_shape(g.shape_device, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        return;
+    }
+    g.backdrop_pointer = false;
     MimeWlWindow *w = surface ? mime_wl_window_of(surface) : nullptr;
     if (g.pointer_focus != w)
         pointer_focus_lost(g.pointer_focus);
     g.pointer_focus = w;
-    g.enter_serial = serial;
-    g.pointer_x = wl_fixed_to_double(x);
-    g.pointer_y = wl_fixed_to_double(y);
     if (!w)
         return;
     apply_cursor();
@@ -1968,6 +2262,7 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface)
 {
     MimeWlWindow *w = g.pointer_focus;
+    g.backdrop_pointer = false;
     if (w && w->surface == surface)
         pointer_focus_lost(w);
 }
@@ -1988,6 +2283,15 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
     bool down = state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (down)
         g.serial = serial;
+    if (g.backdrop_pointer) {
+        if (down && g.backdrop_owner) {
+            MimeWlWindow *owner = g.backdrop_owner;
+            if (g.h.focus)
+                g.h.focus(owner, false);
+            mime_wl_timer(400, backdrop_timeout, owner);
+        }
+        return;
+    }
     if (g.pointer_focus && g.h.button)
         g.h.button(g.pointer_focus, g.pointer_x, g.pointer_y, button, down);
 }
@@ -2155,6 +2459,9 @@ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard, uint32_t f
     xkb_keymap_unref(g.keymap);
     g.keymap = keymap;
     g.state = state;
+    if (g.compose)
+        xkb_compose_state_reset(g.compose);
+    g.compose_count = 0;
     /* a played keyboard's layout has no name. */
     const char *name = xkb_keymap_layout_get_name(keymap, 0);
     g.played = (!name || !*name) && g.typed_keymap;
@@ -2233,6 +2540,12 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t se
     MimeWlWindow *w = surface ? mime_wl_window_of(surface) : nullptr;
     g.keyboard_focus = w;
     g.focus_serial = serial;
+    if (w && w->layer && w->layer_take_focus && (!w->layer_dismiss || !g.backdrops)) {
+        w->layer_take_focus = false;
+        apply_layer(w);
+        wl_surface_commit(w->surface);
+        wl_display_flush(g.display);
+    }
     if (w && g.h.focus)
         g.h.focus(w, true);
     reconcile_modifiers(w, keys, 0);
@@ -2245,6 +2558,7 @@ static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t se
     g.repeat_due = 0;
     if (g.compose)
         xkb_compose_state_reset(g.compose);
+    g.compose_count = 0;
     if (w && g.h.focus)
         g.h.focus(w, false);
 }
@@ -2256,12 +2570,82 @@ uint32_t mime_wl_mods(void)
         uint32_t bit;
     } mods[] = {{XKB_MOD_NAME_SHIFT, MIME_WL_MOD_SHIFT}, {XKB_MOD_NAME_CTRL, MIME_WL_MOD_CTRL},
                 {XKB_MOD_NAME_ALT, MIME_WL_MOD_ALT},     {XKB_MOD_NAME_LOGO, MIME_WL_MOD_LOGO},
-                {XKB_MOD_NAME_CAPS, MIME_WL_MOD_CAPS}};
+                {XKB_MOD_NAME_CAPS, MIME_WL_MOD_CAPS}, {XKB_MOD_NAME_NUM, MIME_WL_MOD_NUM}};
     uint32_t out = 0;
     for (size_t i = 0; g.state && i < MIME_ARRAY_COUNT(mods); i++)
         if (xkb_state_mod_name_is_active(g.state, mods[i].name, XKB_STATE_MODS_EFFECTIVE) > 0)
             out |= mods[i].bit;
     return out;
+}
+
+static bool is_dead_key(xkb_keysym_t sym)
+{
+    return sym >= XKB_KEY_dead_grave && sym <= XKB_KEY_dead_greek;
+}
+
+static uint32_t dead_key_fallback(xkb_keysym_t sym)
+{
+    switch (sym) {
+    case XKB_KEY_dead_grave: return '`';
+    case XKB_KEY_dead_acute: return '\'';
+    case XKB_KEY_dead_circumflex: return '^';
+    case XKB_KEY_dead_tilde: return '~';
+    case XKB_KEY_dead_diaeresis: return '"';
+    case XKB_KEY_dead_macron: return 0xAF;
+    case XKB_KEY_dead_breve: return 0x2D8;
+    case XKB_KEY_dead_abovedot: return 0x2D9;
+    case XKB_KEY_dead_abovering: return 0xB0;
+    case XKB_KEY_dead_doubleacute: return 0x2DD;
+    case XKB_KEY_dead_caron: return 0x2C7;
+    case XKB_KEY_dead_cedilla: return 0xB8;
+    case XKB_KEY_dead_ogonek: return 0x2DB;
+    default: return 0;
+    }
+}
+
+static size_t append_utf8(char *dst, size_t size, size_t len, const char *src)
+{
+    while (*src && len + 1 < size)
+        dst[len++] = *src++;
+    dst[len] = 0;
+    return len;
+}
+
+/* standalone text of a dead key, matching <dead_*> <space> in the compose table. */
+static bool dead_key_utf8(xkb_keysym_t sym, char *out, size_t size)
+{
+    if (!is_dead_key(sym) || size < 5)
+        return false;
+    if (g.compose) {
+        xkb_compose_state_reset(g.compose);
+        if (xkb_compose_state_feed(g.compose, sym) == XKB_COMPOSE_FEED_ACCEPTED &&
+            xkb_compose_state_get_status(g.compose) == XKB_COMPOSE_COMPOSING &&
+            xkb_compose_state_feed(g.compose, XKB_KEY_space) == XKB_COMPOSE_FEED_ACCEPTED &&
+            xkb_compose_state_get_status(g.compose) == XKB_COMPOSE_COMPOSED) {
+            int n = xkb_compose_state_get_utf8(g.compose, out, size);
+            xkb_compose_state_reset(g.compose);
+            if (n > 0)
+                return true;
+        }
+        xkb_compose_state_reset(g.compose);
+    }
+    uint32_t cp = dead_key_fallback(sym);
+    if (!cp)
+        return false;
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        out[1] = 0;
+    } else if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        out[2] = 0;
+    } else {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        out[3] = 0;
+    }
+    return true;
 }
 
 /* the text a key press types, through the dead keys and the compose sequences of the locale. */
@@ -2270,32 +2654,61 @@ static void key_text(uint32_t key, bool repeat)
     MimeWlWindow *w = g.keyboard_focus;
     if (!g.state || !w || !g.h.text)
         return;
+    /* a key held with control or alt is a command, which the guest makes of the key itself. */
+    if (mime_wl_mods() & (MIME_WL_MOD_CTRL | MIME_WL_MOD_ALT))
+        return;
     xkb_keycode_t code = key + 8;
     char text[64] = "";
     bool composed = false;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g.state, code);
+    if (repeat && g.compose_count > 0)
+        return;
     if (!repeat && g.compose && sym != XKB_KEY_NoSymbol &&
         xkb_compose_state_feed(g.compose, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
         switch (xkb_compose_state_get_status(g.compose)) {
         case XKB_COMPOSE_COMPOSING:
+            if (g.compose_count < (int)MIME_ARRAY_COUNT(g.compose_syms))
+                g.compose_syms[g.compose_count++] = sym;
             return;
-        case XKB_COMPOSE_CANCELLED:
+        case XKB_COMPOSE_CANCELLED: {
+            xkb_keysym_t pending[4];
+            int count = g.compose_count;
+            memcpy(pending, g.compose_syms, sizeof(pending));
             xkb_compose_state_reset(g.compose);
+            g.compose_count = 0;
+            if (count == 0 || !is_dead_key(pending[0]) || sym == XKB_KEY_Escape || sym == XKB_KEY_BackSpace)
+                return;
+            size_t len = 0;
+            char part[16];
+            for (int i = 0; i < count; i++)
+                if (dead_key_utf8(pending[i], part, sizeof(part)))
+                    len = append_utf8(text, sizeof(text), len, part);
+            if (is_dead_key(sym)) {
+                if (dead_key_utf8(sym, part, sizeof(part)))
+                    len = append_utf8(text, sizeof(text), len, part);
+            } else {
+                part[0] = 0;
+                xkb_state_key_get_utf8(g.state, code, part, sizeof(part));
+                if ((unsigned char)part[0] >= 0x20 && part[0] != 0x7F)
+                    len = append_utf8(text, sizeof(text), len, part);
+            }
+            if (len > 0)
+                g.h.text(w, text);
             return;
+        }
         case XKB_COMPOSE_COMPOSED:
             xkb_compose_state_get_utf8(g.compose, text, sizeof(text));
             xkb_compose_state_reset(g.compose);
+            g.compose_count = 0;
             composed = true;
             break;
         default:
+            g.compose_count = 0;
             break;
         }
     }
     if (!composed)
         xkb_state_key_get_utf8(g.state, code, text, sizeof(text));
-    /* a key held with control or alt is a command, which the guest makes of the key itself. */
-    if (mime_wl_mods() & (MIME_WL_MOD_CTRL | MIME_WL_MOD_ALT))
-        return;
     if ((unsigned char)text[0] < 0x20 || text[0] == 0x7F)
         return;
     g.h.text(w, text);
@@ -2393,7 +2806,10 @@ uint32_t mime_wl_key_char(uint32_t key, int level)
     const xkb_keysym_t *syms;
     if (xkb_keymap_key_get_syms_by_level(keymap, code, layout, (xkb_level_index_t)level, &syms) < 1)
         return 0;
-    return xkb_keysym_to_utf32(syms[0]);
+    uint32_t cp = xkb_keysym_to_utf32(syms[0]);
+    if (!cp && is_dead_key(syms[0]))
+        cp = dead_key_fallback(syms[0]);
+    return cp;
 }
 
 uint32_t mime_wl_serial(void)
@@ -2507,6 +2923,8 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     } else if (!strcmp(interface, xdg_wm_base_interface.name)) {
         g.base = wl_registry_bind(registry, name, &xdg_wm_base_interface, MIME_MIN(version, 6u));
         xdg_wm_base_add_listener(g.base, &base_listener, nullptr);
+    } else if (!strcmp(interface, zwlr_layer_shell_v1_interface.name)) {
+        g.layer_shell = wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, MIME_MIN(version, 4u));
     } else if (!strcmp(interface, wp_viewporter_interface.name)) {
         g.viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
     } else if (!strcmp(interface, wp_fractional_scale_manager_v1_interface.name)) {
@@ -2562,6 +2980,8 @@ static void registry_remove(void *data, struct wl_registry *registry, uint32_t n
                 if (w->entered[i] != name)
                     w->entered[kept++] = w->entered[i];
             w->entered_count = kept;
+            if (w->layer_output == name)
+                w->layer_output = 0;
         }
         if (o->xdg)
             zxdg_output_v1_destroy(o->xdg);
@@ -2630,6 +3050,46 @@ static const struct xdg_toplevel_listener probe_listener = {probe_configure, pro
  * what the compositor can do with a window is told to a window, and the guest draws its title bars before it has
  * one. a window that never gets a buffer is never shown, and is told all the same.
  */
+static void usable_configure(void *data, struct zwlr_layer_surface_v1 *surface, uint32_t serial, uint32_t width,
+                             uint32_t height)
+{
+    Output *o = data;
+    o->usable_w = (int)width;
+    o->usable_h = (int)height;
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+}
+
+static void usable_closed(void *data, struct zwlr_layer_surface_v1 *surface)
+{
+}
+
+static const struct zwlr_layer_surface_v1_listener usable_listener = {usable_configure, usable_closed};
+
+static void probe_outputs_usable(void)
+{
+    if (!g.layer_shell || !g.compositor)
+        return;
+    for (Output *o = g.outputs; o; o = o->next) {
+        if (!o->listed || !o->output)
+            continue;
+        o->usable_w = o->usable_h = 0;
+        struct wl_surface *surface = wl_compositor_create_surface(g.compositor);
+        struct zwlr_layer_surface_v1 *ls = zwlr_layer_shell_v1_get_layer_surface(
+            g.layer_shell, surface, o->output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mime-probe");
+        zwlr_layer_surface_v1_add_listener(ls, &usable_listener, o);
+        zwlr_layer_surface_v1_set_anchor(ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_size(ls, 0, 0);
+        zwlr_layer_surface_v1_set_exclusive_zone(ls, 0);
+        wl_surface_commit(surface);
+        wl_display_roundtrip(g.display);
+        zwlr_layer_surface_v1_destroy(ls);
+        wl_surface_destroy(surface);
+        wl_display_roundtrip(g.display);
+    }
+}
+
 static void probe_capabilities(void)
 {
     uint32_t ver = xdg_wm_base_get_version(g.base);
@@ -2685,6 +3145,7 @@ bool mime_wl_init(const MimeWlHandlers *handlers)
     pointer_extras();
     wl_display_roundtrip(g.display);
     probe_capabilities();
+    probe_outputs_usable();
     g.synced = true;
     return true;
 }
@@ -2700,6 +3161,7 @@ void mime_wl_quit(void)
         return;
     while (g.windows)
         mime_wl_window_destroy(g.windows);
+    destroy_backdrops();
     if (g.clear_buffer) {
         wl_buffer_destroy(g.clear_buffer);
         g.clear_buffer = nullptr;

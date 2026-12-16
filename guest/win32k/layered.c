@@ -171,13 +171,16 @@ BOOL NTAPI NtUserSetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha,
     if (!error) {
         BOOLEAN was_update = (w->LayerFlags & MIME_LAYER_UPDATE) != 0;
         BOOLEAN first = !w->LayerFlags;
+        BOOLEAN was_zero = !was_update && (w->LayerFlags & LWA_ALPHA) && w->LayerAlpha == 0;
         w->LayerFlags = flags ? flags : LWA_ALPHA;
         w->LayerAlpha = flags & LWA_ALPHA ? alpha : 255;
         w->LayerKey = key & 0xFFFFFF;
+        BOOLEAN now_zero = (w->LayerFlags & LWA_ALPHA) && w->LayerAlpha == 0;
         ScreenSerial++;
-        if (was_update || first) {
-            /* the window paints itself again, and becomes visible once it has attributes. */
-            WndInvalidateRegion(w, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ALLCHILDREN);
+        if (was_update || first || was_zero != now_zero) {
+            /* the window paints itself again, and becomes visible once it has nonzero attributes. */
+            if (was_update || first || was_zero)
+                WndInvalidateRegion(w, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ALLCHILDREN);
             if (WndIsTopLevel(w))
                 WndUpdateHostConfig(w, FALSE);
         }

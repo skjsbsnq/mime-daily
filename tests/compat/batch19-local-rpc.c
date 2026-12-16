@@ -6,11 +6,18 @@
 #include <mime/win32/rpcproxy.h>
 #include "../../guest/lib/localrpc/client.h"
 #define KEYSVC_CLIENT_ONLY
+#define CATDB_CLIENT_ONLY
 #include "../../gen/cryptsvc/cryptsvc.h"
 
 WINBASEAPI BOOL WINAPI RevertToSelf(void);
 NCRYPTAPI LONG WINAPI NCryptSignHash(NCRYPT_KEY_HANDLE, void *, BYTE *, DWORD, BYTE *, DWORD, DWORD *, DWORD);
 NCRYPTAPI LONG WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, LPCWSTR, void *, BYTE *, DWORD, DWORD *, DWORD);
+NCRYPTAPI LONG WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, LPCWSTR, void *, NCRYPT_KEY_HANDLE *, BYTE *, DWORD, DWORD);
+NCRYPTAPI LONG WINAPI NCryptDecrypt(NCRYPT_KEY_HANDLE, BYTE *, DWORD, void *, BYTE *, DWORD, DWORD *, DWORD);
+NCRYPTAPI LONG WINAPI NCryptSecretAgreement(NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_SECRET_HANDLE *, DWORD);
+#ifndef NTE_BAD_TYPE
+#define NTE_BAD_TYPE ((LONG)0x8009000AL)
+#endif
 
 static const WCHAR provider_name[] = L"Microsoft Passport Key Storage Provider";
 
@@ -465,11 +472,13 @@ static BOOL passport_signature(void)
 {
     enum { SIGNATURE_BYTES = 256 };
     NCRYPT_PROV_HANDLE provider = 0;
-    NCRYPT_KEY_HANDLE key = 0;
+    NCRYPT_KEY_HANDLE key = 0, imported = 0, private_imported = 0;
+    NCRYPT_SECRET_HANDLE secret = (NCRYPT_SECRET_HANDLE)(ULONG_PTR)0x1234;
     BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_KEY_HANDLE pub = nullptr;
+    BCRYPT_KEY_HANDLE pub = nullptr, generated = nullptr;
     BYTE digest[32] = {1}, signature[SIGNATURE_BYTES + 16], blob[512];
-    DWORD bytes = 0, length = 0, public_size = 0;
+    BYTE public_again[512], private_blob[2048], cipher[16] = {2};
+    DWORD bytes = 0, length = 0, public_size = 0, again_size = 0, private_size = 0, decrypted = 0;
     BCRYPT_PKCS1_PADDING_INFO padding = {BCRYPT_SHA256_ALGORITHM};
     memset(signature, OUTPUT_SENTINEL, sizeof(signature));
     memset(blob, OUTPUT_SENTINEL, sizeof(blob));
@@ -507,7 +516,45 @@ static BOOL passport_signature(void)
                                                                                 &pub, blob, length, 0)) &&
               CHECK("BCrypt verify ephemeral signature", 0, BCryptVerifySignature(pub, &padding, digest,
                                                                                    sizeof(digest), signature, bytes,
-                                                                                   BCRYPT_PAD_PKCS1));
+                                                                                   BCRYPT_PAD_PKCS1)) &&
+              CHECK("ephemeral decrypt size query", 0,
+                    NCryptDecrypt(key, cipher, sizeof(cipher), nullptr, nullptr, 0, &decrypted, 2)) &&
+              check_status("ephemeral decrypt required size", decrypted, sizeof(cipher)) &&
+              CHECK("ephemeral decrypt unsupported output", NTE_NOT_SUPPORTED,
+                    NCryptDecrypt(key, cipher, sizeof(cipher), nullptr, cipher, sizeof(cipher), &decrypted, 2)) &&
+              CHECK("ephemeral decrypt bad flags", NTE_BAD_FLAGS,
+                    NCryptDecrypt(key, cipher, sizeof(cipher), nullptr, nullptr, 0, &decrypted, 0)) &&
+              CHECK("ephemeral secret agreement unsupported", NTE_NOT_SUPPORTED,
+                    NCryptSecretAgreement(key, key, &secret, 0)) &&
+              check_status("ephemeral secret agreement leaves no secret", secret == 0, TRUE) &&
+              CHECK("ephemeral public import", 0,
+                    NCryptImportKey(provider, 0, BCRYPT_RSAPUBLIC_BLOB, nullptr, &imported, blob, length, 0)) &&
+              CHECK("ephemeral imported public export", 0,
+                    NCryptExportKey(imported, 0, BCRYPT_RSAPUBLIC_BLOB, nullptr, public_again, sizeof(public_again),
+                                    &again_size, 0)) &&
+              check_status("ephemeral imported public size", again_size, length) &&
+              check_status("ephemeral imported public bytes", memcmp(public_again, blob, length), 0) &&
+              CHECK("ephemeral unsupported import type", NTE_BAD_TYPE,
+                    NCryptImportKey(provider, 0, L"PUBLICBLOB", nullptr, &private_imported, blob, length, 0)) &&
+              CHECK("BCrypt generate private key", 0,
+                    BCryptGenerateKeyPair(alg, &generated, 2048, 0)) &&
+              CHECK("BCrypt finalize private key", 0, BCryptFinalizeKeyPair(generated, 0)) &&
+              CHECK("BCrypt private blob size query", 0,
+                    BCryptExportKey(generated, nullptr, BCRYPT_RSAFULLPRIVATE_BLOB, nullptr, 0, &private_size, 0)) &&
+              check_status("BCrypt private blob fits", private_size > 0 && private_size <= sizeof(private_blob), TRUE) &&
+              CHECK("BCrypt export private blob", 0,
+                    BCryptExportKey(generated, nullptr, BCRYPT_RSAFULLPRIVATE_BLOB, private_blob, sizeof(private_blob),
+                                    &private_size, 0)) &&
+              CHECK("ephemeral private import", 0,
+                    NCryptImportKey(provider, 0, BCRYPT_RSAFULLPRIVATE_BLOB, nullptr, &private_imported, private_blob,
+                                    private_size, 0)) &&
+              CHECK("ephemeral imported private sign", 0,
+                    NCryptSignHash(private_imported, &padding, digest, sizeof(digest), signature, sizeof(signature),
+                                   &bytes, BCRYPT_PAD_PKCS1)) &&
+              check_status("ephemeral imported private signature size", bytes, SIGNATURE_BYTES);
+    if (generated) BCryptDestroyKey(generated);
+    if (private_imported) ok &= CHECK("ephemeral free imported private key", 0, NCryptFreeObject(private_imported));
+    if (imported) ok &= CHECK("ephemeral free imported key", 0, NCryptFreeObject(imported));
     if (pub) BCryptDestroyKey(pub);
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
     if (key) ok &= CHECK("ephemeral free key", 0, NCryptFreeObject(key));

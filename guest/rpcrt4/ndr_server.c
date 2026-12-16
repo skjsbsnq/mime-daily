@@ -209,12 +209,12 @@ static BOOL unmarshal_in(PMIDL_STUB_MESSAGE m, const NDR_PROC *p, ARENA *arena, 
  */
 static void out_init(PMIDL_STUB_MESSAGE m, PFORMAT_STRING type, uchar **slot, ARENA *arena)
 {
-    while (type[0] == FC_RP) {
-        if (type[1] & FC_SIMPLE_POINTER) {
+    while (type[0] == FC_RP || type[0] == FC_UP || type[0] == FC_OP || type[0] == FC_FP) {
+        if (type[0] == FC_RP && (type[1] & FC_SIMPLE_POINTER)) {
             *slot = arena_alloc(arena, NdrSimpleMem[type[2]]);
             return;
         }
-        if (type[1] & FC_POINTER_DEREF) {
+        if (type[0] == FC_RP && (type[1] & FC_POINTER_DEREF)) {
             uchar *cell = arena_alloc(arena, sizeof(void *));
             *slot = cell;
             PFORMAT_STRING inner = type + 2 + *(const short *)(type + 2);

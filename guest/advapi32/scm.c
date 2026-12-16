@@ -860,6 +860,107 @@ ADVAPI BOOL WINAPI QueryServiceConfigA(SC_HANDLE service, LPQUERY_SERVICE_CONFIG
     return TRUE;
 }
 
+typedef struct SC_RPC_RAW_SERVICE_CONFIG_ {
+    PWSTR lpDisplayName;
+    PWSTR lpDescription;
+    PWSTR lpImagePath;
+} SC_RPC_RAW_SERVICE_CONFIG_;
+typedef union SC_RPC_SERVICE_CONFIG_ {
+    SC_RPC_RAW_SERVICE_CONFIG_ *pRawConfig;
+    ULONGLONG *pWnfStateName;
+} SC_RPC_SERVICE_CONFIG_;
+
+static PWSTR scm_dup_wstr(const WCHAR *s, UINT32 chars)
+{
+    if (!s)
+        return nullptr;
+    PWSTR copy = LocalAlloc(LMEM_FIXED, (chars + 1) * sizeof(WCHAR));
+    if (!copy)
+        return nullptr;
+    if (chars)
+        memcpy(copy, s, chars * sizeof(WCHAR));
+    copy[chars] = 0;
+    return copy;
+}
+
+DWORD ScmQueryServiceConfig(PVOID handle, DWORD level, PVOID *config)
+{
+    if (!config)
+        return ERROR_INVALID_PARAMETER;
+    *config = nullptr;
+    if (level < 1 || level > 4)
+        return ERROR_INVALID_LEVEL;
+    SC_OBJECT *o = object_any(handle);
+    if (!o)
+        return ERROR_INVALID_HANDLE;
+    SCM_WRITER w;
+    ScmWriterInit(&w, SCM_OP_QUERY_SERVICE_CONFIG);
+    ScmPutU64(&w, o->Id);
+    ScmPutU32(&w, level);
+    ScmPutU32(&w, o->Kind);
+    SC_REPLY reply;
+    DWORD error = call(&w, &reply);
+    if (error) {
+        reply_free(&reply);
+        return error;
+    }
+    SCM_READER *r = &reply.R;
+    SC_RPC_SERVICE_CONFIG_ *out = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(*out));
+    if (!out) {
+        reply_free(&reply);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (level == 1) {
+        UINT32 dn, dd, di;
+        const WCHAR *display = ScmGetChars(r, &dn);
+        const WCHAR *desc = ScmGetChars(r, &dd);
+        const WCHAR *image = ScmGetChars(r, &di);
+        if (r->Failed) {
+            LocalFree(out);
+            reply_free(&reply);
+            return ERROR_INVALID_DATA;
+        }
+        SC_RPC_RAW_SERVICE_CONFIG_ *raw = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(*raw));
+        if (!raw) {
+            LocalFree(out);
+            reply_free(&reply);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        raw->lpDisplayName = scm_dup_wstr(display, dn);
+        raw->lpDescription = scm_dup_wstr(desc, dd);
+        raw->lpImagePath = scm_dup_wstr(image, di);
+        if ((display && !raw->lpDisplayName) || (desc && !raw->lpDescription) || (image && !raw->lpImagePath)) {
+            LocalFree(raw->lpDisplayName);
+            LocalFree(raw->lpDescription);
+            LocalFree(raw->lpImagePath);
+            LocalFree(raw);
+            LocalFree(out);
+            reply_free(&reply);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        out->pRawConfig = raw;
+    } else {
+        UINT32 length = 0;
+        const void *bytes = ScmGetBytes(r, &length);
+        if (r->Failed || !bytes || length != sizeof(WNF_STATE_NAME)) {
+            LocalFree(out);
+            reply_free(&reply);
+            return ERROR_INVALID_DATA;
+        }
+        ULONGLONG *wnf = LocalAlloc(LMEM_FIXED, sizeof(*wnf));
+        if (!wnf) {
+            LocalFree(out);
+            reply_free(&reply);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        memcpy(wnf, bytes, sizeof(*wnf));
+        out->pWnfStateName = wnf;
+    }
+    reply_free(&reply);
+    *config = out;
+    return ERROR_SUCCESS;
+}
+
 ADVAPI BOOL WINAPI QueryServiceConfig2W(SC_HANDLE service, DWORD level, LPBYTE buffer, DWORD size, LPDWORD needed)
 {
     SC_OBJECT *s = object_find(service, SCK_SERVICE);

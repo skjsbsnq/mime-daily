@@ -7,6 +7,7 @@
  * frames are copies into free pool textures, so held frames never change; when all are held, the frame is dropped.
  */
 #include "combase_private.h"
+#include <mime/dcomp_mime.h>
 #include <mime/ntuser.h>
 #include <mime/vblank.h>
 #include <mime/win32/d3d11.h>
@@ -40,6 +41,7 @@ typedef struct ITEM {
     HWND Window;
     HMONITOR Monitor;
     UINT MonitorNumber;
+    IMimeCompositionVisualCapture *Visual;
     HANDLER_SET Closed;
     BOOL IsClosed;
 } ITEM;
@@ -79,6 +81,7 @@ struct SESSION {
     ITEM *Item;
     BOOL Started, IsClosed, Cursor, Border;
     ULONG Capture;
+    UINT64 VisualSerial;
     BYTE *Pixels;
     SIZE_T PixelsSize;
     UINT Width, Height;
@@ -278,7 +281,9 @@ static BOOL monitor_pixels(HMONITOR monitor, MONITORINFO *info)
 static SizeInt32 item_size(ITEM *item)
 {
     SizeInt32 size = {0, 0};
-    if (item->Window) {
+    if (item->Visual) {
+        item->Visual->lpVtbl->GetSize(item->Visual, &size.Width, &size.Height);
+    } else if (item->Window) {
         RECT wr, frame;
         if (window_bounds(item->Window, &wr, &frame)) {
             size.Width = frame.right - frame.left;
@@ -302,7 +307,9 @@ static HRESULT STDMETHODCALLTYPE item_display_name(IGraphicsCaptureItem *This, H
     WCHAR text[260] = L"";
     if (!value)
         return E_POINTER;
-    if (item->Window) {
+    if (item->Visual) {
+        text[0] = 0;
+    } else if (item->Window) {
         GetWindowTextW(item->Window, text, RTL_NUMBER_OF(text));
     } else {
         MONITORINFOEXW info = {sizeof(info)};
@@ -339,6 +346,8 @@ static const IGraphicsCaptureItemVtbl item_vtbl = {WRT_INSPECTABLE_ENTRIES(IGrap
 static void item_destroy(WRT_OBJECT *object)
 {
     ITEM *item = (ITEM *)object;
+    if (item->Visual)
+        item->Visual->lpVtbl->Release(item->Visual);
     handlers_clear(&item->Closed);
     DeleteCriticalSection(&item->Lock);
     CbFree(item);
@@ -357,11 +366,15 @@ static void item_close(ITEM *item)
         handlers_raise(&item->Closed, &item->Lock, (IInspectable *)&item->Base.Ifaces[0]);
 }
 
-static HRESULT item_make(HWND window, HMONITOR monitor, UINT number, REFIID riid, void **result)
+static HRESULT item_make(HWND window, HMONITOR monitor, UINT number, IMimeCompositionVisualCapture *visual, REFIID riid,
+                         void **result)
 {
     ITEM *item = CbAlloc(sizeof(*item));
-    if (!item)
+    if (!item) {
+        if (visual)
+            visual->lpVtbl->Release(visual);
         return E_OUTOFMEMORY;
+    }
     memset(item, 0, sizeof(*item));
     InitializeCriticalSection(&item->Lock);
     const void *vtables[1] = {&item_vtbl};
@@ -369,6 +382,7 @@ static HRESULT item_make(HWND window, HMONITOR monitor, UINT number, REFIID riid
     item->Window = window;
     item->Monitor = monitor;
     item->MonitorNumber = number;
+    item->Visual = visual;
     HRESULT hr = WrtQuery(&item->Base.Ifaces[0], riid, result);
     WrtRelease(&item->Base.Ifaces[0]);
     return hr;
@@ -401,7 +415,7 @@ static HRESULT STDMETHODCALLTYPE interop_create_for_window(IGraphicsCaptureItemI
         return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
     if (window == GetDesktopWindow() || (GetWindowLongW(window, GWL_STYLE) & WS_CHILD))
         return E_INVALIDARG;
-    return item_make(window, nullptr, 0, riid, result);
+    return item_make(window, nullptr, 0, nullptr, riid, result);
 }
 
 static HRESULT STDMETHODCALLTYPE interop_create_for_monitor(IGraphicsCaptureItemInterop *This, HMONITOR monitor,
@@ -413,7 +427,7 @@ static HRESULT STDMETHODCALLTYPE interop_create_for_monitor(IGraphicsCaptureItem
     UINT number = monitor_number(monitor);
     if (!number)
         return HRESULT_FROM_WIN32(1461);
-    return item_make(nullptr, monitor, number, riid, result);
+    return item_make(nullptr, monitor, number, nullptr, riid, result);
 }
 
 static HRESULT STDMETHODCALLTYPE item_statics_create_from_visual(IGraphicsCaptureItemStatics *This,
@@ -422,7 +436,12 @@ static HRESULT STDMETHODCALLTYPE item_statics_create_from_visual(IGraphicsCaptur
     if (!result)
         return E_POINTER;
     *result = nullptr;
-    return visual ? E_NOTIMPL : E_INVALIDARG;
+    if (!visual)
+        return E_INVALIDARG;
+    IMimeCompositionVisualCapture *cap = nullptr;
+    if (FAILED(visual->lpVtbl->QueryInterface(visual, &IID_IMimeCompositionVisualCapture, (void **)&cap)))
+        return E_INVALIDARG;
+    return item_make(nullptr, nullptr, 0, cap, &IID_IGraphicsCaptureItem, (void **)result);
 }
 
 /* ------------------------------------------------------------------ frames and the pool */
@@ -599,8 +618,11 @@ static HRESULT pool_bind_device(POOL *pool, IDirect3DDevice *wrapper)
     wrapper->lpVtbl->AddRef(wrapper);
     device->lpVtbl->GetImmediateContext(device, &pool->Context);
     pool->Multithread = nullptr;
-    if (pool->Context)
+    if (pool->Context) {
         pool->Context->lpVtbl->QueryInterface(pool->Context, &IID_ID3D11Multithread, (void **)&pool->Multithread);
+        if (pool->Multithread)
+            pool->Multithread->lpVtbl->SetMultithreadProtected(pool->Multithread, TRUE);
+    }
     return pool->Context ? S_OK : E_FAIL;
 }
 
@@ -806,6 +828,11 @@ static HRESULT STDMETHODCALLTYPE session_start_capture(IGraphicsCaptureSession *
         return (HRESULT)0x8000000E;
     if (!initialize())
         return E_FAIL;
+    if (s->Item->Visual) {
+        s->Started = TRUE;
+        sessions_add(s);
+        return S_OK;
+    }
     MIME_CAPTURE_OPEN open = {};
     if (s->Item->Window) {
         open.Flags = MIME_CAPTURE_WINDOW_TARGET;
@@ -941,7 +968,7 @@ static HRESULT session_shadow(SESSION *s, UINT width, UINT height)
                                  .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
                                  .SampleDesc = {1, 0},
                                  .Usage = D3D11_USAGE_DEFAULT,
-                                 .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+                                 .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET};
     HRESULT hr = s->Pool->Device->lpVtbl->CreateTexture2D(s->Pool->Device, &desc, nullptr, &s->Shadow);
     s->ShadowWidth = width;
     s->ShadowHeight = height;
@@ -951,12 +978,43 @@ static HRESULT session_shadow(SESSION *s, UINT width, UINT height)
 static void session_poll(SESSION *s)
 {
     POOL *pool = s->Pool;
-    if (s->IsClosed || !s->Capture || pool->IsClosed)
+    if (s->IsClosed || (!s->Capture && !s->Item->Visual) || pool->IsClosed)
         return;
     if (s->Resend && s->Shadow) {
         s->Resend = FALSE;
         if (session_deliver(s, s->LastContent, s->LastCropX, s->LastCropY))
             handlers_raise(&pool->Arrived, &pool->Lock, (IInspectable *)&pool->Base.Ifaces[0]);
+    }
+    if (s->Item->Visual) {
+        BOOL closed = FALSE;
+        if (FAILED(s->Item->Visual->lpVtbl->IsClosed(s->Item->Visual, &closed)) || closed) {
+            s->IsClosed = TRUE;
+            item_close(s->Item);
+            session_stop(s);
+            return;
+        }
+        INT32 vw = 0, vh = 0;
+        if (FAILED(s->Item->Visual->lpVtbl->GetSize(s->Item->Visual, &vw, &vh)) || vw <= 0 || vh <= 0)
+            return;
+        if (FAILED(session_shadow(s, (UINT)vw, (UINT)vh)))
+            return;
+        INT32 rw = vw, rh = vh;
+        HRESULT hr = s->Item->Visual->lpVtbl->Render(s->Item->Visual, s->Shadow, &s->VisualSerial, &rw, &rh);
+        if (FAILED(hr)) {
+            s->IsClosed = TRUE;
+            item_close(s->Item);
+            session_stop(s);
+            return;
+        }
+        if (hr != S_OK)
+            return;
+        SizeInt32 content = {rw, rh};
+        s->LastContent = content;
+        s->LastCropX = 0;
+        s->LastCropY = 0;
+        if (session_deliver(s, content, 0, 0))
+            handlers_raise(&pool->Arrived, &pool->Lock, (IInspectable *)&pool->Base.Ifaces[0]);
+        return;
     }
     MIME_CAPTURE_FRAME frame;
     LONG status = STATUS_BUFFER_TOO_SMALL;
@@ -1030,11 +1088,22 @@ static void session_poll(SESSION *s)
 
 /* ------------------------------------------------------------------ the factories */
 
+WRT_INSPECTABLE_THUNKS(IActivationFactory)
 WRT_INSPECTABLE_THUNKS(IGraphicsCaptureSessionStatics)
 WRT_INSPECTABLE_THUNKS(IGraphicsCaptureItemStatics)
 WRT_INSPECTABLE_THUNKS(IDirect3D11CaptureFramePoolStatics)
 WRT_INSPECTABLE_THUNKS(IDirect3D11CaptureFramePoolStatics2)
 WRT_UNKNOWN_THUNKS(IGraphicsCaptureItemInterop)
+
+static HRESULT STDMETHODCALLTYPE factory_activate(IActivationFactory *This, IInspectable **instance)
+{
+    if (instance)
+        *instance = nullptr;
+    return E_NOTIMPL;
+}
+
+static const IActivationFactoryVtbl activation_factory_vtbl = {WRT_INSPECTABLE_ENTRIES(IActivationFactory),
+                                                               factory_activate};
 
 static HRESULT STDMETHODCALLTYPE statics_is_supported(IGraphicsCaptureSessionStatics *This, BOOLEAN *result)
 {
@@ -1076,13 +1145,19 @@ static void factory_destroy(WRT_OBJECT *object)
     object->Refs = 1;
 }
 
-static const WRT_CLASS session_factory_class = {CbCaptureSessionClass, 1, {&IID_IGraphicsCaptureSessionStatics}, 0,
-                                                factory_destroy};
+static const WRT_CLASS session_factory_class = {
+    CbCaptureSessionClass, 2, {&IID_IActivationFactory, &IID_IGraphicsCaptureSessionStatics}, 0, factory_destroy};
 static const WRT_CLASS item_factory_class = {
-    CbCaptureItemClass, 2, {&IID_IGraphicsCaptureItemStatics, &IID_IGraphicsCaptureItemInterop}, 1u << 1,
+    CbCaptureItemClass,
+    3,
+    {&IID_IActivationFactory, &IID_IGraphicsCaptureItemStatics, &IID_IGraphicsCaptureItemInterop},
+    1u << 2,
     factory_destroy};
 static const WRT_CLASS pool_factory_class = {
-    CbCapturePoolClass, 2, {&IID_IDirect3D11CaptureFramePoolStatics, &IID_IDirect3D11CaptureFramePoolStatics2}, 0,
+    CbCapturePoolClass,
+    3,
+    {&IID_IActivationFactory, &IID_IDirect3D11CaptureFramePoolStatics, &IID_IDirect3D11CaptureFramePoolStatics2},
+    0,
     factory_destroy};
 
 static WRT_OBJECT g_session_factory, g_item_factory, g_pool_factory;
@@ -1090,9 +1165,9 @@ static INIT_ONCE g_factories = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK make_factories(PINIT_ONCE o, PVOID parameter, PVOID *context)
 {
-    const void *session[1] = {&session_statics_vtbl};
-    const void *item[2] = {&item_statics_vtbl, &interop_vtbl};
-    const void *pool[2] = {&pool_statics_vtbl, &pool_statics2_vtbl};
+    const void *session[2] = {&activation_factory_vtbl, &session_statics_vtbl};
+    const void *item[3] = {&activation_factory_vtbl, &item_statics_vtbl, &interop_vtbl};
+    const void *pool[3] = {&activation_factory_vtbl, &pool_statics_vtbl, &pool_statics2_vtbl};
     WrtInit(&g_session_factory, &session_factory_class, session);
     WrtInit(&g_item_factory, &item_factory_class, item);
     WrtInit(&g_pool_factory, &pool_factory_class, pool);

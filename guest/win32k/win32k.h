@@ -573,6 +573,7 @@ typedef struct QUEUED_MESSAGE {
     ULONG Kind; /* QM_* */
     ULONG Origin; /* IMO_* of an input message: the hardware, SendInput or the system. */
     HWND Under;   /* the top level window over the point of a mouse event when it was queued, InputTopAt. */
+    BOOLEAN InUse; /* currently translated by peek; a nested peek must leave it alone. */
     union {
         MimeInputEvent Input;
         WINDOWPLACEMENT Placement;
@@ -898,6 +899,7 @@ typedef struct WND {
     DWORD Style;
     DWORD ExStyle;
     ULONG Flags;
+    BOOLEAN InDestroy;     /* WFINDESTROY: set before hiding and deactivating in WndDestroy. */
     BOOLEAN SyncPaint;
     BOOLEAN SyncSubtree;
     BOOLEAN ShownInactive; /* shown without activation: the focus the host gives it next is not the program's. */
@@ -1414,9 +1416,10 @@ BOOLEAN ScreenMonitorRect(ULONG index, RECT *out);
 void ScreenVisibleRegion(REGION *out);
 BOOLEAN ScreenIsSurface(const SURFACE *s);
 void ScreenCompose(const RECT *area);
-BOOLEAN ScreenWindowPixels(WND *w, BOOLEAN client_only, BOOLEAN host_pixels, PUCHAR bits, LONG stride, LONG width,
-                           LONG height);
+BOOLEAN ScreenWindowPixels(WND *w, BOOLEAN client_only, BOOLEAN host_pixels, BOOLEAN ignore_alpha, PUCHAR bits,
+                           LONG stride, LONG width, LONG height);
 ULONG64 ScreenHostSerial(void);
+ULONG64 ScreenWindowHostSerial(WND *w);
 void ScreenLayer(WND *w, MIME_PRESENT_LAYER *out);
 void ScreenLayersChanged(WND *w);
 void ScreenHeldDrawn(const SURFACE *s, const RECT *drawn);

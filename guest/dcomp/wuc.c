@@ -23,6 +23,7 @@ MIME_DEFINE_GUID(IID_ICompositorController, 0x2D75F35A, 0x70A7, 0x4395, 0xBA, 0x
 MIME_DEFINE_GUID(IID_ICompositor, 0xB403CA50, 0x7F8C, 0x4E83, 0x98, 0x5F, 0xCC, 0x45, 0x06, 0x00, 0x36, 0xD8);
 MIME_DEFINE_GUID(IID_ICompositorInterop, 0x25297D5C, 0x3AD4, 0x4C9C, 0xB5, 0xCF, 0xE3, 0x6A, 0x38, 0x51, 0x23, 0x30);
 MIME_DEFINE_GUID(IID_ICompositorDesktopInterop, 0x29E691FA, 0x4567, 0x4DCA, 0xB3, 0x19, 0xD0, 0xF2, 0x07, 0xEB, 0x68, 0x07);
+MIME_DEFINE_GUID(IID_ICompositorPartner, 0x9CBD9312, 0x070D, 0x4588, 0x9B, 0xF3, 0xBB, 0xF5, 0x28, 0xCF, 0x3E, 0x84);
 MIME_DEFINE_GUID(IID_ICompositionObject, 0xBCB4AD45, 0x7609, 0x4550, 0x93, 0x4F, 0x16, 0x00, 0x2A, 0x68, 0xFD, 0xED);
 MIME_DEFINE_GUID(IID_ICompositionObject2, 0xEF874EA1, 0x5CFF, 0x4B68, 0x9E, 0x30, 0xA1, 0x51, 0x9D, 0x08, 0xBA, 0x03);
 MIME_DEFINE_GUID(IID_ICompositionObject3, 0x4BC27925, 0xDACD, 0x4CF2, 0x98, 0xB1, 0x98, 0x6B, 0x76, 0xE7, 0xEB, 0xE6);
@@ -122,6 +123,7 @@ enum {
     I_COMPOSITOR,
     I_COMPOSITOR_INTEROP,
     I_DESKTOP_INTEROP,
+    I_COMPOSITOR_PARTNER,
     I_OBJECT,
     I_OBJECT2,
     I_OBJECT3,
@@ -132,6 +134,7 @@ enum {
     I_VISUAL,
     I_VISUAL2,
     I_VISUAL3,
+    I_VISUAL_CAPTURE,
     I_CONTAINER,
     I_SPRITE,
     I_COLLECTION,
@@ -155,7 +158,7 @@ enum {
 };
 
 #define MAX_SLOTS 64
-#define MAX_FACES 12
+#define MAX_FACES 16
 
 /* how many slots each table has, the inspectable ones counting their six. com interop interfaces are hidden. */
 static const struct {
@@ -167,6 +170,7 @@ static const struct {
     [I_COMPOSITOR] = {&IID_ICompositor, 30, TRUE},
     [I_COMPOSITOR_INTEROP] = {&IID_ICompositorInterop, 6, FALSE},
     [I_DESKTOP_INTEROP] = {&IID_ICompositorDesktopInterop, 5, FALSE},
+    [I_COMPOSITOR_PARTNER] = {&IID_ICompositorPartner, 16, FALSE},
     [I_OBJECT] = {&IID_ICompositionObject, 11, TRUE},
     [I_OBJECT2] = {&IID_ICompositionObject2, 12, TRUE},
     [I_OBJECT3] = {&IID_ICompositionObject3, 7, TRUE},
@@ -177,6 +181,7 @@ static const struct {
     [I_VISUAL] = {&IID_IVisual, 39, TRUE},
     [I_VISUAL2] = {&IID_IVisual2, 12, TRUE},
     [I_VISUAL3] = {&IID_IVisual3, 8, TRUE},
+    [I_VISUAL_CAPTURE] = {&IID_IMimeCompositionVisualCapture, 6, FALSE},
     [I_CONTAINER] = {&IID_IContainerVisual, 7, TRUE},
     [I_SPRITE] = {&IID_ISpriteVisual, 8, TRUE},
     [I_COLLECTION] = {&IID_IVisualCollection, 13, TRUE},
@@ -226,13 +231,14 @@ static const struct {
 } g_kinds[K_COUNT] = {
     [K_CONTROLLER] = {L"Windows.UI.Composition.Core.CompositorController", {I_CONTROLLER, I_CLOSABLE, -1}},
     [K_COMPOSITOR] = {L"Windows.UI.Composition.Compositor",
-                      {I_COMPOSITOR, I_COMPOSITOR_INTEROP, I_DESKTOP_INTEROP, I_OBJECT, I_CLOSABLE, -1}},
+                      {I_COMPOSITOR, I_COMPOSITOR_INTEROP, I_DESKTOP_INTEROP, I_COMPOSITOR_PARTNER, I_OBJECT,
+                       I_CLOSABLE, -1}},
     [K_TARGET] = {L"Windows.UI.Composition.Desktop.DesktopWindowTarget",
                   {I_DESKTOP_TARGET, I_TARGET, OBJECT_IFACES, -1}},
     [K_CONTAINER] = {L"Windows.UI.Composition.ContainerVisual",
-                     {I_CONTAINER, I_VISUAL, I_VISUAL2, I_VISUAL3, OBJECT_IFACES, -1}},
+                     {I_CONTAINER, I_VISUAL, I_VISUAL2, I_VISUAL3, I_VISUAL_CAPTURE, OBJECT_IFACES, -1}},
     [K_SPRITE] = {L"Windows.UI.Composition.SpriteVisual",
-                  {I_SPRITE, I_CONTAINER, I_VISUAL, I_VISUAL2, I_VISUAL3, OBJECT_IFACES, -1}},
+                  {I_SPRITE, I_CONTAINER, I_VISUAL, I_VISUAL2, I_VISUAL3, I_VISUAL_CAPTURE, OBJECT_IFACES, -1}},
     [K_COLLECTION] = {L"Windows.UI.Composition.VisualCollection", {I_COLLECTION, OBJECT_IFACES, -1}},
     [K_COLOR_BRUSH] = {L"Windows.UI.Composition.CompositionColorBrush",
                        {I_COLOR_BRUSH, I_BRUSH, OBJECT_IFACES, -1}},
@@ -1088,6 +1094,91 @@ static HRESULT STDMETHODCALLTYPE desktop_ensure_on_thread(void *This, DWORD thre
     return S_OK;
 }
 
+static HRESULT STDMETHODCALLTYPE partner_create_shared_visual(void *This, void **value)
+{
+    if (!value)
+        return E_POINTER;
+    *value = nullptr;
+    void *container = nullptr;
+    HRESULT hr = new_visual(K_CONTAINER, This, &container);
+    if (FAILED(hr))
+        return hr;
+    WUC *visual = wuc_of(container);
+    hr = DcVisualMakeShared(CONTAINING_RECORD(visual->Visual, DcVisual, iface));
+    if (SUCCEEDED(hr))
+        hr = base_query(container, &IID_IVisual, value);
+    release_wuc(visual);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE partner_hint_size(void *This, UINT width, UINT height)
+{
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE partner_open_shared_resource_handle(void *This, void *object, HANDLE *handle)
+{
+    if (!handle)
+        return E_POINTER;
+    *handle = nullptr;
+    WUC *c = wuc_of(This);
+    WUC *v = own(object);
+    if (!v || !is_visual(v) || v->Compositor != c)
+        return E_INVALIDARG;
+    return DcVisualOpenSharedHandle(CONTAINING_RECORD(v->Visual, DcVisual, iface), handle);
+}
+
+static HRESULT STDMETHODCALLTYPE visual_capture_get_size(void *This, INT32 *width, INT32 *height)
+{
+    if (!width || !height)
+        return E_POINTER;
+    WUC *v = wuc_of(This);
+    lock(v);
+    INT32 w = (INT32)(v->P.Size.X + 0.5f);
+    INT32 h = (INT32)(v->P.Size.Y + 0.5f);
+    if (w <= 0 || h <= 0) {
+        sync_visual(v, 0.0f, 0.0f, 0);
+        DcDeviceCommit(v->Compositor->Device);
+        DcVisualSharedSize(CONTAINING_RECORD(v->Visual, DcVisual, iface), &w, &h);
+    }
+    unlock(v);
+    *width = w > 0 ? w : 1;
+    *height = h > 0 ? h : 1;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE visual_capture_is_closed(void *This, BOOL *closed)
+{
+    if (!closed)
+        return E_POINTER;
+    WUC *v = wuc_of(This);
+    lock(v);
+    *closed = v->Closed;
+    unlock(v);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE visual_capture_render(void *This, ID3D11Texture2D *target, UINT64 *serial, INT32 *width,
+                                                       INT32 *height)
+{
+    if (!target)
+        return E_INVALIDARG;
+    D3D11_TEXTURE2D_DESC td = {};
+    target->lpVtbl->GetDesc(target, &td);
+    WUC *v = wuc_of(This);
+    lock(v);
+    if (v->Closed) {
+        unlock(v);
+        return RO_E_CLOSED_;
+    }
+    sync_visual(v, (float)td.Width, (float)td.Height, 0);
+    DcDeviceCommit(v->Compositor->Device);
+    HRESULT hr =
+        DcComposeVisualToTexture(CONTAINING_RECORD(v->Visual, DcVisual, iface), target, serial, width, height);
+    unlock(v);
+    return hr;
+}
+
 /* ------------------------------------------------------------------ surfaces */
 
 static HRESULT new_surface(void *This, IUnknown *content, void **value)
@@ -1769,6 +1860,9 @@ static BOOL CALLBACK build_tables(PINIT_ONCE once, PVOID parameter, PVOID *conte
     FILL(I_COMPOSITOR_INTEROP, 5, interop_create_graphics_device);
     FILL(I_DESKTOP_INTEROP, 3, desktop_create_target);
     FILL(I_DESKTOP_INTEROP, 4, desktop_ensure_on_thread);
+    FILL(I_COMPOSITOR_PARTNER, 5, partner_create_shared_visual);
+    FILL(I_COMPOSITOR_PARTNER, 6, partner_hint_size);
+    FILL(I_COMPOSITOR_PARTNER, 8, partner_open_shared_resource_handle);
 
     FILL(I_OBJECT, 6, object_get_compositor);
     FILL(I_OBJECT, 7, object_get_dispatcher);
@@ -1820,6 +1914,9 @@ static BOOL CALLBACK build_tables(PINIT_ONCE once, PVOID parameter, PVOID *conte
     FILL(I_VISUAL2, 11, visual_put_relative_size);
     FILL(I_VISUAL3, 6, visual_get_hit_test);
     FILL(I_VISUAL3, 7, visual_put_hit_test);
+    FILL(I_VISUAL_CAPTURE, 3, visual_capture_get_size);
+    FILL(I_VISUAL_CAPTURE, 4, visual_capture_is_closed);
+    FILL(I_VISUAL_CAPTURE, 5, visual_capture_render);
     FILL(I_CONTAINER, 6, container_get_children);
     FILL(I_SPRITE, 6, sprite_get_brush);
     FILL(I_SPRITE, 7, sprite_put_brush);

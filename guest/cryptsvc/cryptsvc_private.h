@@ -6,5 +6,10 @@
 #include <mime/win32/rpc.h>
 
 extern RPC_IF_HANDLE keysvc_s_ifspec;
+extern RPC_IF_HANDLE catdb_s_ifspec;
+
+void *WINAPI MIDL_user_allocate(size_t size);
+void WINAPI MIDL_user_free(void *p);
+void CatDbCleanup(void);
 
 #endif

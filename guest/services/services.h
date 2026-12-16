@@ -9,6 +9,7 @@
 #define MIME_SERVICES_H
 
 #include <mime/scm.h>
+#include <mime/ntapi.h>
 #include <mime/win32/winsvc.h>
 #include <mime/win32/winnls.h>
 #include <mime/win32/rpc.h>
@@ -173,6 +174,8 @@ struct SERVICE {
     ULONGLONG LastFailureTick;
     PSECURITY_DESCRIPTOR Sd;
     NOTIFY *Notify;
+    WNF_STATE_NAME StatusWnf;
+    WNF_STATE_NAME ConfigWnf;
     ULONGLONG Stamp; /* when the state last changed, for notifications. */
 };
 
@@ -303,6 +306,8 @@ DWORD DbCheckParameters(BOOL creating, const WCHAR *name, DWORD type, DWORD star
 void DbRemove(SERVICE *s);
 HKEY DbOpenKey(const WCHAR *name, REGSAM access, BOOL create);
 WCHAR *DbReadString(HKEY key, const WCHAR *value, DWORD *chars);
+WCHAR *DbReadMuiString(HKEY key, const WCHAR *value);
+WCHAR *DbReadDisplayName(HKEY key);
 BOOL DbReadDword(HKEY key, const WCHAR *value, DWORD *out);
 DWORD DbWriteString(HKEY key, const WCHAR *value, const WCHAR *text, DWORD type);
 DWORD DbWriteDword(HKEY key, const WCHAR *value, DWORD data);
@@ -339,6 +344,9 @@ DWORD RunWaitState(SERVICE *s, DWORD wanted, DWORD timeout);
 void NotifyServiceChanged(SERVICE *s, DWORD old_state);
 void NotifyServiceDeleting(SERVICE *s, BOOL gone);
 void NotifyCreatedDeleted(const WCHAR *name, BOOL created);
+void NotifyServiceConfigChanged(SERVICE *s);
+void NotifyServiceFree(SERVICE *s);
+DWORD NotifyGetWnfName(SERVICE *s, DWORD level, WNF_STATE_NAME *out);
 DWORD NotifyRegister(CLIENT *client, SCHANDLE *handle, UINT64 block, DWORD mask, DWORD version, DWORD *status_out);
 void NotifyClientGone(CLIENT *client);
 DWORD NotifyAttach(CLIENT *client, HANDLE pipe);
@@ -423,6 +431,8 @@ DWORD SspiRedeem(DWORD pid, const UCHAR *id, UINT64 *handle);
 void BootStart(void);
 DWORD BootAcceptConfiguration(void);
 void TriggerStart(void);
+/* trigger.c: the triggers of the key of a service, as RQueryServiceConfigEx gives them. */
+DWORD TriggerWriteInfo(HKEY service, SCM_WRITER *w);
 void ShutdownInit(void);
 void TimerAdd(DWORD delay, void (*callback)(void *), void *context);
 void TimerInit(void);

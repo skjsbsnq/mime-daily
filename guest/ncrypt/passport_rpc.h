@@ -15,4 +15,9 @@ LONG PassportSet(NCRYPT_HANDLE h, LPCWSTR property, BYTE *input, DWORD size, DWO
 LONG PassportSign(NCRYPT_HANDLE h, void *padding, BYTE *hash, DWORD bytes, BYTE *out, DWORD size, DWORD *used, DWORD flags);
 LONG PassportExport(NCRYPT_HANDLE h, LPCWSTR type, BYTE *out, DWORD size, DWORD *used, DWORD flags);
 BOOL PassportIsKey(NCRYPT_HANDLE h);
+LONG PassportImport(NCRYPT_HANDLE h, NCRYPT_KEY_HANDLE unwrap, LPCWSTR type, void *params, NCRYPT_KEY_HANDLE *out,
+                    PBYTE data, DWORD size, DWORD flags);
+LONG PassportDecrypt(NCRYPT_HANDLE h, PBYTE input, DWORD size, void *padding, PBYTE output, DWORD capacity,
+                     DWORD *result, DWORD flags);
+LONG PassportSecretAgreement(NCRYPT_HANDLE priv, NCRYPT_HANDLE pub, NCRYPT_SECRET_HANDLE *out, DWORD flags);
 #endif

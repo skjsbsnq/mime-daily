@@ -192,6 +192,14 @@ ULONG64 ScreenHostSerial(void)
     return mix;
 }
 
+ULONG64 ScreenWindowHostSerial(WND *w)
+{
+    WND *top = WndTopLevel(w);
+    if (!top || top == WndDesktop() || !presents_through_host(top))
+        return 0;
+    return tree_serial(top, top, 0);
+}
+
 /*
  * where a window is drawn on a canvas: the canvas coordinates of its top left corner and how many canvas pixels cover a
  * pixel of its surface, num per den. a window that is not aware is drawn at 96 dpi and covers more of the screen.
@@ -249,11 +257,11 @@ static void shown_rect(WND *w, RECT *out)
 
 /* draw a surface rectangle on a canvas whose first pixel has screen coordinates origin. */
 static void compose_surface(PUCHAR bits, LONG stride, POINT shift, const RECT *r, const PLACE *place, WND *w,
-                            SURFACE *s)
+                            SURFACE *s, BOOLEAN ignore_alpha)
 {
     LONG ox = place->Origin.x, oy = place->Origin.y;
     /* plain windows are opaque regardless of GDI alpha; layered and shaped windows retain their alpha. */
-    BOOLEAN blend = see_through(w);
+    BOOLEAN blend = !ignore_alpha && see_through(w);
     LONG x0 = W32Max(r->left, ox), x1 = W32Min(r->right, ox + placed(s->Width, place));
     for (LONG y = r->top; y < r->bottom; y++) {
         LONG sy = (LONG)((LONG64)(y - oy) * place->Den / place->Num);
@@ -485,9 +493,9 @@ static void compose_tree(const COMPOSE *cx, WND *parent)
  * the host, each in its client area. the host image of a window is read once for all rectangles.
  */
 static void compose_window(PUCHAR bits, LONG stride, POINT shift, const REGION *vis, WND *w, const PLACE *place,
-                           BOOLEAN host_pixels)
+                           BOOLEAN host_pixels, BOOLEAN ignore_alpha)
 {
-    SURFACE *s = w->Present ? w->Present : w->Surface;
+    SURFACE *s = !ignore_alpha && w->Present ? w->Present : w->Surface;
     ULONG affinity = w->DisplayAffinity;
     if (affinity == 0x11)
         return;
@@ -503,9 +511,10 @@ static void compose_window(PUCHAR bits, LONG stride, POINT shift, const REGION *
     }
     BOOLEAN layers = host_pixels && presents_through_host(w);
     /* a window that is made transparent shows the images in it over what is under it, which is kept from before. */
-    LAYERFX effects;
+    LAYERFX effects = {.Alpha = 255};
     UNDER under = {};
-    layer_effects(w, &effects);
+    if (!ignore_alpha)
+        layer_effects(w, &effects);
     BOOLEAN transparent = layers && (effects.Alpha != 255 || effects.Keyed) && vis->Count;
     if (transparent) {
         under.Box = vis->Rects[0];
@@ -527,7 +536,7 @@ static void compose_window(PUCHAR bits, LONG stride, POINT shift, const REGION *
     }
     if (s)
         for (ULONG i = 0; i < vis->Count; i++)
-            compose_surface(bits, stride, shift, &vis->Rects[i], place, w, s);
+            compose_surface(bits, stride, shift, &vis->Rects[i], place, w, s, ignore_alpha);
     if (!layers) {
         W32Free(under.Bits);
         return;
@@ -881,7 +890,7 @@ void ScreenCompose(const RECT *area)
     while (planned--) {
         PLACE place = place_on_screen(plans[planned].Window);
         compose_window(screen->Bits, screen->Stride, g_screen_origin, &plans[planned].Visible, plans[planned].Window,
-                       &place, TRUE);
+                       &place, TRUE, FALSE);
         draw_border(screen, &plans[planned].Visible, plans[planned].Window);
         RgnFree(&plans[planned].Visible);
     }
@@ -895,8 +904,8 @@ void ScreenCompose(const RECT *area)
  * full window or client area in a BGRA canvas starting at that corner. output is opaque; layered pixels blend over
  * black.
  */
-BOOLEAN ScreenWindowPixels(WND *w, BOOLEAN client_only, BOOLEAN host_pixels, PUCHAR bits, LONG stride, LONG width,
-                           LONG height)
+BOOLEAN ScreenWindowPixels(WND *w, BOOLEAN client_only, BOOLEAN host_pixels, BOOLEAN ignore_alpha, PUCHAR bits,
+                           LONG stride, LONG width, LONG height)
 {
     WND *top = WndTopLevel(w);
     if (!top || top == WndDesktop())
@@ -913,7 +922,7 @@ BOOLEAN ScreenWindowPixels(WND *w, BOOLEAN client_only, BOOLEAN host_pixels, PUC
     RECT r;
     PLACE place = place_in_window(top);
     if (RectIntersect(&r, &area, &top->WindowRect) && RgnSetRect(&vis, &r))
-        compose_window(bits, stride, shift, &vis, top, &place, host_pixels);
+        compose_window(bits, stride, shift, &vis, top, &place, host_pixels, ignore_alpha);
     RgnFree(&vis);
     for (LONG y = 0; y < height; y++) {
         ULONG *row = (ULONG *)(bits + (LONG_PTR)y * stride);

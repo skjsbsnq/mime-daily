@@ -4,6 +4,71 @@
  * opens, and whoever finds an entry of a dead process drops it.
  */
 #include "rpcrt4_private.h"
+#define SCTRIGGER_CLIENT_ONLY 1
+#include "services/trigger.h"
+
+/* the generated trigger client owns its stub allocator; rpcrt4 keeps no MIDL user allocator of its own. */
+void *WINAPI MIDL_user_allocate(size_t size)
+{
+    return HeapAlloc(GetProcessHeap(), 0, size);
+}
+
+void WINAPI MIDL_user_free(void *p)
+{
+    HeapFree(GetProcessHeap(), 0, p);
+}
+
+#define TRIGGERS_KEY \
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\NetworkServiceTriggers\\Triggers\\bc90d167-9470-4139-a9ba-be0bbbf5b74d"
+
+static void ep_guid_text(const UUID *g, WCHAR *out, size_t chars)
+{
+    _snwprintf(out, chars, L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", g->Data1, g->Data2, g->Data3,
+               g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3], g->Data4[4], g->Data4[5], g->Data4[6], g->Data4[7]);
+}
+
+/*
+ * a network endpoint trigger: a client asks the mapper for an interface no server has registered yet, and the
+ * manager starts the services whose trigger names it. the mapper here is in-process, so it calls the manager's
+ * sctrigger endpoint directly and looks the table up again once the service has registered its endpoint.
+ */
+static BOOL ep_raise_trigger(const RPC_SYNTAX_IDENTIFIER *interface_id, const UUID *object)
+{
+    static const GUID event = {0xbc90d167, 0x9470, 0x4139, {0xa9, 0xba, 0xbe, 0x0b, 0xbb, 0xf5, 0xb7, 0x4d}};
+    static const UUID nil;
+    WCHAR data[80], path[240];
+    ep_guid_text(&interface_id->SyntaxGUID, data, ARRAYSIZE(data));
+    BOOL has_object = object && !RpcpIsNil(object);
+    if (has_object) {
+        data[36] = L':';
+        ep_guid_text(object, data + 37, ARRAYSIZE(data) - 37);
+    }
+    _snwprintf(path, ARRAYSIZE(path), TRIGGERS_KEY L"\\%ls", data);
+    path[ARRAYSIZE(path) - 1] = 0;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key)) {
+        if (!has_object)
+            return FALSE;
+        return ep_raise_trigger(interface_id, &nil);
+    }
+    RegCloseKey(key);
+    RPC_WSTR text = nullptr;
+    RPC_BINDING_HANDLE binding = nullptr;
+    unsigned long error = ERROR_NOT_FOUND;
+    if (!RpcStringBindingComposeW(nullptr, (RPC_WSTR)L"ncalrpc", nullptr, (RPC_WSTR)L"sctrigger", nullptr, &text) &&
+        !RpcBindingFromStringBindingW(text, &binding)) {
+        __try {
+            error = sctrigger_Raise(binding, (GUID *)&event, data);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            error = GetExceptionCode();
+        }
+    }
+    if (binding)
+        RpcBindingFree(&binding);
+    if (text)
+        RpcStringFreeW(&text);
+    return !error;
+}
 
 #define EP_COUNT 256
 #define EP_MAGIC 0x31505045u
@@ -112,12 +177,9 @@ static BOOL same_if(const EP_ENTRY *e, const RPC_SYNTAX_IDENTIFIER *id, ULONG ve
     }
 }
 
-RPC_STATUS RpcpEpResolve(BINDING *b, const RPC_SYNTAX_IDENTIFIER *interface_id)
+static RPC_STATUS ep_resolve_table(BINDING *b, const RPC_SYNTAX_IDENTIFIER *interface_id)
 {
-    RPC_STATUS status = table_open();
-    if (status)
-        return EPT_S_NOT_REGISTERED;
-    status = EPT_S_NOT_REGISTERED;
+    RPC_STATUS status = EPT_S_NOT_REGISTERED;
     table_lock();
     for (ULONG i = 0; i < EP_COUNT; i++) {
         EP_ENTRY *e = &g_table->Entries[i];
@@ -142,6 +204,20 @@ RPC_STATUS RpcpEpResolve(BINDING *b, const RPC_SYNTAX_IDENTIFIER *interface_id)
         break;
     }
     table_unlock();
+    return status;
+}
+
+RPC_STATUS RpcpEpResolve(BINDING *b, const RPC_SYNTAX_IDENTIFIER *interface_id)
+{
+    RPC_STATUS status = table_open();
+    if (status)
+        return EPT_S_NOT_REGISTERED;
+    status = ep_resolve_table(b, interface_id);
+    if (status == RPC_S_OK)
+        return status;
+    if ((!b->Endpoint || !*b->Endpoint) && b->Protseq && !_wcsicmp(b->Protseq, L"ncalrpc") &&
+        ep_raise_trigger(interface_id, &b->Object))
+        status = ep_resolve_table(b, interface_id);
     return status;
 }
 

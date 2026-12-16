@@ -6,6 +6,7 @@
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +78,8 @@ typedef struct UiWindow {
     bool shown;
     bool tray_anchored, tray_menu;
     bool popup;          /* created as a popup of its owner. */
+    bool layer;          /* placed on an output via wlr-layer-shell. */
+    bool layer_dismiss;  /* transient tray/popup menu that dismisses on clicks outside. */
     struct wl_subsurface *panel; /* and as a subsurface of it, which the compositor stacks with the owner. */
     uint32_t owner;
     bool fullscreen;
@@ -98,6 +101,7 @@ typedef struct UiWindow {
     bool self_sized; /* its program sizes it under the pointer with no sizing frame, so the compositor may too. */
     bool size_recheck;     /* check the size after the guest request has had time to complete. */
     double popup_scale;    /* a popup is shown at the scale of its owner. */
+    double layer_scale;    /* a layer surface is shown at the scale of its monitor. */
     char want_app_id[200]; /* requested application id and the id currently on the toplevel. */
     char set_app_id[200];
     double wheel_x, wheel_y;
@@ -136,6 +140,8 @@ static bool g_says_maximized; /* the compositor calls every window maximized, se
 typedef struct HostMonitor {
     uint32_t id;
     double scale;
+    int32_t hx, hy, hw, hh;
+    int32_t uw, uh;
     MimeRect logical; /* global Wayland coordinates, before the guest layout is applied. */
     MimeMonitor info;
 } HostMonitor;
@@ -275,7 +281,7 @@ static double surface_stretch(const MimeWinConfig *c)
 static bool held_at_minimum(const UiWindow *w, double gw, double gh)
 {
     const MimeWinConfig *c = &w->config;
-    if (w->popup || (c->flags & MIME_WIN_MINIMIZED))
+    if (w->popup || w->layer || (c->flags & MIME_WIN_MINIMIZED))
         return false;
     double scale = config_scale(c);
     bool larger = gw / scale > w->logical_width + 1 || gh / scale > w->logical_height + 1;
@@ -289,7 +295,9 @@ static Fit window_fit(const UiWindow *w)
     Fit fit = {1.0 / config_scale(&w->config), 0, 0};
     if (w->popup && w->popup_scale > 0)
         fit.scale = w->popup_scale;
-    if (w->popup || w->logical_width <= 0 || w->logical_height <= 0)
+    else if (w->layer && w->layer_scale > 0)
+        fit.scale = w->layer_scale;
+    if (w->popup || w->layer || w->logical_width <= 0 || w->logical_height <= 0)
         return fit;
     MimeRect host = host_part(&w->config);
     double gw = host.right - host.left, gh = host.bottom - host.top;
@@ -422,6 +430,7 @@ typedef struct Box {
 typedef struct Placed {
     uint32_t id;
     Box bounds, usable; /* in the compositor's coordinates. */
+    int32_t usable_w, usable_h;
     double scale;
     int32_t width, height; /* guest pixels. */
     int32_t x, y;
@@ -531,9 +540,14 @@ static void update_display(void)
             usable_y = o->work_y;
             usable_w = o->work_width;
             usable_h = o->work_height;
+        } else {
+            usable_w = o->usable_w > 0 ? o->usable_w : o->width;
+            usable_h = o->usable_h > 0 ? o->usable_h : o->height;
         }
         m->bounds = (Box){o->x, o->y, o->width, o->height};
         m->usable = (Box){usable_x, usable_y, usable_w, usable_h};
+        m->usable_w = usable_w;
+        m->usable_h = usable_h;
         m->scale = o->scale;
         m->width = (int32_t)lround(m->bounds.w * m->scale);
         m->height = (int32_t)lround(m->bounds.h * m->scale);
@@ -554,6 +568,12 @@ static void update_display(void)
         const Placed *m = &d[i];
         h->id = m->id;
         h->scale = m->scale;
+        h->hx = m->bounds.x;
+        h->hy = m->bounds.y;
+        h->hw = m->bounds.w;
+        h->hh = m->bounds.h;
+        h->uw = m->usable_w;
+        h->uh = m->usable_h;
         h->logical = (MimeRect){m->bounds.x, m->bounds.y, m->bounds.x + m->bounds.w, m->bounds.y + m->bounds.h};
         MimeMonitor *o = &h->info;
         o->flags = i == 0 ? MIME_MONITOR_PRIMARY : 0;
@@ -705,10 +725,9 @@ uint32_t mime_ui_get_monitors(MimeMonitor *monitors, uint32_t capacity)
     return count < capacity ? count : capacity;
 }
 
-/* returns the display with the largest overlap. */
-static uint32_t display_of_rect(const MimeRect *r)
+static bool monitor_of_rect(const MimeRect *r, HostMonitor *out)
 {
-    uint32_t best = 0;
+    int best = -1;
     int64_t best_area = -1;
     pthread_mutex_lock(&g_monitor_lock);
     for (uint32_t i = 0; i < g_monitor_count; i++) {
@@ -718,11 +737,53 @@ static uint32_t display_of_rect(const MimeRect *r)
         int64_t area = w > 0 && h > 0 ? w * h : 0;
         if (area > best_area) {
             best_area = area;
-            best = g_monitors[i].id;
+            best = (int)i;
+        }
+    }
+    if (best >= 0 && out)
+        *out = g_monitors[best];
+    pthread_mutex_unlock(&g_monitor_lock);
+    return best >= 0;
+}
+
+/* returns the display with the largest overlap. */
+static uint32_t display_of_rect(const MimeRect *r)
+{
+    HostMonitor m;
+    return monitor_of_rect(r, &m) ? m.id : 0;
+}
+
+bool mime_ui_screen_to_guest(int32_t hx, int32_t hy, int32_t *gx, int32_t *gy)
+{
+    bool found = false;
+    pthread_mutex_lock(&g_monitor_lock);
+    for (uint32_t i = 0; i < g_monitor_count; i++) {
+        const HostMonitor *h = &g_monitors[i];
+        if (hx >= h->hx && hx < h->hx + h->hw && hy >= h->hy && hy < h->hy + h->hh) {
+            int32_t lx = hx - h->hx;
+            int32_t ly = hy - h->hy;
+            int32_t pad_x = h->hw - h->uw;
+            int32_t pad_y = h->hh - h->uh;
+            if (pad_y > 0) {
+                if (ly >= h->uh - 12)
+                    ly = h->hh - 1;
+                else if (ly <= pad_y + 12)
+                    ly = 0;
+            }
+            if (pad_x > 0) {
+                if (lx >= h->uw - 12)
+                    lx = h->hw - 1;
+                else if (lx <= pad_x + 12)
+                    lx = 0;
+            }
+            *gx = h->info.rect.left + (int32_t)lround(lx * h->scale);
+            *gy = h->info.rect.top + (int32_t)lround(ly * h->scale);
+            found = true;
+            break;
         }
     }
     pthread_mutex_unlock(&g_monitor_lock);
-    return best;
+    return found;
 }
 
 static bool work_center_of_rect(const MimeRect *r, int *cx, int *cy)
@@ -973,6 +1034,14 @@ static void emit_key(UiWindow *w, uint32_t key, bool down, bool repeat)
     /* letter keys take the virtual key of the letter they type in the host layout, like windows layouts do. */
     if (g_layout_known && k->scan < MIME_KEYBOARD_KEYS)
         ev.vk = g_layout.vk[k->scan];
+    /* without NumLock or with Shift held, keypad keys act as navigation keys, as win32k translates them. */
+    if (!(mods & MIME_MOD_NUM) || (mods & MIME_MOD_SHIFT)) {
+        static const uint8_t moves[10] = {0x2D, 0x23, 0x28, 0x22, 0x25, 0x0C, 0x27, 0x24, 0x26, 0x21};
+        if (ev.vk >= 0x60 && ev.vk <= 0x69)
+            ev.vk = moves[ev.vk - 0x60];
+        else if (ev.vk == 0x6E)
+            ev.vk = 0x2E;
+    }
     ev.scancode = k->scan;
     ev.modifiers = mods;
     if (repeat)
@@ -1212,16 +1281,6 @@ static void show_host(UiWindow *w)
 
 static void destroy_layers(UiWindow *w);
 
-static bool has_open_popup(const UiWindow *w)
-{
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        UiWindow *popup = window_slot(i);
-        if (popup && popup->used && popup->popup && popup->window && popup->shown && popup->owner == w->id)
-            return true;
-    }
-    return false;
-}
-
 static void destroy_host_window(UiWindow *w)
 {
     bool had_vk = w->vk;
@@ -1254,15 +1313,101 @@ static void popup_place(const UiWindow *owner, const MimeWinConfig *cfg, int *x,
     *y = (int)lround(fit.y + (cfg->rect.top + host.top - owner->config.rect.top - oh.top) * fit.scale);
 }
 
-static UiWindow *popup_anchor(MimeWlWindow *focus, const UiWindow *w, const MimeRect *rect, bool inside)
+static bool on_any_monitor(const MimeRect *r)
+{
+    bool hit = false;
+    pthread_mutex_lock(&g_monitor_lock);
+    uint32_t count = g_monitor_count;
+    for (uint32_t i = 0; i < count; i++) {
+        const MimeRect *m = &g_monitors[i].info.rect;
+        if (r->left < m->right && r->right > m->left && r->top < m->bottom && r->bottom > m->top) {
+            hit = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_monitor_lock);
+    return count == 0 || hit;
+}
+
+static _Atomic uint64_t g_tray_click_ms;
+
+void mime_ui_tray_clicked(void)
+{
+    atomic_store_explicit(&g_tray_click_ms, now_ms(), memory_order_relaxed);
+}
+
+static bool is_layer(const MimeWinConfig *cfg)
+{
+    if (!mime_wl_has_layer_shell())
+        return false;
+    if (cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_MAXIMIZED | MIME_WIN_MINIMIZED | MIME_WIN_APPWINDOW))
+        return false;
+    if (cfg->flags & MIME_WIN_TOOL)
+        return true;
+    return (cfg->flags & (MIME_WIN_BARE | MIME_WIN_TOPMOST)) == (MIME_WIN_BARE | MIME_WIN_TOPMOST);
+}
+
+static double layer_shown_scale(const MimeWinConfig *cfg)
+{
+    MimeRect host = host_part(cfg);
+    MimeRect screen = {cfg->rect.left + host.left, cfg->rect.top + host.top, cfg->rect.left + host.right,
+                       cfg->rect.top + host.bottom};
+    HostMonitor m;
+    double scale = monitor_of_rect(&screen, &m) && m.scale > 0 ? m.scale : config_scale(cfg);
+    return 1.0 / scale;
+}
+
+/* places an unowned overlay on its monitor anchored to its nearest edges, avoiding desktop panels. */
+static void place_overlay(UiWindow *w, const MimeWinConfig *cfg)
+{
+    MimeRect host = host_part(cfg);
+    MimeRect screen = {cfg->rect.left + host.left, cfg->rect.top + host.top, cfg->rect.left + host.right,
+                       cfg->rect.top + host.bottom};
+    HostMonitor m;
+    bool have = monitor_of_rect(&screen, &m);
+    MimeRect mr = have ? m.info.rect : (MimeRect){0, 0, (int32_t)g_display.width, (int32_t)g_display.height};
+    double scale = have && m.scale > 0 ? m.scale : config_scale(cfg);
+    int dl = (int)lround((screen.left - mr.left) / scale);
+    int dr = (int)lround((mr.right - screen.right) / scale);
+    int dt = (int)lround((screen.top - mr.top) / scale);
+    int db = (int)lround((mr.bottom - screen.bottom) / scale);
+    uint32_t anchor = 0;
+    int m_top = 0, m_right = 0, m_bottom = 0, m_left = 0;
+    if (dr < dl) {
+        anchor |= MIME_WL_ANCHOR_RIGHT;
+        m_right = MIME_MAX(dr, 0);
+    } else {
+        anchor |= MIME_WL_ANCHOR_LEFT;
+        m_left = MIME_MAX(dl, 0);
+    }
+    if (db < dt) {
+        anchor |= MIME_WL_ANCHOR_BOTTOM;
+        m_bottom = MIME_MAX(db, 0);
+    } else {
+        anchor |= MIME_WL_ANCHOR_TOP;
+        m_top = MIME_MAX(dt, 0);
+    }
+    bool overlay = (cfg->flags & MIME_WIN_TOPMOST) != 0;
+    bool noinput = (cfg->flags & MIME_WIN_NOINPUT) != 0;
+    bool interactive = !(cfg->flags & MIME_WIN_NOACTIVATE) && !noinput;
+    mime_wl_window_layer(w->window, have ? m.id : 0, anchor, m_top, m_right, m_bottom, m_left, overlay, interactive,
+                         noinput, w->layer_dismiss);
+}
+
+static UiWindow *popup_anchor(MimeWlWindow *focus, const UiWindow *w, const MimeWinConfig *cfg, bool inside)
 {
     UiWindow *a = ui_of(focus);
     while (a && a->popup)
         a = a->owner ? find_window(a->owner) : nullptr;
     if (!a || a == w || !a->window || !a->shown || (a->config.flags & MIME_WIN_MINIMIZED))
         return nullptr;
+    if (mime_wl_has_layer_shell() && cfg->process_id && a->config.process_id &&
+        a->config.process_id != cfg->process_id && (a->fullscreen || (cfg->flags & MIME_WIN_NOACTIVATE)))
+        return nullptr;
     const MimeRect *r = &a->config.rect;
-    if (inside && (rect->left >= r->right || rect->right <= r->left || rect->top >= r->bottom || rect->bottom <= r->top))
+    const MimeRect *rect = &cfg->rect;
+    if (inside && (rect->left > r->right + 16 || rect->right < r->left - 16 || rect->top > r->bottom + 16 ||
+                   rect->bottom < r->top - 16))
         return nullptr;
     return a;
 }
@@ -1291,18 +1436,24 @@ static UiWindow *popup_owner(const UiWindow *w, const MimeWinConfig *cfg)
      */
     if (!(cfg->flags & MIME_WIN_TOOL) && !menu)
         return nullptr;
+    /* an overlay already placed as a layer surface stays one while it moves or animates. */
+    if (w->layer && w->window && w->shown && is_layer(cfg))
+        return nullptr;
     /* the one found first is kept. */
     UiWindow *kept = w->popup && w->window && w->owner ? find_window(w->owner) : nullptr;
     if (kept && kept->window && kept->shown)
         return kept;
+    bool layer = is_layer(cfg);
+    if (layer && (now_ms() - atomic_load_explicit(&g_tray_click_ms, memory_order_relaxed)) < 2000)
+        return nullptr;
     MimeWlWindow *mouse = mime_wl_pointer_focus(), *keys = mime_wl_keyboard_focus();
-    UiWindow *a = popup_anchor(mouse, w, &cfg->rect, true);
-    if (!a)
-        a = popup_anchor(keys, w, &cfg->rect, true);
-    if (!a)
-        a = popup_anchor(mouse, w, &cfg->rect, false);
-    if (!a)
-        a = popup_anchor(keys, w, &cfg->rect, false);
+    UiWindow *a = popup_anchor(mouse, w, cfg, true);
+    if (!a && !(layer && (cfg->flags & MIME_WIN_NOACTIVATE)))
+        a = popup_anchor(keys, w, cfg, true);
+    if (!a && !layer)
+        a = popup_anchor(mouse, w, cfg, false);
+    if (!a && !layer)
+        a = popup_anchor(keys, w, cfg, false);
     return a;
 }
 
@@ -1335,14 +1486,15 @@ static void place_panel(UiWindow *w, const UiWindow *owner, const MimeWinConfig 
     mime_wl_window_commit_state(owner->window);
 }
 
-/* menus and tooltips become owner-relative popups on Wayland; other windows become toplevels. */
-static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *owner, bool panel)
+/* menus and tooltips become owner-relative popups or output-anchored layers on Wayland; other windows become toplevels. */
+static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *owner, bool panel, bool layer)
 {
     MimeRect host = host_part(cfg);
     double scale = config_scale(cfg);
     bool popup = owner != nullptr;
     w->popup_scale = popup ? window_fit(owner).scale : 0;
-    double shown = popup ? w->popup_scale : 1.0 / scale;
+    w->layer_scale = layer ? layer_shown_scale(cfg) : 0;
+    double shown = popup ? w->popup_scale : layer ? w->layer_scale : 1.0 / scale;
     int width = MIME_MAX(1, (int)lround((host.right - host.left) * shown));
     int height = MIME_MAX(1, (int)lround((host.bottom - host.top) * shown));
     void *user = (void *)(uintptr_t)w->id;
@@ -1366,6 +1518,10 @@ static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *
         /* neither takes the keyboard: it stays with the window the compositor gave it to, and so does its text input. */
         w->window = mime_wl_window_create((cfg->flags & MIME_WIN_NOINPUT) ? MIME_WL_TOOLTIP : MIME_WL_POPUP, owner->window,
                                           x, y, width, height, user);
+    } else if (layer) {
+        w->window = mime_wl_window_create(MIME_WL_LAYER, nullptr, 0, 0, width, height, user);
+        if (w->window)
+            place_overlay(w, cfg);
     } else {
         w->window = mime_wl_window_create(MIME_WL_TOPLEVEL, nullptr, 0, 0, width, height, user);
     }
@@ -1374,11 +1530,12 @@ static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *
         return false;
     }
     w->popup = popup;
-    w->says_maximized = g_says_maximized && !popup;
-    w->owner = popup ? owner->id : cfg->owner_id;
+    w->layer = layer;
+    w->says_maximized = g_says_maximized && !popup && !layer;
+    w->owner = popup ? owner->id : layer ? 0 : cfg->owner_id;
     w->draw_key = 0;
     update_pixel_size(w);
-    UiWindow *parent = !popup && cfg->owner_id ? find_window(cfg->owner_id) : nullptr;
+    UiWindow *parent = !popup && !layer && cfg->owner_id ? find_window(cfg->owner_id) : nullptr;
     if (!w->tray_anchored && parent && parent->window)
         mime_wl_window_parent(w->window, parent->window);
     return true;
@@ -1776,9 +1933,19 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     while (owner && !panel && owner->panel)
         owner = owner->owner ? find_window(owner->owner) : nullptr;
     bool want_popup = owner != nullptr;
+    bool want_layer = !want_popup && !w->tray_anchored && !panel && is_layer(cfg);
+    if (want_layer && (sized.flags & MIME_WIN_VISIBLE)) {
+        MimeRect h = host_part(cfg);
+        MimeRect screen = {cfg->rect.left + h.left, cfg->rect.top + h.top, cfg->rect.left + h.right,
+                           cfg->rect.top + h.bottom};
+        if (!on_any_monitor(&screen))
+            sized.flags &= ~(uint32_t)MIME_WIN_VISIBLE;
+    }
+    if (want_layer && (sized.flags & MIME_WIN_VISIBLE) && (!w->window || !w->shown))
+        w->layer_dismiss = (now_ms() - atomic_load_explicit(&g_tray_click_ms, memory_order_relaxed)) < 2000;
     bool prepare_popup = (cfg->flags & MIME_WIN_PREPARE) && want_popup && !panel;
-    if (w->window &&
-        (want_popup != w->popup || (w->popup && w->owner != owner->id) || panel != (w->panel != nullptr))) {
+    if (w->window && (want_popup != w->popup || want_layer != w->layer || (w->popup && w->owner != owner->id) ||
+                      panel != (w->panel != nullptr))) {
         destroy_host_window(w);
         /* the new host window is not shown yet. */
         w->shown = false;
@@ -1803,9 +1970,9 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     if (!w->window && !(cfg->flags & MIME_WIN_VISIBLE) && !prepare_popup)
         return;
     bool fresh = !w->window;
-    if (fresh && !create_host_window(w, cfg, owner, panel))
+    if (fresh && !create_host_window(w, cfg, owner, panel, want_layer))
         return;
-    if (fresh && !w->popup && !w->panel && !w->tray_anchored && !w->owner &&
+    if (fresh && !w->popup && !w->panel && !w->layer && !w->tray_anchored && !w->owner &&
         !(cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_MAXIMIZED)) && mime_wl_has_placement_anchor()) {
         int cx, cy;
         if (work_center_of_rect(&cfg->rect, &cx, &cy)) {
@@ -1837,6 +2004,10 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         shown = window_fit(owner).scale;
         size_changed = size_changed || shown != w->popup_scale;
         w->popup_scale = shown;
+    } else if (w->layer) {
+        shown = layer_shown_scale(cfg);
+        size_changed = size_changed || shown != w->layer_scale;
+        w->layer_scale = shown;
     }
     if (size_changed && w->interactive_until <= now_ms() && !minimized) {
         w->want_w = MIME_MAX(1, (int)lround((host.right - host.left) * shown));
@@ -1848,11 +2019,11 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
      * a compositor that tiles the window keeps its size and sends no event: the guest is told of the size kept, which
      * new limits may let it take.
      */
-    if ((size_changed || limits_changed) && !fresh && !w->popup && !minimized && !w->size_recheck) {
+    if ((size_changed || limits_changed) && !fresh && !w->popup && !w->layer && !minimized && !w->size_recheck) {
         w->size_recheck = true;
         mime_wl_timer(260, size_recheck_main, (void *)(uintptr_t)w->id);
     }
-    if (!w->popup && (limits_changed || fresh) && !minimized) {
+    if (!w->popup && !w->layer && (limits_changed || fresh) && !minimized) {
         /* the compositor sizes a window the guest lets be sized, within the limits of its program. */
         int dw = (cfg->rect.right - cfg->rect.left) - (host.right - host.left);
         int dh = (cfg->rect.bottom - cfg->rect.top) - (host.bottom - host.top);
@@ -1873,6 +2044,8 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         int x, y;
         popup_place(owner, cfg, &x, &y);
         mime_wl_window_position(w->window, x, y);
+    } else if (w->layer) {
+        place_overlay(w, cfg);
     }
     /* the compositor places a top level window itself, and stacks it. */
 
@@ -1900,7 +2073,7 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         if (opening) {
             mark_dirty(w);
             /* a window that opens maximized is told so before the compositor sizes it. */
-            if (!w->says_maximized && !w->popup)
+            if (!w->says_maximized && !w->popup && !w->layer)
                 mime_wl_window_maximize(w->window, (cfg->flags & (MIME_WIN_MAXIMIZED | MIME_WIN_FULLSCREEN)) ==
                                                        MIME_WIN_MAXIMIZED);
             show_host(w);
@@ -1908,7 +2081,7 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         }
         if (was_minimized)
             unminimize(w, (cfg->flags & MIME_WIN_ACTIVATE) != 0);
-        else if (cfg->flags & MIME_WIN_ACTIVATE)
+        else if ((cfg->flags & MIME_WIN_ACTIVATE) && !(cfg->flags & MIME_WIN_NOACTIVATE))
             raise_window(w);
         w->shown = true;
         /* Wayland may have cleared its minimized bit before the guest restored.
@@ -1931,13 +2104,13 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     }
     bool fullscreen = (cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE)) == (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE);
     /* matches the guest's maximized state on the window's monitor. */
-    bool maximize = !fullscreen && !w->popup && (cfg->flags & (MIME_WIN_MAXIMIZED | MIME_WIN_VISIBLE)) ==
+    bool maximize = !fullscreen && !w->popup && !w->layer && (cfg->flags & (MIME_WIN_MAXIMIZED | MIME_WIN_VISIBLE)) ==
                                                     (MIME_WIN_MAXIMIZED | MIME_WIN_VISIBLE);
     if (maximize && !w->maximized)
         set_maximized(w, true);
-    else if (!maximize && w->maximized && !w->popup && !fullscreen)
+    else if (!maximize && w->maximized && !w->popup && !w->layer && !fullscreen)
         set_maximized(w, false);
-    if (fullscreen != w->fullscreen && !w->popup) {
+    if (fullscreen != w->fullscreen && !w->popup && !w->layer) {
         w->fullscreen = fullscreen;
         w->fullscreen_ms = now_ms();
         if (fullscreen) {
@@ -2730,7 +2903,7 @@ static void movesize_main(void *arg)
     void *seat;
     uint32_t serial;
     m->status = MIME_HC_STATUS_UNSUPPORTED;
-    if (w && w->window && w->shown && !w->popup && !w->fullscreen && m->edge <= 8 &&
+    if (w && w->window && w->shown && !w->popup && !w->layer && !w->fullscreen && m->edge <= 8 &&
         mime_ui_pointer_press(&seat, &serial)) {
         bool ok;
         if (!m->edge) {
@@ -3460,7 +3633,7 @@ static void release_resize_center_main(void *arg)
  */
 static void report_size(UiWindow *w)
 {
-    if (!w->window || w->popup || w->fullscreen || !w->configured || !w->shown || w->bogus_size)
+    if (!w->window || w->popup || w->layer || w->fullscreen || !w->configured || !w->shown || w->bogus_size)
         return;
     uint64_t now = now_ms();
     int logical_w, logical_h;
@@ -3507,7 +3680,7 @@ static void report_size(UiWindow *w)
 /* tells the guest which monitor a window is on, as the compositor shows it. */
 static void report_window_display(UiWindow *w, uint32_t display)
 {
-    if (w->popup || !display || w->display == display)
+    if (w->popup || w->layer || !display || w->display == display)
         return;
     int index = monitor_index(display);
     if (index < 0)
@@ -3537,7 +3710,9 @@ static void displays_changed(void *arg)
         /* the indices of the windows' displays moved with the list. */
         for (int i = 0; i < MAX_WINDOWS; i++) {
             UiWindow *w = window_slot(i);
-            if (w && w->used && w->window && w->shown && !w->popup) {
+            if (w && w->used && w->window && w->shown && w->layer) {
+                place_overlay(w, &w->config);
+            } else if (w && w->used && w->window && w->shown && !w->popup) {
                 w->display = 0;
                 report_window_display(w, mime_wl_window_output(w->window));
             }
@@ -3639,8 +3814,7 @@ static void on_focus(MimeWlWindow *window, bool gained)
 {
     before_event(false, false);
     UiWindow *w = ui_of(window);
-    /* a popup that grabs the keyboard takes it from its owner without the guest's window losing the activation. */
-    if (!w || w->popup || (!gained && has_open_popup(w)))
+    if (!w || w->popup)
         return;
     MimeInputEvent ev = {.type = MIME_INPUT_WINDOW_FOCUS, .window_id = w->id, .x = gained};
     emit(&ev);
@@ -3668,7 +3842,7 @@ static void on_restored(UiWindow *w)
         w->maximized = false;
         if (w->config.flags & MIME_WIN_MAXIMIZED) {
             request_window_state(w, 9);
-        } else if (!w->popup && !w->fullscreen) {
+        } else if (!w->popup && !w->layer && !w->fullscreen) {
             /* the guest restored it. kwin leaves the size of a window it restores to the client. */
             MimeRect host = host_part(&w->config);
             double scale = config_scale(&w->config);
@@ -3683,7 +3857,7 @@ static void on_restored(UiWindow *w)
 static void on_fullscreen(UiWindow *w, bool enter)
 {
     /* report compositor changes, skipping echoes of guest requests. */
-    if (w->popup || w->fullscreen == enter || now_ms() - w->fullscreen_ms <= 500)
+    if (w->popup || w->layer || w->fullscreen == enter || now_ms() - w->fullscreen_ms <= 500)
         return;
     w->fullscreen = enter;
     MimeInputEvent ev = {.type = MIME_INPUT_WINDOW_FULLSCREEN, .window_id = w->id, .flags = enter};
@@ -3725,10 +3899,10 @@ static void on_state(MimeWlWindow *window, MimeWlState state)
          * a window nobody maximized, called so as it opens or as it leaves the whole screen: the compositor says it of
          * every window.
          */
-        if (!w->popup && !w->maximized && !(w->config.flags & MIME_WIN_MAXIMIZED) &&
+        if (!w->popup && !w->layer && !w->maximized && !(w->config.flags & MIME_WIN_MAXIMIZED) &&
             (now_ms() - w->shown_ms < 1000 || now_ms() - w->fullscreen_ms < 1000))
             w->says_maximized = g_says_maximized = true;
-        if (!w->popup && !w->says_maximized) {
+        if (!w->popup && !w->layer && !w->says_maximized) {
             w->maximized = true;
             if (!(w->config.flags & MIME_WIN_MAXIMIZED) && !w->fullscreen)
                 request_window_state(w, 3);

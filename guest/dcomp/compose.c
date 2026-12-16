@@ -206,13 +206,52 @@ void DcOutputRelease(DcOutput *output)
     memset(output, 0, sizeof(*output));
 }
 
-/* the swap chain matches the client area and is remade when the window resizes. */
-static HRESULT ensure_output(DcTarget *t, DcGpu *gpu, UINT width, UINT height, BOOL retry_native)
+/*
+ * how many times 80 nits the white of standard content is on the monitor of a window, while that monitor shows high
+ * dynamic range.
+ */
+static BOOL hdr_white(HWND hwnd, float *white)
+{
+    MONITORINFOEXW info = {.cbSize = sizeof(info)};
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&info))
+        return FALSE;
+    MIME_MONITOR_INFO list[MIME_USER_MAX_MONITORS];
+    ULONG count = (ULONG)NtUserCallTwoParam((ULONG_PTR)list, MIME_USER_MAX_MONITORS, MIME_TWOPARAM_GETMONITORS);
+    for (ULONG i = 0; i < count && i < MIME_USER_MAX_MONITORS; i++)
+        if (!wcscmp(list[i].Device, info.szDevice) && (list[i].Flags & MIME_MONITORINFOF_HDR)) {
+            *white = (list[i].Color.WhiteNits ? list[i].Color.WhiteNits / 1e4f : 203.0f) / 80.0f;
+            return TRUE;
+        }
+    return FALSE;
+}
+
+/*
+ * the swap chain matches the client area and is remade when the window resizes. it holds scRGB when the tree shows
+ * floats on a monitor of high dynamic range, as the dwm composes there, and sRGB otherwise.
+ */
+static HRESULT ensure_output(DcTarget *t, DcGpu *gpu, UINT width, UINT height, BOOL retry_native, BOOL wide)
 {
     DcOutput *o = &t->output;
+    DXGI_FORMAT format = wide ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     HRESULT hr;
+    if (o->wide != wide) {
+        release((IUnknown *)o->rtv);
+        release((IUnknown *)o->back);
+        release((IUnknown *)o->staging);
+        release((IUnknown *)o->swapchain);
+        o->rtv = nullptr;
+        o->back = nullptr;
+        o->staging = nullptr;
+        o->swapchain = nullptr;
+        o->staging_pending = FALSE;
+        o->opaque_active = FALSE;
+        o->retry_native = FALSE;
+        o->composed = FALSE;
+        o->width = o->height = 0;
+    }
     if (!o->swapchain && o->back && (o->width != width || o->height != height))
         DcOutputRelease(o);
+    o->wide = wide;
     if (o->staging && (o->width != width || o->height != height)) {
         release((IUnknown *)o->staging);
         o->staging = nullptr;
@@ -239,7 +278,7 @@ static HRESULT ensure_output(DcTarget *t, DcGpu *gpu, UINT width, UINT height, B
         DXGI_SWAP_CHAIN_DESC1 desc = {};
         desc.Width = width;
         desc.Height = height;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 2;
@@ -380,6 +419,7 @@ static HRESULT present_staging(DcTarget *t, DcGpu *gpu, const MIME_OPAQUE_PRESEN
 typedef struct DcDraw {
     ID3D11ShaderResourceView *view;
     BOOL linear;
+    BOOL scrgb;
     BOOL owned_view;
     int blend;
     float constants[CB_REGISTERS * 4];
@@ -411,9 +451,15 @@ typedef struct DcBuild {
     BYTE *bits;
     DcDraw *draws;
     UINT draw_count, draw_capacity;
+    UINT64 hash;
     HRESULT error;
     UINT64 sample_serial;
 } DcBuild;
+
+static void hash_mix(UINT64 *h, UINT64 v)
+{
+    *h = (*h ^ (v + 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+}
 
 /* multiplies 3x2 affine matrices, a applies first. */
 static void affine_multiply(float out[6], const float a[6], const float b[6])
@@ -617,6 +663,7 @@ static void draw_content(DcBuild *c, const DcVisualState *s, const DcWalk *walk,
     for (int j = 0; j < 4; j++)
         cb[124 + j] = color[16 + j];
     d->view = frame.view;
+    d->scrgb = frame.scrgb;
     d->owned_view = !solid && content && content->ordinary;
     if (d->owned_view)
         d->view->lpVtbl->AddRef(d->view);
@@ -628,11 +675,12 @@ static void draw_content(DcBuild *c, const DcVisualState *s, const DcWalk *walk,
                                                                               : BLEND_OVER;
 }
 
-static void walk(DcBuild *c, const DcVisual *visual, const DcWalk *parent, UINT depth)
+static void walk(DcBuild *c, DcVisual *visual, const DcWalk *parent, UINT depth)
 {
     const DcVisualState *s = &visual->committed;
     if (!s->visible || depth > MAX_DEPTH)
         return;
+    hash_mix(&c->hash, visual->base.device->commit_count);
     DcWalk w = *parent;
     float local[16];
     DcMatrixIdentity(local);
@@ -692,8 +740,59 @@ static void walk(DcBuild *c, const DcVisual *visual, const DcWalk *parent, UINT 
             w.clip_count++;
         }
     }
-    if (s->content || (s->layout.on && s->layout.solid))
+    if (s->content || (s->layout.on && s->layout.solid)) {
         draw_content(c, s, &w, s->content);
+        if (s->content) {
+            hash_mix(&c->hash, s->content->capture_seq);
+            hash_mix(&c->hash, (UINT64)s->content->capture_width << 32 | s->content->capture_height);
+        }
+    }
+    if (visual->shared_data) {
+        const DcSharedVisualData *sd = visual->shared_data;
+        hash_mix(&c->hash, (UINT64)(ULONG)sd->seq);
+        if (sd->target_pid == GetCurrentProcessId() && sd->target_id) {
+            DcTarget *remote = DcTargetTryRefById(sd->target_id);
+            if (remote) {
+                DcDevice *rdev = remote->base.device;
+                BOOL diff = rdev != visual->base.device;
+                if (diff)
+                    DcDeviceLock(rdev);
+                if (remote->root_committed)
+                    walk(c, remote->root_committed, &w, depth + 1);
+                if (diff)
+                    DcDeviceUnlock(rdev);
+                DcObjectRelease(&remote->base);
+            }
+        } else if (sd->source_hwnd) {
+            HWND hwnd = (HWND)(ULONG_PTR)sd->source_hwnd;
+            if (visual->shared_hwnd != hwnd || !visual->shared_content) {
+                if (visual->shared_content) {
+                    DcContentUnref(visual->shared_content);
+                    visual->shared_content = nullptr;
+                }
+                visual->shared_hwnd = hwnd;
+                if (IsWindow(hwnd))
+                    DcContentForHwnd(visual->base.device, hwnd, &visual->shared_content);
+            }
+            if (visual->shared_content) {
+                DcWalk sw = w;
+                float sm[16];
+                DcMatrixIdentity(sm);
+                sm[0] = sd->scale_x > 0.0f ? sd->scale_x : 1.0f;
+                sm[5] = sd->scale_y > 0.0f ? sd->scale_y : 1.0f;
+                sm[12] = sd->offset_x;
+                sm[13] = sd->offset_y;
+                DcMatrixMultiply(sw.matrix, sm, w.matrix);
+                DcVisualState dummy = {};
+                dummy.visible = TRUE;
+                dummy.opacity.value = 1.0f;
+                draw_content(c, &dummy, &sw, visual->shared_content);
+                hash_mix(&c->hash, visual->shared_content->capture_seq);
+                hash_mix(&c->hash,
+                         (UINT64)visual->shared_content->capture_width << 32 | visual->shared_content->capture_height);
+            }
+        }
+    }
     for (UINT i = 0; i < s->child_count; i++)
         walk(c, s->children[i], &w, depth + 1);
 }
@@ -1021,6 +1120,8 @@ static HRESULT compose(DcTarget *t, BOOL new_frame)
 {
     DcDevice *d = t->base.device;
     t->needs_compose = FALSE;
+    if (t->shared_data)
+        return S_FALSE;
     RECT client;
     if (!IsWindow(t->hwnd) || !GetClientRect(t->hwnd, &client) || IsRectEmpty(&client)) {
         DcTargetDropDirect(t);
@@ -1071,15 +1172,7 @@ static HRESULT compose(DcTarget *t, BOOL new_frame)
     BOOL retry_native = o->retry_native || (o->opaque_active &&
         (!eligible || o->opaque_window_generation != target.WindowGeneration ||
          o->opaque_monitor_generation != target.MonitorGeneration));
-    HRESULT hr = ensure_output(t, gpu, width, height, retry_native);
-    if (hr == DXGI_ERROR_UNSUPPORTED && !o->swapchain) {
-        hr = prepare_staging(t, gpu, width, height, &target);
-        if (SUCCEEDED(hr))
-            hr = ensure_output(t, gpu, width, height, FALSE);
-    }
-    if (FAILED(hr))
-        return hr;
-
+    HRESULT hr;
     DcBuild c = {t, gpu, DcNow(), width, height};
     if (d->ordinary_count)
         c.sample_serial = ++d->sample_serial;
@@ -1095,6 +1188,30 @@ static HRESULT compose(DcTarget *t, BOOL new_frame)
     if (FAILED(c.error)) {
         hr = c.error;
         goto free_draws;
+    }
+    /* floats are scRGB and the rest sRGB: each goes to the space of the swap chain, which cuts scRGB at white. */
+    BOOL wide = FALSE;
+    float white = 1.0f;
+    for (UINT i = 0; i < c.draw_count && !wide; i++)
+        wide = c.draws[i].scrgb;
+    wide = wide && hdr_white(t->hwnd, &white);
+    hr = ensure_output(t, gpu, width, height, retry_native, wide);
+    if (FAILED(hr) && wide) {
+        wide = FALSE;
+        white = 1.0f;
+        hr = ensure_output(t, gpu, width, height, FALSE, FALSE);
+    }
+    if (hr == DXGI_ERROR_UNSUPPORTED && !o->swapchain && !wide) {
+        hr = prepare_staging(t, gpu, width, height, &target);
+        if (SUCCEEDED(hr))
+            hr = ensure_output(t, gpu, width, height, FALSE, FALSE);
+    }
+    if (FAILED(hr))
+        goto free_draws;
+    o->white = white;
+    for (UINT i = 0; i < c.draw_count; i++) {
+        c.draws[i].constants[26] = wide ? (c.draws[i].scrgb ? 0.0f : 1.0f) : (c.draws[i].scrgb ? 2.0f : 0.0f);
+        c.draws[i].constants[27] = white;
     }
 
     if (gpu->multithread)
@@ -1185,6 +1302,8 @@ HRESULT DcComposeAll(DcDevice *device, BOOL changed)
 {
     HRESULT result = S_OK;
     for (DcTarget *t = device->targets; t; t = t->next_in_device) {
+        if (t->shared_data)
+            continue;
         MIME_OPAQUE_PRESENT placement;
         BOOL opaque_changed = t->output.opaque_active &&
             (!NtUserCallHwndParam(t->hwnd, (ULONG_PTR)&placement, MIME_HWNDPARAM_PREPAREOPAQUE) ||
@@ -1201,6 +1320,175 @@ HRESULT DcComposeAll(DcDevice *device, BOOL changed)
         }
     }
     return result;
+}
+
+static BOOL find_shared_hwnd(const DcVisual *v, UINT64 now, const float parent_m[16], HWND *out_hwnd, float *ox,
+                             float *oy, float *sx, float *sy, UINT depth)
+{
+    if (!v || depth > MAX_DEPTH)
+        return FALSE;
+    const DcVisualState *s = &v->committed;
+    if (!s->visible)
+        return FALSE;
+    float local[16], shift[16], m[16];
+    DcMatrixIdentity(local);
+    if (s->transform_kind == 1)
+        DcTransformMatrix(s->transform, now, local);
+    else if (s->transform_kind == 2 || s->transform_kind == 3)
+        memcpy(local, s->matrix, sizeof(local));
+    DcMatrixIdentity(shift);
+    shift[12] = DcFloatValue(&s->offset_x, now);
+    shift[13] = DcFloatValue(&s->offset_y, now);
+    shift[14] = DcFloatValue(&s->offset_z, now);
+    DcMatrixMultiply(local, local, shift);
+    DcMatrixMultiply(m, local, parent_m);
+    if (s->content && s->content->kind == DCC_HWND && s->content->hwnd) {
+        *out_hwnd = s->content->hwnd;
+        *sx = m[0] > 0.0f ? m[0] : 1.0f;
+        *sy = m[5] > 0.0f ? m[5] : 1.0f;
+        *ox = m[12];
+        *oy = m[13];
+        return TRUE;
+    }
+    if (v->shared_data && v->shared_data->source_hwnd) {
+        *out_hwnd = (HWND)(ULONG_PTR)v->shared_data->source_hwnd;
+        *sx = (v->shared_data->scale_x > 0.0f ? v->shared_data->scale_x : 1.0f) * (m[0] > 0.0f ? m[0] : 1.0f);
+        *sy = (v->shared_data->scale_y > 0.0f ? v->shared_data->scale_y : 1.0f) * (m[5] > 0.0f ? m[5] : 1.0f);
+        *ox = m[12] + v->shared_data->offset_x * (m[0] > 0.0f ? m[0] : 1.0f);
+        *oy = m[13] + v->shared_data->offset_y * (m[5] > 0.0f ? m[5] : 1.0f);
+        return TRUE;
+    }
+    for (UINT i = 0; i < s->child_count; i++)
+        if (find_shared_hwnd(s->children[i], now, m, out_hwnd, ox, oy, sx, sy, depth + 1))
+            return TRUE;
+    return FALSE;
+}
+
+void DcTargetPublishShared(DcTarget *t)
+{
+    DcSharedVisualData *sd = t->shared_data;
+    if (!sd)
+        return;
+    if (sd->owner_pid != GetCurrentProcessId()) {
+        float ident[16];
+        DcMatrixIdentity(ident);
+        HWND hwnd = nullptr;
+        float ox = 0.0f, oy = 0.0f, sx = 1.0f, sy = 1.0f;
+        if (t->root_committed && find_shared_hwnd(t->root_committed, DcNow(), ident, &hwnd, &ox, &oy, &sx, &sy, 0)) {
+            sd->offset_x = ox;
+            sd->offset_y = oy;
+            sd->scale_x = sx;
+            sd->scale_y = sy;
+            sd->source_hwnd = (UINT64)(ULONG_PTR)hwnd;
+        } else {
+            sd->source_hwnd = 0;
+        }
+    }
+    InterlockedIncrement(&sd->seq);
+}
+
+HRESULT DcComposeVisualToTexture(DcVisual *visual, ID3D11Texture2D *target, UINT64 *serial, INT32 *out_w, INT32 *out_h)
+{
+    if (!visual || !target)
+        return E_INVALIDARG;
+    D3D11_TEXTURE2D_DESC td = {};
+    target->lpVtbl->GetDesc(target, &td);
+    if (!td.Width || !td.Height)
+        return S_FALSE;
+    ID3D11Device *d3d = nullptr;
+    target->lpVtbl->GetDevice(target, &d3d);
+    if (!d3d)
+        return E_FAIL;
+    DcGpu *gpu = gpu_for(visual->base.device, d3d);
+    if (!gpu) {
+        d3d->lpVtbl->Release(d3d);
+        return E_FAIL;
+    }
+    DcBuild c = {nullptr, gpu, DcNow(), td.Width, td.Height};
+    hash_mix(&c.hash, (UINT64)td.Width << 32 | td.Height);
+    DcWalk w = {};
+    DcMatrixIdentity(w.matrix);
+    w.opacity = 1.0f;
+    w.interpolation = DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR;
+    w.composite = DCOMPOSITION_COMPOSITE_MODE_SOURCE_OVER;
+    w.backface = DCOMPOSITION_BACKFACE_VISIBILITY_VISIBLE;
+    walk(&c, visual, &w, 0);
+    if (FAILED(c.error)) {
+        if (c.draws)
+            HeapFree(GetProcessHeap(), 0, c.draws);
+        d3d->lpVtbl->Release(d3d);
+        return c.error;
+    }
+    hash_mix(&c.hash, c.draw_count);
+    UINT64 h = c.hash ? c.hash : 1;
+    if (serial && *serial && *serial == h) {
+        if (c.draws)
+            HeapFree(GetProcessHeap(), 0, c.draws);
+        d3d->lpVtbl->Release(d3d);
+        return S_FALSE;
+    }
+    ID3D11RenderTargetView *rtv = nullptr;
+    HRESULT hr = d3d->lpVtbl->CreateRenderTargetView(d3d, (ID3D11Resource *)target, nullptr, &rtv);
+    if (FAILED(hr)) {
+        if (c.draws)
+            HeapFree(GetProcessHeap(), 0, c.draws);
+        d3d->lpVtbl->Release(d3d);
+        return hr;
+    }
+    for (UINT i = 0; i < c.draw_count; i++) {
+        c.draws[i].constants[26] = c.draws[i].scrgb ? 2.0f : 0.0f;
+        c.draws[i].constants[27] = 1.0f;
+    }
+    if (gpu->multithread)
+        gpu->multithread->lpVtbl->Enter(gpu->multithread);
+    ID3D11DeviceContext *ctx = gpu->deferred;
+    const float clear[4] = {0, 0, 0, 0};
+    D3D11_VIEWPORT viewport = {0, 0, (float)td.Width, (float)td.Height, 0.0f, 1.0f};
+    ctx->lpVtbl->OMSetRenderTargets(ctx, 1, &rtv, nullptr);
+    ctx->lpVtbl->RSSetViewports(ctx, 1, &viewport);
+    ctx->lpVtbl->RSSetState(ctx, gpu->rasterizer);
+    ctx->lpVtbl->ClearRenderTargetView(ctx, rtv, clear);
+    ctx->lpVtbl->IASetPrimitiveTopology(ctx, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ctx->lpVtbl->VSSetShader(ctx, gpu->vs, nullptr, 0);
+    ctx->lpVtbl->PSSetShader(ctx, gpu->ps, nullptr, 0);
+    ctx->lpVtbl->VSSetConstantBuffers(ctx, 0, 1, &gpu->constants);
+    ctx->lpVtbl->PSSetConstantBuffers(ctx, 0, 1, &gpu->constants);
+    for (UINT i = 0; i < c.draw_count; i++) {
+        const DcDraw *draw = &c.draws[i];
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if (FAILED(ctx->lpVtbl->Map(ctx, (ID3D11Resource *)gpu->constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            continue;
+        memcpy(mapped.pData, draw->constants, sizeof(draw->constants));
+        ctx->lpVtbl->Unmap(ctx, (ID3D11Resource *)gpu->constants, 0);
+        ctx->lpVtbl->PSSetShaderResources(ctx, 0, 1, &draw->view);
+        ctx->lpVtbl->PSSetSamplers(ctx, 0, 1, &gpu->samplers[draw->linear ? 1 : 0]);
+        ctx->lpVtbl->OMSetBlendState(ctx, gpu->blends[draw->blend], nullptr, 0xFFFFFFFF);
+        ctx->lpVtbl->Draw(ctx, 4, 0);
+    }
+    ID3D11ShaderResourceView *none = nullptr;
+    ctx->lpVtbl->PSSetShaderResources(ctx, 0, 1, &none);
+    ctx->lpVtbl->OMSetRenderTargets(ctx, 0, nullptr, nullptr);
+    ID3D11CommandList *list = nullptr;
+    hr = ctx->lpVtbl->FinishCommandList(ctx, FALSE, &list);
+    if (SUCCEEDED(hr)) {
+        gpu->immediate->lpVtbl->ExecuteCommandList(gpu->immediate, list, TRUE);
+        list->lpVtbl->Release(list);
+    }
+    if (gpu->multithread)
+        gpu->multithread->lpVtbl->Leave(gpu->multithread);
+    rtv->lpVtbl->Release(rtv);
+    if (c.draws)
+        HeapFree(GetProcessHeap(), 0, c.draws);
+    d3d->lpVtbl->Release(d3d);
+    if (SUCCEEDED(hr)) {
+        if (serial)
+            *serial = h;
+        if (out_w)
+            *out_w = (INT32)td.Width;
+        if (out_h)
+            *out_h = (INT32)td.Height;
+    }
+    return hr;
 }
 
 static BOOL uses_source(const DcVisual *visual, IUnknown *source, UINT depth)
@@ -1241,15 +1529,64 @@ void WINAPI DcSourceNotify(void *context, IUnknown *source)
 
 /* ------------------------------------------------------------------ reading back */
 
+static float half_value(USHORT h)
+{
+    UINT exponent = h >> 10 & 31, mantissa = h & 1023;
+    float v;
+    if (!exponent) {
+        v = (float)mantissa / 16777216.0f;
+    } else if (exponent == 31) {
+        v = mantissa ? 0.0f : 65504.0f;
+    } else {
+        v = 1.0f + (float)mantissa / 1024.0f;
+        for (UINT e = exponent; e < 15; e++)
+            v *= 0.5f;
+        for (UINT e = exponent; e > 15; e--)
+            v *= 2.0f;
+    }
+    return h & 0x8000 ? -v : v;
+}
+
+/* the sRGB byte of a linear value, cut at white. */
+static BYTE srgb_byte(float v)
+{
+    if (!(v > 0.0f))
+        return 0;
+    if (v >= 1.0f)
+        return 255;
+    double e = v * 12.92;
+    if (v >= 0.0031308f) {
+        /* the power of 5/12 as the cube root of the fifth power, by newton, and two square roots. */
+        double fifth = (double)v * v * v * v * v, root = v;
+        for (int i = 0; i < 24; i++)
+            root = (2.0 * root + fifth / (root * root)) / 3.0;
+        e = 1.055 * DcSqrt(DcSqrt(root)) - 0.055;
+    }
+    return (BYTE)(e * 255.0 + 0.5);
+}
+
+/* a row of the scRGB back buffer as the premultiplied BGRA bytes a swap chain of sRGB would hold. */
+static void read_wide(BYTE *out, const USHORT *in, UINT count, float white)
+{
+    for (UINT x = 0; x < count; x++, in += 4, out += 4) {
+        float a = half_value(in[3]);
+        a = a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a;
+        float k = a > 0.0f ? a : 1.0f;
+        for (UINT i = 0; i < 3; i++)
+            out[2 - i] = (BYTE)((float)srgb_byte(half_value(in[i]) / (k * white)) * k + 0.5f);
+        out[3] = (BYTE)(a * 255.0f + 0.5f);
+    }
+}
+
 /* Read either the ordinary compositor output or a stable snapshot of a direct source. */
 static HRESULT read_texture(ID3D11Device *device, ID3D11Texture2D *texture, DXGI_FORMAT format, BOOL opaque,
-                            const RECT *r, void *pixels, UINT pitch)
+                            BOOL wide, float white, const RECT *r, void *pixels, UINT pitch)
 {
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = r->right - r->left;
     desc.Height = r->bottom - r->top;
     desc.MipLevels = desc.ArraySize = 1;
-    desc.Format = format;
+    desc.Format = wide ? DXGI_FORMAT_R16G16B16A16_FLOAT : format;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -1272,7 +1609,9 @@ static HRESULT read_texture(ID3D11Device *device, ID3D11Texture2D *texture, DXGI
         for (UINT y = 0; y < desc.Height; y++) {
             const BYTE *from = (const BYTE *)mapped.pData + (SIZE_T)y * mapped.RowPitch;
             BYTE *to = (BYTE *)pixels + (SIZE_T)y * pitch;
-            if (format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            if (wide) {
+                read_wide(to, (const USHORT *)from, desc.Width, white);
+            } else if (format == DXGI_FORMAT_R8G8B8A8_UNORM) {
                 for (UINT x = 0; x < desc.Width; x++, from += 4, to += 4) {
                     to[0] = from[2];
                     to[1] = from[1];
@@ -1324,7 +1663,7 @@ HRESULT DcReadTarget(DcTarget *t, const RECT *rect, void *pixels, UINT pitch)
         ID3D11Device *device;
         texture->lpVtbl->GetDevice(texture, &device);
         HRESULT hr = read_texture(device, texture, frame.ViewFormat, frame.AlphaMode == DXGI_ALPHA_MODE_IGNORE,
-                                  &r, pixels, pitch);
+                                  FALSE, 1.0f, &r, pixels, pitch);
         device->lpVtbl->Release(device);
         release(frame.Texture);
         return hr;
@@ -1335,5 +1674,6 @@ HRESULT DcReadTarget(DcTarget *t, const RECT *rect, void *pixels, UINT pitch)
                    (SIZE_T)(r.right - r.left) * 4);
         return S_OK;
     }
-    return read_texture(o->device, o->back, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, &r, pixels, pitch);
+    return read_texture(o->device, o->back, o->wide ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM,
+                        FALSE, o->wide, o->white, &r, pixels, pitch);
 }

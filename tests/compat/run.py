@@ -26,6 +26,7 @@ CASES = {
     "batch28-dcomp": ["kernel32", "user32", "dxgi", "d3d11", "dcomp", "win32u", "msvcrt"],
     "batch28-opaque-present": ["kernel32", "user32", "gdi32", "win32u", "msvcrt"],
     "batch19-local-rpc": ["kernel32", "advapi32", "ntdll", "rpcrt4", "ncrypt", "bcrypt", "msvcrt"],
+    "u5-service-contracts": ["kernel32", "advapi32", "rpcrt4", "wintrust", "bcrypt", "msvcrt"],
     "keyed-event-rendezvous": ["kernel32", "ntdll"],
     "game-timer-contract": ["kernel32", "ntdll", "winmm", "msvcrt"],
     "wsi-mailbox-lifecycle": ["kernel32", "user32", "d3d11", "dxgi"],

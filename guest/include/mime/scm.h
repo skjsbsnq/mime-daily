@@ -47,6 +47,7 @@ enum {
     SCM_OP_GET_KEY_NAME,
     SCM_OP_BOOT_CONFIG_STATUS,
     SCM_OP_NOTIFY_ATTACH, /* the connection stays open to deliver notification completions. */
+    SCM_OP_QUERY_SERVICE_CONFIG, /* RI_ScQueryServiceConfig: raw strings or the WNF name of a service. */
     /* from a service process. */
     SCM_OP_OPEN_CHANNEL = 64,
     SCM_OP_SET_STATUS,

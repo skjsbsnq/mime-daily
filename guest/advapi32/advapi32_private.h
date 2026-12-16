@@ -654,6 +654,9 @@ BOOL AdvLookupSid(const SID *sid, PWSTR name, DWORD name_size, PWSTR domain, DWO
 /* scm.c: the name and start reason of the service a status handle of this process belongs to. */
 DWORD AdvScStatusHandleInfo(HANDLE handle, WCHAR *name, DWORD name_chars, DWORD *start_reason);
 
+/* scm.c: RI_ScQueryServiceConfig over the SCM transport, allocating the raw config or WNF name. */
+DWORD ScmQueryServiceConfig(PVOID handle, DWORD level, PVOID *config);
+
 /* sddl.c: the pieces of the condition and operand text conversions sechost exports. */
 DWORD AdvConditionCompile(PCWSTR text, const SDDL_CONTEXT *context, PVOID *binary, DWORD *size, PCWSTR *end);
 DWORD AdvConditionToString(const BYTE *binary, DWORD size, const SDDL_CONTEXT *context, PWSTR *result, DWORD *types);

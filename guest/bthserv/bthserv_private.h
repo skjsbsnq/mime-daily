@@ -6,6 +6,7 @@
 #include <mime/win32/rpc.h>
 
 extern RPC_IF_HANDLE BthServ_s_ifspec;
+extern RPC_IF_HANDLE BthGatt_s_ifspec;
 RPC_STATUS BthStartBluetoothControl(void);
 void BthStopBluetoothControl(void);
 

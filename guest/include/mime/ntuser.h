@@ -920,6 +920,7 @@ enum {
  */
 #define MIME_CAPTURE_WINDOW_TARGET 0x80000000u
 #define MIME_CAPTURE_TARGET_CLIENT 0x40000000u
+#define MIME_CAPTURE_TARGET_RAW 0x20000000u
 typedef struct MIME_CAPTURE_OPEN {
     ULONG Monitor; /* the monitor index, or the window. */
     ULONG Flags;
@@ -952,6 +953,7 @@ typedef struct MIME_CAPTURE_SHAPE {
 /* PW_CLIENTONLY, and PW_RENDERFULLCONTENT, which includes what the window's process presented through the host. */
 #define MIME_CAPTURE_CLIENT_ONLY 0x1
 #define MIME_CAPTURE_FULL_CONTENT 0x2
+#define MIME_CAPTURE_RAW_CONTENT 0x4
 typedef struct MIME_CAPTURE_WINDOW {
     ULONG Flags;
     ULONG Width, Height;

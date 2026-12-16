@@ -250,10 +250,7 @@ ADVAPI DWORD WINAPI I_QueryTagInformation(PVOID machine, DWORD level, PVOID para
 
 ADVAPI DWORD WINAPI I_ScQueryServiceConfig(PVOID handle, DWORD level, PVOID *config)
 {
-    (void)handle;
-    (void)level;
-    (void)config;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    return ScmQueryServiceConfig(handle, level, config);
 }
 
 ADVAPI DWORD WINAPI I_ScSendPnPMessage(PVOID a1, ULONGLONG a2, DWORD message, DWORD flags, int *data, PVOID a6)

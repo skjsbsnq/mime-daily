@@ -1,0 +1,4 @@
+LIBRARY GraphicsCapture.dll
+EXPORTS
+    DllCanUnloadNow @1 PRIVATE
+    DllGetActivationFactory @2 PRIVATE

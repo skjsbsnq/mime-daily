@@ -3,11 +3,26 @@
  * state or services are created or deleted. completions go down a pipe the client keeps open.
  */
 #include "services.h"
+#include <mime/ntapi.h>
+#include <mime/ntrtl.h>
 
 static NOTIFY *g_manager_notifies;
 static NOTIFY *g_queue_head, *g_queue_tail;
 static HANDLE g_queue_event;
 static BOOL g_notifier_started;
+static WNF_STATE_NAME g_db_wnf;
+
+static BOOL wnf_valid(WNF_STATE_NAME name)
+{
+    return name.Data[0] != 0 || name.Data[1] != 0;
+}
+
+static void wnf_publish_status(SERVICE *s, DWORD bit)
+{
+    if (!wnf_valid(s->StatusWnf))
+        return;
+    RtlPublishWnfStateData(s->StatusWnf, nullptr, &bit, sizeof(bit), nullptr);
+}
 
 static void queue_completion(NOTIFY *n)
 {
@@ -70,6 +85,7 @@ void NotifyServiceChanged(SERVICE *s, DWORD old_state)
     if (state < 1 || state > 7)
         return;
     DWORD bit = 1u << (state - 1);
+    wnf_publish_status(s, bit);
     for (NOTIFY *n = s->Notify, *next; n; n = next) {
         next = n->Next;
         if (n->Mask & bit)
@@ -80,6 +96,7 @@ void NotifyServiceChanged(SERVICE *s, DWORD old_state)
 /* the service is marked for deletion or gone: requests for a state fail. */
 void NotifyServiceDeleting(SERVICE *s, BOOL gone)
 {
+    wnf_publish_status(s, gone ? SERVICE_NOTIFY_DELETED : SERVICE_NOTIFY_DELETE_PENDING);
     for (NOTIFY *n = s->Notify, *next; n; n = next) {
         next = n->Next;
         if (n->Mask & SERVICE_NOTIFY_DELETE_PENDING)
@@ -91,6 +108,8 @@ void NotifyServiceDeleting(SERVICE *s, BOOL gone)
 
 void NotifyCreatedDeleted(const WCHAR *name, BOOL created)
 {
+    if (wnf_valid(g_db_wnf))
+        RtlPublishWnfStateData(g_db_wnf, nullptr, nullptr, 0, nullptr);
     DWORD bit = created ? SERVICE_NOTIFY_CREATED : SERVICE_NOTIFY_DELETED;
     DWORD chars = (DWORD)wcslen(name) + 2;
     WCHAR *names = SvcAllocZero(chars * sizeof(WCHAR));
@@ -103,6 +122,59 @@ void NotifyCreatedDeleted(const WCHAR *name, BOOL created)
             complete(n, ERROR_SUCCESS, bit, nullptr, names, chars);
     }
     SvcFree(names);
+}
+
+void NotifyServiceConfigChanged(SERVICE *s)
+{
+    if (wnf_valid(s->ConfigWnf))
+        RtlPublishWnfStateData(s->ConfigWnf, nullptr, nullptr, 0, nullptr);
+}
+
+void NotifyServiceFree(SERVICE *s)
+{
+    if (wnf_valid(s->StatusWnf)) {
+        NtDeleteWnfStateName(&s->StatusWnf);
+        s->StatusWnf.Data[0] = s->StatusWnf.Data[1] = 0;
+    }
+    if (wnf_valid(s->ConfigWnf)) {
+        NtDeleteWnfStateName(&s->ConfigWnf);
+        s->ConfigWnf.Data[0] = s->ConfigWnf.Data[1] = 0;
+    }
+}
+
+DWORD NotifyGetWnfName(SERVICE *s, DWORD level, WNF_STATE_NAME *out)
+{
+    WNF_STATE_NAME *slot = nullptr;
+    if (level == 2)
+        slot = &g_db_wnf;
+    else if (level == 3)
+        slot = &s->StatusWnf;
+    else if (level == 4)
+        slot = &s->ConfigWnf;
+    else
+        return ERROR_INVALID_LEVEL;
+    if (!wnf_valid(*slot)) {
+        WNF_STATE_NAME name = {};
+        NTSTATUS st = NtCreateWnfStateName(&name, WnfTemporaryStateName, WnfDataScopeSystem, FALSE, nullptr,
+                                           sizeof(DWORD), nullptr);
+        if (!NT_SUCCESS(st))
+            return RtlNtStatusToDosError(st);
+        *slot = name;
+        if (level == 3) {
+            DWORD bit = SERVICE_NOTIFY_DELETE_PENDING;
+            if (!s->MarkedForDelete) {
+                SERVICE_STATUS_PROCESS snap;
+                RunStatusSnapshot(s, &snap);
+                DWORD state = snap.dwCurrentState;
+                bit = state >= 1 && state <= 7 ? 1u << (state - 1) : 0;
+            }
+            wnf_publish_status(s, bit);
+        } else {
+            RtlPublishWnfStateData(name, nullptr, nullptr, 0, nullptr);
+        }
+    }
+    *out = *slot;
+    return ERROR_SUCCESS;
 }
 
 /* completes at once when the service is already in a wanted state. */

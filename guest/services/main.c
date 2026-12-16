@@ -469,8 +469,10 @@ static DWORD op_change_config(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
     DWORD tag = 0;
     error = DbChange(s, type, start, error_control, path, group, want_tag ? &tag : nullptr, dependencies, dep_chars,
                      account, password, display);
-    if (!error)
+    if (!error) {
         ScmPutU32(w, tag);
+        NotifyServiceConfigChanged(s);
+    }
 done:
     SvcFree(path);
     SvcFree(group);
@@ -655,8 +657,10 @@ static DWORD op_change_config2(CLIENT *cl, SCM_READER *r)
         break;
     }
     RegCloseKey(key);
-    if (!error)
+    if (!error) {
         s->Stamp = ++g_stamp;
+        NotifyServiceConfigChanged(s);
+    }
     return error;
 }
 
@@ -683,7 +687,7 @@ static DWORD op_query_config(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
     WCHAR *path = DbReadString(key, L"ImagePath", nullptr);
     WCHAR *group = DbReadString(key, L"Group", nullptr);
     WCHAR *account = DbReadString(key, L"ObjectName", nullptr);
-    WCHAR *display = DbReadString(key, L"DisplayName", nullptr);
+    WCHAR *display = DbReadDisplayName(key);
     WCHAR *services = DbReadString(key, L"DependOnService", nullptr);
     WCHAR *groups = DbReadString(key, L"DependOnGroup", nullptr);
     RegCloseKey(key);
@@ -726,6 +730,65 @@ static DWORD op_query_config(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
     return ERROR_SUCCESS;
 }
 
+static WCHAR *read_raw_string(HKEY key, const WCHAR *value)
+{
+    DWORD type = 0, size = 0;
+    if (RegQueryValueExW(key, value, nullptr, &type, nullptr, &size) != ERROR_SUCCESS)
+        return nullptr;
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || size < sizeof(WCHAR))
+        return nullptr;
+    WCHAR *text = SvcAllocZero(size + sizeof(WCHAR));
+    if (!text)
+        return nullptr;
+    if (RegQueryValueExW(key, value, nullptr, &type, (BYTE *)text, &size) != ERROR_SUCCESS) {
+        SvcFree(text);
+        return nullptr;
+    }
+    text[size / sizeof(WCHAR)] = 0;
+    return text;
+}
+
+static DWORD op_query_service_config(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
+{
+    UINT64 id = ScmGetU64(r);
+    DWORD level = ScmGetU32(r), kind = ScmGetU32(r);
+    if (r->Failed || level < 1 || level > 4)
+        return ERROR_INVALID_LEVEL;
+    DWORD want_kind = level == 2 ? SCH_MANAGER : SCH_SERVICE;
+    if (kind != want_kind)
+        return ERROR_INVALID_HANDLE;
+    SCHANDLE *h = handle_find(cl, id, want_kind);
+    if (!h)
+        return ERROR_INVALID_HANDLE;
+    if (level == 1) {
+        if (!need(h, SERVICE_QUERY_CONFIG))
+            return ERROR_ACCESS_DENIED;
+        HKEY key = DbOpenKey(h->Service->Name, KEY_READ, FALSE);
+        if (!key)
+            return ERROR_FILE_NOT_FOUND;
+        WCHAR *display = read_raw_string(key, L"DisplayName");
+        WCHAR *desc = read_raw_string(key, L"Description");
+        WCHAR *image = read_raw_string(key, L"ImagePath");
+        RegCloseKey(key);
+        ScmPutString(w, display);
+        ScmPutString(w, desc);
+        ScmPutString(w, image);
+        SvcFree(display);
+        SvcFree(desc);
+        SvcFree(image);
+        return ERROR_SUCCESS;
+    }
+    DWORD need_right = level == 2 ? SC_MANAGER_ENUMERATE_SERVICE
+                       : level == 3 ? SERVICE_QUERY_STATUS : SERVICE_QUERY_CONFIG;
+    if (!need(h, need_right))
+        return ERROR_ACCESS_DENIED;
+    WNF_STATE_NAME wnf = {};
+    DWORD error = NotifyGetWnfName(level == 2 ? nullptr : h->Service, level, &wnf);
+    if (!error)
+        ScmPutBytes(w, &wnf, sizeof(wnf));
+    return error;
+}
+
 static DWORD op_query_config2(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
 {
     UINT64 id = ScmGetU64(r);
@@ -744,8 +807,8 @@ static DWORD op_query_config2(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
     DWORD error = ERROR_SUCCESS, value = 0;
     switch (level) {
     case SERVICE_CONFIG_DESCRIPTION: {
-        WCHAR *text = DbReadString(key, L"Description", nullptr);
-        /* an indirect string would be loaded from its file, one that cannot be is returned as is. */
+        WCHAR *text = DbReadMuiString(key, L"Description");
+        /* an indirect string is loaded from its file, one that cannot be is returned as is. */
         ScmPutString(w, text);
         SvcFree(text);
         break;
@@ -791,7 +854,7 @@ static DWORD op_query_config2(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
         ScmPutU32(w, value);
         break;
     case SERVICE_CONFIG_TRIGGER_INFO:
-        ScmPutU32(w, 0);
+        error = TriggerWriteInfo(key, w);
         break;
     case SERVICE_CONFIG_LAUNCH_PROTECTED:
         DbReadDword(key, L"LaunchProtected", &value);
@@ -1321,6 +1384,9 @@ static DWORD handle_request(CONN *c, DWORD op, SCM_READER *r, SCM_WRITER *w, KEE
             break;
         case SCM_OP_QUERY_CONFIG2:
             error = op_query_config2(cl, r, w);
+            break;
+        case SCM_OP_QUERY_SERVICE_CONFIG:
+            error = op_query_service_config(cl, r, w);
             break;
         case SCM_OP_QUERY_STATUS:
             error = op_query_status(cl, r, w);

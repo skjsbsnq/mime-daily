@@ -416,3 +416,6 @@ EXPORTS
     UuidIsNil@8
     UuidToStringA@8
     UuidToStringW@8
+    RpcAsyncAbortCall@8
+    RpcServerSubscribeForNotification@16
+    RpcServerUnsubscribeForNotification@12

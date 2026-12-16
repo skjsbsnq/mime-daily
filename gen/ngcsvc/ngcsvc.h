@@ -128,17 +128,17 @@ extern long WINAPI NgcKsp_SetProviderProperty_s(handle_t h, NGC_KSP_PROVIDER hPr
 extern long WINAPI NgcKsp_GetKeyProperty_s(handle_t h, NGC_KSP_KEY hKey, unsigned short *pszProperty, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags);
 extern long WINAPI NgcKsp_SetKeyProperty_s(handle_t h, NGC_KSP_KEY hKey, unsigned short *pszProperty, byte *pbInput, unsigned long cbInput, unsigned long dwFlags);
 extern long WINAPI NgcKsp_FinalizeKey_s(void *reserved, handle_t h, NGC_KSP_KEY hKey, unsigned long dwFlags);
-extern void WINAPI NgcKsp_Decrypt_s(PRPC_ASYNC_STATE async, handle_t h, NGC_KSP_KEY hKey, byte *pbInput, unsigned long cbInput, NGC_RPC_PADDING_INFO *pPaddingInfo, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags);
+extern long WINAPI NgcKsp_Decrypt_s(void *reserved, handle_t h, NGC_KSP_KEY hKey, byte *pbInput, unsigned long cbInput, NGC_RPC_PADDING_INFO *pPaddingInfo, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags);
 extern long WINAPI NgcKsp_SignHash_s(void *reserved, handle_t h, NGC_KSP_KEY hKey, NGC_RPC_PADDING_INFO *pPaddingInfo, byte *pbHashValue, unsigned long cbHashValue, byte *pbSignature, unsigned long cbSignature, unsigned long *pcbResult, unsigned long dwFlags);
 extern long WINAPI NgcKsp_DeleteKey_s(handle_t h, NGC_KSP_KEY *phKey, unsigned long dwFlags);
 extern long WINAPI NgcKsp_ImportKey_s(handle_t h, NGC_KSP_PROVIDER hProvider, unsigned short *pszBlobType, NGC_RPC_BUFFER_DESC *pParameterList, NGC_KSP_KEY *phKey, byte *pbData, unsigned long cbData, unsigned long dwFlags);
 extern long WINAPI NgcKsp_ExportKey_s(void *reserved, handle_t h, NGC_KSP_KEY hKey, unsigned short *pszBlobType, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags);
-extern void WINAPI NgcKsp_SecretAgreement_s(PRPC_ASYNC_STATE async, handle_t h, NGC_KSP_KEY hPrivKey, NGC_KSP_KEY hPubKey, NGC_KSP_SECRET *phSecret, unsigned long dwFlags);
-extern void WINAPI NgcKsp_DeriveKey_s(PRPC_ASYNC_STATE async, handle_t h, NGC_KSP_SECRET hSecret, unsigned short *pwszKDF, NGC_RPC_BUFFER_DESC *pParameterList, byte *pbDerivedKey, unsigned long cbDerivedKey, unsigned long *pcbResult, unsigned long dwFlags);
-extern void WINAPI NgcKsp_FreeSecret_s(PRPC_ASYNC_STATE async, handle_t h, NGC_KSP_SECRET *phSecret);
-extern void WINAPI NgcKsp_CreateClaim_s(PRPC_ASYNC_STATE async, handle_t h, NGC_KSP_PROVIDER hProvider, NGC_KSP_KEY hSubjectKey, NGC_KSP_KEY hAuthorityKey, NGC_RPC_BUFFER_DESC *pParameterList, byte *pbClaimBlob, unsigned long cbClaimBlob, unsigned long *pcbResult, unsigned long dwFlags);
+extern long WINAPI NgcKsp_SecretAgreement_s(void *reserved, handle_t h, NGC_KSP_KEY hPrivKey, NGC_KSP_KEY hPubKey, NGC_KSP_SECRET *phSecret, unsigned long dwFlags);
+extern long WINAPI NgcKsp_DeriveKey_s(void *reserved, handle_t h, NGC_KSP_SECRET hSecret, unsigned short *pwszKDF, NGC_RPC_BUFFER_DESC *pParameterList, byte *pbDerivedKey, unsigned long cbDerivedKey, unsigned long *pcbResult, unsigned long dwFlags);
+extern long WINAPI NgcKsp_FreeSecret_s(void *reserved, handle_t h, NGC_KSP_SECRET *phSecret);
+extern long WINAPI NgcKsp_CreateClaim_s(void *reserved, handle_t h, NGC_KSP_PROVIDER hProvider, NGC_KSP_KEY hSubjectKey, NGC_KSP_KEY hAuthorityKey, NGC_RPC_BUFFER_DESC *pParameterList, byte *pbClaimBlob, unsigned long cbClaimBlob, unsigned long *pcbResult, unsigned long dwFlags);
 extern long WINAPI NgcKsp_VerifyClaim_s(handle_t h, NGC_KSP_KEY hSubjectKey, NGC_KSP_KEY hAuthorityKey, NGC_RPC_BUFFER_DESC *pParameterList, byte *pbClaimBlob, unsigned long cbClaimBlob, NGC_RPC_BUFFER_DESC *pOutput, unsigned long dwFlags);
-extern void WINAPI NgcKsp_AuthenticatedReqResp_s(PRPC_ASYNC_STATE async, handle_t h, NGC_KSP_KEY hKey, byte *pbInput, unsigned long cbInput, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags);
+extern long WINAPI NgcKsp_AuthenticatedReqResp_s(void *reserved, handle_t h, NGC_KSP_KEY hKey, byte *pbInput, unsigned long cbInput, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags);
 #endif
 void WINAPI NGC_KSP_PROVIDER_rundown(void *);
 void WINAPI NGC_KSP_ENUM_STATE_rundown(void *);
@@ -619,7 +619,7 @@ static MIDL_STUB_DESC NgcKsp_StubDesc = {
 static const SERVER_ROUTINE NgcKsp_ServerRoutineTable[] = {
     (SERVER_ROUTINE)(void *)NgcKsp_OpenStorageProvider_s,
     (SERVER_ROUTINE)(void *)NgcKsp_EnumKeys_s,
-    nullptr,
+    (SERVER_ROUTINE)(void *)NgcKsp_FreeBuffer_s,
     (SERVER_ROUTINE)(void *)NgcKsp_FreeProvider_s,
     (SERVER_ROUTINE)(void *)NgcKsp_FreeKey_s,
     (SERVER_ROUTINE)(void *)NgcKsp_OpenKey_s,
@@ -629,17 +629,17 @@ static const SERVER_ROUTINE NgcKsp_ServerRoutineTable[] = {
     (SERVER_ROUTINE)(void *)NgcKsp_GetKeyProperty_s,
     (SERVER_ROUTINE)(void *)NgcKsp_SetKeyProperty_s,
     (SERVER_ROUTINE)(void *)NgcKsp_FinalizeKey_s,
-    nullptr,
+    (SERVER_ROUTINE)(void *)NgcKsp_Decrypt_s,
     (SERVER_ROUTINE)(void *)NgcKsp_SignHash_s,
     (SERVER_ROUTINE)(void *)NgcKsp_DeleteKey_s,
-    nullptr,
+    (SERVER_ROUTINE)(void *)NgcKsp_ImportKey_s,
     (SERVER_ROUTINE)(void *)NgcKsp_ExportKey_s,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr
+    (SERVER_ROUTINE)(void *)NgcKsp_SecretAgreement_s,
+    (SERVER_ROUTINE)(void *)NgcKsp_DeriveKey_s,
+    (SERVER_ROUTINE)(void *)NgcKsp_FreeSecret_s,
+    (SERVER_ROUTINE)(void *)NgcKsp_CreateClaim_s,
+    (SERVER_ROUTINE)(void *)NgcKsp_VerifyClaim_s,
+    (SERVER_ROUTINE)(void *)NgcKsp_AuthenticatedReqResp_s
 };
 
 int (*NgcKsp_hook)(PRPC_MESSAGE);
@@ -654,7 +654,7 @@ static void __RPC_STUB NgcKsp_dispatch_1(PRPC_MESSAGE m)
 }
 static void __RPC_STUB NgcKsp_dispatch_2(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_3(PRPC_MESSAGE m)
 {
@@ -694,7 +694,7 @@ static void __RPC_STUB NgcKsp_dispatch_11(PRPC_MESSAGE m)
 }
 static void __RPC_STUB NgcKsp_dispatch_12(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_13(PRPC_MESSAGE m)
 {
@@ -706,7 +706,7 @@ static void __RPC_STUB NgcKsp_dispatch_14(PRPC_MESSAGE m)
 }
 static void __RPC_STUB NgcKsp_dispatch_15(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_16(PRPC_MESSAGE m)
 {
@@ -714,27 +714,27 @@ static void __RPC_STUB NgcKsp_dispatch_16(PRPC_MESSAGE m)
 }
 static void __RPC_STUB NgcKsp_dispatch_17(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_18(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_19(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_20(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_21(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static void __RPC_STUB NgcKsp_dispatch_22(PRPC_MESSAGE m)
 {
-    RpcRaiseException(RPC_S_PROCNUM_OUT_OF_RANGE);
+    NdrServerCall2(m);
 }
 static RPC_DISPATCH_FUNCTION NgcKsp_DispatchFunctions[] = {
 NgcKsp_dispatch_0, NgcKsp_dispatch_1, NgcKsp_dispatch_2, NgcKsp_dispatch_3, NgcKsp_dispatch_4, NgcKsp_dispatch_5, NgcKsp_dispatch_6, NgcKsp_dispatch_7, NgcKsp_dispatch_8, NgcKsp_dispatch_9, NgcKsp_dispatch_10, NgcKsp_dispatch_11, NgcKsp_dispatch_12, NgcKsp_dispatch_13, NgcKsp_dispatch_14, NgcKsp_dispatch_15, NgcKsp_dispatch_16, NgcKsp_dispatch_17, NgcKsp_dispatch_18, NgcKsp_dispatch_19, NgcKsp_dispatch_20, NgcKsp_dispatch_21, NgcKsp_dispatch_22
@@ -1060,6 +1060,120 @@ static NDRGEN_UNUSED long WINAPI NgcKsp_ExportKey(handle_t h, NGC_KSP_KEY hKey, 
         unsigned long dwFlags;
     } frame = { nullptr, h, hKey, pszBlobType, pbOutput, cbOutput, pcbResult, dwFlags };
     return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[16], (unsigned char *)&frame).Simple;
+#endif
+}
+
+
+static NDRGEN_UNUSED long WINAPI NgcKsp_Decrypt(handle_t h, NGC_KSP_KEY hKey, byte *pbInput, unsigned long cbInput, NGC_RPC_PADDING_INFO *pPaddingInfo, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags)
+{
+#ifdef _WIN64
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[12], nullptr, h, hKey, pbInput, cbInput, pPaddingInfo, pbOutput, cbOutput, pcbResult, dwFlags).Simple;
+#else
+    struct {
+        void *reserved;
+        handle_t h;
+        NGC_KSP_KEY hKey;
+        byte *pbInput;
+        unsigned long cbInput;
+        NGC_RPC_PADDING_INFO *pPaddingInfo;
+        byte *pbOutput;
+        unsigned long cbOutput;
+        unsigned long *pcbResult;
+        unsigned long dwFlags;
+    } frame = { nullptr, h, hKey, pbInput, cbInput, pPaddingInfo, pbOutput, cbOutput, pcbResult, dwFlags };
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[12], (unsigned char *)&frame).Simple;
+#endif
+}
+
+static NDRGEN_UNUSED long WINAPI NgcKsp_SecretAgreement(handle_t h, NGC_KSP_KEY hPrivKey, NGC_KSP_KEY hPubKey, NGC_KSP_SECRET *phSecret, unsigned long dwFlags)
+{
+#ifdef _WIN64
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[17], nullptr, h, hPrivKey, hPubKey, phSecret, dwFlags).Simple;
+#else
+    struct {
+        void *reserved;
+        handle_t h;
+        NGC_KSP_KEY hPrivKey;
+        NGC_KSP_KEY hPubKey;
+        NGC_KSP_SECRET *phSecret;
+        unsigned long dwFlags;
+    } frame = { nullptr, h, hPrivKey, hPubKey, phSecret, dwFlags };
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[17], (unsigned char *)&frame).Simple;
+#endif
+}
+
+static NDRGEN_UNUSED long WINAPI NgcKsp_DeriveKey(handle_t h, NGC_KSP_SECRET hSecret, unsigned short *pwszKDF, NGC_RPC_BUFFER_DESC *pParameterList, byte *pbDerivedKey, unsigned long cbDerivedKey, unsigned long *pcbResult, unsigned long dwFlags)
+{
+#ifdef _WIN64
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[18], nullptr, h, hSecret, pwszKDF, pParameterList, pbDerivedKey, cbDerivedKey, pcbResult, dwFlags).Simple;
+#else
+    struct {
+        void *reserved;
+        handle_t h;
+        NGC_KSP_SECRET hSecret;
+        unsigned short *pwszKDF;
+        NGC_RPC_BUFFER_DESC *pParameterList;
+        byte *pbDerivedKey;
+        unsigned long cbDerivedKey;
+        unsigned long *pcbResult;
+        unsigned long dwFlags;
+    } frame = { nullptr, h, hSecret, pwszKDF, pParameterList, pbDerivedKey, cbDerivedKey, pcbResult, dwFlags };
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[18], (unsigned char *)&frame).Simple;
+#endif
+}
+
+static NDRGEN_UNUSED long WINAPI NgcKsp_FreeSecret(handle_t h, NGC_KSP_SECRET *phSecret)
+{
+#ifdef _WIN64
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[19], nullptr, h, phSecret).Simple;
+#else
+    struct {
+        void *reserved;
+        handle_t h;
+        NGC_KSP_SECRET *phSecret;
+    } frame = { nullptr, h, phSecret };
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[19], (unsigned char *)&frame).Simple;
+#endif
+}
+
+static NDRGEN_UNUSED long WINAPI NgcKsp_CreateClaim(handle_t h, NGC_KSP_PROVIDER hProvider, NGC_KSP_KEY hSubjectKey, NGC_KSP_KEY hAuthorityKey, NGC_RPC_BUFFER_DESC *pParameterList, byte *pbClaimBlob, unsigned long cbClaimBlob, unsigned long *pcbResult, unsigned long dwFlags)
+{
+#ifdef _WIN64
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[20], nullptr, h, hProvider, hSubjectKey, hAuthorityKey, pParameterList, pbClaimBlob, cbClaimBlob, pcbResult, dwFlags).Simple;
+#else
+    struct {
+        void *reserved;
+        handle_t h;
+        NGC_KSP_PROVIDER hProvider;
+        NGC_KSP_KEY hSubjectKey;
+        NGC_KSP_KEY hAuthorityKey;
+        NGC_RPC_BUFFER_DESC *pParameterList;
+        byte *pbClaimBlob;
+        unsigned long cbClaimBlob;
+        unsigned long *pcbResult;
+        unsigned long dwFlags;
+    } frame = { nullptr, h, hProvider, hSubjectKey, hAuthorityKey, pParameterList, pbClaimBlob, cbClaimBlob, pcbResult, dwFlags };
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[20], (unsigned char *)&frame).Simple;
+#endif
+}
+
+static NDRGEN_UNUSED long WINAPI NgcKsp_AuthenticatedReqResp(handle_t h, NGC_KSP_KEY hKey, byte *pbInput, unsigned long cbInput, byte *pbOutput, unsigned long cbOutput, unsigned long *pcbResult, unsigned long dwFlags)
+{
+#ifdef _WIN64
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[22], nullptr, h, hKey, pbInput, cbInput, pbOutput, cbOutput, pcbResult, dwFlags).Simple;
+#else
+    struct {
+        void *reserved;
+        handle_t h;
+        NGC_KSP_KEY hKey;
+        byte *pbInput;
+        unsigned long cbInput;
+        byte *pbOutput;
+        unsigned long cbOutput;
+        unsigned long *pcbResult;
+        unsigned long dwFlags;
+    } frame = { nullptr, h, hKey, pbInput, cbInput, pbOutput, cbOutput, pcbResult, dwFlags };
+    return (long)NdrClientCall2(&NgcKsp_StubDesc, NgcKsp_ProcFormat + NgcKsp_FormatStringOffsetTable[22], (unsigned char *)&frame).Simple;
 #endif
 }
 

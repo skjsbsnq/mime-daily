@@ -28,6 +28,7 @@ typedef struct CAPTURE {
     RECT Rect; /* the monitor at creation; if it changes, the duplication is lost. */
     HWND Window; /* set for a window's duplication, whose pixels are the window's own. */
     BOOLEAN ClientOnly;
+    BOOLEAN RawContent;
     SURFACE *Prev;
     SURFACE *Now; /* the window's composed pixels, compared with the copy. */
     BOOLEAN Delivered;
@@ -355,7 +356,9 @@ static ULONG refresh_hz(void)
 static LONG op_open_window(MIME_CAPTURE_OPEN *o)
 {
     WND *w = WndLookup((HWND)(ULONG_PTR)o->Monitor);
-    if (!w || w->Header.Destroyed || !WndIsTopLevel(w) || w == WndDesktop())
+    BOOLEAN raw = (o->Flags & MIME_CAPTURE_TARGET_RAW) != 0;
+    WND *top = w ? WndTopLevel(w) : nullptr;
+    if (!w || w->Header.Destroyed || (!raw && !WndIsTopLevel(w)) || !top || top == WndDesktop() || w == WndDesktop())
         return STATUS_INVALID_HANDLE;
     if (!on_input_desktop())
         return STATUS_ACCESS_DENIED;
@@ -384,6 +387,7 @@ static LONG op_open_window(MIME_CAPTURE_OPEN *o)
     slot->Handle = ++g_next_handle;
     slot->Window = WndHandle(w);
     slot->ClientOnly = client;
+    slot->RawContent = raw;
     slot->Prev = prev;
     slot->Now = now;
     DbgPrint("win32k: capture: process %u captures window %p, %dx%d\n", (ULONG)(ULONG_PTR)slot->Process->Pid, slot->Window,
@@ -479,7 +483,7 @@ static LONG op_frame_window(CAPTURE *c, MIME_CAPTURE_FRAME *f, PUCHAR user, ULON
     BOOLEAN changed = !c->Delivered || c->GuestSerial != ScreenSerial;
     ULONG64 host = c->HostSerial;
     if (!changed) {
-        host = ScreenHostSerial();
+        host = ScreenWindowHostSerial(w);
         changed = host != c->HostSerial;
     }
     if (!changed)
@@ -487,7 +491,7 @@ static LONG op_frame_window(CAPTURE *c, MIME_CAPTURE_FRAME *f, PUCHAR user, ULON
     if ((ULONG64)size < (ULONG64)width * height * 4)
         return STATUS_BUFFER_TOO_SMALL;
     ULONG serial = ScreenSerial;
-    if (!ScreenWindowPixels(w, c->ClientOnly, TRUE, c->Now->Bits, c->Now->Stride, width, height))
+    if (!ScreenWindowPixels(w, c->ClientOnly, TRUE, c->RawContent, c->Now->Bits, c->Now->Stride, width, height))
         return STATUS_INVALID_HANDLE;
     diff_frame(c, c->Now->Bits, c->Now->Stride);
     c->GuestSerial = serial;
@@ -695,8 +699,9 @@ LONG NTAPI NtUserMimeCapture(ULONG op, ULONG id, PUCHAR info, PUCHAR data, ULONG
                 status = STATUS_BUFFER_TOO_SMALL;
             else if (need && !pixels)
                 status = STATUS_NO_MEMORY;
-            else if (need && !ScreenWindowPixels(window, client, (w.Flags & MIME_CAPTURE_FULL_CONTENT) != 0, pixels,
-                                                 (LONG)w.Width * 4, (LONG)w.Width, (LONG)w.Height))
+            else if (need && !ScreenWindowPixels(window, client, (w.Flags & MIME_CAPTURE_FULL_CONTENT) != 0,
+                                                 (w.Flags & MIME_CAPTURE_RAW_CONTENT) != 0, pixels, (LONG)w.Width * 4,
+                                                 (LONG)w.Width, (LONG)w.Height))
                 status = STATUS_INVALID_HANDLE;
             else if (need && !NT_SUCCESS(MimeCopyToUser(data, pixels, (SIZE_T)need)))
                 status = STATUS_ACCESS_VIOLATION;

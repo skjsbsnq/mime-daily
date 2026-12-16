@@ -1,6 +1,43 @@
 ; the windows runtime classes that the libraries of Mime serve from their DllGetActivationFactory. ActivationType 0 is
 ; in process, Threading 0 serves both apartments and TrustLevel 0 is base trust, as Windows registers them.
 
+; GraphicsCapture.dll
+[HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Graphics.Capture.Direct3D11CaptureFramePool]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\system32\\GraphicsCapture.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
+[HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Graphics.Capture.GraphicsCaptureItem]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\system32\\GraphicsCapture.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
+[HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Graphics.Capture.GraphicsCaptureSession]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\system32\\GraphicsCapture.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
+[HKLM\SOFTWARE\WOW6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Graphics.Capture.Direct3D11CaptureFramePool]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\SysWOW64\\GraphicsCapture.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
+[HKLM\SOFTWARE\WOW6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Graphics.Capture.GraphicsCaptureItem]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\SysWOW64\\GraphicsCapture.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
+[HKLM\SOFTWARE\WOW6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Graphics.Capture.GraphicsCaptureSession]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\SysWOW64\\GraphicsCapture.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
 ; CoreMessaging.dll
 [HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.System.DispatcherQueue]
 "ActivationType"=dword:00000000

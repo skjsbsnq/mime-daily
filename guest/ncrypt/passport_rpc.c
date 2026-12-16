@@ -294,3 +294,122 @@ LONG PassportExport(NCRYPT_HANDLE h, LPCWSTR type, BYTE *out, DWORD size, DWORD 
     LocalFree(reply);
     return status;
 }
+
+typedef struct {
+    ULONG cbBuffer;
+    ULONG BufferType;
+    PVOID pvBuffer;
+} NCRYPT_BUFFER_;
+
+typedef struct {
+    ULONG ulVersion;
+    ULONG cBuffers;
+    NCRYPT_BUFFER_ *pBuffers;
+} NCRYPT_BUFFER_DESC_;
+
+static LONG convert_parameters(const void *params, NGC_RPC_BUFFER_DESC *desc, NGC_RPC_BUFFER **buffers)
+{
+    *buffers = nullptr;
+    *desc = (NGC_RPC_BUFFER_DESC){0};
+    const NCRYPT_BUFFER_DESC_ *from = params;
+    if (!from)
+        return 0;
+    if (from->cBuffers > 1024 || (from->cBuffers && !from->pBuffers))
+        return NTE_INVALID_PARAMETER;
+    if (!from->cBuffers)
+        return 0;
+    NGC_RPC_BUFFER *copy = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, from->cBuffers * sizeof(*copy));
+    if (!copy)
+        return NTE_NO_MEMORY;
+    for (ULONG i = 0; i < from->cBuffers; i++) {
+        if (from->pBuffers[i].cbBuffer && !from->pBuffers[i].pvBuffer) {
+            LocalFree(copy);
+            return NTE_INVALID_PARAMETER;
+        }
+        copy[i].cbBuffer = from->pBuffers[i].cbBuffer;
+        copy[i].BufferType = from->pBuffers[i].BufferType;
+        copy[i].pvBuffer = from->pBuffers[i].pvBuffer;
+    }
+    desc->ulVersion = from->ulVersion;
+    desc->cBuffers = from->cBuffers;
+    desc->pBuffers = copy;
+    *buffers = copy;
+    return 0;
+}
+
+LONG PassportImport(NCRYPT_HANDLE h, NCRYPT_KEY_HANDLE unwrap, LPCWSTR type, void *params, NCRYPT_KEY_HANDLE *out,
+                    PBYTE data, DWORD size, DWORD flags)
+{
+    if (!out || !type || !data)
+        return NTE_INVALID_PARAMETER;
+    *out = 0;
+    if (unwrap)
+        return NTE_NOT_SUPPORTED;
+    NGC_RPC_BUFFER_DESC desc;
+    NGC_RPC_BUFFER *buffers = nullptr;
+    LONG status = convert_parameters(params, &desc, &buffers);
+    if (status)
+        return status;
+    AcquireSRWLockExclusive(&lock);
+    passport_object *provider = lookup(h);
+    status = NTE_INVALID_HANDLE;
+    if (provider && !provider->key) {
+        passport_object *obj = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(*obj));
+        status = NTE_NO_MEMORY;
+        if (obj) {
+            PASSPORT_CALL(NgcKsp_ImportKey(NDRCContextBinding(provider->context), provider->context, (WCHAR *)type,
+                                           params ? &desc : nullptr, &obj->context, data, size, flags));
+            if (!status && obj->context) {
+                obj->key = TRUE;
+                publish(obj, out);
+            } else {
+                if (obj->context)
+                    RpcSsDestroyClientContext(&obj->context);
+                LocalFree(obj);
+                if (!status)
+                    status = NTE_INVALID_HANDLE;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    LocalFree(buffers);
+    return status;
+}
+
+LONG PassportDecrypt(NCRYPT_HANDLE h, PBYTE input, DWORD size, void *padding, PBYTE output, DWORD capacity,
+                     DWORD *result, DWORD flags)
+{
+    if (!result)
+        return NTE_INVALID_PARAMETER;
+    *result = 0;
+    NGC_RPC_PADDING_INFO info = {0};
+    BYTE reply[4096];
+    DWORD cap = output ? min(capacity, sizeof(reply)) : 0;
+    AcquireSRWLockExclusive(&lock);
+    passport_object *obj = lookup(h);
+    LONG status = NTE_INVALID_HANDLE;
+    DWORD res = 0;
+    if (obj && obj->key)
+        PASSPORT_CALL(NgcKsp_Decrypt(NDRCContextBinding(obj->context), obj->context, input, size,
+                                     padding ? &info : nullptr, output ? reply : nullptr, cap, &res, flags));
+    ReleaseSRWLockExclusive(&lock);
+    return finish_output(status, reply, output, cap, res, result);
+}
+
+LONG PassportSecretAgreement(NCRYPT_HANDLE priv, NCRYPT_HANDLE pub, NCRYPT_SECRET_HANDLE *out, DWORD flags)
+{
+    if (!out)
+        return NTE_INVALID_PARAMETER;
+    *out = 0;
+    AcquireSRWLockExclusive(&lock);
+    passport_object *a = lookup(priv), *b = lookup(pub);
+    LONG status = NTE_INVALID_HANDLE;
+    if (a && b && a->key && b->key) {
+        NGC_KSP_SECRET secret = nullptr;
+        PASSPORT_CALL(NgcKsp_SecretAgreement(NDRCContextBinding(a->context), a->context, b->context, &secret, flags));
+        if (secret)
+            LocalFree(secret);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return status;
+}

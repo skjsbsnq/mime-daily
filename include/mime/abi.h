@@ -1424,6 +1424,7 @@ enum {
     MIME_WIN_NOINPUT = 1u << 13, /* takes no mouse input: a transparent window, such as a tooltip. */
     MIME_WIN_BARE = 1u << 14, /* no caption and no sizing frame: only its program places it. */
     MIME_WIN_PREPARE = 1u << 15, /* map a popup before its first present so xdg_configure runs in parallel. */
+    MIME_WIN_NOACTIVATE = 1u << 16, /* WS_EX_NOACTIVATE: never takes keyboard focus. */
 };
 
 typedef struct MimeWinConfig {
@@ -1641,6 +1642,7 @@ enum {
     MIME_MOD_ALT = 1u << 2,
     MIME_MOD_WIN = 1u << 3,
     MIME_MOD_CAPS = 1u << 4,
+    MIME_MOD_NUM = 1u << 5,
 };
 
 typedef struct MimeInputEvent {

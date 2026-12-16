@@ -847,6 +847,7 @@ EXPORTS
     RtlWalkFrameChain @706
     SeAccessCheckRequired @707
     SeCheckAccess @708
+    SeCompareSigningLevels
     SeSdAddInheritedLabel @709
     SeSdAllocate @710
     SeSdAppendAllowAce @711
