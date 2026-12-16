@@ -3469,14 +3469,21 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         return nullptr;
     }
     if (can_touch(w) && !w->InDestroy && p && !p->InDestroy && p != w && !WndIsChildOf(p, w)) {
-        /* Hiding and showing can synchronously destroy or reparent either window. */
-        UserReference(&w->Header);
-        UserReference(&p->Header);
-        old = WndHandle(w->Parent);
         BOOLEAN visible = (w->Style & WS_VISIBLE) != 0;
+        /* Hiding, showing and DPI notifications can synchronously destroy or reparent either window. */
+        BOOLEAN guarded = visible || w->Awareness >= DPI_AWARE_PER_MONITOR;
+        BOOLEAN ref_parent = FALSE;
+        if (guarded) {
+            UserReference(&w->Header);
+            ref_parent = p != g_desktop;
+            if (ref_parent)
+                UserReference(&p->Header);
+        }
+        old = WndHandle(w->Parent);
         if (visible)
             WndSetPos(w, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if (!alive(w) || !alive(p) || w->InDestroy || p->InDestroy || WndHandle(w->Parent) != old || WndIsChildOf(p, w)) {
+        if (guarded && (!alive(w) || !alive(p) || w->InDestroy || p->InDestroy || WndHandle(w->Parent) != old ||
+                        WndIsChildOf(p, w))) {
             old = nullptr;
             goto release;
         }
@@ -3506,7 +3513,7 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         if (alive(w))
             ScreenLayersChanged(w);
         /* the window takes the monitor of its new parent, and tells its program when the dpi is not the same. */
-        if (alive(w) && alive(p) && w->Parent == p && w->Awareness >= DPI_AWARE_PER_MONITOR) {
+        if (guarded && alive(w) && alive(p) && w->Parent == p && w->Awareness >= DPI_AWARE_PER_MONITOR) {
             if (p == g_desktop && !to_message) {
                 WndCheckMonitorDpi(w);
             } else if (p != g_desktop && p->Awareness >= DPI_AWARE_PER_MONITOR && p->Dpi && p->Dpi != w->Dpi) {
@@ -3516,8 +3523,11 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
             }
         }
     release:
-        UserDereference(&p->Header);
-        UserDereference(&w->Header);
+        if (guarded) {
+            if (ref_parent)
+                UserDereference(&p->Header);
+            UserDereference(&w->Header);
+        }
     }
     UserLeave();
     return old;

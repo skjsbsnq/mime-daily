@@ -63,17 +63,10 @@ USER_OBJECT *UserLookup(HANDLE handle, UCHAR type)
     return o;
 }
 
-void UserReference(USER_OBJECT *object)
+void UserDereferenceSlow(USER_OBJECT *object)
 {
-    object->RefCount++;
-}
-
-void UserDereference(USER_OBJECT *object)
-{
-    if (--object->RefCount == 0) {
-        UserFreeHandle(object);
-        W32Free(object);
-    }
+    UserFreeHandle(object);
+    W32Free(object);
 }
 
 /* ------------------------------------------------------------------ classes */

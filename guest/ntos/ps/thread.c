@@ -146,6 +146,13 @@ NTSTATUS PspCreateThread(PEPROCESS process, BOOLEAN system, PKSTART_ROUTINE rout
     KiInitializeThread(&thread->Tcb, &process->Pcb, top, limit, routine, context);
 
     ULONG64 s = KiAcquireDispatcherLock();
+    if (process->Terminating) {
+        RemoveEntryList(&thread->Tcb.ThreadListEntry);
+        process->Pcb.ActiveThreads--;
+        KiReleaseDispatcherLock(s);
+        ObDereferenceObject(thread);
+        return STATUS_PROCESS_IS_TERMINATING;
+    }
     InsertTailList(&process->ThreadListHead, &thread->ThreadListEntry);
     process->ThreadCount++;
     KiReleaseDispatcherLock(s);
@@ -275,6 +282,8 @@ static void setup_wow64_teb(PEPROCESS process, PETHREAD thread, PTEB teb, PVOID 
 NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, ULONG flags,
                              SIZE_T stack_reserve, SIZE_T stack_commit, PETHREAD *out)
 {
+    if (process->Terminating)
+        return STATUS_PROCESS_IS_TERMINATING;
     PPSP_SYSTEM_DLL dll = process->SystemDll;
     if (!dll)
         return STATUS_DLL_NOT_FOUND;
@@ -327,6 +336,14 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
     PETHREAD thread;
     status = PspCreateThread(process, FALSE, user_thread_startup, nullptr, &thread);
     if (!NT_SUCCESS(status)) {
+        PVOID regions[] = {stack, native_stack, teb_va};
+        for (ULONG i = 0; i < RTL_NUMBER_OF(regions); i++) {
+            if (!regions[i])
+                continue;
+            PVOID base = regions[i];
+            SIZE_T region_size = 0;
+            MiFreeVirtual(process, &base, &region_size, MEM_RELEASE);
+        }
         KiAttachProcess(saved);
         return status;
     }
@@ -595,7 +612,7 @@ NTSTATUS NTAPI NtTerminateThread(HANDLE handle, NTSTATUS exit_status)
     thread->Tcb.Terminating = TRUE;
     thread->ExitStatus = exit_status;
     if (thread->Tcb.State == Waiting)
-        KiUnwaitThread(&thread->Tcb, STATUS_KERNEL_APC);
+        KiUnwaitThread(&thread->Tcb, STATUS_THREAD_IS_TERMINATING);
     else if (thread->Tcb.State == Initialized)
         KiReadyThread(&thread->Tcb);
     else
@@ -1180,10 +1197,16 @@ NTSTATUS NTAPI NtAlertThreadByThreadId(HANDLE id)
     NTSTATUS status = PsLookupThreadByThreadId(id, &thread);
     if (!NT_SUCCESS(status))
         return status;
-    if (thread->Tcb.Process == KiCurrentThread()->Process)
-        KeSetEvent(&thread->Tcb.AlertByIdEvent, 0, FALSE);
-    else
+    if (thread->Tcb.Process != KiCurrentThread()->Process) {
         status = STATUS_ACCESS_DENIED;
+    } else {
+        ULONG64 state = KiAcquireDispatcherLock();
+        if (thread->Tcb.Terminating || thread->HasTerminated)
+            status = STATUS_THREAD_IS_TERMINATING;
+        else
+            KeSetEvent(&thread->Tcb.AlertByIdEvent, 0, FALSE);
+        KiReleaseDispatcherLock(state);
+    }
     ObDereferenceObject(thread);
     return status;
 }

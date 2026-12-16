@@ -736,10 +736,17 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         status = IopQueueCompletion(objects[0], (PVOID)a1, (PVOID)a2, (NTSTATUS)a3, (ULONG_PTR)a4);
         break;
     case FAST_UNPARK:
-        if (((PKTHREAD)objects[0])->Process == thread->Process)
-            KeSetEvent(&((PKTHREAD)objects[0])->AlertByIdEvent, 0, TRUE);
-        else
+        if (((PKTHREAD)objects[0])->Process != thread->Process) {
             status = STATUS_ACCESS_DENIED;
+        } else {
+            PKTHREAD target = (PKTHREAD)objects[0];
+            ULONG64 s = KiAcquireDispatcherLock();
+            if (target->Terminating || ((PETHREAD)target)->HasTerminated)
+                status = STATUS_THREAD_IS_TERMINATING;
+            else
+                KeSetEvent(&target->AlertByIdEvent, 0, TRUE);
+            KiReleaseDispatcherLock(s);
+        }
         break;
     case FAST_RESOLUTION: {
         ULONG current;

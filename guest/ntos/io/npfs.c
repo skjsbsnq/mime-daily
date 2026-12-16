@@ -295,35 +295,40 @@ static void finish_writer(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
     complete_request(writer, status, NT_SUCCESS(status) ? writer->Length : 0);
 }
 
+/* Point Wake past a completed writer and keep the FIFO prefix byte count up to date. */
+static void advance_wake(NP_QUEUE *q, PLIST_ENTRY after, ULONG prefix)
+{
+    ULONG gap = 0;
+    NP_DATA *next = nullptr;
+    for (PLIST_ENTRY l = after; l != &q->Data; l = l->Flink) {
+        NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
+        gap += c->Length - c->Offset;
+        if (c->Writer) {
+            next = c;
+            break;
+        }
+    }
+    if (next) {
+        q->Wake = next;
+        q->WakeBytes = prefix + gap;
+    } else {
+        q->Wake = nullptr;
+        q->WakeBytes = 0;
+    }
+}
+
 /* Once a whole write fits in the buffered prefix, its caller no longer has to wait for the bytes to be read. */
 static void wake_buffered_writers(NP_QUEUE *q)
 {
     while (q->Wake && q->WakeBytes <= q->Quota) {
         NP_DATA *d = q->Wake;
         finish_writer(q, d, STATUS_SUCCESS);
-        ULONG gap = 0;
-        NP_DATA *next = nullptr;
-        for (PLIST_ENTRY l = d->Links.Flink; l != &q->Data; l = l->Flink) {
-            NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
-            gap += c->Length - c->Offset;
-            if (c->Writer) {
-                next = c;
-                break;
-            }
-        }
-        if (next) {
-            q->Wake = next;
-            q->WakeBytes += gap;
-        } else {
-            q->Wake = nullptr;
-            q->WakeBytes = 0;
-        }
+        advance_wake(q, d->Links.Flink, q->WakeBytes);
     }
 }
 
-static void release_data(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
+static void release_data_pending(NP_QUEUE *q, NP_DATA *d, NTSTATUS status, ULONG remaining)
 {
-    ULONG remaining = d->Length - d->Offset;
     BOOLEAN at_head = q->Data.Flink == &d->Links;
     BOOLEAN was_wake = q->Wake == d;
     PLIST_ENTRY after = d->Links.Flink;
@@ -335,46 +340,10 @@ static void release_data(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
     if (!q->PendingWriters) {
         q->Wake = nullptr;
         q->WakeBytes = 0;
+    } else if (was_wake) {
+        advance_wake(q, after, q->WakeBytes - remaining);
     } else if (at_head) {
         q->WakeBytes -= remaining;
-        if (was_wake) {
-            ULONG gap = 0;
-            NP_DATA *next = nullptr;
-            for (PLIST_ENTRY l = after; l != &q->Data; l = l->Flink) {
-                NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
-                gap += c->Length - c->Offset;
-                if (c->Writer) {
-                    next = c;
-                    break;
-                }
-            }
-            if (next) {
-                q->Wake = next;
-                q->WakeBytes += gap;
-            } else {
-                q->Wake = nullptr;
-                q->WakeBytes = 0;
-            }
-        }
-    } else if (was_wake) {
-        q->WakeBytes -= remaining;
-        ULONG gap = 0;
-        NP_DATA *next = nullptr;
-        for (PLIST_ENTRY l = after; l != &q->Data; l = l->Flink) {
-            NP_DATA *c = CONTAINING_RECORD(l, NP_DATA, Links);
-            gap += c->Length - c->Offset;
-            if (c->Writer) {
-                next = c;
-                break;
-            }
-        }
-        if (next) {
-            q->Wake = next;
-            q->WakeBytes += gap;
-        } else {
-            q->Wake = nullptr;
-            q->WakeBytes = 0;
-        }
     } else {
         ULONG sum = 0;
         for (PLIST_ENTRY l = q->Data.Flink; l != &q->Data; l = l->Flink) {
@@ -387,6 +356,19 @@ static void release_data(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
         }
     }
     free_data(d);
+}
+
+static inline void release_data(NP_QUEUE *q, NP_DATA *d, NTSTATUS status)
+{
+    ULONG remaining = d->Length - d->Offset;
+    if (__builtin_expect(!q->PendingWriters, 1)) {
+        RemoveEntryList(&d->Links);
+        q->Bytes -= remaining;
+        q->Messages--;
+        free_data(d);
+        return;
+    }
+    release_data_pending(q, d, status, remaining);
 }
 
 static void flush_queue(NP_QUEUE *q, NTSTATUS status)
@@ -595,7 +577,8 @@ static NTSTATUS pending(NP_REQUEST *r)
         if (!r->Completed && r->Data) {
             NP_QUEUE *q = r->Queue;
             release_data(q, r->Data, STATUS_CANCELLED);
-            wake_buffered_writers(q);
+            if (q->PendingWriters)
+                wake_buffered_writers(q);
         } else if (!r->Completed) {
             RemoveEntryList(&r->Links);
             complete_request(r, STATUS_CANCELLED, 0);
@@ -682,7 +665,8 @@ static NTSTATUS take_data(NP_INSTANCE *in, NP_QUEUE *q, ULONG mode, PEPROCESS pr
             release_data(q, d, STATUS_SUCCESS);
         }
     }
-    wake_buffered_writers(q);
+    if (q->PendingWriters)
+        wake_buffered_writers(q);
     *moved = done;
     return status;
 }
@@ -1013,7 +997,7 @@ static void host_pump(NP_INSTANCE *in)
             release_data(out, d, STATUS_SUCCESS);
         }
     }
-    if (!broken)
+    if (!broken && out->PendingWriters)
         wake_buffered_writers(out);
     while (!broken) {
         ULONG64 got = 0;
@@ -1525,9 +1509,16 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
         NP_QUEUE *q = write_queue(in, file);
         /* byte streams without readers skip empty writes; messages keep them. */
         if (length || in->Pipe->Type == FILE_PIPE_MESSAGE_TYPE) {
-            BOOLEAN nowait = in->CompletionMode[end_index(file)] == FILE_PIPE_COMPLETE_OPERATION;
-            ULONG room = nowait ? write_room(q, length) : quota_available(q);
+            ULONG room = quota_available(q);
             BOOLEAN full = length > room;
+            BOOLEAN nowait = FALSE;
+            if (full) {
+                nowait = in->CompletionMode[end_index(file)] == FILE_PIPE_COMPLETE_OPERATION;
+                if (nowait) {
+                    room = write_room(q, length);
+                    full = length > room;
+                }
+            }
             if (full && nowait) {
                 if (!room || in->Pipe->Type == FILE_PIPE_MESSAGE_TYPE) {
                     unlock();
@@ -1984,7 +1975,7 @@ NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc
                 found = STATUS_SUCCESS;
             }
         }
-        if (found == STATUS_SUCCESS)
+        if (found == STATUS_SUCCESS && q->PendingWriters)
             wake_buffered_writers(q);
         LIST_ENTRY *lists[3] = {&in->ToServer.Readers, &in->ToClient.Readers, &in->Listeners};
         for (int i = 0; i < 3; i++) {

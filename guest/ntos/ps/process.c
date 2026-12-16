@@ -294,7 +294,7 @@ NTSTATUS PspTerminateProcess(PEPROCESS process, NTSTATUS status)
             t->ExitStatus = status;
         }
         if (t->Tcb.State == Waiting)
-            KiUnwaitThread(&t->Tcb, STATUS_KERNEL_APC);
+            KiUnwaitThread(&t->Tcb, STATUS_THREAD_IS_TERMINATING);
         else if (t->Tcb.State == Initialized)
             KiReadyThread(&t->Tcb);
         else
@@ -322,7 +322,7 @@ static void PspTerminateOtherThreads(PEPROCESS process, NTSTATUS status)
             t->ExitStatus = status;
         }
         if (t->Tcb.State == Waiting)
-            KiUnwaitThread(&t->Tcb, STATUS_KERNEL_APC);
+            KiUnwaitThread(&t->Tcb, STATUS_THREAD_IS_TERMINATING);
         else if (t->Tcb.State == Initialized)
             KiReadyThread(&t->Tcb);
         else

@@ -531,8 +531,18 @@ typedef struct USER_OBJECT {
 HANDLE UserCreateHandle(USER_OBJECT *object, UCHAR type);
 void UserFreeHandle(USER_OBJECT *object);
 USER_OBJECT *UserLookup(HANDLE handle, UCHAR type);
-void UserReference(USER_OBJECT *object);
-void UserDereference(USER_OBJECT *object);
+void UserDereferenceSlow(USER_OBJECT *object);
+
+static inline void UserReference(USER_OBJECT *object)
+{
+    object->RefCount++;
+}
+
+static inline void UserDereference(USER_OBJECT *object)
+{
+    if (--object->RefCount == 0)
+        UserDereferenceSlow(object);
+}
 
 /* threads, processes, queues. */
 
