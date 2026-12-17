@@ -620,7 +620,9 @@ static BOOLEAN get_file_window(PFILE_OBJECT file, BOOLEAN writable, ULONG64 mini
 BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_size, PULONG64 pa, PULONG64 size,
                           PVOID *ref)
 {
-    return get_file_window(file, writable, minimum_size, TRUE, FALSE, pa, size, ref);
+    /* data sections and mapped files fault their pages in as they are read; eagerly prefaulting a whole large file
+       (fonts are hundreds of megabytes) costs more than the few pages a parser touches. images still warm. */
+    return get_file_window(file, writable, minimum_size, FALSE, FALSE, pa, size, ref);
 }
 
 BOOLEAN IoGetFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref)

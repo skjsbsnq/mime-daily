@@ -1518,8 +1518,13 @@ void DcSourceFrame(DcDevice *device, IUnknown *chain)
     if (FAILED(chain->lpVtbl->QueryInterface(chain, &IID_IMimeDXGICompositionSource, (void **)&source)))
         return;
     for (DcTarget *t = device->targets; t; t = t->next_in_device)
-        if (t->root_committed && uses_source(t->root_committed, (IUnknown *)source, 0))
-            t->needs_compose = compose(t, TRUE) != S_OK;
+        if (t->root_committed && uses_source(t->root_committed, (IUnknown *)source, 0)) {
+            HRESULT hr = compose(t, TRUE);
+            /* compose() already keeps needs_compose for an asynchronous commit that has nothing to draw yet; only a
+             * failed or deferred composition needs it set here. */
+            if (hr != S_OK)
+                t->needs_compose = TRUE;
+        }
     source->lpVtbl->Release(source);
 }
 

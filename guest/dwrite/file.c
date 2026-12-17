@@ -317,6 +317,44 @@ static HRESULT WINAPI file_analyze(IDWriteFontFile *This, BOOL *supported, DWRIT
     *file_type = DWRITE_FONT_FILE_TYPE_UNKNOWN;
     *face_type = DWRITE_FONT_FACE_TYPE_UNKNOWN;
     *faces = 0;
+    /* a file on disk is sniffed from its first bytes, without mapping the whole font into the address space. */
+    DwFontFile *local = (DwFontFile *)This;
+    if (local->loader == (IDWriteFontFileLoader *)&g_local_loader && local->key) {
+        const WCHAR *path = DwLocalKeyPath(local->key, local->key_size);
+        if (path) {
+            HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+                return HRESULT_FROM_WIN32(GetLastError());
+            LARGE_INTEGER length;
+            if (!GetFileSizeEx(file, &length)) {
+                DWORD error = GetLastError();
+                CloseHandle(file);
+                return HRESULT_FROM_WIN32(error);
+            }
+            /* enough for a collection's header and a font's table directory, under the cache's mapped-read size. */
+            UINT64 size = (UINT64)length.QuadPart;
+            DWORD want = size < 0xF000 ? (DWORD)size : 0xF000;
+            BYTE *bytes = want ? DwAlloc(want) : nullptr;
+            if (want && !bytes) {
+                CloseHandle(file);
+                return E_OUTOFMEMORY;
+            }
+            DWORD got = 0;
+            BOOL ok = !want || (ReadFile(file, bytes, want, &got, nullptr) && got);
+            DWORD error = ok ? 0 : GetLastError();
+            CloseHandle(file);
+            if (!ok) {
+                DwFree(bytes);
+                return HRESULT_FROM_WIN32(error ? error : ERROR_READ_FAULT);
+            }
+            *supported = DwSniff(bytes, got, file_type, face_type, faces);
+            if (!*supported)
+                *faces = 0;
+            DwFree(bytes);
+            return S_OK;
+        }
+    }
     IDWriteFontFileStream *stream;
     HRESULT hr = DwFontFileOpen(This, &stream);
     if (FAILED(hr))

@@ -755,6 +755,26 @@ static BOOLEAN range_matches(UINT msg, UINT min, UINT max)
     return msg >= min && msg <= max;
 }
 
+static LONG64 timer_next_due_filtered(W32THREAD *t, HWND hwnd, UINT min, UINT max, UINT kinds)
+{
+    if (!(kinds & QS_TIMER))
+        return -1;
+    BOOLEAN user = range_matches(WM_TIMER, min, max), system = range_matches(WM_SYSTIMER, min, max);
+    if (!user && !system)
+        return -1;
+    if (!hwnd && user && system)
+        return TimerNextDue(t);
+    LONG64 best = -1;
+    for (PLIST_ENTRY e = g_timers.Flink; e != &g_timers; e = e->Flink) {
+        TIMER *tm = CONTAINING_RECORD(e, TIMER, Links);
+        if (tm->Thread != t || !(tm->System ? system : user) || !hwnd_matches(tm->Hwnd, hwnd))
+            continue;
+        if (best < 0 || (LONG64)tm->Due < best)
+            best = (LONG64)tm->Due;
+    }
+    return best;
+}
+
 BOOLEAN TimerGetMessage(W32THREAD *t, HWND hwnd, UINT min, UINT max, BOOLEAN remove, MSG *out)
 {
     BOOLEAN user = range_matches(WM_TIMER, min, max), system = range_matches(WM_SYSTIMER, min, max);
@@ -1020,12 +1040,12 @@ scan_posted:
             return FALSE;
         }
 
-        LONG64 due = TimerNextDue(t);
+        LONG64 due = timer_next_due_filtered(t, hwnd, min, max, kinds);
         LARGE_INTEGER timeout, *pt = nullptr;
         if (due >= 0) {
             LONG64 delta = due - (LONG64)now_ms();
-            if (delta < 0)
-                delta = 0;
+            if (delta <= 0)
+                continue;
             timeout.QuadPart = -delta * 10000;
             pt = &timeout;
         }
