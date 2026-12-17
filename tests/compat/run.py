@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 CASES = {
     "batch25-mapped-writeback": ["kernel32"],
     "batch25-mapped-file-capacity": ["kernel32"],
+    "fastmutex-terminate-wb": ["kernel32", "advapi32"],
     "batch26b-wow64-ktm": ["kernel32", "ntdll", "ktmw32"],
     "batch29-appuri": ["kernel32", "ntdll", "ole32", "combase", "shell32", "shcore", "xmllite", "bcrypt", "winhttp",
                        "advapi32"],

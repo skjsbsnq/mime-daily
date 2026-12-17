@@ -116,7 +116,8 @@ void FASTCALL ExAcquireFastMutexUnsafe(PFAST_MUTEX mutex)
         KeBugCheckEx(0x000000E5, (ULONG_PTR)mutex, 0, 0, 0); /* recursive acquisition. */
     if (__atomic_sub_fetch(&mutex->Count, 1, __ATOMIC_ACQUIRE) != 0) {
         mutex->Contention++;
-        KeWaitForSingleObject(&mutex->Event, WrFastMutex, KernelMode, FALSE, nullptr);
+        while (KeWaitForSingleObject(&mutex->Event, WrFastMutex, KernelMode, FALSE, nullptr) != STATUS_WAIT_0)
+            ;
     }
     mutex->Owner = self;
 }
@@ -212,7 +213,8 @@ static void acquire_push(PEX_PUSH_LOCK lock, BOOLEAN shared)
             break;
     }
     KiReleaseDispatcherLock(state);
-    KeWaitForSingleObject(&waiter.Event, Executive, KernelMode, FALSE, nullptr);
+    while (KeWaitForSingleObject(&waiter.Event, Executive, KernelMode, FALSE, nullptr) != STATUS_WAIT_0)
+        ;
 }
 
 static void release_push(PEX_PUSH_LOCK lock, BOOLEAN shared)

@@ -376,7 +376,7 @@ static void copy_u16(uint16_t dst[MIME_NLM_STR_MAX], const WCHAR *src)
 }
 
 static void load_or_create_profile(const MIME_NLM_GUID *net_id, BOOL has_gateway, ULONG index_1based,
-                                   MIME_NLM_WIRE_NET *net)
+                                   BOOL newly_connected, MIME_NLM_WIRE_NET *net)
 {
     WCHAR gstr[48], path[160];
     format_wire_guid(net_id, gstr);
@@ -407,10 +407,14 @@ static void load_or_create_profile(const MIME_NLM_GUID *net_id, BOOL has_gateway
 
     HKEY key = nullptr;
     DWORD disp = 0;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &key, &disp) !=
-        ERROR_SUCCESS) {
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) != ERROR_SUCCESS)
-            return;
+    BOOL writable = FALSE;
+    if (!newly_connected && RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        disp = REG_OPENED_EXISTING_KEY;
+    } else if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &key, &disp) ==
+               ERROR_SUCCESS) {
+        writable = TRUE;
+    } else if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return;
     }
 
     WCHAR buf[MIME_NLM_STR_MAX];
@@ -444,22 +448,44 @@ static void load_or_create_profile(const MIME_NLM_GUID *net_id, BOOL has_gateway
     }
 
     DWORD ft_vals[2];
+    BOOL need_created_write = FALSE;
     sz = sizeof(ft_vals);
     if (RegQueryValueExW(key, L"MimeCreatedFileTime", nullptr, &type, (BYTE *)ft_vals, &sz) == ERROR_SUCCESS &&
         type == REG_BINARY && sz == sizeof(ft_vals)) {
         net->created_low = ft_vals[0];
         net->created_high = ft_vals[1];
     } else {
-        ft_vals[0] = now_ft.dwLowDateTime;
-        ft_vals[1] = now_ft.dwHighDateTime;
-        RegSetValueExW(key, L"MimeCreatedFileTime", 0, REG_BINARY, (const BYTE *)ft_vals, sizeof(ft_vals));
+        need_created_write = TRUE;
     }
 
-    ft_vals[0] = now_ft.dwLowDateTime;
-    ft_vals[1] = now_ft.dwHighDateTime;
-    RegSetValueExW(key, L"MimeConnectedFileTime", 0, REG_BINARY, (const BYTE *)ft_vals, sizeof(ft_vals));
-    net->connected_low = ft_vals[0];
-    net->connected_high = ft_vals[1];
+    BOOL need_connected_write = newly_connected;
+    if (!newly_connected) {
+        sz = sizeof(ft_vals);
+        if (RegQueryValueExW(key, L"MimeConnectedFileTime", nullptr, &type, (BYTE *)ft_vals, &sz) == ERROR_SUCCESS &&
+            type == REG_BINARY && sz == sizeof(ft_vals)) {
+            net->connected_low = ft_vals[0];
+            net->connected_high = ft_vals[1];
+        } else {
+            need_connected_write = TRUE;
+        }
+    }
+
+    if ((need_created_write || need_connected_write) && !writable) {
+        HKEY wkey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ | KEY_WRITE, &wkey) == ERROR_SUCCESS) {
+            RegCloseKey(key);
+            key = wkey;
+            writable = TRUE;
+        }
+    }
+    if (writable) {
+        ft_vals[0] = now_ft.dwLowDateTime;
+        ft_vals[1] = now_ft.dwHighDateTime;
+        if (need_created_write)
+            RegSetValueExW(key, L"MimeCreatedFileTime", 0, REG_BINARY, (const BYTE *)ft_vals, sizeof(ft_vals));
+        if (need_connected_write)
+            RegSetValueExW(key, L"MimeConnectedFileTime", 0, REG_BINARY, (const BYTE *)ft_vals, sizeof(ft_vals));
+    }
 
     RegCloseKey(key);
 }
@@ -556,6 +582,8 @@ static uint64_t g_probe_cfg_hash;
 static ULONGLONG g_probe_tick;
 static uint32_t g_probe_v4 = MIME_NLM_PROBE_NONE;
 static uint32_t g_probe_v6 = MIME_NLM_PROBE_NONE;
+static MIME_NLM_GUID g_connected_nets[MIME_NLM_MAX_NETS];
+static uint32_t g_connected_net_count;
 static BOOL g_shutting_down;
 
 typedef struct ADAPTER_RAW {
@@ -795,6 +823,14 @@ BOOL NpBuildSnapshot(MIME_NLM_RESP *resp, BOOL force_probe)
         }
     }
 
+    MIME_NLM_GUID prev_connected[MIME_NLM_MAX_NETS];
+    uint32_t prev_connected_count = 0;
+    AcquireSRWLockShared(&g_state_lock);
+    prev_connected_count = g_connected_net_count;
+    if (prev_connected_count)
+        memcpy(prev_connected, g_connected_nets, prev_connected_count * sizeof(prev_connected[0]));
+    ReleaseSRWLockShared(&g_state_lock);
+
     uint32_t all_conns[MIME_NLM_MAX_CONNS];
     ULONG named_count = 0;
     for (ULONG i = 0; i < raw_count && resp->conn_count < MIME_NLM_MAX_CONNS; i++) {
@@ -837,13 +873,21 @@ BOOL NpBuildSnapshot(MIME_NLM_RESP *resp, BOOL force_probe)
             BOOL has_gw = raw[i].in.has_v4_default_route || raw[i].in.has_v6_default_route;
             if (has_gw)
                 named_count++;
-            load_or_create_profile(&net->network_id, has_gw, named_count, net);
+            BOOL was_connected = FALSE;
+            for (uint32_t k = 0; k < prev_connected_count; k++) {
+                if (wire_guid_equal(&prev_connected[k], &net->network_id)) {
+                    was_connected = TRUE;
+                    break;
+                }
+            }
+            load_or_create_profile(&net->network_id, has_gw, named_count, !was_connected, net);
         } else if (net_idx < resp->net_count) {
             uint32_t pair[2] = {resp->nets[net_idx].connectivity, conn};
             resp->nets[net_idx].connectivity = MimeNlmAggregateConnectivity(pair, 2);
         }
     }
 
+    uint32_t connected_count = resp->net_count;
     append_disconnected_profiles(resp);
 
     resp->machine_connectivity = MimeNlmAggregateConnectivity(all_conns, resp->conn_count);
@@ -851,6 +895,9 @@ BOOL NpBuildSnapshot(MIME_NLM_RESP *resp, BOOL force_probe)
 
     uint64_t sh = hash_snapshot(resp);
     AcquireSRWLockExclusive(&g_state_lock);
+    g_connected_net_count = connected_count;
+    for (uint32_t i = 0; i < connected_count; i++)
+        g_connected_nets[i] = resp->nets[i].network_id;
     if (g_last_snap_hash && g_last_snap_hash != sh) {
         g_generation++;
         WakeAllConditionVariable(&g_state_cv);
@@ -868,6 +915,7 @@ void NpStateInit(HANDLE stop_event)
     g_stop_event = stop_event;
     g_shutting_down = FALSE;
     g_probe_tick = 0;
+    g_connected_net_count = 0;
     ReleaseSRWLockExclusive(&g_state_lock);
 }
 

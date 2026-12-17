@@ -371,6 +371,17 @@ void mainCRTStartup(void)
             release_obj(bag);
         }
 
+        /* Steady-state NLM polling must keep GetTimeCreatedAndConnected stable without spamming registry writes. */
+        typedef HRESULT(STDMETHODCALLTYPE *FN_GET_TIMES)(COM *, DWORD *, DWORD *, DWORD *, DWORD *);
+        DWORD c_lo1 = 0, c_hi1 = 0, l_lo1 = 0, l_hi1 = 0;
+        DWORD c_lo2 = 0, c_hi2 = 0, l_lo2 = 0, l_hi2 = 0;
+        HRESULT thr1 = ((FN_GET_TIMES)net->v[14])(net, &c_lo1, &c_hi1, &l_lo1, &l_hi1);
+        Sleep(50);
+        HRESULT thr2 = ((FN_GET_TIMES)net->v[14])(net, &c_lo2, &c_hi2, &l_lo2, &l_hi2);
+        check(thr1 == S_OK && thr2 == S_OK && (l_lo1 || l_hi1) &&
+              c_lo1 == c_lo2 && c_hi1 == c_hi2 && l_lo1 == l_lo2 && l_hi1 == l_hi2,
+              "INetwork::GetTimeCreatedAndConnected stays stable across steady-state polls");
+
         /* ConnectionPointContainer & Subscriptions */
         IConnectionPointContainer *cpc = nullptr;
         check(qi_obj(mgr, &IID_IConnectionPointContainer, (void **)&cpc) == S_OK && cpc != nullptr,

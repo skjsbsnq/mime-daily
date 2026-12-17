@@ -611,11 +611,11 @@ NTSTATUS NTAPI NtTerminateThread(HANDLE handle, NTSTATUS exit_status)
     ULONG64 s = KiAcquireDispatcherLock();
     thread->Tcb.Terminating = TRUE;
     thread->ExitStatus = exit_status;
-    if (thread->Tcb.State == Waiting)
+    if (thread->Tcb.State == Waiting && thread->Tcb.WaitMode == UserMode)
         KiUnwaitThread(&thread->Tcb, STATUS_THREAD_IS_TERMINATING);
     else if (thread->Tcb.State == Initialized)
         KiReadyThread(&thread->Tcb);
-    else
+    else if (thread->Tcb.State == Running)
         KiInterruptThread(&thread->Tcb);
     KiReleaseDispatcherLock(s);
     ObDereferenceObject(thread);
@@ -1179,7 +1179,7 @@ NTSTATUS NTAPI NtAlertThread(HANDLE handle)
         return status;
     ULONG64 s = KiAcquireDispatcherLock();
     thread->Tcb.Alerted[UserMode] = TRUE;
-    if (thread->Tcb.State == Waiting && thread->Tcb.Alertable)
+    if (thread->Tcb.State == Waiting && thread->Tcb.WaitMode == UserMode && thread->Tcb.Alertable)
         KiUnwaitThread(&thread->Tcb, STATUS_ALERTED);
     KiReleaseDispatcherLock(s);
     ObDereferenceObject(thread);

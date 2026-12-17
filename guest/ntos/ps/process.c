@@ -293,11 +293,11 @@ NTSTATUS PspTerminateProcess(PEPROCESS process, NTSTATUS status)
             t->Tcb.Terminating = TRUE;
             t->ExitStatus = status;
         }
-        if (t->Tcb.State == Waiting)
+        if (t->Tcb.State == Waiting && t->Tcb.WaitMode == UserMode)
             KiUnwaitThread(&t->Tcb, STATUS_THREAD_IS_TERMINATING);
         else if (t->Tcb.State == Initialized)
             KiReadyThread(&t->Tcb);
-        else
+        else if (t->Tcb.State == Running)
             KiInterruptThread(&t->Tcb);
     }
     KiReleaseDispatcherLock(s);
@@ -321,11 +321,11 @@ static void PspTerminateOtherThreads(PEPROCESS process, NTSTATUS status)
             t->Tcb.Terminating = TRUE;
             t->ExitStatus = status;
         }
-        if (t->Tcb.State == Waiting)
+        if (t->Tcb.State == Waiting && t->Tcb.WaitMode == UserMode)
             KiUnwaitThread(&t->Tcb, STATUS_THREAD_IS_TERMINATING);
         else if (t->Tcb.State == Initialized)
             KiReadyThread(&t->Tcb);
-        else
+        else if (t->Tcb.State == Running)
             KiInterruptThread(&t->Tcb);
     }
     KiReleaseDispatcherLock(s);
