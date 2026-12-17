@@ -491,6 +491,35 @@ UINT D9VertexCount(D3DPRIMITIVETYPE type, UINT primitives)
     }
 }
 
+static BOOL target_uses_resource(const D9Device *d, const ID3D11Resource *resource)
+{
+    for (UINT i = 0; i < D9_MAX_TARGETS; i++)
+        if (d->targets[i] && (const ID3D11Resource *)d->targets[i]->texture == resource)
+            return TRUE;
+    return d->depth_stencil && (const ID3D11Resource *)d->depth_stencil->texture == resource;
+}
+
+/* direct3d 11 drops an srv from its slot when its texture becomes a render target or depth stencil, so the cache
+ * must forget it or a later draw with the same texture skips the rebind and samples zeros. */
+static void unbind_target_srvs(D9Device *d)
+{
+    ID3D11DeviceContext1 *ctx = d->context;
+    for (UINT slot = 0; slot < D9_MAX_SAMPLERS; slot++) {
+        if (slot == 16 || !d->bound_srvs[slot])
+            continue;
+        D9Texture *t = d->textures[slot];
+        if (!t || !target_uses_resource(d, t->resource))
+            continue;
+        ID3D11ShaderResourceView *srv = nullptr;
+        UINT unit = slot >= 17 ? slot - 17 : slot;
+        if (slot >= 17)
+            ctx->lpVtbl->VSSetShaderResources(ctx, unit, 1, &srv);
+        else
+            ctx->lpVtbl->PSSetShaderResources(ctx, unit, 1, &srv);
+        d->bound_srvs[slot] = nullptr;
+    }
+}
+
 static void bind_targets(D9Device *d)
 {
     ID3D11RenderTargetView *rtvs[D9_MAX_TARGETS] = {};
@@ -500,6 +529,7 @@ static void bind_targets(D9Device *d)
         if (d->targets[i] && (rtvs[i] = D9SurfaceRtv(d->targets[i], srgb)))
             count = i + 1;
     ID3D11DepthStencilView *dsv = d->depth_stencil ? D9SurfaceDsv(d->depth_stencil) : nullptr;
+    unbind_target_srvs(d);
     d->context->lpVtbl->OMSetRenderTargets(d->context, count, rtvs, dsv);
     d->bound_srgb = srgb;
     d->targets_dirty = FALSE;
@@ -528,7 +558,10 @@ static void bind_textures(D9Device *d, D9Variant *ps, D9Variant *vs)
         if (t)
             D9TexturePrepare(t);
         BOOL compare = !vertex && ps && (ps->key.shadow & (1u << unit));
-        ID3D11ShaderResourceView *srv = t ? D9TextureSrv(t, d->sampler_states[slot][D3DSAMP_SRGBTEXTURE]) : nullptr;
+        /* a texture that is also a current render target or depth stencil cannot be sampled: the runtime would
+         * drop the srv, leaving the cache wrong for later draws that sample it after the target is switched. */
+        ID3D11ShaderResourceView *srv =
+            t && !target_uses_resource(d, t->resource) ? D9TextureSrv(t, d->sampler_states[slot][D3DSAMP_SRGBTEXTURE]) : nullptr;
         ID3D11SamplerState *sampler = t ? sampler_state(d, slot, compare) : nullptr;
         if (srv != d->bound_srvs[slot]) {
             if (vertex)
