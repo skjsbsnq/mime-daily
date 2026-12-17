@@ -997,6 +997,7 @@ UINT WndMonitorDpi(const WND *w);
 LONG WndToPhysical(const WND *w, LONG value);
 BOOLEAN WndCoversMonitor(WND *w);
 WND *WndTopLevel(WND *w);
+BOOLEAN WndIsFullscreen(WND *w);
 BOOLEAN WndIsVisible(WND *w);  /* the window and all its ancestors are visible. */
 BOOLEAN WndIsChildOf(WND *child, WND *parent);
 void WndDestroy(WND *w);

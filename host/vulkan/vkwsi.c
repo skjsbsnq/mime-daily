@@ -189,6 +189,7 @@ typedef struct FifoPresent {
     uint32_t target, window, source, serial;
     VkResult result;
     uint64_t key;
+    bool opaque;
 } FifoPresent;
 
 struct Presenter {
@@ -1375,6 +1376,30 @@ void mime_vk_window_shown(uint32_t id)
         pthread_mutex_lock(&p->lock);
         p->hidden = false;
         if (p->needs_reshow && p->shown_from && p->last_queue) {
+            p->refs++;
+            to_show[count++] = p;
+        }
+        pthread_mutex_unlock(&p->lock);
+    }
+    pthread_mutex_unlock(&g_presenters_lock);
+    for (int i = 0; i < count; i++) {
+        presenter_try_reshow(to_show[i]);
+        presenter_put(to_show[i]->conn, to_show[i]);
+    }
+}
+
+void mime_vk_window_reshow(uint32_t id)
+{
+    Presenter *to_show[MAX_PRESENTERS];
+    int count = 0;
+    pthread_mutex_lock(&g_presenters_lock);
+    for (int i = 0; i < MAX_PRESENTERS; i++) {
+        Presenter *p = g_presenters[i];
+        if (!p || p->window != id)
+            continue;
+        pthread_mutex_lock(&p->lock);
+        if (!p->hidden && p->shown_from && p->last_queue) {
+            p->needs_reshow = true;
             p->refs++;
             to_show[count++] = p;
         }
@@ -3400,7 +3425,7 @@ static bool show_ex_body(MvkConnection *c, Presenter *p, VkQueue render, uint32_
                 FifoPresent *op = &t_overlap_job->native;
                 *op = (FifoPresent){.conn=c, .queue=present, .chain=p->swapchain, .done=p->done[target],
                                     .target=target, .window=p->window, .source=p->source, .serial=frame->serial,
-                                    .key=t_d11_key};
+                                    .key=t_d11_key, .opaque=full_opaque_frame(s, frame)};
                 if (dispatch_fifo(p, op)) {
                     p->active_present = op;
                     t_overlap_job->deferred = p;
@@ -3709,9 +3734,13 @@ static bool keep_hidden(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t 
         wait_frames(c, p);
         drop_last(c, p);
     }
+    clear_shown(p);
     p->last_queue = queue;
+    p->last_family = family;
     p->shown_from = s;
     p->shown_index = index;
+    if (s->guest_rendered)
+        __atomic_add_fetch(&s->shown_refs[index], 1, __ATOMIC_RELEASE);
     p->shown_extent = s->extent;
     p->premultiplied_wanted = s->premultiplied;
     p->last_client = client;
@@ -3778,7 +3807,7 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
                 pthread_mutex_unlock(&p->lock);
                 /* A released source is not a displayed frame. Keep the last
                  * actually submitted image/target for reshow and readback. */
-                mime_ui_vk_shown(t->window, source, frame.serial, false);
+                mime_ui_vk_shown(t->window, source, frame.serial, false, false);
                 return;
             }
             shown = show_ex(c, p, queue, family, waits, s, index, &frame, t->client, false,
@@ -3797,7 +3826,8 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
             pthread_mutex_unlock(&p->lock);
             if (frame.subsurface && !(job && job->deferred))
                 mime_ui_vk_shown(t->window, source, frame.serial, shown && !surface_lost && !(job && job->display_failed) &&
-                                (!strict || *strict == VK_SUCCESS || *strict == VK_SUBOPTIMAL_KHR));
+                                (!strict || *strict == VK_SUCCESS || *strict == VK_SUBOPTIMAL_KHR),
+                                full_opaque_frame(s, &frame));
         }
     }
     if (job && job->deferred) {
@@ -3810,7 +3840,9 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
         if (p) {
             pthread_mutex_lock(&p->lock);
             p->last_source = t->source;
+            p->last_target = *t;
             kept = keep_hidden(c, p, queue, family, waits, s, index, t->client);
+            p->needs_reshow = true;
             pthread_mutex_unlock(&p->lock);
         }
         if (!kept && !release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
@@ -3950,7 +3982,7 @@ static void present_reshow(MvkConnection *c, PresentJob *job)
         }
         pthread_mutex_unlock(&p->lock);
         if (frame.subsurface)
-            mime_ui_vk_shown(t.window, p->source, frame.serial, shown);
+            mime_ui_vk_shown(t.window, p->source, frame.serial, shown, full_opaque_frame(s, &frame));
     }
     presenter_put(c, p);
 }
@@ -4042,7 +4074,7 @@ static void *presenting_main(void *arg)
             pthread_mutex_unlock(&owner->lock);
             FifoPresent *op = &deferred->native;
             mime_ui_vk_shown(op->window, op->source, op->serial,
-                             op->result == VK_SUCCESS || op->result == VK_SUBOPTIMAL_KHR);
+                             op->result == VK_SUCCESS || op->result == VK_SUBOPTIMAL_KHR, op->opaque);
             presenter_put(c, owner);
         }
         pthread_mutex_lock(&w->lock);

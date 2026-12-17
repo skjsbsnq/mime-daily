@@ -137,19 +137,22 @@ typedef uint32_t GLbitfield, GLenum;
 #define GL_DEPTH_BUFFER_BIT 0x0100
 #define GL_STENCIL_BUFFER_BIT 0x0400
 #define GL_LINEAR 0x2601
+#define GL_NEAREST 0x2600
 #define GLAPI
 #define APIENTRY
 #define GL_CONTEXT_OR_RETURN() GlContext *ctx = &context
 
+#define MIME_GPU_SURFACE_FULLSCREEN 0x1
 typedef struct {
     uintptr_t Window;
     ULONG HostWindow, Width, Height, Stamp, Order;
     int32_t X, Y;
     struct { int32_t left, top, right, bottom; } Visible;
+    ULONG Flags;
 } MIME_GPU_SURFACE;
 typedef struct {
     uintptr_t hwnd;
-    bool configured, sync;
+    bool configured, memory, sync;
     unsigned id, depth_format, stencil_format;
     MIME_GPU_SURFACE info;
 } GlSurface;
@@ -167,6 +170,8 @@ static struct { GlContext *owner; } GlDev = {&context};
 static MIME_GPU_SURFACE measured;
 static MimeGpuSurfaceConfig config;
 static MimeGpuBlit transfer;
+static BOOL mewgenics;
+static BOOL current_image_is_mewgenics(void) { return mewgenics; }
 static uint32_t cleared_height, resolved_height;
 static uint32_t events[16], count, locks, queries;
 static bool surface_info(HDC dc, MIME_GPU_SURFACE *info)
@@ -229,6 +234,7 @@ static void reset(void)
     measured = surface.info;
     context = (GlContext){.surface = &surface, .dc = &surface, .read_fbo = 4};
     count = queries = cleared_height = resolved_height = 0;
+    mewgenics = false;
 }
 int main(void)
 {
@@ -259,6 +265,32 @@ int main(void)
     glBlitFramebuffer(0, 0, 1280, 720, 0, 0, 1280, 720, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     check(count == 1 && !queries && events[0] == MIME_GPU_BLIT && transfer.dst.id == 9 && !locks,
           "an offscreen-only blit does not query or resize the window");
+    reset();
+    surface.info = (MIME_GPU_SURFACE){.Window = 7, .HostWindow = 5, .Width = 2560, .Height = 1600,
+                                      .Flags = MIME_GPU_SURFACE_FULLSCREEN};
+    measured = surface.info;
+    mewgenics = true;
+    glBlitFramebuffer(0, 0, 2560, 1440, 0, 80, 2560, 1520, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    check(count == 1 && events[0] == MIME_GPU_BLIT && transfer.dst_x0 == 0 && transfer.dst_y0 == 0 &&
+          transfer.dst_x1 == 2560 && transfer.dst_y1 == 1600 && transfer.linear && !locks,
+          "fullscreen Mewgenics centered 16:9 blit stretches over the 16:10 surface with filtering");
+    reset();
+    surface.info = (MIME_GPU_SURFACE){.Window = 7, .HostWindow = 5, .Width = 2560, .Height = 1600};
+    measured = surface.info;
+    mewgenics = true;
+    glBlitFramebuffer(0, 0, 2560, 1440, 0, 80, 2560, 1520, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    check(count == 1 && events[0] == MIME_GPU_BLIT && transfer.dst_y0 == 80 && transfer.dst_y1 == 1520 &&
+          !transfer.linear && !locks,
+          "a non-fullscreen Mewgenics window keeps its centered destination rectangle");
+    reset();
+    surface.info = (MIME_GPU_SURFACE){.Window = 7, .HostWindow = 5, .Width = 2560, .Height = 1600,
+                                      .Flags = MIME_GPU_SURFACE_FULLSCREEN};
+    measured = surface.info;
+    mewgenics = false;
+    glBlitFramebuffer(0, 0, 2560, 1440, 0, 80, 2560, 1520, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    check(count == 1 && events[0] == MIME_GPU_BLIT && transfer.dst_y0 == 80 && transfer.dst_y1 == 1520 &&
+          !transfer.linear && !locks,
+          "another fullscreen program keeps its centered destination rectangle");
     return failures != 0;
 }
 '''

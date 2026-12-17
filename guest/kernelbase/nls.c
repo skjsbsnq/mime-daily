@@ -911,13 +911,27 @@ int WINAPI WideCharToMultiByte(UINT cp, DWORD flags, LPCWCH src, int src_len, LP
         return 0;
     }
     if (!page) {
-        if (default_char || used_default) {
-            KbSetError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        if (resolved == CP_UTF8 ? (flags & ~(DWORD)WC_ERR_INVALID_CHARS) : flags) {
-            KbSetError(ERROR_INVALID_FLAGS);
-            return 0;
+        if (resolved == CP_UTF8 && cp <= CP_THREAD_ACP) {
+            /* A pseudo code page can resolve to UTF-8 through an activeCodePage UTF-8 manifest.
+             * Windows applies the pseudo code page rules: the table code page flags and default
+             * character arguments are accepted and ignored for the UTF-8 conversion. Explicit
+             * CP_UTF8 keeps the documented restriction. */
+            DWORD allowed = WC_ERR_INVALID_CHARS | WC_COMPOSITECHECK | WC_DISCARDNS | WC_SEPCHARS | WC_DEFAULTCHAR |
+                            WC_NO_BEST_FIT_CHARS;
+            if ((flags & ~allowed) ||
+                ((flags & (WC_DISCARDNS | WC_SEPCHARS | WC_DEFAULTCHAR)) && !(flags & WC_COMPOSITECHECK))) {
+                KbSetError(ERROR_INVALID_FLAGS);
+                return 0;
+            }
+        } else {
+            if (default_char || used_default) {
+                KbSetError(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            if (resolved == CP_UTF8 ? (flags & ~(DWORD)WC_ERR_INVALID_CHARS) : flags) {
+                KbSetError(ERROR_INVALID_FLAGS);
+                return 0;
+            }
         }
     } else if ((flags & ~(DWORD)(WC_COMPOSITECHECK | WC_DISCARDNS | WC_SEPCHARS | WC_DEFAULTCHAR | WC_NO_BEST_FIT_CHARS)) ||
                ((flags & (WC_DISCARDNS | WC_SEPCHARS | WC_DEFAULTCHAR)) && !(flags & WC_COMPOSITECHECK))) {
@@ -932,6 +946,8 @@ int WINAPI WideCharToMultiByte(UINT cp, DWORD flags, LPCWCH src, int src_len, LP
             KbSetError(ERROR_NO_UNICODE_TRANSLATION);
             return 0;
         }
+        if (used_default)
+            *used_default = FALSE;
     } else if (resolved == CP_UTF7) {
         wide_to_utf7(src, src_len, &o);
     } else if (resolved == CP_SYMBOL) {

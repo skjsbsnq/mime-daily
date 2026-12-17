@@ -2307,11 +2307,17 @@ NTDLL_EXPORT NTSTATUS NTAPI LdrQueryImageFileExecutionOptions(PUNICODE_STRING ke
 
 NTDLL_EXPORT NTSTATUS NTAPI LdrGetDllFullName(PVOID base, PUNICODE_STRING name)
 {
+    /* the module table lock, never the loader lock: a hook running inside a load on one thread must not wait for
+     * another thread's attach routine that is blocked on a lock the loading thread holds. */
+    RtlAcquireSRWLockShared(&g_table_lock);
     PLDR_DATA_TABLE_ENTRY e = base ? find_by_base(base) : find_by_base(NtCurrentPeb()->ImageBaseAddress);
-    if (!e)
-        return STATUS_DLL_NOT_FOUND;
-    RtlCopyUnicodeString(name, &e->FullDllName);
-    return name->MaximumLength >= e->FullDllName.Length ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = STATUS_DLL_NOT_FOUND;
+    if (e) {
+        RtlCopyUnicodeString(name, &e->FullDllName);
+        status = name->MaximumLength >= e->FullDllName.Length ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL;
+    }
+    RtlReleaseSRWLockShared(&g_table_lock);
+    return status;
 }
 
 /* dll_path is what plain dll names search, search_path the full list: program directory, system directories,

@@ -54,8 +54,8 @@ void mime_ui_vk_detach(uint32_t id, uint32_t source);
 bool mime_ui_vk_frame(uint32_t id, uint32_t source, const MimeUiPlace *place, MimeRect image, MimeUiFrame *frame);
 /* the guest told where a window that presents lies now, between its frames. */
 void mime_ui_vk_place(uint32_t id, uint32_t source, const MimeUiPlace *place);
-/* the frame of a layer was handed to the display. */
-void mime_ui_vk_shown(uint32_t id, uint32_t source, uint32_t serial, bool shown);
+/* the frame of a layer was handed to the display. opaque says the frame covers its area with no alpha. */
+void mime_ui_vk_shown(uint32_t id, uint32_t source, uint32_t serial, bool shown, bool opaque);
 /* copies changes from a guest surface of the given dimensions; returns false if unchanged. */
 bool mime_ui_vk_copy(uint32_t id, uint8_t *dst, uint32_t width, uint32_t height, MimeRect *dirty);
 
@@ -65,6 +65,8 @@ void mime_vk_window_lost(uint32_t id);
 void mime_vk_window_hidden(uint32_t id);
 /* called on the main thread when a window shows again: restores retained swapchain contents if needed. */
 void mime_vk_window_shown(uint32_t id);
+/* called on the main thread when a visible window's layer mode changes and needs its retained frame re-presented. */
+void mime_vk_window_reshow(uint32_t id);
 
 /*
  * serializes device and window-surface teardown: concurrent destruction can deadlock the NVIDIA driver's internal

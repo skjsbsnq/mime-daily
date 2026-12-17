@@ -84,6 +84,9 @@ typedef struct UiWindow {
     uint32_t owner;
     bool fullscreen;
     bool vk;       /* a Vulkan presenter shows the client area. */
+    bool vk_pending; /* a Vulkan presenter tried to attach before the host window existed. */
+    bool vk_frame_clear; /* a frame of a top layer can show the desktop through its clear pixels. */
+    bool placeholder_solid; /* the window's buffer before the first frame is opaque black, not clear. */
     VkLayer vk_layers[MAX_VK_LAYERS];
     bool state_pending;
     uint32_t state_request;
@@ -134,6 +137,7 @@ static pthread_t g_main_thread;
 static double g_scale = 1.0;  /* guest pixels per surface coordinate of the primary display, the system's. */
 static MimeDisplayInfo g_display;
 static void raise_window(UiWindow *w);
+static void apply_app_id(UiWindow *w);
 static bool g_says_maximized; /* the compositor calls every window maximized, see set_maximized. */
 
 /* the displays of the host, the primary first, in the guest's virtual screen. */
@@ -314,6 +318,64 @@ static bool point_outside(const UiWindow *w, float x, float y)
     return w->logical_width > 0 && (x < 0 || y < 0 || x >= (float)w->logical_width || y >= (float)w->logical_height);
 }
 
+/* basename of the program image matches name, in either case, with a dos or unix separator. */
+static bool image_is(const MimeWinConfig *c, const char *name)
+{
+    size_t length = strlen(name);
+    uint32_t n = c->image_chars;
+    if (n < length || n > MIME_ARRAY_COUNT(c->image_path))
+        return false;
+    const uint16_t *base = c->image_path + n - length;
+    if (base != c->image_path && base[-1] != '\\' && base[-1] != '/')
+        return false;
+    for (size_t i = 0; i < length; i++) {
+        uint16_t ch = base[i];
+        if ((ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch) != name[i])
+            return false;
+    }
+    return true;
+}
+
+static bool is_hoi4_image(const MimeWinConfig *c)
+{
+    return image_is(c, "hoi4.exe");
+}
+
+static bool is_mewgenics_image(const MimeWinConfig *c)
+{
+    return image_is(c, "mewgenics.exe");
+}
+
+/*
+ * Mewgenics lays its fixed 16:9 canvas out at the bottom of a taller fullscreen window and maps the pointer with the
+ * centered 16:9 offsets it computes from the window size. guest/opengl32 stretches the final blit over the whole
+ * window to remove the top band, so feed the game the vertical coordinate that names the same logical pixel of the
+ * stretched picture: out = offset + span * in / window_height.
+ */
+static int32_t mewgenics_point_y(const UiWindow *w, int32_t gy)
+{
+    const MimeWinConfig *c = &w->config;
+    if (!(c->flags & MIME_WIN_FULLSCREEN) || !is_mewgenics_image(c))
+        return gy;
+    MimeRect vis = visible_part(c);
+    int64_t width = vis.right - vis.left, height = vis.bottom - vis.top;
+    if (width <= 0 || height <= 0)
+        return gy;
+    int64_t render_w = width, render_h = height;
+    if ((double)width / 1280.0 < (double)height / 720.0)
+        render_h = llround((double)width * 720.0 / 1280.0);
+    else
+        render_w = llround((double)height * 1280.0 / 720.0);
+    if (render_w != width || render_h <= 0 || render_h >= height)
+        return gy;
+    int64_t offset = (height - render_h) / 2;
+    int64_t span = height - 2 * offset;
+    int64_t local = (int64_t)gy - c->rect.top - vis.top;
+    if (offset <= 0 || span <= 0 || local < 0 || local > height)
+        return gy;
+    return c->rect.top + vis.top + (int32_t)lround((double)offset + (double)span * (double)local / (double)height);
+}
+
 /* converts host window coordinates to guest screen pixels. */
 static void window_point_to_guest(UiWindow *w, float x, float y, int32_t *gx, int32_t *gy)
 {
@@ -321,6 +383,7 @@ static void window_point_to_guest(UiWindow *w, float x, float y, int32_t *gx, in
     Fit fit = window_fit(w);
     *gx = w->config.rect.left + host.left + (int32_t)lround((x - fit.x) / fit.scale);
     *gy = w->config.rect.top + host.top + (int32_t)lround((y - fit.y) / fit.scale);
+    *gy = mewgenics_point_y(w, *gy);
 }
 
 /* text entry rectangle in screen pixels, shown by the window with keyboard focus. */
@@ -1271,9 +1334,19 @@ static void update_pixel_size(UiWindow *w)
     pthread_mutex_unlock(&w->lock);
 }
 
+/* the host window is new or hidden again: its next show waits for the first frame like a fresh one. */
+static void reset_placeholder(UiWindow *w)
+{
+    pthread_mutex_lock(&w->lock);
+    w->vk_frame_clear = false;
+    pthread_mutex_unlock(&w->lock);
+    w->placeholder_solid = false;
+}
+
 /* shows the host window, which is a new one to the compositor each time. */
 static void show_host(UiWindow *w)
 {
+    reset_placeholder(w);
     mime_wl_window_show(w->window);
     w->geometry_w = w->geometry_h = 0;
     set_geometry(w);
@@ -1283,6 +1356,7 @@ static void destroy_layers(UiWindow *w);
 
 static void destroy_host_window(UiWindow *w)
 {
+    reset_placeholder(w);
     bool had_vk = w->vk;
     if (had_vk) {
         mime_vk_window_lost(w->id);
@@ -1302,6 +1376,8 @@ static void destroy_host_window(UiWindow *w)
         mime_gpu_teardown_leave();
     w->display = 0;
     w->draw_key = 0;
+    w->set_app_id[0] = 0;
+    w->vk_pending = false;
 }
 
 /* where a popup goes in its owner's host window, which shows the owner through its fit. */
@@ -1534,6 +1610,8 @@ static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *
     w->says_maximized = g_says_maximized && !popup && !layer;
     w->owner = popup ? owner->id : layer ? 0 : cfg->owner_id;
     w->draw_key = 0;
+    w->set_app_id[0] = 0;
+    apply_app_id(w);
     update_pixel_size(w);
     UiWindow *parent = !popup && !layer && cfg->owner_id ? find_window(cfg->owner_id) : nullptr;
     if (!w->tray_anchored && parent && parent->window)
@@ -1552,7 +1630,7 @@ static void mark_dirty(UiWindow *w)
 
 #define MAX_HOLES (MAX_VK_LAYERS * 4 * MIME_LAYER_HIDDEN_MAX)
 
-static int settle_layers(UiWindow *w, MimeRect *holes, bool *again);
+static int settle_layers(UiWindow *w, MimeRect *holes, bool *again, bool *reshow_vk);
 static void layers_drawn(UiWindow *w);
 static void reap_layers(UiWindow *w);
 static void present_main(void *arg);
@@ -1702,18 +1780,38 @@ static void draw(UiWindow *w)
     pthread_mutex_lock(&w->lock);
     w->present_queued = false;
     if (!w->pixels) {
+        bool clear_frame = w->vk_frame_clear;
         pthread_mutex_unlock(&w->lock);
-        /* a window the guest draws nothing in, such as a popup its GPU process fills, is clear, not black. */
-        if (!mime_wl_window_attached(w->window)) {
-            if (!mime_wl_window_commit_clear(w->window) && mime_wl_window_frame(w->window, nullptr, &frame)) {
-                memset(frame.pixels, 0, (size_t)frame.stride * (size_t)frame.height);
-                if (w->opaque_key)
-                    mime_wl_window_opaque(w->window, &frame, nullptr, nullptr, 0);
-                w->opaque_key = 0;
+        /* a top level window whose GPU frames stay opaque is black until they come and black behind them after,
+         * never the desktop through it; one whose frames leave clear pixels gets a clear placeholder. */
+        bool solid = !clear_frame && !w->popup && !w->layer && !w->panel;
+        if (solid == w->placeholder_solid && mime_wl_window_attached(w->window)) {
+            mime_wl_window_commit_state(w->window);
+        } else if (solid) {
+            bool ok = mime_wl_window_commit_solid(w->window);
+            if (!ok && mime_wl_window_frame(w->window, nullptr, &frame)) {
+                MimeRect whole = {0, 0, frame.width, frame.height};
+                fill(&frame, whole, whole, 0xFF000000u);
+                mime_wl_window_opaque(w->window, &frame, &whole, nullptr, 0);
                 mime_wl_window_commit(w->window, &frame, nullptr);
+                ok = true;
+            }
+            if (ok) {
+                w->placeholder_solid = true;
+                w->opaque_key = 0;
             }
         } else {
-            mime_wl_window_commit_state(w->window);
+            bool ok = mime_wl_window_commit_clear(w->window);
+            if (!ok && mime_wl_window_frame(w->window, nullptr, &frame)) {
+                memset(frame.pixels, 0, (size_t)frame.stride * (size_t)frame.height);
+                mime_wl_window_opaque(w->window, &frame, nullptr, nullptr, 0);
+                mime_wl_window_commit(w->window, &frame, nullptr);
+                ok = true;
+            }
+            if (ok) {
+                w->placeholder_solid = false;
+                w->opaque_key = 0;
+            }
         }
         return;
     }
@@ -1766,8 +1864,8 @@ static void draw(UiWindow *w)
     damage = rect_and(damage, whole);
     /* with the pixels that were just taken, so the places of the layers under them are the ones they go with. */
     MimeRect holes[MAX_HOLES];
-    bool again = false;
-    int hole_count = w->vk ? settle_layers(w, holes, &again) : 0;
+    bool again = false, reshow_vk = false;
+    int hole_count = w->vk ? settle_layers(w, holes, &again, &reshow_vk) : 0;
     b.graded = mime_gamma_table(b.table);
     /* a frame that lies otherwise than the one before is drawn whole. */
     uint64_t key = 1469598103934665603ull;
@@ -1788,8 +1886,11 @@ static void draw(UiWindow *w)
         /* nothing of the pixels changed: the state of the layers lands alone. */
         pthread_mutex_unlock(&w->lock);
         mime_wl_window_commit_state(w->window);
-        if (w->vk)
+        if (w->vk) {
             layers_drawn(w);
+            if (reshow_vk)
+                mime_vk_window_reshow(w->id);
+        }
         if (again)
             mime_wl_timer(REDRAW_MS, present_main, (void *)(uintptr_t)w->id);
         return;
@@ -1832,8 +1933,11 @@ static void draw(UiWindow *w)
         mime_wl_window_opaque(w->window, &frame, opaque_key ? &inside : nullptr, cuts, cut_count);
     w->opaque_key = opaque_key;
     mime_wl_window_commit(w->window, &frame, all ? nullptr : &damage);
-    if (w->vk)
+    if (w->vk) {
         layers_drawn(w);
+        if (reshow_vk)
+            mime_vk_window_reshow(w->id);
+    }
     if (again)
         mime_wl_timer(REDRAW_MS, present_main, (void *)(uintptr_t)w->id);
 }
@@ -2100,6 +2204,7 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
             if (w->vk)
                 mime_vk_window_hidden(w->id);
         }
+        reset_placeholder(w);
         mime_wl_window_hide(w->window);
     }
     bool fullscreen = (cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE)) == (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE);
@@ -2166,7 +2271,6 @@ static bool fresh_token(void)
     return fresh;
 }
 
-static void apply_app_id(UiWindow *w);
 static void commit_parent(UiWindow *w);
 
 /*
@@ -2188,11 +2292,11 @@ static void unminimize(UiWindow *w, bool activate)
     if (!w->says_maximized)
         mime_wl_window_maximize(w->window, maximized);
     mark_dirty(w);
+    w->set_app_id[0] = 0;
+    apply_app_id(w);
     show_host(w);
     if (maximized && w->says_maximized)
         set_maximized(w, true);
-    w->set_app_id[0] = 0;
-    apply_app_id(w);
     commit_parent(w);
 }
 
@@ -2277,6 +2381,9 @@ static void config_main(void *arg)
     }
     pthread_mutex_unlock(&g_windows_lock);
     if (have) {
+        char app_id[200];
+        if (mime_launcher_window_app_id(w->id, app_id, sizeof(app_id)))
+            mime_strlcpy(w->want_app_id, app_id, sizeof(w->want_app_id));
         apply_config(w, &cfg);
         apply_app_id(w);
     }
@@ -2319,6 +2426,7 @@ void mime_ui_window_create(uint32_t id)
             if (!fresh)
                 memset(w, 0, sizeof(*w));
             w->id = id;
+            mime_launcher_window_app_id(id, w->want_app_id, sizeof(w->want_app_id));
             pthread_mutex_init(&w->lock, nullptr);
             w->used = true;
             if (fresh)
@@ -2711,7 +2819,7 @@ static int rect_cut(MimeRect *list, int count, int capacity, MimeRect out)
     return count;
 }
 
-static int settle_layers(UiWindow *w, MimeRect *holes, bool *again)
+static int settle_layers(UiWindow *w, MimeRect *holes, bool *again, bool *reshow_vk)
 {
     bool under = under_wanted(w), restack = false;
     int count = 0;
@@ -2726,6 +2834,8 @@ static int settle_layers(UiWindow *w, MimeRect *holes, bool *again)
         if (l->under != under) {
             set_under(l, under);
             restack = true;
+            if (reshow_vk)
+                *reshow_vk = true;
         }
         if (!l->under)
             continue;
@@ -2998,8 +3108,11 @@ static void attach_main(void *arg)
         }
         if (a->ok) {
             w->vk = true;
+            w->vk_pending = false;
             update_pixel_size(w);
         }
+    } else if (w) {
+        w->vk_pending = true;
     }
     pthread_mutex_unlock(&g_windows_lock);
     pthread_mutex_lock(&a->lock);
@@ -3085,6 +3198,7 @@ static void detach_main(void *arg)
         } else if (!has_layers(w)) {
             w->vk = false;
             pthread_mutex_lock(&w->lock);
+            w->vk_frame_clear = false;
             w->dirty = (MimeRect){0, 0, (int32_t)w->width, (int32_t)w->height};
             w->has_dirty = w->pixels != nullptr;
             pthread_mutex_unlock(&w->lock);
@@ -3256,23 +3370,6 @@ static MimeRect area_over(const MimeUiPlace *place)
     return rect_empty(place->visible) ? (MimeRect){} : place->visible;
 }
 
-static bool is_hoi4_image(const MimeWinConfig *c)
-{
-    static const char name[] = "hoi4.exe";
-    uint32_t n = c->image_chars;
-    if (n < sizeof(name) - 1 || n > MIME_ARRAY_COUNT(c->image_path))
-        return false;
-    const uint16_t *base = c->image_path + n - (sizeof(name) - 1);
-    if (base != c->image_path && base[-1] != '\\' && base[-1] != '/')
-        return false;
-    for (size_t i = 0; i < sizeof(name) - 1; i++) {
-        uint16_t ch = base[i];
-        if ((ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch) != name[i])
-            return false;
-    }
-    return true;
-}
-
 /* Fractional-DPI scaling rounds logical dimensions to integer pixels (for example,
  * 2560x1600 becomes 1707x1067, then 2561x1601). Avoid bilinearly filtering the
  * whole frame for that one-pixel error. Full-client geometry, rather than the
@@ -3312,7 +3409,8 @@ bool mime_ui_vk_frame(uint32_t id, uint32_t source, const MimeUiPlace *place, Mi
     frame->origin_y = fit.y * density;
     frame->surface_width = w->pixels ? w->width : 0;
     frame->surface_height = w->pixels ? w->height : 0;
-    frame->shown = w->shown && !(w->config.flags & MIME_WIN_MINIMIZED);
+    frame->shown = w->shown && !(w->config.flags & MIME_WIN_MINIMIZED) &&
+                   w->window && mime_wl_window_configured(w->window);
     frame->subsurface = true;
     frame->hoi4_native = false;
     MimeRect area = area_over(place);
@@ -3404,7 +3502,7 @@ void mime_ui_vk_place(uint32_t id, uint32_t source, const MimeUiPlace *place)
         mime_wl_timer(REDRAW_MS, present_main, (void *)(uintptr_t)id);
 }
 
-void mime_ui_vk_shown(uint32_t id, uint32_t source, uint32_t serial, bool shown)
+void mime_ui_vk_shown(uint32_t id, uint32_t source, uint32_t serial, bool shown, bool opaque)
 {
     pthread_mutex_lock(&g_windows_lock);
     UiWindow *w = find_window(id);
@@ -3416,6 +3514,15 @@ void mime_ui_vk_shown(uint32_t id, uint32_t source, uint32_t serial, bool shown)
     pthread_mutex_unlock(&g_windows_lock);
     VkLayer *l = w->vk ? find_layer(w, source) : nullptr;
     bool redraw = false;
+    if (l && !l->under && shown && w->shown && !opaque && !w->vk_frame_clear) {
+        /* a frame with clear pixels needs the clear placeholder behind it; an opaque one stays over the black one,
+         * so showing an ordinary opaque window does not commit a transparent buffer between the two. */
+        w->vk_frame_clear = true;
+        if (!w->present_queued) {
+            w->present_queued = true;
+            redraw = true;
+        }
+    }
     if (l && l->under && serial == l->framed_serial) {
         if (!shown) {
             l->framed = l->covered;
@@ -3926,8 +4033,10 @@ static void on_resized(MimeWlWindow *window, bool sized)
         report_size(w);
     if (w->shown) {
         draw(w);
-        if (w->vk)
+        if (w->vk || w->vk_pending) {
+            w->vk_pending = false;
             mime_vk_window_shown(w->id);
+        }
     }
 }
 

@@ -155,6 +155,7 @@ void mime_wl_window_minimize(MimeWlWindow *w);
 /* forgets that the window was minimized, for one that is shown again. */
 void mime_wl_window_unminimize(MimeWlWindow *w);
 bool mime_wl_window_minimized(const MimeWlWindow *w);
+bool mime_wl_window_configured(const MimeWlWindow *w);
 void mime_wl_window_maximize(MimeWlWindow *w, bool maximized);
 bool mime_wl_window_maximized(const MimeWlWindow *w);
 /* output 0 leaves the choice to the compositor. */
@@ -218,5 +219,7 @@ void mime_wl_window_stale(MimeWlWindow *w);
 void mime_wl_window_commit_state(MimeWlWindow *w);
 /* attaches a shared 1x1 transparent buffer stretched through the viewport for GPU-only windows. */
 bool mime_wl_window_commit_clear(MimeWlWindow *w);
+/* attaches a shared 1x1 opaque black buffer stretched through the viewport, for a window that has drawn nothing yet. */
+bool mime_wl_window_commit_solid(MimeWlWindow *w);
 
 #endif

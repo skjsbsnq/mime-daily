@@ -230,6 +230,7 @@ static struct {
     struct wl_surface *cursor_surface;
     struct wp_viewport *cursor_viewport;
     struct wl_buffer *clear_buffer;
+    struct wl_buffer *solid_buffer;
     ShmSlab shm_cache[SHM_CACHE_SLOTS];
     struct wl_cursor_theme *theme;
     int theme_scale;
@@ -870,31 +871,46 @@ void mime_wl_window_commit_state(MimeWlWindow *w)
     wl_display_flush(g.display);
 }
 
-bool mime_wl_window_commit_clear(MimeWlWindow *w)
+static bool commit_placeholder(MimeWlWindow *w, struct wl_buffer **slot, uint32_t pixel, bool opaque)
 {
     if (w->shown && !w->xdg && !w->layer && w->kind != MIME_WL_BARE)
         map(w);
     if (!w->shown || !w->configured || !w->surface || !w->viewport)
         return false;
-    if (!g.clear_buffer) {
+    if (!*slot) {
         uint8_t *map_ptr = nullptr;
         size_t size = 0;
-        g.clear_buffer = shm_buffer(1, 1, &map_ptr, &size);
-        if (!g.clear_buffer)
+        *slot = shm_buffer(1, 1, &map_ptr, &size);
+        if (!*slot)
             return false;
-        memset(map_ptr, 0, size);
+        memcpy(map_ptr, &pixel, sizeof(pixel));
         munmap(map_ptr, size);
     }
     int width, height;
     mime_wl_window_get_pixels(w, &width, &height);
-    wl_surface_attach(w->surface, g.clear_buffer, 0, 0);
+    wl_surface_attach(w->surface, *slot, 0, 0);
     w->attached_w = width;
     w->attached_h = height;
     wl_surface_damage_buffer(w->surface, 0, 0, 1, 1);
     wp_viewport_set_destination(w->viewport, w->width, w->height);
+    struct wl_region *region = wl_compositor_create_region(g.compositor);
+    if (opaque)
+        wl_region_add(region, 0, 0, w->width, w->height);
+    wl_surface_set_opaque_region(w->surface, region);
+    wl_region_destroy(region);
     wl_surface_commit(w->surface);
     wl_display_flush(g.display);
     return true;
+}
+
+bool mime_wl_window_commit_clear(MimeWlWindow *w)
+{
+    return commit_placeholder(w, &g.clear_buffer, 0, false);
+}
+
+bool mime_wl_window_commit_solid(MimeWlWindow *w)
+{
+    return commit_placeholder(w, &g.solid_buffer, 0xFF000000u, true);
 }
 
 /* ------------------------------------------------------------------ windows. */
@@ -1048,7 +1064,7 @@ MimeWlWindow *mime_wl_window_create(MimeWlKind kind, MimeWlWindow *parent, int x
         wl_region_destroy(empty);
     }
     /* a surface with no role is its owner's to map. */
-    w->configured = kind == MIME_WL_BARE;
+    __atomic_store_n(&w->configured, kind == MIME_WL_BARE, __ATOMIC_RELEASE);
     w->next = g.windows;
     g.windows = w;
     return w;
@@ -1113,6 +1129,11 @@ double mime_wl_window_scale(const MimeWlWindow *w)
 bool mime_wl_window_minimized(const MimeWlWindow *w)
 {
     return w->minimized;
+}
+
+bool mime_wl_window_configured(const MimeWlWindow *w)
+{
+    return w && __atomic_load_n(&w->configured, __ATOMIC_ACQUIRE);
 }
 
 bool mime_wl_window_maximized(const MimeWlWindow *w)
@@ -1212,7 +1233,7 @@ static void xdg_configure(void *data, struct xdg_surface *xdg, uint32_t serial)
     MimeWlWindow *w = data;
     xdg_surface_ack_configure(xdg, serial);
     bool first = !w->configured, sized = false;
-    w->configured = true;
+    __atomic_store_n(&w->configured, true, __ATOMIC_RELEASE);
     if (w->toplevel) {
         bool held = w->pending_maximized || w->pending_fullscreen || w->pending_tiled;
         int width = w->floating_w, height = w->floating_h;
@@ -1331,7 +1352,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface, u
 {
     MimeWlWindow *w = data;
     bool first = !w->configured;
-    w->configured = true;
+    __atomic_store_n(&w->configured, true, __ATOMIC_RELEASE);
     zwlr_layer_surface_v1_ack_configure(surface, serial);
     if (first && g.h.resized)
         g.h.resized(w, false);
@@ -1586,7 +1607,7 @@ static void unmap_ex(MimeWlWindow *w, bool keep_popup_buffers)
     w->layer_take_focus = false;
     w->shown = false;
     if (w->kind != MIME_WL_BARE)
-        w->configured = false;
+        __atomic_store_n(&w->configured, false, __ATOMIC_RELEASE);
     w->maximized = w->fullscreen = w->tiled = false;
     w->entered_count = 0;
     if (w->surface) {
@@ -3165,6 +3186,10 @@ void mime_wl_quit(void)
     if (g.clear_buffer) {
         wl_buffer_destroy(g.clear_buffer);
         g.clear_buffer = nullptr;
+    }
+    if (g.solid_buffer) {
+        wl_buffer_destroy(g.solid_buffer);
+        g.solid_buffer = nullptr;
     }
     for (int i = 0; i < SHM_CACHE_SLOTS; i++) {
         if (g.shm_cache[i].pixels) {

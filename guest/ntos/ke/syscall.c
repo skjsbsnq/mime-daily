@@ -325,6 +325,24 @@ static const char *service_name(ULONG table, ULONG index)
     return "?";
 }
 
+/* the win32k services whose result is an NTSTATUS; the others return handles, counts, flags or pointers, for which
+ * a blocked call answers 0 like a failed user or gdi call, not a sign extended status that reads as a handle. */
+static BOOLEAN win32k_service_returns_status(ULONG index)
+{
+    const char *name = service_name(1, index);
+    if (!strncmp(name, "NtGdiDdDDI", 10) || !strncmp(name, "NtGdiMime", 9) || !strncmp(name, "NtDxgk", 6))
+        return TRUE;
+    static const char *const names[] = {
+        "NtUserBuildHwndList", "NtUserBuildNameList", "NtUserBuildPropList", "NtUserCreateLocalMemHandle",
+        "NtUserDisplayConfigGetDeviceInfo", "NtUserEnumDisplaySettings", "NtUserGetDisplayConfigBufferSizes",
+        "NtUserQueryDisplayConfig",
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++)
+        if (!strcmp(name, names[i]))
+            return TRUE;
+    return FALSE;
+}
+
 /* what a service leaves to do once it has its result. the kernel lock is held and interrupts are on. */
 static void finish_service(PKTHREAD thread, PKTRAP_FRAME frame, ULONG table, ULONG index, ULONG64 result,
                            ULONG64 entry_pc)
@@ -877,7 +895,9 @@ void KiSystemService(PKTRAP_FRAME frame)
             KiLogPrintf("cannot convert thread to a gui thread: %08x", status);
     }
     if (locked) {
-        result = (ULONG64)(LONG64)STATUS_INVALID_SYSTEM_SERVICE;
+        /* status returning services keep the status; user32 and gdi32 treat any other result as their return value and
+         * must see a failed call as null/false, not as a handle made from the sign extended status. */
+        result = win32k_service_returns_status(index) ? (ULONG64)(LONG64)STATUS_INVALID_SYSTEM_SERVICE : 0;
     } else if (!t || !t->Table || index >= t->Count || !t->Table[index].Routine) {
         if (table < 2 && !(g_reported[table][index / 8] & (1u << (index % 8)))) {
             g_reported[table][index / 8] |= (UCHAR)(1u << (index % 8));

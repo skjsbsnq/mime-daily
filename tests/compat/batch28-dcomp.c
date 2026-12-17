@@ -190,6 +190,27 @@ void mainCRTStartup(void)
     EXPECT(factory->lpVtbl->CreateSwapChainForComposition(factory, (IUnknown *)device, &flip, nullptr, &background), S_OK);
     EXPECT(background->lpVtbl->QueryInterface(background, &IID_IMimeDXGICompositionSource, (void **)&source), S_OK);
     source->lpVtbl->Release(source);
+    {
+        /* A device without a rendering device yields to the content's device. Until an empty tree or a source's
+         * first frame exists, Commit is still a successful asynchronous commit, not an S_FALSE retry. */
+        HWND contract_hwnd = window(300, WS_EX_NOREDIRECTIONBITMAP);
+        IDCompositionDevice *empty = nullptr;
+        IDCompositionTarget *empty_target = nullptr;
+        IDCompositionVisual *empty_root = nullptr;
+        EXPECT(DCompositionCreateDevice(nullptr, &IID_IDCompositionDevice, (void **)&empty), S_OK);
+        REQUIRE(empty != nullptr);
+        EXPECT(empty->lpVtbl->CreateTargetForHwnd(empty, contract_hwnd, TRUE, &empty_target), S_OK);
+        EXPECT(empty->lpVtbl->CreateVisual(empty, &empty_root), S_OK);
+        EXPECT(empty_target->lpVtbl->SetRoot(empty_target, empty_root), S_OK);
+        EXPECT(empty->lpVtbl->Commit(empty), S_OK);
+        EXPECT(empty->lpVtbl->Commit(empty), S_OK);
+        EXPECT(empty_root->lpVtbl->SetContent(empty_root, (IUnknown *)background), S_OK);
+        EXPECT(empty->lpVtbl->Commit(empty), S_OK);
+        empty_root->lpVtbl->Release(empty_root);
+        empty_target->lpVtbl->Release(empty_target);
+        empty->lpVtbl->Release(empty);
+        DestroyWindow(contract_hwnd);
+    }
     EXPECT(root->lpVtbl->SetContent(root, (IUnknown *)background), S_OK);
     commit_frame(comp);
     const UINT base = 0xff286193, accent = 0xffe4ad36;

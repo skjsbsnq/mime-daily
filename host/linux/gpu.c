@@ -3330,31 +3330,34 @@ static void blit(Channel *c, const MimeGpuBlit *b)
         VkImageCopy region = {ss, {b->src_x0, b->src_y0, 0}, ds, {b->dst_x0, b->dst_y0, 0}, {(uint32_t)sw, (uint32_t)sh, 1}};
         g_vk.fn.vkCmdCopyImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     } else if (src->samples > 1 && dst->samples == 1 && !depth) {
-        /* resolves the entire source into an equally sized destination. */
-        int32_t w = (int32_t)(src->width < dst->width ? src->width : dst->width);
-        int32_t h = (int32_t)(src->height < dst->height ? src->height : dst->height);
-        if (src->format == dst->format) {
-            VkImageResolve region = {ss, {0, 0, 0}, ds, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+            return;
+        if (src->format == dst->format && sw == dw && sh == dh) {
+            /* resolve into the destination rectangle, whose offset need not be zero. */
+            VkImageResolve region = {ss, {b->src_x0, b->src_y0, 0}, ds, {b->dst_x0, b->dst_y0, 0},
+                                     {(uint32_t)sw, (uint32_t)sh, 1}};
             g_vk.fn.vkCmdResolveImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1,
                                       &region);
         } else {
             /*
-             * Vulkan requires matching resolve formats; resolve to a temporary source-format image, then convert
-             * with a blit.
+             * Vulkan resolves only matching formats and extents; resolve the source rectangle to a temporary
+             * source-format image, then convert and scale it with a blit.
              */
             Texture tmp;
-            if (!texture_make(&tmp, TEXTURE_2D, src->mtl_format, (uint32_t)w, (uint32_t)h, 1, 1, 1, false))
+            if (!texture_make(&tmp, TEXTURE_2D, src->mtl_format, (uint32_t)sw, (uint32_t)sh, 1, 1, 1, false))
                 return;
             texture_init_layout(c, &tmp);
             VkImageSubresourceLayers whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            VkImageResolve region = {ss, {0, 0, 0}, whole, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
+            VkImageResolve region = {ss, {b->src_x0, b->src_y0, 0}, whole, {0, 0, 0},
+                                     {(uint32_t)sw, (uint32_t)sh, 1}};
             g_vk.fn.vkCmdResolveImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, tmp.image, VK_IMAGE_LAYOUT_GENERAL, 1,
                                       &region);
             c->wrote = true;
             barrier(c);
-            VkImageBlit copy = {whole, {{0, 0, 0}, {w, h, 1}}, ds, {{0, 0, 0}, {w, h, 1}}};
+            VkImageBlit copy = {whole, {{0, 0, 0}, {sw, sh, 1}}, ds,
+                                {{b->dst_x0, b->dst_y0, 0}, {b->dst_x1, b->dst_y1, 1}}};
             g_vk.fn.vkCmdBlitImage(cb, tmp.image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy,
-                                   VK_FILTER_NEAREST);
+                                   !b->linear ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
             texture_free(c, &tmp);
         }
     } else if (src->samples == 1 && dst->samples == 1) {

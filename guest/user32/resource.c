@@ -186,10 +186,14 @@ static HICON create_icon_object(const ICON_IMAGE *img, BOOL icon, POINT hotspot,
     bi.bmiHeader.biHeight = -img->Height;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
-    void *bits;
+    void *bits = nullptr;
     HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!color)
         return nullptr;
+    if (!bits) {
+        DeleteObject(color);
+        return nullptr;
+    }
     memcpy(bits, img->Pixels, (SIZE_T)img->Width * (SIZE_T)img->Height * 4);
     HICON h = NtUserCreateEmptyCurObject(icon);
     if (h) {

@@ -59,6 +59,7 @@ bool mime_shell_job(const MimeShellDialog *dialog, const char *text);
 void mime_app_id_for(const char *aumid, char *out, size_t size);
 /* launcher notifications for window configuration, window destruction and process exit. */
 void mime_launcher_window_seen(uint32_t id, uint32_t process_id, const uint16_t *image, uint32_t chars);
+bool mime_launcher_window_app_id(uint32_t id, char *out, size_t size);
 void mime_launcher_window_gone(uint32_t id);
 void mime_launcher_process_gone(uint32_t process_id);
 /* presence.c: the host processes Discord detects guest programs by, one for each guest process with windows. */

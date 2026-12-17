@@ -78,6 +78,10 @@ void mainCRTStartup(void)
     test("#version 450 compatibility\nuniform sampler2D tex;layout(location=0) out vec4 color;void "
          "main(){color=texture2D(tex,vec2(.5));}",
          TRUE, "modern compatibility texture2D compiles");
+    test("#version 150\nuniform sampler2D tex;layout(location=0) out vec4 color;"
+         "vec4 pick(sampler2D sampler, vec2 coord){return texture(sampler,coord);}"
+         "void main(){color=pick(tex,vec2(.5));}",
+         TRUE, "desktop GLSL accepts sampler as an identifier");
     test("#version 450 core\nlayout(location=0) out vec4 color;void "
          "main(){color=vec4(float(gl_SampleMaskIn[0]));}",
          TRUE, "fragment sample mask needs no vertex output");

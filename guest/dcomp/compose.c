@@ -1125,7 +1125,9 @@ static HRESULT compose(DcTarget *t, BOOL new_frame)
     RECT client;
     if (!IsWindow(t->hwnd) || !GetClientRect(t->hwnd, &client) || IsRectEmpty(&client)) {
         DcTargetDropDirect(t);
-        return S_FALSE;
+        /* Commit is asynchronous: nothing to draw yet is not a failed or pending frame. */
+        t->needs_compose = TRUE;
+        return S_OK;
     }
     if (attach_direct(t))
         return S_OK;
@@ -1141,8 +1143,12 @@ static HRESULT compose(DcTarget *t, BOOL new_frame)
         if (!d3d)
             return compose_software(t, width, height);
     }
-    if (!d3d)
-        return S_FALSE;
+    if (!d3d) {
+        /* a source that has not presented its first frame has no device to draw with yet; the source notifies
+         * when it does, and a caller's Commit returned S_OK on Windows instead of an S_FALSE retry code. */
+        t->needs_compose = TRUE;
+        return S_OK;
+    }
     if (t->output.device && t->output.device != d3d)
         DcOutputRelease(&t->output);
     IDXGIDevice *dxgi;
@@ -1312,7 +1318,8 @@ HRESULT DcComposeAll(DcDevice *device, BOOL changed)
         BOOL new_frame = changed || (device->ordinary_count && t->root_committed && uses_ordinary(t->root_committed, 0));
         if (new_frame || t->needs_compose || opaque_changed) {
             HRESULT hr = compose(t, changed);
-            t->needs_compose = hr != S_OK;
+            if (hr != S_OK)
+                t->needs_compose = TRUE;
             if (SUCCEEDED(result) && FAILED(hr))
                 result = hr;
             else if (result == S_OK && hr != S_OK)

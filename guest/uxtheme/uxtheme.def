@@ -1,0 +1,77 @@
+LIBRARY uxtheme.dll
+EXPORTS
+    BeginBufferedAnimation @1
+    BeginBufferedPaint @2
+    BufferedPaintClear @3
+    BufferedPaintInit @4
+    BufferedPaintRenderAnimation @5
+    BufferedPaintSetAlpha @6
+    BufferedPaintStopAllAnimations @7
+    BufferedPaintUnInit @8
+    CloseThemeData @9
+    DrawThemeBackground @10
+    DrawThemeBackgroundEx @11
+    DrawThemeEdge @12
+    DrawThemeIcon @13
+    DrawThemeParentBackground @14
+    DrawThemeParentBackgroundEx @15
+    DrawThemeText @16
+    DrawThemeTextEx @17
+    EnableThemeDialogTexture @18
+    EnableTheming @19
+    EndBufferedAnimation @20
+    EndBufferedPaint @21
+    GetBufferedPaintBits @22
+    GetBufferedPaintDC @23
+    GetBufferedPaintTargetDC @24
+    GetBufferedPaintTargetRect @25
+    GetCurrentThemeName @26
+    GetThemeAppProperties @27
+    GetThemeBackgroundContentRect @28
+    GetThemeBackgroundExtent @29
+    GetThemeBackgroundRegion @30
+    GetThemeBitmap @31
+    GetThemeBool @32
+    GetThemeColor @33
+    GetThemeDocumentationProperty @34
+    GetThemeEnumValue @35
+    GetThemeFilename @36
+    GetThemeFont @37
+    GetThemeInt @38
+    GetThemeIntList @39
+    GetThemeMargins @40
+    GetThemeMetric @41
+    GetThemePartSize @42
+    GetThemePosition @43
+    GetThemePropertyOrigin @44
+    GetThemeRect @45
+    GetThemeStream @46
+    GetThemeString @47
+    GetThemeSysBool @48
+    GetThemeSysColor @49
+    GetThemeSysColorBrush @50
+    GetThemeSysFont @51
+    GetThemeSysInt @52
+    GetThemeSysSize @53
+    GetThemeSysString @54
+    GetThemeTextExtent @55
+    GetThemeTextMetrics @56
+    GetThemeTransitionDuration @57
+    GetWindowTheme @58
+    HitTestThemeBackground @59
+    IsAppThemed @60
+    IsCompositionActive @61
+    IsThemeActive @62
+    IsThemeBackgroundPartiallyTransparent @63
+    IsThemeDialogTextureEnabled @64
+    IsThemePartDefined @65
+    OpenThemeData @66
+    OpenThemeDataEx @67
+    OpenThemeDataForDpi @68
+    SetThemeAppProperties @69
+    SetWindowTheme @70
+    SetWindowThemeAttribute @71
+    RefreshImmersiveColorPolicyState=UxRefreshImmersiveColorPolicyState @104 NONAME
+    ShouldAppsUseDarkMode=UxShouldAppsUseDarkMode @132 NONAME
+    AllowDarkModeForWindow=UxAllowDarkModeForWindow @133 NONAME
+    SetPreferredAppMode=UxSetPreferredAppMode @135 NONAME

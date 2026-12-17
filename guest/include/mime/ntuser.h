@@ -740,6 +740,7 @@ typedef struct MIME_PRESENT_LAYER {
 } MIME_PRESENT_LAYER;
 
 /* where a window dc renders in its host window, see mime/gpu.h. */
+#define MIME_GPU_SURFACE_FULLSCREEN 0x1 /* the window is shown fullscreen on its monitor. */
 typedef struct MIME_GPU_SURFACE {
     HWND Window;
     ULONG HostWindow; /* 0 while the window is hidden. */
@@ -748,6 +749,7 @@ typedef struct MIME_GPU_SURFACE {
     ULONG Order;      /* the window's place in the paint order of the host window's tree. */
     RECT Visible;     /* the part of the client area that shows, in the host window's surface. */
     ULONG Stamp;      /* counts what is told of the places of windows: the later has the greater. */
+    ULONG Flags;      /* MIME_GPU_SURFACE_* */
 } MIME_GPU_SURFACE;
 
 W32KAPI NTSTATUS NTAPI NtGdiMimeGpuOpen(PVOID *base, PULONG size);

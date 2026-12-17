@@ -47,6 +47,24 @@ void mainCRTStartup(void)
     check(n == 6 && text[0] == L'h',
           "CP_THREAD_ACP pseudo code page accepts table flag when resolving to UTF-8");
 
+    static const WCHAR sample[] = L"hello";
+    char narrow[16] = {};
+    char default_char[2] = { '?', 0 };
+    BOOL used_default = TRUE;
+    SetLastError(0);
+    n = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, sample, -1, narrow, sizeof(narrow),
+                            default_char, &used_default);
+    check(n == 6 && lstrcmpA(narrow, "hello") == 0 && !used_default,
+          "CP_ACP under UTF-8 manifest accepts and ignores table default/best-fit arguments");
+    check(!WideCharToMultiByte(CP_UTF8, 0, sample, -1, narrow, sizeof(narrow), default_char, nullptr) &&
+              GetLastError() == ERROR_INVALID_PARAMETER,
+          "explicit CP_UTF8 still rejects a default character argument");
+    SetLastError(0);
+    check(!WideCharToMultiByte(CP_UTF8, WC_NO_BEST_FIT_CHARS, sample, -1, narrow, sizeof(narrow), nullptr,
+                               nullptr) &&
+              GetLastError() == ERROR_INVALID_FLAGS,
+          "explicit CP_UTF8 still rejects table conversion flags");
+
     check(!failures, "U1 NLS UTF-8 REGRESSION PASS");
     ExitProcess(failures ? 1 : 0);
 }

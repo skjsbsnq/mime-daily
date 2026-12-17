@@ -171,6 +171,22 @@ void mime_launcher_window_seen(uint32_t id, uint32_t pid, const uint16_t *image,
         mime_ui_window_app_id(id, changed);
 }
 
+/* copies the window's current non-default application ID, if already known from an earlier AUMID call. */
+bool mime_launcher_window_app_id(uint32_t id, char *out, size_t size)
+{
+    bool found = false;
+    if (size)
+        out[0] = 0;
+    pthread_mutex_lock(&g_lock);
+    Tracked *w = find_window(id, false);
+    if (w && w->app_id[0] && strcmp(w->app_id, "mime")) {
+        mime_strlcpy(out, w->app_id, size);
+        found = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return found;
+}
+
 /* uses the most recently set progress and badge count for each application ID. */
 static void publish_app(const char *app_id)
 {

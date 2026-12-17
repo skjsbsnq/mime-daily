@@ -20,42 +20,6 @@ static void visit_modules(MODULE_VISITOR visit, void *context)
     LdrUnlockLoaderLock(0, cookie);
 }
 
-typedef struct NAME_QUERY {
-    PVOID Base;
-    PWSTR Buffer;
-    DWORD Size;
-    BOOL Base_name;
-    DWORD Result;
-    BOOL Found;
-    BOOL Truncated;
-} NAME_QUERY;
-
-static BOOL copy_module_name(PLDR_DATA_TABLE_ENTRY entry, void *context)
-{
-    NAME_QUERY *q = context;
-    if (entry->DllBase != q->Base)
-        return TRUE;
-    PCUNICODE_STRING name = q->Base_name ? &entry->BaseDllName : &entry->FullDllName;
-    DWORD n = name->Length / sizeof(WCHAR);
-    q->Found = TRUE;
-    if (!q->Size) {
-        q->Result = 0;
-        q->Truncated = TRUE;
-        return FALSE;
-    }
-    if (n >= q->Size) {
-        memcpy(q->Buffer, name->Buffer, (q->Size - 1) * sizeof(WCHAR));
-        q->Buffer[q->Size - 1] = 0;
-        q->Result = q->Size;
-        q->Truncated = TRUE;
-    } else {
-        memcpy(q->Buffer, name->Buffer, n * sizeof(WCHAR));
-        q->Buffer[n] = 0;
-        q->Result = n;
-    }
-    return FALSE;
-}
-
 static PVOID module_base(HMODULE module)
 {
     return module ? (PVOID)module : KbPeb()->ImageBaseAddress;
@@ -68,19 +32,74 @@ static BOOL is_datafile(HMODULE module)
 
 static DWORD module_name(HMODULE module, LPWSTR buffer, DWORD size, BOOL base_name)
 {
-    NAME_QUERY q = {module_base(module), buffer, size, base_name, 0, FALSE, FALSE};
     if (is_datafile(module)) {
         KbSetError(ERROR_MOD_NOT_FOUND);
         return 0;
     }
-    visit_modules(copy_module_name, &q);
-    if (!q.Found) {
+    /* a loader hook calls this while another thread is in its attach routine holding the loader lock, so the name
+     * comes from LdrGetDllFullName under the module table lock and never takes the loader lock. */
+    if (!base_name) {
+        WCHAR dummy;
+        UNICODE_STRING us;
+        us.Buffer = size ? buffer : &dummy;
+        us.Length = 0;
+        DWORD max = size > 0x7FFF ? 0x7FFF : size;
+        us.MaximumLength = (USHORT)(max * sizeof(WCHAR));
+        NTSTATUS status = LdrGetDllFullName(module_base(module), &us);
+        if (status == STATUS_DLL_NOT_FOUND) {
+            KbSetError(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+        if (!size) {
+            KbSetError(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        if (status == STATUS_BUFFER_TOO_SMALL) {
+            buffer[size - 1] = 0;
+            if (max < size)
+                buffer[max - 1] = 0;
+            KbSetError(ERROR_INSUFFICIENT_BUFFER);
+            return size;
+        }
+        if (!NT_SUCCESS(status)) {
+            KbSetError(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+        DWORD n = us.Length / sizeof(WCHAR);
+        if (n < size)
+            buffer[n] = 0;
+        return n;
+    }
+    WCHAR full[4096];
+    UNICODE_STRING us = {0, sizeof(full) - sizeof(WCHAR), full};
+    NTSTATUS status = LdrGetDllFullName(module_base(module), &us);
+    if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL) {
         KbSetError(ERROR_MOD_NOT_FOUND);
         return 0;
     }
-    if (q.Truncated)
+    DWORD chars = us.Length / sizeof(WCHAR);
+    full[chars] = 0;
+    PCWSTR from = full;
+    PCWSTR slash = wcsrchr(full, L'\\');
+    PCWSTR fslash = wcsrchr(full, L'/');
+    if (fslash && (!slash || fslash > slash))
+        slash = fslash;
+    if (slash)
+        from = slash + 1;
+    DWORD n = (DWORD)wcslen(from);
+    if (!size) {
         KbSetError(ERROR_INSUFFICIENT_BUFFER);
-    return q.Result;
+        return 0;
+    }
+    if (n >= size) {
+        memcpy(buffer, from, (size - 1) * sizeof(WCHAR));
+        buffer[size - 1] = 0;
+        KbSetError(ERROR_INSUFFICIENT_BUFFER);
+        return size;
+    }
+    memcpy(buffer, from, n * sizeof(WCHAR));
+    buffer[n] = 0;
+    return n;
 }
 
 /* ------------------------------------------------------------------ handles */

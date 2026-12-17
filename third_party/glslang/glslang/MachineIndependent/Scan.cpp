@@ -1453,10 +1453,10 @@ int TScanContext::tokenizeIdentifier()
     case TEXTURECUBEARRAY:
     case ITEXTURECUBEARRAY:
     case UTEXTURECUBEARRAY:
-        if (parseContext.spvVersion.vulkan > 0)
+        /* User desktop GLSL allows these Vulkan/HLSL type names as identifiers. */
+        if (parseContext.spvVersion.vulkan > 0 && parseContext.symbolTable.atBuiltInLevel())
             return keyword;
-        else
-            return identifierOrType();
+        return identifierOrType();
 
     case UINT:
     case UVEC2:
@@ -1512,10 +1512,10 @@ int TScanContext::tokenizeIdentifier()
     case TEXTURE3D:
     case SAMPLER:
     case SAMPLERSHADOW:
-        if (parseContext.spvVersion.vulkan > 0)
+        /* User desktop GLSL allows these Vulkan/HLSL type names as identifiers. */
+        if (parseContext.spvVersion.vulkan > 0 && parseContext.symbolTable.atBuiltInLevel())
             return keyword;
-        else
-            return identifierOrType();
+        return identifierOrType();
 
     case ISAMPLER1D:
     case ISAMPLER1DARRAY:
@@ -1619,15 +1619,21 @@ int TScanContext::tokenizeIdentifier()
             return keyword;
         return identifierOrType();
 
+    case TEXTUREBUFFER:
+    case ITEXTUREBUFFER:
+    case UTEXTUREBUFFER:
+        /* host/gpu/shader.c rewrites samplerBuffer declarations to these types. */
+        if (parseContext.spvVersion.vulkan > 0)
+            return keyword;
+        else
+            return identifierOrType();
+
     case ITEXTURE1DARRAY:
     case UTEXTURE1D:
     case ITEXTURE1D:
     case UTEXTURE1DARRAY:
-    case TEXTUREBUFFER:
     case ITEXTURE2DRECT:
     case UTEXTURE2DRECT:
-    case ITEXTUREBUFFER:
-    case UTEXTUREBUFFER:
     case TEXTURE2DMS:
     case ITEXTURE2DMS:
     case UTEXTURE2DMS:
@@ -1637,10 +1643,10 @@ int TScanContext::tokenizeIdentifier()
     case TEXTURE1D:
     case TEXTURE2DRECT:
     case TEXTURE1DARRAY:
-        if (parseContext.spvVersion.vulkan > 0)
+        /* User desktop GLSL allows these Vulkan/HLSL type names as identifiers. */
+        if (parseContext.spvVersion.vulkan > 0 && parseContext.symbolTable.atBuiltInLevel())
             return keyword;
-        else
-            return identifierOrType();
+        return identifierOrType();
 
     case SUBPASSINPUT:
     case SUBPASSINPUTMS:
@@ -1651,10 +1657,9 @@ int TScanContext::tokenizeIdentifier()
     case ATTACHMENTEXT:
     case IATTACHMENTEXT:
     case UATTACHMENTEXT:
-        if (parseContext.spvVersion.vulkan > 0)
+        if (parseContext.spvVersion.vulkan > 0 && parseContext.symbolTable.atBuiltInLevel())
             return keyword;
-        else
-            return identifierOrType();
+        return identifierOrType();
 
     case F16SAMPLER1D:
     case F16SAMPLER2D:

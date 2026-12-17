@@ -230,6 +230,8 @@ BOOL NTAPI NtGdiMimeGpuGetSurface(HDC hdc, MIME_GPU_SURFACE *user_surface)
         s.Width = (ULONG)(w->ClientRect.right - w->ClientRect.left);
         s.Height = (ULONG)(w->ClientRect.bottom - w->ClientRect.top);
         w->Flags |= WNDF_PRESENTS;
+        if (WndIsFullscreen(w))
+            s.Flags |= MIME_GPU_SURFACE_FULLSCREEN;
         ScreenLayer(w, &layer);
         s.Stamp = ScreenLayerStamp;
         /* a window that is hidden has no host window to draw in. */

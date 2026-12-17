@@ -79,6 +79,25 @@ BOOLEAN WndCoversMonitor(WND *w)
     return MonitorCoveredBy(&physical);
 }
 
+/*
+ * whether a window takes a monitor as a fullscreen window. a thin border, as on Godot fullscreen windows, does not
+ * imply a title bar. Chromium/Electron fullscreen windows strip WS_CAPTION and WS_THICKFRAME while keeping
+ * WS_MAXIMIZEBOX on an overlapped window; custom-frame windows such as FL Studio use WS_POPUP with WS_MAXIMIZEBOX
+ * (and/or WS_MAXIMIZE) and fill the work area, which is the monitor on a host that tells of no bar. SDL borderless
+ * fullscreen keeps WS_CAPTION in its popup style but handles WM_NCCALCSIZE to take the whole window as client area.
+ */
+BOOLEAN WndIsFullscreen(WND *w)
+{
+    w = WndTopLevel(w);
+    if (!w || w == WndDesktop())
+        return FALSE;
+    BOOLEAN custom_chrome = (w->Style & (WS_POPUP | WS_MAXIMIZEBOX)) == (WS_POPUP | WS_MAXIMIZEBOX);
+    BOOLEAN frameless = (w->Style & WS_CAPTION) != WS_CAPTION || FrameClientOnly(w);
+    return (w->Flags & WNDF_FULLSCREEN) ||
+           (frameless && !custom_chrome &&
+            !(w->Style & (WS_THICKFRAME | WS_MINIMIZE | WS_MAXIMIZE)) && WndCoversMonitor(w));
+}
+
 /* coordinates between the awareness of a window and the one of the calling thread. */
 static void rect_to_caller(const WND *w, RECT *r)
 {

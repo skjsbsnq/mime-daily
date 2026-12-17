@@ -777,8 +777,16 @@ WINGDIAPI HBITMAP WINAPI CreateDIBSection(HDC dc, const BITMAPINFO *info, UINT u
                                           DWORD offset)
 {
     void *dummy;
-    return NtGdiCreateDIBSection(dc, section, offset, info, usage, info ? info->bmiHeader.biSize : 0, 0, 0,
-                                 bits ? bits : &dummy);
+    HBITMAP bitmap = NtGdiCreateDIBSection(dc, section, offset, info, usage, info ? info->bmiHeader.biSize : 0, 0, 0,
+                                           bits ? bits : &dummy);
+#ifdef __x86_64__
+    /* a blocked win32k call answers a sign extended status, which is not a 32 bit gdi handle. */
+    if ((ULONG_PTR)bitmap >> 32) {
+        SetLastError(ERROR_GEN_FAILURE);
+        return nullptr;
+    }
+#endif
+    return bitmap;
 }
 
 DWORD GdiDibBitsSize(const BITMAPINFOHEADER *h)

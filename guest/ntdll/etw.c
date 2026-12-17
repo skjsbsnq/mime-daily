@@ -298,13 +298,19 @@ static NTSTATUS NTAPI etw_watcher_thread(PVOID context)
     }
 }
 
+#define THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH 0x00000002
+
 static void start_watcher_if_needed(void)
 {
     if (__sync_val_compare_and_swap(&g_watcher_running, 0, 1) != 0)
         return;
     HANDLE thread = nullptr;
+    /* the watcher is the loader's own helper, often started by an EventRegister inside a DllMain that holds the
+     * loader lock. it must not run the program's DLL_THREAD_ATTACH or TLS callbacks: startup may not have run its
+     * initializers yet, and a TLS callback that faults would dispatch an exception inside the attach path. */
     NTSTATUS status = NtCreateThreadEx(&thread, THREAD_ALL_ACCESS, nullptr, NtCurrentProcess(),
-                                       (PVOID)etw_watcher_thread, nullptr, 0, 0, 0, 0, nullptr);
+                                       (PVOID)etw_watcher_thread, nullptr, THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH, 0, 0,
+                                       0, nullptr);
     if (NT_SUCCESS(status) && thread)
         NtClose(thread);
     else

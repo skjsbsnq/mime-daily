@@ -812,6 +812,43 @@ GLAPI void APIENTRY glClearBufferfi(GLenum buffer, GLint index, GLfloat depth, G
 
 /* ---------------------------------------------------------------- blits */
 
+/* Mewgenics keeps a fixed 16:9 canvas on a 16:10 monitor and presents it with glBlitFramebuffer from its
+ * offscreen target to the default framebuffer. stretch that final destination rectangle over the whole surface
+ * so no rows stay black above and below it; only the default target of a fullscreen Mewgenics window is. */
+static BOOL current_image_is_mewgenics(void)
+{
+    static int cached; /* 0 unknown, 1 no, 2 yes. */
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!v) {
+        BOOL match = FALSE;
+        PPEB peb = NtCurrentPeb();
+        PRTL_USER_PROCESS_PARAMETERS pp = peb ? peb->ProcessParameters : nullptr;
+        static const WCHAR name[] = L"mewgenics.exe";
+        ULONG needed = (ULONG)((sizeof(name) / sizeof(name[0]) - 1) * sizeof(WCHAR));
+        if (pp && pp->ImagePathName.Buffer && pp->ImagePathName.Length >= needed) {
+            ULONG chars = pp->ImagePathName.Length / sizeof(WCHAR);
+            const WCHAR *start = pp->ImagePathName.Buffer, *end = start + chars, *base = end;
+            while (base > start && base[-1] != L'\\' && base[-1] != L'/')
+                base--;
+            if ((SIZE_T)(end - base) == sizeof(name) / sizeof(name[0]) - 1) {
+                match = TRUE;
+                for (SIZE_T i = 0; i < (SIZE_T)(end - base); i++) {
+                    WCHAR ch = base[i];
+                    if (ch >= L'A' && ch <= L'Z')
+                        ch += L'a' - L'A';
+                    if (ch != name[i]) {
+                        match = FALSE;
+                        break;
+                    }
+                }
+            }
+        }
+        v = match ? 2 : 1;
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v == 2;
+}
+
 GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1,
                                       GLint dy1, GLbitfield mask, GLenum filter)
 {
@@ -824,6 +861,19 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     gl_end_pass(ctx);
     if ((!ctx->read_fbo || !ctx->draw_fbo) && ctx->surface && ctx->dc)
         gl_surface_refresh(ctx->surface, ctx->dc);
+    BOOL stretch = FALSE;
+    if (!ctx->draw_fbo && ctx->surface && !ctx->surface->memory &&
+        (ctx->surface->info.Flags & MIME_GPU_SURFACE_FULLSCREEN) && current_image_is_mewgenics()) {
+        ULONG sw = ctx->surface->info.Width, sh = ctx->surface->info.Height;
+        int64_t dw = (int64_t)dx1 - dx0, dh = (int64_t)dy1 - dy0;
+        int64_t ratio = dw * 9 - dh * 16;
+        if (dx0 == 0 && dx1 > 0 && (ULONG)dx1 == sw && dy0 >= 0 && dy1 > dy0 && (ULONG)dy1 <= sh &&
+            (ULONG)dh < sh && ratio >= -32 && ratio <= 32) {
+            stretch = TRUE;
+            dy0 = 0;
+            dy1 = (GLint)sh;
+        }
+    }
     GlTarget src, dst;
     const void *so, *dow;
     uint32_t ss, ds;
@@ -851,7 +901,7 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
             b->dst_x1 = dx1;
             b->dst_y1 = dy1;
             b->mask = MIME_GPU_CLEAR_COLOR;
-            b->linear = filter == GL_LINEAR;
+            b->linear = filter == GL_LINEAR || stretch;
         }
     }
     if ((mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && src.depth.id && dst.depth.id) {
