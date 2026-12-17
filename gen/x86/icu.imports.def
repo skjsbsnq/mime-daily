@@ -1,0 +1,10 @@
+LIBRARY icu.dll
+EXPORTS
+    ubrk_close
+    ubrk_first
+    ubrk_getRuleStatus
+    ubrk_next
+    ubrk_open
+    ubrk_setUText
+    utext_close
+    utext_openUTF8

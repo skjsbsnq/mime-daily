@@ -311,6 +311,7 @@ CASES = {
     "oppo-ipc-and-remote": ["kernel32", "ntdll", "psapi", "imm32", "wtsapi32", "ws2_32"],
     "thread-query-length": ["kernel32", "ntdll"],
     "hidden-parent-focus": ["kernel32", "user32", "ntdll"],
+    "icu-line-break-contract": ["kernel32"],
 }
 
 

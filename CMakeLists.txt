@@ -832,7 +832,7 @@ list(APPEND MIME_EXTRA_DLLS samlib:0x7FE9F0000000 netprofmsvc:0x7FE9E0000000 net
 
 list(APPEND MIME_EXTRA_DLLS windows.media.devices:0x7FEB60000000 windows.devices.enumeration:0x7FEB50000000
     windows.networking.connectivity:0x7FEB40000000 cryptowinrt:0x7FEB30000000)
-list(APPEND MIME_EXTRA_DLLS sapi:0x7FE960000000 windows.globalization:0x7FE970000000 graphicscapture:0x7FEAB0000000)
+list(APPEND MIME_EXTRA_DLLS sapi:0x7FE960000000 windows.globalization:0x7FE970000000 graphicscapture:0x7FEAB0000000 icu:0x7FE940000000)
 function(mime_runtime_sources out name)
     set(items ${ARGN})
     if(name STREQUAL "combase")
@@ -1587,7 +1587,7 @@ set(includes_cryptdll guest/lib)
 list(APPEND MIME_X86_DLLS cryptdll:0x6a100000:cryptdll_imports)
 set(objects_msdelta x86-lib-msdelta x86-lib-crypto:guest/lib/crypto/hash.c x86-div)
 set(includes_msdelta guest/lib)
-list(APPEND MIME_X86_DLLS msdelta:0x69980000:base qwave:0x69900000:base wintypes:0x69880000:base)
+list(APPEND MIME_X86_DLLS msdelta:0x69980000:base qwave:0x69900000:base wintypes:0x69880000:base icu:0x69800000:base)
 set(wlanapi_imports ntdll kernel32 iphlpapi)
 set(wkscli_imports ntdll kernel32 advapi32 rpcrt4 msvcrt)
 set(dnsapi_imports ntdll kernel32 ws2_32 rpcrt4 msvcrt)
