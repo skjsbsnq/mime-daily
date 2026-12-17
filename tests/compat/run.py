@@ -312,6 +312,7 @@ CASES = {
     "thread-query-length": ["kernel32", "ntdll"],
     "hidden-parent-focus": ["kernel32", "user32", "ntdll"],
     "icu-line-break-contract": ["kernel32"],
+    "heap-uaf-and-dsound-unload": ["kernel32", "user32"],
 }
 
 

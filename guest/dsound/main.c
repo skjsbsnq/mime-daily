@@ -15,12 +15,25 @@ HINSTANCE DsModule;
 
 static LONG g_objects;
 
+void DsObjectAdd(void)
+{
+    InterlockedIncrement(&g_objects);
+}
+
+void DsObjectRelease(void)
+{
+    InterlockedDecrement(&g_objects);
+}
+
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         DsModule = module;
         RtlInitializeCriticalSection(&DsLock);
+        DsMixerInit();
         DisableThreadLibraryCalls(module);
+    } else if (reason == DLL_PROCESS_DETACH && !reserved) {
+        DsMixerDetach();
     }
     return TRUE;
 }
@@ -137,7 +150,6 @@ static HRESULT create(LPCGUID guid, DWORD version, REFIID iid, void **out, IUnkn
     if (outer)
         return DSERR_NOAGGREGATION;
     IDirectSound8 *ds;
-    RtlEnterCriticalSection(&DsLock);
     HRESULT hr = DsCreateDevice(nullptr, version, &ds);
     if (SUCCEEDED(hr)) {
         hr = ds->lpVtbl->Initialize(ds, guid);
@@ -145,7 +157,6 @@ static HRESULT create(LPCGUID guid, DWORD version, REFIID iid, void **out, IUnkn
             hr = ds->lpVtbl->QueryInterface(ds, iid, out);
         ds->lpVtbl->Release(ds);
     }
-    RtlLeaveCriticalSection(&DsLock);
     return hr;
 }
 

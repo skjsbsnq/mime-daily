@@ -16,9 +16,21 @@
 #define HEAP_BINS (HEAP_SMALL_BINS + 24)
 
 #define BLOCK_BUSY 0x01
-#define BLOCK_LAST 0x02  /* last block of its segment */
-#define BLOCK_LARGE 0x04 /* standalone virtual allocation */
+#define BLOCK_LAST 0x02     /* last block of its segment */
+#define BLOCK_LARGE 0x04    /* standalone virtual allocation */
+#define BLOCK_DEFERRED 0x08 /* freed small block held off bins so payload stays intact */
 #define BLOCK_MAGIC 0xB10Cu
+
+/*
+ * Hold recently freed small blocks in a per-arena FIFO ring before linking
+ * them into bins or coalescing. Windows' LFH tracks free slots out-of-band
+ * without modifying payload bytes and avoids immediate LIFO reuse; keeping
+ * small freed payloads untouched prevents crashes in applications (such as
+ * EU4's 32-byte list node traversal) that read next-pointers immediately
+ * after freeing a node.
+ */
+#define HEAP_DEFER_SLOTS 128
+#define HEAP_DEFER_MAX_GRANULES 17 /* header + up to 256 byte payload */
 
 /* every block starts with this 16 byte header; sizes count granules. */
 typedef struct HEAP_BLOCK {
@@ -75,6 +87,8 @@ typedef struct DECLSPEC_ALIGN(64) HEAP {
     UCHAR ArenaIndex;
     BOOLEAN TriedArenas;
     BOOLEAN AllowArenas;
+    HEAP_BLOCK *DeferRing[HEAP_DEFER_SLOTS];
+    ULONG DeferHead;
 } HEAP, *PHEAP;
 
 /* Enabled by default so multi-threaded processes avoid single-lock heap contention;
@@ -322,6 +336,21 @@ static PVOID allocate_large(PHEAP heap, SIZE_T size)
     return b + 1;
 }
 
+static void free_locked(PHEAP heap, HEAP_BLOCK *b);
+
+static void flush_deferred(PHEAP heap)
+{
+    for (ULONG i = 0; i < HEAP_DEFER_SLOTS; i++) {
+        HEAP_BLOCK *b = heap->DeferRing[i];
+        if (b) {
+            heap->DeferRing[i] = nullptr;
+            b->Flags &= (UCHAR)~BLOCK_DEFERRED;
+            free_locked(heap, b);
+        }
+    }
+    heap->DeferHead = 0;
+}
+
 static PVOID allocate_locked(PHEAP heap, SIZE_T size)
 {
     if (size >= HEAP_LARGE_THRESHOLD)
@@ -332,9 +361,16 @@ static PVOID allocate_locked(PHEAP heap, SIZE_T size)
         granules = 2; /* room for the free list links once freed */
     HEAP_BLOCK *b = find_free(heap, granules);
     if (!b) {
-        if (!grow(heap, granules))
-            return nullptr;
-        b = find_free(heap, granules);
+        if (!heap->Growable) {
+            flush_deferred(heap);
+            b = find_free(heap, granules);
+        }
+        if (!b && grow(heap, granules))
+            b = find_free(heap, granules);
+        if (!b && heap->Growable) {
+            flush_deferred(heap);
+            b = find_free(heap, granules);
+        }
         if (!b)
             return nullptr;
     }
@@ -382,14 +418,14 @@ static void free_locked(PHEAP heap, HEAP_BLOCK *b)
     }
     b->Flags &= (UCHAR)~BLOCK_BUSY;
     HEAP_BLOCK *n = next_block(b);
-    if (n && !(n->Flags & BLOCK_BUSY)) {
+    if (n && !(n->Flags & (BLOCK_BUSY | BLOCK_DEFERRED))) {
         remove_free(heap, n);
         b->Flags |= n->Flags & BLOCK_LAST;
         n->Magic = 0;
         set_size(b, b->Size + n->Size);
     }
     HEAP_BLOCK *p = prev_block(b);
-    if (p && !(p->Flags & BLOCK_BUSY)) {
+    if (p && !(p->Flags & (BLOCK_BUSY | BLOCK_DEFERRED))) {
         remove_free(heap, p);
         p->Flags |= b->Flags & BLOCK_LAST;
         b->Magic = 0;
@@ -397,6 +433,23 @@ static void free_locked(PHEAP heap, HEAP_BLOCK *b)
         b = p;
     }
     insert_free(heap, b);
+}
+
+static void defer_free_locked(PHEAP heap, HEAP_BLOCK *b)
+{
+    if ((b->Flags & BLOCK_LARGE) || b->Size > HEAP_DEFER_MAX_GRANULES) {
+        free_locked(heap, b);
+        return;
+    }
+    b->Flags = (UCHAR)((b->Flags & ~BLOCK_BUSY) | BLOCK_DEFERRED);
+    ULONG slot = heap->DeferHead;
+    HEAP_BLOCK *evict = heap->DeferRing[slot];
+    heap->DeferRing[slot] = b;
+    heap->DeferHead = (slot + 1) & (HEAP_DEFER_SLOTS - 1);
+    if (evict) {
+        evict->Flags &= (UCHAR)~BLOCK_DEFERRED;
+        free_locked(heap, evict);
+    }
 }
 
 NTDLL_EXPORT PVOID NTAPI RtlCreateHeap(ULONG flags, PVOID base, SIZE_T reserve, SIZE_T commit, PVOID lock,
@@ -550,7 +603,12 @@ NTDLL_EXPORT BOOLEAN NTAPI RtlFreeHeap(PVOID handle, ULONG flags, PVOID p)
     if (!heap)
         return FALSE;
     lock_heap(heap, flags);
-    free_locked(heap, b);
+    if (!(b->Flags & BLOCK_BUSY)) {
+        unlock_heap(heap, flags);
+        report_invalid_free(p, heap);
+        return FALSE;
+    }
+    defer_free_locked(heap, b);
     unlock_heap(heap, flags);
     return TRUE;
 }
@@ -589,7 +647,7 @@ NTDLL_EXPORT PVOID NTAPI RtlReAllocateHeap(PVOID handle, ULONG flags, PVOID p, S
         if (granules < 2)
             granules = 2;
         HEAP_BLOCK *n = next_block(b);
-        if (granules > b->Size && n && !(n->Flags & BLOCK_BUSY) && b->Size + n->Size >= granules) {
+        if (granules > b->Size && n && !(n->Flags & (BLOCK_BUSY | BLOCK_DEFERRED)) && b->Size + n->Size >= granules) {
             /* grow in place into the free next block. */
             remove_free(heap, n);
             b->Flags |= n->Flags & BLOCK_LAST;

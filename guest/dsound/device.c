@@ -45,7 +45,10 @@ static ULONG release(DSDEVICE *d)
     if (!ref) {
         RtlEnterCriticalSection(&DsLock);
         DsDeviceDestroy(d);
+        BOOL empty = DsDevices == nullptr;
         RtlLeaveCriticalSection(&DsLock);
+        if (empty)
+            DsMixerShutdown();
     }
     return ref;
 }
@@ -104,6 +107,7 @@ void DsDeviceDestroy(DSDEVICE *d)
         }
     d->magic = 0;
     HeapFree(GetProcessHeap(), 0, d);
+    DsObjectRelease();
 }
 
 /* run before every method: the device must be live and initialized. */
@@ -279,7 +283,6 @@ static HRESULT initialize(DSDEVICE *d, LPCGUID guid)
     d->speaker_config = DSSPEAKER_COMBINED(DSSPEAKER_STEREO, DSSPEAKER_GEOMETRY_WIDE);
     DsListenerDefaults(&d->listener);
     d->initialized = TRUE;
-    DsMixerStart();
     return DS_OK;
 }
 
@@ -291,6 +294,8 @@ static HRESULT STDMETHODCALLTYPE ds_initialize(IDirectSound8 *This, LPCGUID guid
     RtlEnterCriticalSection(&DsLock);
     HRESULT hr = initialize(d, guid);
     RtlLeaveCriticalSection(&DsLock);
+    if (SUCCEEDED(hr))
+        DsMixerStart();
     return hr;
 }
 
@@ -323,6 +328,7 @@ HRESULT DsCreateDevice(LPCGUID guid, DWORD version, IDirectSound8 **out)
     d->magic = DEVICE_MAGIC;
     d->ref = 1;
     d->version = version;
+    DsObjectAdd();
     RtlEnterCriticalSection(&DsLock);
     d->next = DsDevices;
     DsDevices = d;

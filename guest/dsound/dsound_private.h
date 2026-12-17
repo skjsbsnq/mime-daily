@@ -110,6 +110,8 @@ extern HINSTANCE DsModule;
 extern DSDEVICE *DsDevices;
 
 /* main.c */
+void DsObjectAdd(void);
+void DsObjectRelease(void);
 HRESULT DsCreateDevice(LPCGUID guid, DWORD version, IDirectSound8 **out);
 BOOL DsResolveDevice(LPCGUID requested, GUID *out, BOOL capture, BOOL *follows);
 /* the host device the process mix plays on, for a device besides the default one. */
@@ -140,7 +142,10 @@ HRESULT DsBufferQuery(DSBUFFER *b, REFIID riid, void **out);
 ULONG DsBufferRelease(DSBUFFER *b);
 
 /* mixer.c */
+void DsMixerInit(void);
 void DsMixerStart(void);
+void DsMixerShutdown(void);
+void DsMixerDetach(void);
 void DsMixerAdd(DSBUFFER *b);
 void DsMixerRemove(DSBUFFER *b);
 void DsMixerCursors(DSBUFFER *b, DWORD *play, DWORD *write);

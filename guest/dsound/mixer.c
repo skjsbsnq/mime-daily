@@ -14,6 +14,8 @@ static BOOL output_open, output_failed;
 static BOOL output_chosen;
 static GUID output_device;
 static HANDLE wake, thread;
+static RTL_CRITICAL_SECTION mixer_lock;
+static BOOL shutdown_requested;
 static float mix[MIX_PERIOD * MIX_CHANNELS];
 /* paces the passes when there is no host stream. */
 static LARGE_INTEGER clock_start, clock_rate;
@@ -430,9 +432,27 @@ static void begin(void)
 
 static DWORD WINAPI engine(void *arg)
 {
-    (void)arg;
+    HMODULE self = (HMODULE)arg;
     for (;;) {
         RtlEnterCriticalSection(&DsLock);
+        if (shutdown_requested) {
+            if (output_open) {
+                if (output.started)
+                    MimeOutputStop(&output);
+                MimeOutputClose(&output);
+                output_open = FALSE;
+            }
+            if (running) {
+                MimeOutputPeriodEnd();
+                running = FALSE;
+            }
+            output_failed = FALSE;
+            output_chosen = FALSE;
+            RtlLeaveCriticalSection(&DsLock);
+            if (self)
+                FreeLibraryAndExitThread(self, 0);
+            return 0;
+        }
         if (++focus_passes >= 10) {
             focus_passes = 0;
             update_focus(FALSE);
@@ -465,13 +485,72 @@ static DWORD WINAPI engine(void *arg)
     return 0;
 }
 
+void DsMixerInit(void)
+{
+    RtlInitializeCriticalSection(&mixer_lock);
+}
+
 void DsMixerStart(void)
 {
-    if (thread)
+    RtlEnterCriticalSection(&mixer_lock);
+    if (!thread) {
+        QueryPerformanceFrequency(&clock_rate);
+        wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (wake) {
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(ULONG_PTR)engine, &self);
+            RtlEnterCriticalSection(&DsLock);
+            shutdown_requested = FALSE;
+            RtlLeaveCriticalSection(&DsLock);
+            thread = CreateThread(nullptr, 0, engine, self, 0, nullptr);
+            if (thread) {
+                SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+            } else {
+                if (self)
+                    FreeLibrary(self);
+                CloseHandle(wake);
+                wake = nullptr;
+            }
+        }
+    }
+    RtlLeaveCriticalSection(&mixer_lock);
+}
+
+void DsMixerShutdown(void)
+{
+    RtlEnterCriticalSection(&mixer_lock);
+    RtlEnterCriticalSection(&DsLock);
+    if (DsDevices || !thread) {
+        RtlLeaveCriticalSection(&DsLock);
+        RtlLeaveCriticalSection(&mixer_lock);
         return;
-    QueryPerformanceFrequency(&clock_rate);
-    wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    thread = CreateThread(nullptr, 0, engine, nullptr, 0, nullptr);
-    if (thread)
-        SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+    }
+    shutdown_requested = TRUE;
+    HANDLE t = thread;
+    HANDLE w = wake;
+    if (w)
+        SetEvent(w);
+    RtlLeaveCriticalSection(&DsLock);
+
+    WaitForSingleObject(t, INFINITE);
+
+    RtlEnterCriticalSection(&DsLock);
+    shutdown_requested = FALSE;
+    thread = nullptr;
+    wake = nullptr;
+    RtlLeaveCriticalSection(&DsLock);
+
+    CloseHandle(t);
+    if (w)
+        CloseHandle(w);
+    RtlLeaveCriticalSection(&mixer_lock);
+}
+
+void DsMixerDetach(void)
+{
+    /* Fallback if the DLL is forcibly unloaded while a device was leaked:
+     * do not wait under the loader lock, only signal the thread to exit. */
+    shutdown_requested = TRUE;
+    if (wake)
+        SetEvent(wake);
 }
