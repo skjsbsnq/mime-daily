@@ -1399,7 +1399,8 @@ void WndSetPos(WND *w, WND *after_wnd, LONG x, LONG y, LONG cx, LONG cy, UINT fl
         BOOLEAN changed = moved || sized || (pos.flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED)) ||
                           !(pos.flags & SWP_NOZORDER);
         WND *top = WndTopLevel(w);
-        if (changed && copy_bits && visible && top->Surface && top->Surface->Bpp == 32) {
+        if (changed && copy_bits && (pos.flags & SWP_NOZORDER) && visible &&
+            top->Surface && top->Surface->Bpp == 32) {
             LONG dx = w->WindowRect.left - old_screen.left, dy = w->WindowRect.top - old_screen.top;
             REGION new_vis, kept;
             RgnInit(&new_vis);
@@ -1432,7 +1433,7 @@ void WndSetPos(WND *w, WND *after_wnd, LONG x, LONG y, LONG cx, LONG cy, UINT fl
                 BOOLEAN keeps=sized&&!moved&&was_visible&&(pos.flags&SWP_NOZORDER)&&
                     !(pos.flags&(SWP_SHOWWINDOW|SWP_FRAMECHANGED|SWP_NOCOPYBITS))&&
                     !((cls&CS_HREDRAW)&&ow!=nw)&&!((cls&CS_VREDRAW)&&oh!=nh);
-            if(was_visible){
+            if(was_visible && (pos.flags & SWP_NOZORDER)){
                 REGION uncovered;RgnInit(&uncovered);RgnSetRect(&uncovered,&old_screen);
                 if(visible)RgnCombineRect(&uncovered,&uncovered,&w->WindowRect,RGN_DIFF);
                 if(!RgnIsEmpty(&uncovered))WndInvalidateRegion(w->Parent,&uncovered,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);

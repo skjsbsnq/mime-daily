@@ -305,25 +305,28 @@ void KiUnwaitThread(PKTHREAD thread, LONG_PTR status)
 void KiSignalWaiters(PDISPATCHER_HEADER object, KPRIORITY increment)
 {
     KI_ASSERT_DISPATCHER_LOCK("an object signaled");
-    PLIST_ENTRY e = object->WaitListHead.Flink;
-    while (e != &object->WaitListHead && object->SignalState > 0) {
-        PKWAIT_BLOCK b = CONTAINING_RECORD(e, KWAIT_BLOCK, WaitListEntry);
-        e = e->Flink;
+    /* Waking one thread can unlink several waits on the same object.
+     * Keep the predecessor so the next link survives the wake. */
+    PLIST_ENTRY head = &object->WaitListHead;
+    PLIST_ENTRY prev = head;
+    while (prev->Flink != head && object->SignalState > 0) {
+        PKWAIT_BLOCK b = CONTAINING_RECORD(prev->Flink, KWAIT_BLOCK, WaitListEntry);
         PKTHREAD thread = b->Thread;
-        if (thread->State != Waiting)
+        if (thread->State != Waiting || (b->WaitType != WaitAny && !thread_all_signaled(thread))) {
+            prev = &b->WaitListEntry;
             continue;
+        }
+        LONG_PTR status = STATUS_WAIT_0;
         if (b->WaitType == WaitAny) {
-            LONG_PTR status = b->WaitKey;
+            status = b->WaitKey;
             if (b->WaitKey != STATUS_TIMEOUT && acquire_object(object, thread))
                 status += STATUS_ABANDONED;
-            KiUnwaitThread(thread, status);
-        } else if (thread_all_signaled(thread)) {
-            LONG_PTR status = STATUS_WAIT_0;
+        } else {
             for (PKWAIT_BLOCK w = thread->WaitBlockList; w; w = w->NextWaitBlock)
                 if (w->WaitKey != STATUS_TIMEOUT && acquire_object(w->Object, thread))
                     status = STATUS_ABANDONED;
-            KiUnwaitThread(thread, status);
         }
+        KiUnwaitThread(thread, status);
     }
 }
 
@@ -340,13 +343,28 @@ void KiInsertTimer(PKTIMER timer, ULONG64 due_interrupt_time);
 /*
  * a process that never asked for a finer timer resolution has the waits of its user mode threads end on the clock
  * tick, 15.625 ms, whatever the other processes asked for. a one millisecond sleep lasts until the next tick, as on
- * Windows since version 2004, where the resolution a process asked for is its own and not the system's.
+ * Windows since version 2004, where the resolution a process asked for is its own and not the system's. with a
+ * finer resolution, round the relative interval so work between waits does not cost another tick.
  */
-static ULONG64 round_to_tick(PKTHREAD thread, KPROCESSOR_MODE mode, ULONG64 due)
+static ULONG64 wait_deadline(PKTHREAD thread, KPROCESSOR_MODE mode, LONGLONG timeout)
 {
-    if (mode != UserMode || !due || __atomic_load_n(&((PEPROCESS)thread->Process)->TimerResolution, __ATOMIC_RELAXED) || (KiOptions & KI_OPT_PRECISE_TIMERS))
-        return due;
-    return (due + KI_CLOCK_TICK_HNS - 1) / KI_CLOCK_TICK_HNS * KI_CLOCK_TICK_HNS;
+    ULONG64 start = 0;
+    ULONG64 due;
+    if (timeout < 0) {
+        start = KiQueryInterruptTime();
+        due = 0 - (ULONG64)timeout;
+    } else {
+        due = (ULONG64)timeout > KeBootFiletime ? (ULONG64)timeout - KeBootFiletime : 1;
+    }
+    if (mode != UserMode || (KiOptions & KI_OPT_PRECISE_TIMERS))
+        return start + due;
+    ULONG res = __atomic_load_n(&((PEPROCESS)thread->Process)->TimerResolution, __ATOMIC_RELAXED);
+    if (!res || res == KI_CLOCK_TICK_HNS) {
+        res = KI_CLOCK_TICK_HNS;
+        due += start;
+        start = 0;
+    }
+    return start + (due + res - 1) / res * res;
 }
 
 static BOOLEAN match_keyed_wait(EXP_KEYED_PARTICIPANT *entry)
@@ -386,13 +404,8 @@ FORCEINLINE NTSTATUS wait_objects(ULONG count, PVOID objects[], WAIT_TYPE type, 
     }
 
     ULONG64 due = 0;
-    if (timeout && timeout->QuadPart != 0) {
-        if (timeout->QuadPart < 0)
-            due = KiQueryInterruptTime() + (0ull - (ULONG64)timeout->QuadPart);
-        else
-            due = (ULONG64)timeout->QuadPart > KeBootFiletime ? (ULONG64)timeout->QuadPart - KeBootFiletime : 1;
-        due = round_to_tick(thread, mode, due);
-    }
+    if (timeout && timeout->QuadPart != 0)
+        due = wait_deadline(thread, mode, timeout->QuadPart);
 
     for (;;) {
         ULONG64 s = KiAcquireDispatcherLock();

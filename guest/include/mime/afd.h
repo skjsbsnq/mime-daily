@@ -225,6 +225,7 @@ typedef struct MIME_AFD_LINK {
     UCHAR DhcpServer[4];
     ULONG DhcpLease;      /* seconds the lease lasts */
     ULONG64 DhcpObtained; /* seconds since 1970 */
+    CHAR Description[64]; /* host NIC hardware description, empty when unknown */
 } MIME_AFD_LINK;
 
 #define MIME_AFD_ADDR_DYNAMIC 0x1

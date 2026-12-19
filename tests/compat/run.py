@@ -30,6 +30,11 @@ CASES = {
     "batch19-local-rpc": ["kernel32", "advapi32", "ntdll", "rpcrt4", "ncrypt", "bcrypt", "msvcrt"],
     "u5-service-contracts": ["kernel32", "advapi32", "rpcrt4", "wintrust", "bcrypt", "msvcrt"],
     "u5-message-window": ["kernel32", "user32"],
+    "b1-contract": ["kernel32", "advapi32", "cfgmgr32", "ntdll"],
+    "b2-contract": ["kernel32", "advapi32", "msvcrt"],
+    "b1-wait-contract": ["kernel32", "ntdll", "winmm", "msvcrt"],
+    "b1-d3d9-layout-contract": ["kernel32", "user32", "gdi32", "d3d9", "d3dcompiler_47", "msvcrt"],
+    "b1-d3d12-contract": ["kernel32", "user32", "dxgi", "d3d12", "msvcrt"],
     "keyed-event-rendezvous": ["kernel32", "ntdll"],
     "game-timer-contract": ["kernel32", "ntdll", "winmm", "msvcrt"],
     "wsi-mailbox-lifecycle": ["kernel32", "user32", "d3d11", "dxgi"],
@@ -434,6 +439,8 @@ def main():
         command(["clang", "-std=gnu23", "-g", "-O1", "-fsanitize=undefined", "-pthread",
                  "-I", ROOT / "include", HERE / "batch27-host.c", "-o", host])
         command([host], cwd=output, timeout=15)
+        command([sys.executable, HERE / "b1-host.py", output / "b1-host"])
+        command([sys.executable, HERE / "b2-host.py", output / "b2-host"])
     material = fixtures(output)
     windows_directory = "Z:" + str(material).replace("/", "\\") + "\\"
     rsa_define = "-DMIME_RSA_FIXTURE_DIR=L" + json.dumps(windows_directory)

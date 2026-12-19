@@ -15,8 +15,10 @@ typedef struct MimeVm MimeVm;
 typedef struct MimePciBus MimePciBus;
 
 typedef struct MimePciHostFunction {
+    uint16_t domain;
     uint8_t bus, devfn;
-    uint16_t parent;  /* bus << 8 | devfn of the bridge above it, MIME_PCI_ROOT on a root bus. */
+    uint16_t parent;  /* bus << 8 | devfn of the bridge above it in the same domain, MIME_PCI_ROOT on a root bus. */
+    uint16_t reserved;
     uint32_t length;  /* bytes of configuration read: 64 as a user, 256 or 4096 as root. */
     uint64_t sizes[7]; /* what each bar and the rom decode, zero where nothing. */
     uint8_t config[MIME_PCI_CONFIG];
@@ -28,7 +30,7 @@ typedef struct MimePciCapture {
     MimePciHostFunction functions[];
 } MimePciCapture;
 
-/* linux/pci.c: the functions of pci domain 0 in bus order, false with an error when sysfs lists none. */
+/* linux/pci.c: the functions of every pci domain in bus order, false with an error when sysfs lists none. */
 bool mime_pci_capture(MimePciCapture **out, size_t *size);
 
 /* what mime up read as root for the machine, which runs as the user. false with an error when it cannot be written. */

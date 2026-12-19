@@ -527,6 +527,7 @@ EXPORTS
     SaferCreateLevel=_SaferCreateLevel@20
     SaferGetLevelInformation=_SaferGetLevelInformation@20
     SaferIdentifyLevel=_SaferIdentifyLevel@16
+    SaferiSearchMatchingHashRules=_SaferiSearchMatchingHashRules@24
     ScSendSynchronousPowerMessage=_ScSendSynchronousPowerMessage@20
     SetAclInformation=_SetAclInformation@16
     SetEntriesInAclA=_SetEntriesInAclA@16

@@ -195,8 +195,12 @@ static void destroy_swapchain(D12SwapChain *sc)
     /* Host swapchain destruction drains the presenter, which can still be
      * consuming the present semaphores after the render timeline signals. */
     vk->vkDestroySwapchainKHR(vk->device, sc->swapchain, nullptr);
-    for (UINT i = 0; i < sc->image_count; i++)
-        vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
+    for (UINT i = 0; i < sc->image_count; i++) {
+        if (sc->present[i]) {
+            vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
+            sc->present[i] = VK_NULL_HANDLE;
+        }
+    }
     sc->swapchain = VK_NULL_HANDLE;
     sc->image_count = 0;
 }
@@ -336,6 +340,7 @@ static VkResult create_swapchain(D12SwapChain *sc, VkPresentModeKHR mode)
         r = VK_ERROR_INITIALIZATION_FAILED;
     VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     while (r == VK_SUCCESS && sc->image_count < images) {
+        sc->present[sc->image_count] = VK_NULL_HANDLE;
         r = vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->present[sc->image_count]);
         if (r == VK_SUCCESS)
             sc->image_count++;
@@ -620,7 +625,7 @@ static HRESULT present_body(D12SwapChain *sc, UINT interval, UINT flags, D12Pres
     if (measure) {
         gpu->samples[gpu->pairs].submitted = MimeStageProfileNow();
     }
-    UINT64 serial = D12QueueSubmit(sc->queue, &cmd, 1, &wait, 1, &signal, 1);
+    UINT64 serial = D12QueueSubmit(sc->queue, &cmd, 1, &wait, 1, &signal, signal.semaphore ? 1 : 0);
     if (!serial)
         return D12DeviceStatus(device, FALSE);
     if (measure)
@@ -629,8 +634,10 @@ static HRESULT present_body(D12SwapChain *sc, UINT interval, UINT flags, D12Pres
     sc->slot_serial[slot] = serial;
 
     VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    info.waitSemaphoreCount = 1;
-    info.pWaitSemaphores = &sc->present[index];
+    if (signal.semaphore) {
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = &sc->present[index];
+    }
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
@@ -1096,7 +1103,10 @@ static HRESULT STDMETHODCALLTYPE sc_set_maximum_frame_latency(IDXGISwapChain4 *i
     D12SwapChain *sc = impl(iface);
     if (!(sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) || !latency || latency > 16)
         return DXGI_ERROR_INVALID_CALL;
+    UINT old = sc->max_latency;
     sc->max_latency = latency;
+    if (sc->latency && latency > old)
+        ReleaseSemaphore(sc->latency, (LONG)(latency - old), nullptr);
     return S_OK;
 }
 

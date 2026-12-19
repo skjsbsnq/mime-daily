@@ -49,7 +49,7 @@ typedef struct CfgBlock {
     /* the innermost loop holding the block. for headers, the enclosing loop and their body's size. */
     uint32_t loop;
     uint32_t parent;
-    uint32_t body_size;
+    uint32_t body_size, body_instructions;
 } CfgBlock;
 
 typedef struct Cfg {

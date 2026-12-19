@@ -527,6 +527,7 @@ EXPORTS
     SaferCreateLevel@20
     SaferGetLevelInformation@20
     SaferIdentifyLevel@16
+    SaferiSearchMatchingHashRules@24
     ScSendSynchronousPowerMessage@20
     SetAclInformation@16
     SetEntriesInAclA@16

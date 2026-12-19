@@ -8,6 +8,8 @@
 
 #include "../dxbc/dxbc.h"
 
+#define DXIL_COMPUTE_REVISION 1u
+
 /* whether the container holds dxil rather than dxbc. */
 int dxil_is(const void *bytecode, size_t length);
 

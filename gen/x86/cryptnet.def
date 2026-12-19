@@ -12,3 +12,4 @@ EXPORTS
     CryptUninstallCancelRetrieval=_CryptUninstallCancelRetrieval@8
     DllRegisterServer=_DllRegisterServer@0
     DllUnregisterServer=_DllUnregisterServer@0
+    I_CryptNetGetConnectivity=_I_CryptNetGetConnectivity@0

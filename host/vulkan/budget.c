@@ -20,6 +20,7 @@ typedef struct BudgetDevice {
     PFN_vkGetBufferMemoryRequirements buffer_requirements;
     bool budgets; /* the device reports VK_EXT_memory_budget. */
     bool pageable; /* the driver can move generic device-local allocations. */
+    bool addresses; /* the device enables buffer device address. */
     bool universal_probed;
     uint32_t universal_bits; /* memory types every common image and buffer takes, lazily probed on first need. */
 } BudgetDevice;
@@ -152,9 +153,10 @@ static uint32_t movable_types(const BudgetDevice *d, const VkMemoryAllocateInfo 
     return bits;
 }
 
-static uint32_t probe_universal_types(VkDevice device, PFN_vkCreateImage create_image, PFN_vkDestroyImage destroy_image,
-                                      PFN_vkGetImageMemoryRequirements image_req, PFN_vkCreateBuffer create_buffer,
-                                      PFN_vkDestroyBuffer destroy_buffer, PFN_vkGetBufferMemoryRequirements buffer_req)
+static uint32_t probe_universal_types(VkDevice device, bool addresses, PFN_vkCreateImage create_image,
+                                      PFN_vkDestroyImage destroy_image, PFN_vkGetImageMemoryRequirements image_req,
+                                      PFN_vkCreateBuffer create_buffer, PFN_vkDestroyBuffer destroy_buffer,
+                                      PFN_vkGetBufferMemoryRequirements buffer_req)
 {
     if (!create_image || !destroy_image || !image_req || !create_buffer || !destroy_buffer || !buffer_req)
         return 0;
@@ -191,9 +193,16 @@ static uint32_t probe_universal_types(VkDevice device, PFN_vkCreateImage create_
                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                                 VK_SHARING_MODE_EXCLUSIVE};
+    if (addresses)
+        binfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBuffer buffer;
-    if (create_buffer(device, &binfo, nullptr, &buffer) != VK_SUCCESS)
-        return 0;
+    if (create_buffer(device, &binfo, nullptr, &buffer) != VK_SUCCESS) {
+        if (!addresses)
+            return 0;
+        binfo.usage &= ~VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        if (create_buffer(device, &binfo, nullptr, &buffer) != VK_SUCCESS)
+            return 0;
+    }
     VkMemoryRequirements req;
     buffer_req(device, buffer, &req);
     destroy_buffer(device, buffer, nullptr);
@@ -215,8 +224,9 @@ static uint32_t resolve_movable_bits(BudgetDevice **dp, VkDevice device, const V
         PFN_vkCreateBuffer cb = d->create_buffer;
         PFN_vkDestroyBuffer db = d->destroy_buffer;
         PFN_vkGetBufferMemoryRequirements br = d->buffer_requirements;
+        bool addresses = d->addresses;
         pthread_mutex_unlock(&g_lock);
-        uint32_t probed = probe_universal_types(device, ci, di, ir, cb, db, br);
+        uint32_t probed = probe_universal_types(device, addresses, ci, di, ir, cb, db, br);
         pthread_mutex_lock(&g_lock);
         d = find_device(device);
         *dp = d;
@@ -396,7 +406,30 @@ static VKAPI_ATTR void VKAPI_CALL memory_properties2(VkPhysicalDevice physical, 
     lower_budgets(props);
 }
 
-void mvk_budget_hook(MvkConnection *c)
+static bool uses_addresses(const VkDeviceCreateInfo *info)
+{
+    for (const VkBaseInStructure *s = info ? info->pNext : nullptr; s; s = s->pNext) {
+        switch (s->sType) {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+            if (((const VkPhysicalDeviceVulkan12Features *)s)->bufferDeviceAddress)
+                return true;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
+            if (((const VkPhysicalDeviceBufferDeviceAddressFeatures *)s)->bufferDeviceAddress)
+                return true;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT:
+            if (((const VkPhysicalDeviceBufferDeviceAddressFeaturesEXT *)s)->bufferDeviceAddress)
+                return true;
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+void mvk_budget_hook(MvkConnection *c, const VkDeviceCreateInfo *info)
 {
     pthread_mutex_lock(&g_lock);
     if (c->fn.vkGetPhysicalDeviceMemoryProperties2 && c->fn.vkGetPhysicalDeviceMemoryProperties2 != memory_properties2) {
@@ -424,6 +457,7 @@ void mvk_budget_hook(MvkConnection *c)
     c->fn.vkGetPhysicalDeviceMemoryProperties(c->physical_device, &d.memory);
     d.budgets = has_budget_extension(c->physical_device);
     d.pageable = c->pageable;
+    d.addresses = uses_addresses(info);
     pthread_mutex_lock(&g_lock);
     BudgetDevice *slot = find_device(c->device);
     if (!slot)

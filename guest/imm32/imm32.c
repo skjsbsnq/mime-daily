@@ -50,6 +50,8 @@ static struct {
     IMM_CONTEXT *Contexts;
     ULONG Count, Capacity;
 } g_imm;
+static PVOID g_imm_shared_info;
+static HINSTANCE g_imm_client_inst;
 
 static ULONG NTAPI init_imm(PRTL_RUN_ONCE once, PVOID param, PVOID *context)
 {
@@ -592,6 +594,22 @@ IMMAPI BOOL WINAPI ImmGenerateMessage(HIMC himc)
 {
     lock();
     BOOL ok = from_handle(himc) != nullptr;
+    unlock();
+    return ok;
+}
+
+/*
+ * user32 hands its shared info over when it starts up with imm32 loaded. windows keeps a copy for its handle checks,
+ * the contexts here keep their own state.
+ */
+IMMAPI BOOL WINAPI ImmRegisterClient(PVOID shared, HINSTANCE instance)
+{
+    if (!shared || !instance)
+        return FALSE;
+    lock();
+    g_imm_shared_info = shared;
+    g_imm_client_inst = instance;
+    BOOL ok = g_imm_shared_info != nullptr && g_imm_client_inst != nullptr;
     unlock();
     return ok;
 }

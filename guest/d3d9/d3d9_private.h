@@ -653,6 +653,7 @@ typedef struct D9ShaderKey {
 
 typedef struct D9Variant {
     struct D9Variant *next;
+    LIST_ENTRY layouts;
     D9ShaderKey key;
     const D9ShaderInfo *info;
     /* null when translation failed. vertex shaders keep their dxbc to build input layouts. */
@@ -679,7 +680,7 @@ typedef struct D9Shader {
 } D9Shader;
 
 typedef struct D9Layout {
-    struct D9Layout *next;
+    LIST_ENTRY by_decl, by_shader;
     D9Variant *variant;
     UINT instanced;
     UINT rates[16];
@@ -695,7 +696,7 @@ typedef struct D9VertexDecl {
     UINT streams;
     BOOL pretransformed;
     UINT colors;
-    D9Layout *layouts;
+    LIST_ENTRY layouts;
 } D9VertexDecl;
 
 /* fixed function program keys: the state the programs depend on. */

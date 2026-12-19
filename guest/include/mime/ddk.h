@@ -1257,6 +1257,8 @@ NTKERNELAPI NTSTATUS NTAPI IoCreateFile(PHANDLE handle, ACCESS_MASK access, POBJ
 
 /* zw routines callable from kernel mode drivers. */
 NTKERNELAPI NTSTATUS NTAPI ZwClose(HANDLE handle);
+NTKERNELAPI NTSTATUS NTAPI ZwCreateKey(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, ULONG index,
+                                       PUNICODE_STRING klass, ULONG options, PULONG disposition);
 NTKERNELAPI NTSTATUS NTAPI ZwOpenKey(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes);
 NTKERNELAPI NTSTATUS NTAPI ZwQueryValueKey(HANDLE key, PUNICODE_STRING name, ULONG klass, PVOID info, ULONG length,
                                         PULONG returned);

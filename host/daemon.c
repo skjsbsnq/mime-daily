@@ -309,8 +309,8 @@ static uint64_t handle_run(int fd, char *payload, uint32_t size)
     char image[MIME_PATH_MAX], guest_cwd[MIME_PATH_MAX];
     if (is_windows_path(args[0])) {
         mime_strlcpy(image, args[0], sizeof(image));
-        mime_strlcpy(guest_cwd, "C:\\Windows\\System32", sizeof(guest_cwd));
-        mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd));
+        if (!mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd)))
+            mime_strlcpy(guest_cwd, "C:\\Windows\\System32", sizeof(guest_cwd));
     } else {
         char joined[MIME_PATH_MAX], resolved[PATH_MAX];
         if (args[0][0] == '/')
@@ -324,8 +324,15 @@ static uint64_t handle_run(int fd, char *payload, uint32_t size)
             close(fd);
             return 0;
         }
-        mime_paths_to_guest(g_paths, resolved, image, sizeof(image));
-        mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd));
+        if (!mime_paths_to_guest(g_paths, resolved, image, sizeof(image))) {
+            char text[MIME_PATH_MAX + 64];
+            snprintf(text, sizeof(text), "%s: path is outside accessible drives", args[0]);
+            mime_ipc_send(fd, MIME_IPC_ERROR, text, (uint32_t)strlen(text) + 1);
+            close(fd);
+            return 0;
+        }
+        if (!mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd)))
+            mime_strlcpy(guest_cwd, "C:\\Windows\\System32", sizeof(guest_cwd));
     }
 
     char cmdline[8192] = {};

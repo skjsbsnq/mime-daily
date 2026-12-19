@@ -190,7 +190,7 @@ static unsigned open_device(KmtDevice *d, uint32_t index)
     c->device = device;
     PFN_vkGetDeviceProcAddr gdpa = c->fn.vkGetDeviceProcAddr;
     mvk_load_dispatch(&c->fn, c->gipa, c->instance, gdpa, device);
-    mvk_budget_hook(c);
+    mvk_budget_hook(c, &info);
     if (have_import)
         d->host_pointer_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             gdpa(device, "vkGetMemoryHostPointerPropertiesEXT");

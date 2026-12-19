@@ -63,6 +63,10 @@ void HalInitializeArch(void);
 void HalInitializeProcessor(void);
 void HalSendIpi(ULONG processor);
 void HalSendIpiMask(ULONG64 mask);
+ULONG NTAPI HalGetBusDataByOffset(ULONG type, ULONG bus, ULONG slot, PVOID buffer, ULONG offset, ULONG length);
+ULONG NTAPI HalGetBusData(ULONG type, ULONG bus, ULONG slot, PVOID buffer, ULONG length);
+ULONG NTAPI HalSetBusDataByOffset(ULONG type, ULONG bus, ULONG slot, PVOID buffer, ULONG offset, ULONG length);
+ULONG NTAPI HalSetBusData(ULONG type, ULONG bus, ULONG slot, PVOID buffer, ULONG length);
 #ifdef __x86_64__
 void HalSendFlushIpi(ULONG64 mask);
 #endif
@@ -1093,6 +1097,12 @@ NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry,
                                PKLDR_DATA_TABLE_ENTRY module, PDRIVER_OBJECT *out);
 void IopDeleteDriverObject(PVOID object);
 void IopInitializePnpTree(void);
+NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type, ACCESS_MASK access, PHANDLE key);
+NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, ULONG property, ULONG length, PVOID buffer, PULONG result);
+NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property, ULONG length, PVOID buffer, PULONG result);
+PVOID IopDeviceGetPnpNode(PDEVICE_OBJECT device);
+void IopDeviceSetPnpNode(PDEVICE_OBJECT device, PVOID node);
+void IopPnpDetachDeviceNode(PDEVICE_OBJECT device);
 struct FX_DEVICE;
 NTSTATUS IopPnpRegisterPowerFramework(PDEVICE_OBJECT endpoint, struct FX_DEVICE *device);
 NTSTATUS PopPublishFxDevice(struct FX_DEVICE *device);

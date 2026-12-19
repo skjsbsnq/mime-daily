@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define MIME_ABI_VERSION 9
+#define MIME_ABI_VERSION 10
 
 /* guest physical layout. */
 #ifdef __x86_64__
@@ -482,6 +482,17 @@ typedef struct MimeBootInfo {
     uint32_t gpu_count;
     uint32_t wheel_lines; /* the lines a notch of the wheel scrolls on the host, 0 when its desktop has no such setting. */
     MimeBootGpu gpus[MIME_BOOT_GPUS];
+    /*
+     * the buses that hold host pci functions, from the host snapshot, so the guest finds its device tree without
+     * probing every bus one by one over the config ports. count 0xffffffff means the list overflowed and the
+     * guest scans the buses itself.
+     */
+    uint32_t pci_bus_count;
+    struct {
+        uint16_t segment;
+        uint8_t bus;
+        uint8_t pad;
+    } pci_buses[56];
 } MimeBootInfo;
 
 /* MIME_HC_CODEC operations (host software Media Foundation H.264 / AAC decoders). */
@@ -979,7 +990,8 @@ typedef struct MimeNetLink {
     uint64_t speed; /* bits per second, 0 when unknown. */
     uint8_t mac_length;
     uint8_t mac[8];
-    uint8_t pad[7];
+    uint8_t duplex; /* 0 unknown, 1 half, 2 full. */
+    uint8_t pad[6];
     /* what the link received and sent since the host started it. packets count every kind, multicast included. */
     uint64_t rx_bytes;
     uint64_t rx_packets;
@@ -994,6 +1006,7 @@ typedef struct MimeNetLink {
     uint8_t dhcp_server[4];
     uint32_t dhcp_lease;    /* seconds the lease lasts. */
     uint64_t dhcp_obtained; /* seconds since 1970. */
+    char description[64];   /* host NIC hardware description from PCI/sysfs, empty when virtual/unknown. */
 } MimeNetLink;
 
 enum {

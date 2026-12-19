@@ -155,13 +155,23 @@ void KiFormatProcessorIdentifier(PWCHAR text, ULONG chars)
                KiProcessorModel(), g_leaf1[0] & 0xF);
 }
 
+/* intel and centaur keep the microcode revision in msr 0x8b's high dword, amd in the low one. */
+static ULONG read_microcode_revision(void)
+{
+    ULONG64 rev = KiReadMsr(0x8B);
+    if (!strcmp(g_vendor, "GenuineIntel") || !strcmp(g_vendor, "CentaurHauls") ||
+        !strcmp(g_vendor, "  Shanghai  "))
+        return (ULONG)(rev >> 32);
+    return (ULONG)rev;
+}
+
 /* the microcode revision and feature set windows keeps beside the processor name. */
 void KiSetProcessorRegistryValues(PCWSTR key, KI_SET_REGISTRY_VALUE set)
 {
     ULONG feature_set = 0x3D193FFF; /* the bits windows sets for a current processor */
     set(key, L"FeatureSet", REG_DWORD, &feature_set, sizeof(feature_set));
     /* the revision the processor answers, which the host gives the guest as its own, and the host's platform bits. */
-    ULONG update = (ULONG)(KiReadMsr(0x8B) >> 32);
+    ULONG update = read_microcode_revision();
     set(key, L"Update Revision", REG_BINARY, &update, sizeof(update));
     ULONG platform = HalBootInfo->cpu_platform;
     set(key, L"Platform Specific Field 1", REG_DWORD, &platform, sizeof(platform));

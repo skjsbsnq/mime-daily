@@ -116,15 +116,17 @@ bool mime_fs_link_read(MimeVm *vm, const char *link, MimeFsReparse *r)
         size_t root_length = strlen(root);
         size_t drive_length;
         char drive = mime_fs_drive_of(text, &drive_length);
+        char guest[MIME_PATH_MAX];
         if (!strncmp(text, root, root_length) && (text[root_length] == '/' || !text[root_length])) {
             backslashes(tail, text + root_length);
             snprintf(substitute, sizeof(substitute), "\\??\\C:%s", tail[0] ? tail : "\\");
         } else if (drive) {
             backslashes(tail, text + drive_length);
             snprintf(substitute, sizeof(substitute), "\\??\\%c:%s", drive, tail[0] ? tail : "\\");
+        } else if (mime_paths_to_guest(vm->paths, text, guest, sizeof(guest))) {
+            snprintf(substitute, sizeof(substitute), "\\??\\%s", guest);
         } else {
-            backslashes(tail, text);
-            snprintf(substitute, sizeof(substitute), "\\??\\Z:%s", tail);
+            return false;
         }
         print = substitute + 4;
     } else {
@@ -228,14 +230,23 @@ static bool link_text(MimeVm *vm, uint32_t volume, const char *link, const MimeF
         char root[MIME_PATH_MAX];
         if (!strncmp(substitute, "\\??\\", 4) && substitute[4] && substitute[5] == ':' &&
             (substitute[6] == '\\' || !substitute[6]) && mime_fs_letter_root(vm, substitute[4], root, sizeof(root))) {
-            snprintf(path, sizeof(path), "%s/%s", root, substitute + (substitute[6] ? 7 : 6));
-            for (char *p = path; *p; p++)
-                if (*p == '\\')
-                    *p = '/';
-            size_t n = strlen(path);
-            while (n > 1 && path[n - 1] == '/')
-                path[--n] = 0;
-            mime_fs_match_case(path, strlen(root));
+            if ((substitute[4] == 'C' || substitute[4] == 'c') &&
+                mime_paths_to_host(vm->paths, substitute + 4, path, sizeof(path))) {
+                size_t n = strlen(path);
+                while (n > 1 && path[n - 1] == '/')
+                    path[--n] = 0;
+                if (!strncmp(path, root, strlen(root)))
+                    mime_fs_match_case(path, strlen(root));
+            } else {
+                snprintf(path, sizeof(path), "%s/%s", root, substitute + (substitute[6] ? 7 : 6));
+                for (char *p = path; *p; p++)
+                    if (*p == '\\')
+                        *p = '/';
+                size_t n = strlen(path);
+                while (n > 1 && path[n - 1] == '/')
+                    path[--n] = 0;
+                mime_fs_match_case(path, strlen(root));
+            }
         } else {
             mime_strlcpy(path, substitute, sizeof(path));
         }

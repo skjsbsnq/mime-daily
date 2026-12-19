@@ -563,6 +563,230 @@ CMAPI CONFIGRET WINAPI CM_Enumerate_Classes(ULONG index, GUID *guid, ULONG flags
     return CR_SUCCESS;
 }
 
+
+static const DEVPROPKEY g_pk_driver = {
+    {0xA45C254Eu, 0xDF1Cu, 0x4EFDu, {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}}, 11u};
+static const DEVPROPKEY g_pk_bus_number = {
+    {0xA45C254Eu, 0xDF1Cu, 0x4EFDu, {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}}, 23u};
+static const DEVPROPKEY g_pk_enumerator = {
+    {0xA45C254Eu, 0xDF1Cu, 0x4EFDu, {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}}, 24u};
+static const DEVPROPKEY g_pk_address = {
+    {0xA45C254Eu, 0xDF1Cu, 0x4EFDu, {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}}, 30u};
+static const DEVPROPKEY g_pk_driver_date = {
+    {0xA8B865DDu, 0x2E3Du, 0x4094u, {0xADu, 0x97u, 0xE5u, 0x93u, 0xA7u, 0x0Cu, 0x75u, 0xD6u}}, 2u};
+static const DEVPROPKEY g_pk_driver_version = {
+    {0xA8B865DDu, 0x2E3Du, 0x4094u, {0xADu, 0x97u, 0xE5u, 0x93u, 0xA7u, 0x0Cu, 0x75u, 0xD6u}}, 3u};
+static const DEVPROPKEY g_pk_driver_desc = {
+    {0xA8B865DDu, 0x2E3Du, 0x4094u, {0xADu, 0x97u, 0xE5u, 0x93u, 0xA7u, 0x0Cu, 0x75u, 0xD6u}}, 4u};
+static const DEVPROPKEY g_pk_driver_inf_path = {
+    {0xA8B865DDu, 0x2E3Du, 0x4094u, {0xADu, 0x97u, 0xE5u, 0x93u, 0xA7u, 0x0Cu, 0x75u, 0xD6u}}, 5u};
+static const DEVPROPKEY g_pk_driver_inf_section = {
+    {0xA8B865DDu, 0x2E3Du, 0x4094u, {0xADu, 0x97u, 0xE5u, 0x93u, 0xA7u, 0x0Cu, 0x75u, 0xD6u}}, 6u};
+static const DEVPROPKEY g_pk_driver_provider = {
+    {0xA8B865DDu, 0x2E3Du, 0x4094u, {0xADu, 0x97u, 0xE5u, 0x93u, 0xA7u, 0x0Cu, 0x75u, 0xD6u}}, 9u};
+static const DEVPROPKEY g_pk_phys_location = {
+    {0x540B947Eu, 0x8B40u, 0x45BCu, {0xA8u, 0xA2u, 0x6Au, 0x0Bu, 0x89u, 0x4Cu, 0xBDu, 0xA2u}}, 9u};
+static const DEVPROPKEY g_pk_bios_name = {
+    {0x540B947Eu, 0x8B40u, 0x45BCu, {0xA8u, 0xA2u, 0x6Au, 0x0Bu, 0x89u, 0x4Cu, 0xBDu, 0xA2u}}, 10u};
+static const DEVPROPKEY g_pk_devnode_status = {
+    {0x4340A6C5u, 0x93FAu, 0x4706u, {0x97u, 0x2Cu, 0x7Bu, 0x64u, 0x80u, 0x08u, 0xA5u, 0xA7u}}, 2u};
+static const DEVPROPKEY g_pk_problem_code = {
+    {0x4340A6C5u, 0x93FAu, 0x4706u, {0x97u, 0x2Cu, 0x7Bu, 0x64u, 0x80u, 0x08u, 0xA5u, 0xA7u}}, 3u};
+static const GUID g_fmtid_hid_if = {
+    0xCBF38310u, 0x4A17u, 0x4310u, {0xA1u, 0xEBu, 0x24u, 0x7Fu, 0x0Bu, 0x67u, 0x59u, 0x3Bu}};
+
+static HKEY open_driver_class(PCWSTR id)
+{
+    HKEY ek = open_enum(id, KEY_READ);
+    if (!ek)
+        return nullptr;
+    WCHAR drv[128] = {};
+    DWORD bytes = sizeof(drv) - sizeof(WCHAR);
+    DWORD reg_type = 0;
+    LSTATUS st = RegQueryValueExW(ek, L"Driver", nullptr, &reg_type, (BYTE *)drv, &bytes);
+    RegCloseKey(ek);
+    if (st != ERROR_SUCCESS || reg_type != REG_SZ || !drv[0])
+        return nullptr;
+    WCHAR path[224] = L"SYSTEM\\CurrentControlSet\\Control\\Class\\";
+    if ((SIZE_T)lstrlenW(path) + (SIZE_T)lstrlenW(drv) >= RTL_NUMBER_OF(path))
+        return nullptr;
+    lstrcatW(path, drv);
+    HKEY ck = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &ck) != 0)
+        return nullptr;
+    return ck;
+}
+
+static BOOL parse_uint_after(PCWSTR text, PCWSTR prefix, ULONG *out)
+{
+    int plen = lstrlenW(prefix);
+    for (PCWSTR p = text; *p; p++) {
+        if (_wcsnicmp(p, prefix, plen) == 0) {
+            p += plen;
+            if (*p < L'0' || *p > L'9')
+                return FALSE;
+            ULONG v = 0;
+            while (*p >= L'0' && *p <= L'9') {
+                v = v * 10u + (ULONG)(*p - L'0');
+                p++;
+            }
+            *out = v;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL parse_hex16_after(PCWSTR text, PCWSTR prefix, USHORT *out)
+{
+    int plen = lstrlenW(prefix);
+    for (PCWSTR p = text; *p; p++) {
+        if (_wcsnicmp(p, prefix, plen) == 0) {
+            p += plen;
+            ULONG v = 0;
+            UINT digits = 0;
+            while (digits < 4) {
+                WCHAR ch = p[digits];
+                ULONG d = 0;
+                if (ch >= L'0' && ch <= L'9')
+                    d = (ULONG)(ch - L'0');
+                else if (ch >= L'a' && ch <= L'f')
+                    d = (ULONG)(ch - L'a' + 10);
+                else if (ch >= L'A' && ch <= L'F')
+                    d = (ULONG)(ch - L'A' + 10);
+                else
+                    break;
+                v = (v << 4) | d;
+                digits++;
+            }
+            if (digits) {
+                *out = (USHORT)v;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static BOOL parse_driver_date_ft(PCWSTR text, FILETIME *ft)
+{
+    ULONG vals[3] = {};
+    PCWSTR p = text;
+    for (UINT i = 0; i < 3; i++) {
+        if (*p < L'0' || *p > L'9')
+            return FALSE;
+        ULONG v = 0;
+        while (*p >= L'0' && *p <= L'9') {
+            v = v * 10u + (ULONG)(*p - L'0');
+            p++;
+        }
+        vals[i] = v;
+        if (i < 2) {
+            if (*p != L'-' && *p != L'/')
+                return FALSE;
+            p++;
+        }
+    }
+    SYSTEMTIME st = {};
+    st.wMonth = (WORD)vals[0];
+    st.wDay = (WORD)vals[1];
+    st.wYear = (WORD)vals[2];
+    return SystemTimeToFileTime(&st, ft);
+}
+
+static CONFIGRET query_class_str(PCWSTR id, PCWSTR val_name, DEVPROPTYPE *type, PBYTE buffer, PULONG size)
+{
+    HKEY ck = open_driver_class(id);
+    if (!ck)
+        return CR_NO_SUCH_VALUE;
+    WCHAR text[256] = {};
+    DWORD bytes = sizeof(text) - sizeof(WCHAR);
+    DWORD reg_type = 0;
+    LSTATUS st = RegQueryValueExW(ck, val_name, nullptr, &reg_type, (BYTE *)text, &bytes);
+    RegCloseKey(ck);
+    if (st != ERROR_SUCCESS || reg_type != REG_SZ)
+        return CR_NO_SUCH_VALUE;
+    return put(DEVPROP_TYPE_STRING, text, (lstrlenW(text) + 1) * sizeof(WCHAR), type, buffer, size);
+}
+
+static CONFIGRET query_hid_interface_prop(PCWSTR path, PCWSTR device, const GUID *iface_class, const DEVPROPKEY *key,
+                                          DEVPROPTYPE *type, PBYTE buffer, PULONG size)
+{
+    if (memcmp(&key->fmtid, &g_fmtid_hid_if, sizeof(GUID)) != 0)
+        return CR_NO_SUCH_VALUE;
+    if (_wcsnicmp(device, L"HID\\", 4) != 0 && _wcsnicmp(device, L"USB\\", 4) != 0)
+        return CR_NO_SUCH_VALUE;
+    USHORT vid = 0, pid = 0, rev = 0x0100u;
+    USHORT usage_page = 0, usage_id = 0;
+    BOOL have_vid = parse_hex16_after(device, L"VID_", &vid);
+    BOOL have_pid = parse_hex16_after(device, L"PID_", &pid);
+    parse_hex16_after(device, L"REV_", &rev);
+
+    HKEY ek = open_enum(device, KEY_READ);
+    if (ek) {
+        WCHAR hwids[512] = {};
+        DWORD bytes = sizeof(hwids) - 2 * sizeof(WCHAR);
+        DWORD reg_type = 0;
+        if (RegQueryValueExW(ek, L"HardwareID", nullptr, &reg_type, (BYTE *)hwids, &bytes) == 0) {
+            for (PCWSTR q = hwids; *q; q += lstrlenW(q) + 1) {
+                if (!have_vid)
+                    have_vid = parse_hex16_after(q, L"VID_", &vid);
+                if (!have_pid)
+                    have_pid = parse_hex16_after(q, L"PID_", &pid);
+                if (!usage_page)
+                    parse_hex16_after(q, L"UP:", &usage_page);
+                if (!usage_id)
+                    parse_hex16_after(q, L"_U:", &usage_id);
+            }
+        }
+        RegCloseKey(ek);
+    }
+    if (!usage_page || !usage_id) {
+        static const GUID kbd_guid = {
+            0x884B96C3u, 0x56EFu, 0x11D1u, {0xBCu, 0x8Cu, 0x00u, 0xA0u, 0xC9u, 0x14u, 0x05u, 0xDDu}};
+        static const GUID mou_guid = {
+            0x378DE44Cu, 0x56EFu, 0x11D1u, {0xBCu, 0x8Cu, 0x00u, 0xA0u, 0xC9u, 0x14u, 0x05u, 0xDDu}};
+        if (iface_class && memcmp(iface_class, &kbd_guid, sizeof(GUID)) == 0) {
+            usage_page = 0x0001u;
+            usage_id = 0x0006u;
+        } else if (iface_class && memcmp(iface_class, &mou_guid, sizeof(GUID)) == 0) {
+            usage_page = 0x0001u;
+            usage_id = 0x0002u;
+        }
+    }
+    (void)path;
+    switch (key->pid) {
+    case 2u:
+        if (!usage_page)
+            return CR_NO_SUCH_VALUE;
+        return put(DEVPROP_TYPE_UINT16, &usage_page, sizeof(usage_page), type, buffer, size);
+    case 3u:
+        if (!usage_id)
+            return CR_NO_SUCH_VALUE;
+        return put(DEVPROP_TYPE_UINT16, &usage_id, sizeof(usage_id), type, buffer, size);
+    case 4u: {
+        BYTE ro = 0;
+        return put(DEVPROP_TYPE_BOOLEAN, &ro, sizeof(ro), type, buffer, size);
+    }
+    case 5u:
+        if (!have_vid)
+            return CR_NO_SUCH_VALUE;
+        return put(DEVPROP_TYPE_UINT16, &vid, sizeof(vid), type, buffer, size);
+    case 6u:
+        if (!have_pid)
+            return CR_NO_SUCH_VALUE;
+        return put(DEVPROP_TYPE_UINT16, &pid, sizeof(pid), type, buffer, size);
+    case 7u:
+        return put(DEVPROP_TYPE_UINT16, &rev, sizeof(rev), type, buffer, size);
+    case 8u: {
+        ULONG bg = 0;
+        return put(DEVPROP_TYPE_UINT32, &bg, sizeof(bg), type, buffer, size);
+    }
+    default:
+        return CR_NO_SUCH_VALUE;
+    }
+}
+
 CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKEY *key, DEVPROPTYPE *type,
                                                 PBYTE buffer, PULONG size, ULONG flags)
 {
@@ -589,8 +813,10 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKE
         {&DEVPKEY_Device_DeviceDesc, CM_DRP_DEVICEDESC},     {&DEVPKEY_Device_HardwareIds, CM_DRP_HARDWAREID},
         {&DEVPKEY_Device_CompatibleIds, CM_DRP_COMPATIBLEIDS}, {&DEVPKEY_Device_Service, CM_DRP_SERVICE},
         {&DEVPKEY_Device_Class, CM_DRP_CLASS},               {&DEVPKEY_Device_ClassGuid, CM_DRP_CLASSGUID},
+        {&g_pk_driver, CM_DRP_DRIVER},
         {&DEVPKEY_Device_Manufacturer, CM_DRP_MFG},          {&DEVPKEY_Device_FriendlyName, CM_DRP_FRIENDLYNAME},
         {&DEVPKEY_Device_LocationInfo, CM_DRP_LOCATION_INFORMATION},
+        {&g_pk_enumerator, CM_DRP_ENUMERATOR_NAME},
         {&DEVPKEY_Device_BusReportedDeviceDesc, CM_DRP_DEVICEDESC},
         {&DEVPKEY_NAME, CM_DRP_FRIENDLYNAME},
     };
@@ -626,6 +852,132 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKE
         if (error || !parse_guid(text, &guid))
             return CR_NO_SUCH_VALUE;
         return put(DEVPROP_TYPE_GUID, &guid, sizeof(guid), type, buffer, size);
+    }
+    if (key_is(key, &g_pk_devnode_status) || key_is(key, &g_pk_problem_code)) {
+        ULONG st = 0, prob = 0;
+        CONFIGRET cr = CM_Get_DevNode_Status(&st, &prob, devinst, 0);
+        if (cr)
+            return cr;
+        ULONG val = key_is(key, &g_pk_devnode_status) ? st : prob;
+        return put(DEVPROP_TYPE_UINT32, &val, sizeof(val), type, buffer, size);
+    }
+    if (key_is(key, &g_pk_driver_date)) {
+        HKEY ck = open_driver_class(id);
+        if (!ck)
+            return CR_NO_SUCH_VALUE;
+        FILETIME ft = {};
+        DWORD bytes = sizeof(ft), reg_type = 0;
+        BOOL ok = RegQueryValueExW(ck, L"DriverDateData", nullptr, &reg_type, (BYTE *)&ft, &bytes) == 0 &&
+                  bytes == sizeof(ft);
+        if (!ok) {
+            WCHAR ds[64] = {};
+            bytes = sizeof(ds) - sizeof(WCHAR);
+            if (RegQueryValueExW(ck, L"DriverDate", nullptr, &reg_type, (BYTE *)ds, &bytes) == 0 &&
+                reg_type == REG_SZ)
+                ok = parse_driver_date_ft(ds, &ft);
+        }
+        RegCloseKey(ck);
+        return ok ? put(DEVPROP_TYPE_FILETIME, &ft, sizeof(ft), type, buffer, size) : CR_NO_SUCH_VALUE;
+    }
+    if (key_is(key, &g_pk_driver_version))
+        return query_class_str(id, L"DriverVersion", type, buffer, size);
+    if (key_is(key, &g_pk_driver_desc)) {
+        CONFIGRET cr = query_class_str(id, L"DriverDesc", type, buffer, size);
+        if (cr != CR_NO_SUCH_VALUE)
+            return cr;
+        WCHAR desc[256] = {};
+        ULONG len = sizeof(desc), kind = 0;
+        cr = CM_Get_DevNode_Registry_PropertyW(devinst, CM_DRP_DEVICEDESC, &kind, (BYTE *)desc, &len, 0);
+        return cr ? cr : put(DEVPROP_TYPE_STRING, desc, len, type, buffer, size);
+    }
+    if (key_is(key, &g_pk_driver_inf_path))
+        return query_class_str(id, L"InfPath", type, buffer, size);
+    if (key_is(key, &g_pk_driver_inf_section))
+        return query_class_str(id, L"InfSection", type, buffer, size);
+    if (key_is(key, &g_pk_driver_provider)) {
+        CONFIGRET cr = query_class_str(id, L"ProviderName", type, buffer, size);
+        if (cr != CR_NO_SUCH_VALUE)
+            return cr;
+        WCHAR mfg[256] = {};
+        ULONG len = sizeof(mfg), kind = 0;
+        cr = CM_Get_DevNode_Registry_PropertyW(devinst, CM_DRP_MFG, &kind, (BYTE *)mfg, &len, 0);
+        return cr ? cr : put(DEVPROP_TYPE_STRING, mfg, len, type, buffer, size);
+    }
+    if (key_is(key, &g_pk_bus_number) || key_is(key, &g_pk_address)) {
+        BOOL want_bus = key_is(key, &g_pk_bus_number);
+        HKEY ek = open_enum(id, KEY_READ);
+        if (ek) {
+            ULONG val = 0;
+            DWORD bytes = sizeof(val), reg_type = 0;
+            if (RegQueryValueExW(ek, want_bus ? L"BusNumber" : L"Address", nullptr, &reg_type, (BYTE *)&val,
+                                 &bytes) == 0 && reg_type == REG_DWORD) {
+                RegCloseKey(ek);
+                return put(DEVPROP_TYPE_UINT32, &val, sizeof(val), type, buffer, size);
+            }
+            WCHAR loc[256] = {};
+            bytes = sizeof(loc) - sizeof(WCHAR);
+            BOOL have_loc = RegQueryValueExW(ek, L"LocationInformation", nullptr, &reg_type, (BYTE *)loc, &bytes) ==
+                                0 && reg_type == REG_SZ;
+            RegCloseKey(ek);
+            if (have_loc) {
+                ULONG bus = 0, dev = 0, fn = 0;
+                if (want_bus && parse_uint_after(loc, L"PCI bus ", &bus))
+                    return put(DEVPROP_TYPE_UINT32, &bus, sizeof(bus), type, buffer, size);
+                if (!want_bus && parse_uint_after(loc, L"device ", &dev) &&
+                    parse_uint_after(loc, L"function ", &fn)) {
+                    ULONG addr = (dev << 16) | (fn & 0xFFFFu);
+                    return put(DEVPROP_TYPE_UINT32, &addr, sizeof(addr), type, buffer, size);
+                }
+            }
+        }
+        return CR_NO_SUCH_VALUE;
+    }
+    if (key_is(key, &g_pk_bios_name)) {
+        HKEY ek = open_enum(id, KEY_READ);
+        if (ek) {
+            WCHAR name[256] = {};
+            DWORD bytes = sizeof(name) - sizeof(WCHAR), reg_type = 0;
+            if (RegQueryValueExW(ek, L"BiosDeviceName", nullptr, &reg_type, (BYTE *)name, &bytes) == 0 &&
+                reg_type == REG_SZ) {
+                RegCloseKey(ek);
+                return put(DEVPROP_TYPE_STRING, name, (lstrlenW(name) + 1) * sizeof(WCHAR), type, buffer, size);
+            }
+            RegCloseKey(ek);
+        }
+        if (_wcsnicmp(id, L"ACPI\\", 5) == 0) {
+            WCHAR hid[64] = {};
+            PCWSTR p = id + 5;
+            UINT n = 0;
+            while (p[n] && p[n] != L'\\' && n + 1 < RTL_NUMBER_OF(hid)) {
+                hid[n] = p[n];
+                n++;
+            }
+            hid[n] = 0;
+            WCHAR bios[96] = {};
+            if (!_wcsicmp(hid, L"PNP0A08") || !_wcsicmp(hid, L"PNP0A03"))
+                lstrcpyW(bios, L"\\_SB.PCI0");
+            else if (hid[0]) {
+                lstrcpyW(bios, L"\\_SB.");
+                lstrcatW(bios, hid);
+            }
+            if (bios[0])
+                return put(DEVPROP_TYPE_STRING, bios, (lstrlenW(bios) + 1) * sizeof(WCHAR), type, buffer, size);
+        }
+        return CR_NO_SUCH_VALUE;
+    }
+    if (key_is(key, &g_pk_phys_location)) {
+        HKEY ek = open_enum(id, KEY_READ);
+        if (ek) {
+            BYTE pld[64] = {};
+            DWORD bytes = sizeof(pld), reg_type = 0;
+            if (RegQueryValueExW(ek, L"PhysicalDeviceLocation", nullptr, &reg_type, pld, &bytes) == 0 &&
+                reg_type == REG_BINARY && bytes) {
+                RegCloseKey(ek);
+                return put(DEVPROP_TYPE_BINARY, pld, bytes, type, buffer, size);
+            }
+            RegCloseKey(ek);
+        }
+        return CR_NO_SUCH_VALUE;
     }
     return CR_NO_SUCH_VALUE;
 }
@@ -731,9 +1083,13 @@ CMAPI CONFIGRET WINAPI CM_Get_Device_Interface_PropertyW(PCWSTR path, const DEVP
     MIME_PNP_REQUEST *r;
     if (!NT_SUCCESS(request(MIME_PNP_INTERFACE_DEVICE, 0, nullptr, path, &r)))
         return CR_NO_SUCH_DEVICE_INTERFACE;
-    DEVINST devinst = node_of(r->Out);
+    WCHAR device[MAX_DEVICE_ID_LEN];
+    lstrcpynW(device, r->Out, RTL_NUMBER_OF(device));
+    GUID iface_class = r->Class;
     HeapFree(GetProcessHeap(), 0, r);
-    return CM_Get_DevNode_PropertyW(devinst, key, type, buffer, size, flags);
+    if (memcmp(&key->fmtid, &g_fmtid_hid_if, sizeof(GUID)) == 0)
+        return query_hid_interface_prop(path, device, &iface_class, key, type, buffer, size);
+    return CM_Get_DevNode_PropertyW(node_of(device), key, type, buffer, size, flags);
 }
 
 CMAPI DWORD WINAPI CM_MapCrToWin32Err(CONFIGRET cr, DWORD fallback)

@@ -164,7 +164,7 @@ void mvk_internal_device(MvkConnection *c, VkPhysicalDevice physical, VkDevice d
 
 /* budget.c: device local memory is refused once it would leave the desktop less than its margin. */
 /* after the dispatch table is loaded: allocations of the device go through the budget, and the guest sees it. */
-void mvk_budget_hook(MvkConnection *c);
+void mvk_budget_hook(MvkConnection *c, const VkDeviceCreateInfo *info);
 void mvk_budget_forget(VkDevice device);
 /* whether size bytes of device local memory fit now, for what the driver allocates itself. */
 bool mvk_budget_fits(MvkConnection *c, VkDeviceSize size);

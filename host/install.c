@@ -240,6 +240,7 @@ static bool create_skeleton(const MimePaths *paths)
 {
     static const char *const folders[] = {
         "Windows/System32/config", "Windows/System32/drivers", "Windows/System32/en-US", "Windows/System32/wbem",
+        "Windows/System32/winevt/Logs",
         "Windows/SysWOW64", "Windows/SysWOW64/wbem",
         /* the profiles of the system and of the two service accounts. */
         "Windows/System32/config/systemprofile/AppData/Local/Temp",
@@ -251,8 +252,8 @@ static bool create_skeleton(const MimePaths *paths)
         "Windows/System32/Microsoft/Protect/S-1-5-18/User",
         /* the color directory, whose srgb profile comes from the ROM and where programs install theirs. */
         "Windows/System32/spool/drivers/color",
-        "Windows/Media", "Windows/SystemResources", "Windows/Fonts", "Windows/Temp", "Program Files",
-        "Program Files (x86)",
+        "Windows/Cursors", "Windows/Media", "Windows/Prefetch", "Windows/SystemResources", "Windows/Fonts",
+        "Windows/Temp", "Program Files", "Program Files (x86)",
 #ifdef __aarch64__
         "Program Files (Arm)", /* arm64 windows only. */
 #endif
@@ -329,6 +330,30 @@ static void export_roots(const MimePaths *paths)
 }
 #endif
 
+#ifdef __linux__
+static void export_linux_roots(const MimePaths *paths)
+{
+    static const char *const bundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem",
+    };
+    const char *src = nullptr;
+    for (size_t i = 0; i < MIME_ARRAY_COUNT(bundles); i++)
+        if (access(bundles[i], R_OK) == 0) {
+            src = bundles[i];
+            break;
+        }
+    if (!src || !mime_mkdir_p(paths->cache, 0700))
+        return;
+    char dst[MIME_PATH_MAX], tmp[MIME_PATH_MAX];
+    snprintf(dst, sizeof(dst), "%s/roots.pem", paths->cache);
+    snprintf(tmp, sizeof(tmp), "%s.%d", dst, (int)getpid());
+    if (mime_copy_file(src, tmp) && rename(tmp, dst) == 0)
+        return;
+    unlink(tmp);
+}
+#endif
+
 bool mime_prepare_drive(const MimePaths *paths)
 {
     if (!create_skeleton(paths))
@@ -349,6 +374,9 @@ bool mime_prepare_drive(const MimePaths *paths)
         return false;
 #ifdef __APPLE__
     export_roots(paths);
+#endif
+#ifdef __linux__
+    export_linux_roots(paths);
 #endif
     return create_profile(paths);
 }

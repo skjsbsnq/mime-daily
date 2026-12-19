@@ -96,11 +96,23 @@ typedef struct {
     BOOLEAN Removed;
     BOOLEAN Deleting;
     IOP_POWER_READBACK ReadPower;
+    PVOID DeviceNode;
 } IOP_DEVICE_EXTENSION;
 
 static IOP_DEVICE_EXTENSION *device_extension(PDEVICE_OBJECT device)
 {
     return device->DeviceObjectExtension;
+}
+
+PVOID IopDeviceGetPnpNode(PDEVICE_OBJECT device)
+{
+    return device && device->DeviceObjectExtension ? device_extension(device)->DeviceNode : nullptr;
+}
+
+void IopDeviceSetPnpNode(PDEVICE_OBJECT device, PVOID node)
+{
+    if (device && device->DeviceObjectExtension)
+        device_extension(device)->DeviceNode = node;
 }
 
 /* The dispatcher lock protects the PnP lifecycle and PoFx admission. */
@@ -186,6 +198,7 @@ NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNIC
 
 void NTAPI IoDeleteDevice(PDEVICE_OBJECT device)
 {
+    IopPnpDetachDeviceNode(device);
     ULONG64 lock = KiAcquireDispatcherLock();
     device_extension(device)->Deleting = TRUE;
     PopRemoveFxEndpoint(device);

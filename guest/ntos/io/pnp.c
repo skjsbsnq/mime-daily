@@ -21,6 +21,7 @@ typedef struct DEVNODE {
     struct DEVNODE *Parent;
     BOOLEAN Removing;
     PDEVICE_OBJECT Endpoint;
+    PDEVICE_OBJECT Pdo;
     PNP_IO_STATE State;
     PNP_IO_STATE BeforeRemove;
     WCHAR Instance[INSTANCE_CHARS];
@@ -97,6 +98,29 @@ static DEVNODE *find(PCWSTR instance)
     return nullptr;
 }
 
+/* lock held: tie a device object to its device node for the property and registry APIs. */
+static void bind_locked(DEVNODE *d, PDEVICE_OBJECT device)
+{
+    if (!d || !device || d->Pdo)
+        return;
+    d->Pdo = device;
+    IopDeviceSetPnpNode(device, d);
+}
+
+static BOOLEAN lock_registry(void)
+{
+    if (CmpLock.Owner == KiCurrentThread())
+        return FALSE;
+    ExAcquireFastMutex(&CmpLock);
+    return TRUE;
+}
+
+static void unlock_registry(BOOLEAN owned)
+{
+    if (owned)
+        CmpUnlock();
+}
+
 /* ------------------------------------------------------------------ the registry */
 
 /* REG_SZ, or REG_MULTI_SZ when the value ends in two nulls. */
@@ -117,6 +141,19 @@ static void set_value(CM_NODE *key, PCWSTR name, PCWSTR value, BOOLEAN multi)
 
 /* ------------------------------------------------------------------ devices */
 
+/* the parameters and properties keys below a device's Enum key. registry lock held. */
+static void device_subkeys(PCWSTR instance)
+{
+    WCHAR path[INSTANCE_CHARS + 96] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
+    wcscat(path, instance);
+    SIZE_T end = wcslen(path);
+    wcscat(path, L"\\Device Parameters");
+    CmpOpenPath(path, TRUE);
+    path[end] = 0;
+    wcscat(path, L"\\Properties");
+    CmpOpenPath(path, TRUE);
+}
+
 /* adds a device under its parent, with the properties windows' installers would leave in its Enum key. */
 NTSTATUS IopPnpAddEndpoint(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props, PDEVICE_OBJECT endpoint)
 {
@@ -136,8 +173,10 @@ NTSTATUS IopPnpAddEndpoint(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PRO
         ExFreePool(d);
         return STATUS_OBJECT_NAME_COLLISION;
     }
+    BOOLEAN registry_locked = lock_registry();
     CM_NODE *key = CmpOpenPath(path, TRUE);
     if (!key) {
+        unlock_registry(registry_locked);
         unlock();
         ExFreePool(d);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -152,10 +191,14 @@ NTSTATUS IopPnpAddEndpoint(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PRO
     set_value(key, L"LocationInformation", props->Location, FALSE);
     set_value(key, L"ContainerID", props->ContainerId, FALSE);
     set_value(key, L"FriendlyName", props->FriendlyName, FALSE);
+    device_subkeys(instance);
+    unlock_registry(registry_locked);
     d->Parent = parent ? find(parent) : nullptr;
     d->Endpoint = endpoint;
-    if (endpoint)
+    if (endpoint) {
         ObReferenceObject(endpoint);
+        bind_locked(d, endpoint);
+    }
     InsertTailList(&g_devnodes, &d->Links);
     changed();
     unlock();
@@ -294,6 +337,8 @@ void NTAPI MimePnpRemoveDevice(PCWSTR instance)
             DEVNODE *node = CONTAINING_RECORD(RemoveTailList(&removed), DEVNODE, Links);
             while (!IsListEmpty(&node->Interfaces))
                 remove_interface(CONTAINING_RECORD(node->Interfaces.Flink, DEVINTERFACE, Links));
+            if (node->Pdo && IopDeviceGetPnpNode(node->Pdo) == node)
+                IopDeviceSetPnpNode(node->Pdo, nullptr);
             if (node->Endpoint) {
                 PopRemoveFxEndpoint(node->Endpoint);
                 ObDereferenceObject(node->Endpoint);
@@ -348,6 +393,18 @@ NTSTATUS NTAPI MimePnpAddInterfaceRef(PCWSTR instance, const GUID *klass, PCWSTR
         ExFreePool(i);
     }
     unlock();
+    if (NT_SUCCESS(status) && device && _wcsicmp(device, L"\\Device\\Null") != 0) {
+        UNICODE_STRING target;
+        RtlInitUnicodeString(&target, device);
+        PVOID object = nullptr;
+        if (NT_SUCCESS(ObReferenceObjectByName(&target, OBJ_CASE_INSENSITIVE, nullptr, 0, IoDeviceObjectType, KernelMode,
+                                               nullptr, &object))) {
+            lock();
+            bind_locked(find(instance), (PDEVICE_OBJECT)object);
+            unlock();
+            ObDereferenceObject(object);
+        }
+    }
     return status;
 }
 
@@ -613,4 +670,197 @@ NTSTATUS NTAPI NtPlugPlayControl(ULONG klass, PVOID user_buffer, ULONG length)
     }
     ExFreePool(r);
     return status;
+}
+
+/* ------------------------------------------------------------------ device properties and registry keys */
+
+/* copies the instance and device path of a device object from one generation of the tree. */
+static BOOLEAN lookup_devnode_instance(PDEVICE_OBJECT pdo, WCHAR *instance, ULONG inst_chars)
+{
+    if (!pdo)
+        return FALSE;
+    PVOID node = IopDeviceGetPnpNode(pdo);
+    BOOLEAN ok = FALSE;
+    lock();
+    for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+        DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+        if ((node && (PVOID)d == node) || d->Endpoint == pdo) {
+            SIZE_T n = wcslen(d->Instance);
+            if (n >= inst_chars)
+                n = inst_chars - 1;
+            memcpy(instance, d->Instance, n * sizeof(WCHAR));
+            instance[n] = 0;
+            ok = TRUE;
+            break;
+        }
+    }
+    unlock();
+    return ok;
+}
+
+static NTSTATUS copy_prop_bytes(const void *src, ULONG need, ULONG length, PVOID buffer, PULONG result)
+{
+    if (result)
+        *result = need;
+    if (length < need)
+        return STATUS_BUFFER_TOO_SMALL;
+    if (need && buffer)
+        memcpy(buffer, src, need);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS query_enum_value(PCWSTR instance, PCWSTR value_name, PULONG reg_type, PVOID buffer, ULONG length,
+                                 PULONG result)
+{
+    WCHAR key[INSTANCE_CHARS + 96] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
+    wcscat(key, instance);
+    ULONG need = length;
+    NTSTATUS status = CmQueryValue(key, value_name, reg_type, buffer, &need);
+    if (result)
+        *result = NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW ? need : 0;
+    if (status == STATUS_BUFFER_OVERFLOW)
+        return STATUS_BUFFER_TOO_SMALL;
+    return status;
+}
+
+/* a device object leaves the namespace: forget its node so no lookup follows a freed tree entry. */
+void IopPnpDetachDeviceNode(PDEVICE_OBJECT device)
+{
+    if (!device)
+        return;
+    PVOID node = IopDeviceGetPnpNode(device);
+    lock();
+    for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+        DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+        if ((node && (PVOID)d == node) || d->Pdo == device) {
+            if (d->Pdo == device)
+                d->Pdo = nullptr;
+        }
+    }
+    IopDeviceSetPnpNode(device, nullptr);
+    unlock();
+}
+
+NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property, ULONG length, PVOID buffer, PULONG result)
+{
+    if (result)
+        *result = 0;
+    WCHAR instance[INSTANCE_CHARS];
+    if (!lookup_devnode_instance(pdo, instance, RTL_NUMBER_OF(instance)))
+        return STATUS_INVALID_DEVICE_REQUEST;
+    ULONG reg_type = 0;
+    switch (property & 0xFFFu) {
+    case 0: /* DevicePropertyDeviceDescription */
+        return query_enum_value(instance, L"DeviceDesc", &reg_type, buffer, length, result);
+    case 1: /* DevicePropertyHardwareID */
+        return query_enum_value(instance, L"HardwareID", &reg_type, buffer, length, result);
+    case 2: /* DevicePropertyCompatibleIDs */
+        return query_enum_value(instance, L"CompatibleIDs", &reg_type, buffer, length, result);
+    case 4: /* DevicePropertyService */
+        return query_enum_value(instance, L"Service", &reg_type, buffer, length, result);
+    case 7: /* DevicePropertyClassName */
+        return query_enum_value(instance, L"Class", &reg_type, buffer, length, result);
+    case 8: /* DevicePropertyClassGuid */
+        return query_enum_value(instance, L"ClassGUID", &reg_type, buffer, length, result);
+    case 9: /* DevicePropertyDriverKeyName */
+        return query_enum_value(instance, L"Driver", &reg_type, buffer, length, result);
+    case 10: /* DevicePropertyManufacturer */
+        return query_enum_value(instance, L"Mfg", &reg_type, buffer, length, result);
+    case 11: /* DevicePropertyFriendlyName */
+        return query_enum_value(instance, L"FriendlyName", &reg_type, buffer, length, result);
+    case 12: /* DevicePropertyLocationInformation */
+        return query_enum_value(instance, L"LocationInformation", &reg_type, buffer, length, result);
+    case 14: { /* DevicePropertyBusTypeGuid */
+        static const GUID guid_pci = {
+            0xc8ebdfb0, 0xb510, 0x11d0, {0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3}};
+        static const GUID guid_acpi = {
+            0xdab019f0, 0xe307, 0x11d0, {0x94, 0x95, 0x00, 0xa0, 0xc9, 0x0a, 0x46, 0x26}};
+        static const GUID guid_usb = {
+            0x9d7debbc, 0xc85d, 0x11d1, {0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a}};
+        static const GUID guid_hid = {
+            0xeeaf37d0, 0x1963, 0x47c4, {0xaa, 0x48, 0x72, 0x47, 0x6d, 0xb7, 0xcf, 0x49}};
+        const GUID *g = !_wcsnicmp(instance, L"PCI\\", 4) ? &guid_pci
+                        : !_wcsnicmp(instance, L"USB\\", 4) ? &guid_usb
+                        : !_wcsnicmp(instance, L"HID\\", 4) ? &guid_hid
+                                                            : &guid_acpi;
+        return copy_prop_bytes(g, sizeof(GUID), length, buffer, result);
+    }
+    case 15: { /* DevicePropertyLegacyBusType */
+        ULONG bus = !_wcsnicmp(instance, L"PCI\\", 4) ? 5u : 15u;
+        return copy_prop_bytes(&bus, sizeof(bus), length, buffer, result);
+    }
+    case 16: { /* DevicePropertyBusNumber */
+        ULONG bus_num = 0;
+        if (!_wcsnicmp(instance, L"PCI\\", 4)) {
+            const IOP_PCI_DEVICE *list = nullptr;
+            ULONG count = IopPciDevices(&list);
+            for (ULONG i = 0; i < count; i++) {
+                if (!_wcsicmp(list[i].Instance, instance)) {
+                    bus_num = list[i].Bus;
+                    break;
+                }
+            }
+        }
+        return copy_prop_bytes(&bus_num, sizeof(bus_num), length, buffer, result);
+    }
+    case 17: { /* DevicePropertyEnumeratorName */
+        WCHAR en[32] = {};
+        ULONG n = 0;
+        while (instance[n] && instance[n] != L'\\' && n < RTL_NUMBER_OF(en) - 1) {
+            en[n] = instance[n];
+            n++;
+        }
+        en[n] = 0;
+        return copy_prop_bytes(en, (n + 1) * sizeof(WCHAR), length, buffer, result);
+    }
+    case 18: /* DevicePropertyAddress */
+        return query_enum_value(instance, L"Address", &reg_type, buffer, length, result);
+    default:
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+}
+
+NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, ULONG property, ULONG length, PVOID buffer, PULONG result)
+{
+    return IopPnpGetDeviceProperty(device, property, length, buffer, result);
+}
+
+NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type, ACCESS_MASK access, PHANDLE key)
+{
+    if (!key)
+        return STATUS_INVALID_PARAMETER;
+    *key = nullptr;
+    if (!device || !device->DeviceObjectExtension)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    WCHAR instance[INSTANCE_CHARS];
+    if (!lookup_devnode_instance(device, instance, RTL_NUMBER_OF(instance)))
+        return STATUS_INVALID_DEVICE_REQUEST;
+    ULONG kind = type & 0x0Fu;
+    WCHAR path[320] = {};
+    if (kind == 1u) {
+        /* PLUGPLAY_REGKEY_DEVICE opens Enum\<instance>\Device Parameters. */
+        _snwprintf(path, RTL_NUMBER_OF(path) - 1,
+                   L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\%ls\\Device Parameters", instance);
+    } else if (kind == 2u) {
+        /* PLUGPLAY_REGKEY_DRIVER opens Control\Class\<Driver>. */
+        WCHAR driver_key[128] = {};
+        ULONG req = 0;
+        NTSTATUS st = query_enum_value(instance, L"Driver", nullptr, driver_key, sizeof(driver_key) - sizeof(WCHAR), &req);
+        if (!NT_SUCCESS(st) || !driver_key[0])
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        _snwprintf(path, RTL_NUMBER_OF(path) - 1,
+                   L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\%ls", driver_key);
+    } else {
+        return STATUS_INVALID_PARAMETER;
+    }
+    UNICODE_STRING u;
+    RtlInitUnicodeString(&u, path);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+    NTSTATUS st = ZwOpenKey(key, access, &oa);
+    if (st == STATUS_OBJECT_NAME_NOT_FOUND && kind == 1u) {
+        ULONG disp = 0;
+        st = ZwCreateKey(key, access, &oa, 0, nullptr, 0, &disp);
+    }
+    return st;
 }

@@ -789,9 +789,14 @@ static void assign_loops(Cfg *c)
     }
     for (uint32_t i = 0; i < count; i++) {
         uint32_t h = headers[i], size = c->blocks[h].body_size;
+        c->blocks[h].body_instructions = 0;
         for (uint32_t b = 0; b < n; b++) {
             if (!bodies[i][b])
                 continue;
+            uint32_t source = c->blocks[b].source;
+            if (source != DX_NONE)
+              c->blocks[h].body_instructions +=
+                c->function->blocks[source].count;
             uint32_t cur = c->blocks[b].loop;
             if (cur == DX_NONE || size < c->blocks[cur].body_size)
                 c->blocks[b].loop = h;

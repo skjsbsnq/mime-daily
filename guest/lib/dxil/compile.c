@@ -1330,13 +1330,179 @@ static uint32_t condition(Compiler *c, uint32_t value)
     return dxil_value(c, value);
 }
 
+static const DxInst *definition(Compiler *c, uint32_t id)
+{
+  if (id >= CFG_SYNTH)
+    return nullptr;
+  const DxValue *v = dx_value(&c->m, c->f, id);
+  if (!v || v->kind != DV_INSTRUCTION)
+    return nullptr;
+  return &c->f->insts[v->inst];
+}
+
+static int const_int(Compiler *c, uint32_t id, uint64_t *out, uint32_t *width)
+{
+  if (id >= CFG_SYNTH)
+    return 0;
+  const DxValue *v = dx_value(&c->m, c->f, id);
+  if (!v || (v->kind != DV_INT && v->kind != DV_NULL) ||
+      v->type >= c->m.type_count)
+    return 0;
+  const DxType *t = &c->m.types[v->type];
+  if (t->kind != DT_INT || t->width < 8 || t->width > 64)
+    return 0;
+  *out = v->kind == DV_INT ? v->bits : 0;
+  if (width)
+    *width = t->width;
+  return 1;
+}
+
+static int stay_holds(
+  uint32_t pred, uint64_t val, uint64_t limit, uint32_t width
+)
+{
+  uint64_t mask = width == 64 ? ~0ull : ((1ull << width) - 1ull);
+  uint64_t uval = val & mask;
+  uint64_t ulim = limit & mask;
+  if (pred == DX_ICMP_NE)
+    return uval != ulim;
+  if (pred == DX_ICMP_ULT)
+    return uval < ulim;
+  if (pred == DX_ICMP_SLT) {
+    uint64_t sign = 1ull << (width - 1);
+    return (uval ^ sign) < (ulim ^ sign);
+  }
+  return 0;
+}
+
+/* Unrolling short counted loops lets the driver turn indexed local
+ * arrays into registers. Limit the hint to small compute loops. */
+static uint32_t loop_control(Compiler *c, uint32_t loop_id)
+{
+  const CfgBlock *loop = &c->cfg->blocks[loop_id];
+  if (c->kind != KIND_COMPUTE || loop->merge == DX_NONE ||
+      loop->cont == DX_NONE || loop->merge >= c->cfg->count ||
+      loop->cont >= c->cfg->count || loop->body_size > 12)
+    return SpvLoopControlMaskNone;
+
+  const CfgBlock *merge = &c->cfg->blocks[loop->merge];
+  if (merge->pred_count != 1)
+    return SpvLoopControlMaskNone;
+
+  /* The exit must dominate the continue block so no iteration skips it. */
+  uint32_t exit_id = merge->pred[0];
+  const CfgBlock *exit = &c->cfg->blocks[exit_id];
+  if (exit->loop != loop_id || !cfg_dominates(c->cfg, exit_id, loop->cont))
+    return SpvLoopControlMaskNone;
+  if (exit->term != TERM_COND || exit->succ_count != 2)
+    return SpvLoopControlMaskNone;
+  if (exit->succ[0] != loop->merge && exit->succ[1] != loop->merge)
+    return SpvLoopControlMaskNone;
+
+  const DxInst *cmp = definition(c, exit->cond);
+  if (!cmp || cmp->op != DI_CMP || cmp->count < 2)
+    return SpvLoopControlMaskNone;
+
+  int exit_on_true = exit->succ[0] == loop->merge;
+  uint32_t stay_pred = 0;
+  if (exit_on_true) {
+    if (cmp->sub == DX_ICMP_EQ)
+      stay_pred = DX_ICMP_NE;
+    else if (cmp->sub == DX_ICMP_UGE)
+      stay_pred = DX_ICMP_ULT;
+    else if (cmp->sub == DX_ICMP_SGE)
+      stay_pred = DX_ICMP_SLT;
+  }
+  else {
+    if (cmp->sub == DX_ICMP_NE || cmp->sub == DX_ICMP_ULT ||
+        cmp->sub == DX_ICMP_SLT)
+      stay_pred = cmp->sub;
+  }
+  if (!stay_pred)
+    return SpvLoopControlMaskNone;
+
+  uint64_t limit_raw = 0;
+  uint32_t width = 0;
+  if (!const_int(c, cmp->ops[1], &limit_raw, &width))
+    return SpvLoopControlMaskNone;
+
+  const DxInst *inc = definition(c, cmp->ops[0]);
+  int post_inc = inc && inc->op == DI_BINOP && inc->sub == DX_BIN_ADD &&
+    inc->count >= 2;
+  uint32_t phi_target = post_inc ? inc->ops[0] : cmp->ops[0];
+
+  const CfgPhi *phi = nullptr;
+  uint32_t back = 0;
+  for (uint32_t i = 0; i < loop->phi_count; i++) {
+    const CfgPhi *cand = &loop->phis[i];
+    if (cand->result != phi_target || cand->count != 2)
+      continue;
+    uint32_t b = cand->preds[0] == loop->cont ? 0 : 1;
+    if (cand->preds[b] != loop->cont)
+      continue;
+    if (post_inc) {
+      if (cand->values[b] != inc->value)
+        continue;
+    }
+    else {
+      inc = definition(c, cand->values[b]);
+      if (!inc || inc->op != DI_BINOP || inc->sub != DX_BIN_ADD ||
+          inc->count < 2 || inc->ops[0] != cand->result)
+        continue;
+    }
+    phi = cand;
+    back = b;
+    break;
+  }
+  if (!phi)
+    return SpvLoopControlMaskNone;
+
+  uint64_t init_raw = 0, step_raw = 0;
+  uint32_t init_width = 0, step_width = 0;
+  if (!const_int(c, phi->values[1 - back], &init_raw, &init_width) ||
+      !const_int(c, inc->ops[1], &step_raw, &step_width) ||
+      init_width != width || step_width != width)
+    return SpvLoopControlMaskNone;
+
+  uint64_t mask = width == 64 ? ~0ull : ((1ull << width) - 1ull);
+  uint64_t step = step_raw & mask;
+  if (!step || step > (mask >> 1))
+    return SpvLoopControlMaskNone;
+
+  uint64_t cur = init_raw & mask;
+  uint64_t iters = 0;
+  if (post_inc) {
+    for (uint64_t k = 1; k <= 16; k++) {
+      cur = (cur + step) & mask;
+      if (!stay_holds(stay_pred, cur, limit_raw, width)) {
+        iters = k;
+        break;
+      }
+    }
+  }
+  else {
+    for (uint64_t k = 0; k <= 16; k++) {
+      if (!stay_holds(stay_pred, cur, limit_raw, width)) {
+        iters = k;
+        break;
+      }
+      cur = (cur + step) & mask;
+    }
+  }
+  if (iters < 2 || iters > 16 || iters * loop->body_instructions > 768)
+    return SpvLoopControlMaskNone;
+  return SpvLoopControlUnrollMask;
+}
+
 static void terminator(Compiler *c, uint32_t b)
 {
     const CfgBlock *blk = &c->cfg->blocks[b];
     /* the condition may be a load, which has to come before the merge: a merge is second to last in its block. */
     uint32_t cond = blk->term == TERM_COND || blk->term == TERM_SWITCH ? condition(c, blk->cond) : 0;
     if (blk->header == HEADER_LOOP) {
-        uint32_t w[3] = {c->labels[blk->merge], c->labels[blk->cont], SpvLoopControlMaskNone};
+        uint32_t w[3] = {
+          c->labels[blk->merge], c->labels[blk->cont], loop_control(c, b)
+        };
         spv_op_void(&c->b, SpvOpLoopMerge, w, 3);
     } else if (blk->header == HEADER_SELECTION) {
         uint32_t w[2] = {c->labels[blk->merge], SpvSelectionControlMaskNone};

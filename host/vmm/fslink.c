@@ -444,13 +444,27 @@ uint32_t mime_fs_guest_name(MimeVm *vm, uint32_t volume, const char *host, uint1
 {
     const char *root = volume_root(vm, volume);
     size_t root_length = root ? strlen(root) : 0;
-    const char *rest = root && !strncmp(host, root, root_length) ? host + root_length : host;
     char text[MIME_PATH_MAX];
-    mime_strlcpy(text, *rest ? rest : "/", sizeof(text));
-    for (char *p = text; *p; p++) {
+    if (root && !strncmp(host, root, root_length) && (host[root_length] == '/' || !host[root_length])) {
+        const char *rest = host + root_length;
+        mime_strlcpy(text, *rest ? rest : "/", sizeof(text));
+        for (char *p = text; *p; p++)
+            if (*p == '/')
+                *p = '\\';
+        return (uint32_t)mime_utf8_to_utf16(out, capacity, text);
+    }
+    /* a path of the host home that C: serves in the user's profile. */
+    char guest[MIME_PATH_MAX];
+    if (volume == MIME_FS_VOLUME_SYSTEM && mime_paths_to_guest(vm->paths, host, guest, sizeof(guest)) &&
+        (guest[0] == 'C' || guest[0] == 'c') && guest[1] == ':') {
+        const char *rest = guest + 2;
+        mime_strlcpy(text, *rest ? rest : "\\", sizeof(text));
+        return (uint32_t)mime_utf8_to_utf16(out, capacity, text);
+    }
+    mime_strlcpy(text, host, sizeof(text));
+    for (char *p = text; *p; p++)
         if (*p == '/')
             *p = '\\';
-    }
     return (uint32_t)mime_utf8_to_utf16(out, capacity, text);
 }
 
@@ -483,7 +497,16 @@ uint64_t mime_fs_link(MimeVm *vm, MimeFsHandle *src, MimeFsHandle *dir, const ch
     if (dir) {
         if (!dir->is_dir || !dir->host_path || dir->volume != src->volume)
             return MIME_HC_STATUS_INVALID;
-        mime_strlcpy(dir_path, dir->host_path, sizeof(dir_path));
+        size_t hlen = strlen(vm->paths->home);
+        size_t clen = strlen(vm->paths->drive_c);
+        bool in_home = hlen && !strncmp(src->host_path, vm->paths->home, hlen) &&
+                       (src->host_path[hlen] == '/' || !src->host_path[hlen]);
+        bool in_c = clen && !strncmp(src->host_path, vm->paths->drive_c, clen) &&
+                    (src->host_path[clen] == '/' || !src->host_path[clen]);
+        if (dir->is_user_profile && in_home && !in_c && !mime_paths_is_win_private(leaf))
+            mime_strlcpy(dir_path, vm->paths->home, sizeof(dir_path));
+        else
+            mime_strlcpy(dir_path, dir->host_path, sizeof(dir_path));
     } else {
         parent_of(src->host_path, dir_path, sizeof(dir_path));
     }

@@ -4,6 +4,7 @@
 #define MIME_BUILD_CRYPTNET
 #include <mime/win32/wincrypt.h>
 #include <mime/win32/winhttp.h>
+#include <mime/win32/iphlpapi.h>
 
 FORCEINLINE void *CnAlloc(SIZE_T size)
 {

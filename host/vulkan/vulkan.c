@@ -865,7 +865,7 @@ static HostInstance *instance_make(VkInstanceCreateInfo info, MvkDecoder *d, VkR
         return nullptr;
     }
     mvk_load_dispatch(&b->fn, b->gipa, b->instance, nullptr, nullptr);
-    mvk_budget_hook(b);
+    mvk_budget_hook(b, nullptr);
     hi->refs = 1;
     return hi;
 }
@@ -1481,7 +1481,7 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             c->timelines = timeline.timelineSemaphore && c->fn.vkWaitSemaphores && c->fn.vkSignalSemaphore &&
                            c->fn.vkGetSemaphoreCounterValue;
             c->gpl = enable_gpl;
-            mvk_budget_hook(c);
+            mvk_budget_hook(c, &info);
             dump_hook(c);
             if (c->host_import && c->fn.vkCreateBuffer) {
                 if (!mime_import_buffer_register(c->device, c->fn.vkCreateBuffer)) {
@@ -4783,7 +4783,7 @@ bool mvk_internal_instance(MvkConnection *c, uint32_t api)
         return false;
     }
     mvk_load_dispatch(&c->fn, c->gipa, c->instance, nullptr, nullptr);
-    mvk_budget_hook(c);
+    mvk_budget_hook(c, nullptr);
     pthread_mutex_init(&c->live_lock, nullptr);
     return true;
 }
@@ -4797,7 +4797,7 @@ void mvk_internal_device(MvkConnection *c, VkPhysicalDevice physical, VkDevice d
     c->host_import = true;
     PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)c->gipa(c->instance, "vkGetDeviceProcAddr");
     mvk_load_dispatch(&c->fn, c->gipa, c->instance, gdpa, device);
-    mvk_budget_hook(c);
+    mvk_budget_hook(c, nullptr);
     dump_hook(c);
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};

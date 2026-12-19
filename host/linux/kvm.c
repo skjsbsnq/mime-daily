@@ -69,6 +69,9 @@ static bool g_xapic;
 static bool g_mwaitx;
 static volatile bool g_dump_requested;
 static volatile bool g_profiling;
+static int g_prefault_fd = -1;
+static pthread_mutex_t g_prefault_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_prefault_supported;
 static void profile_sample(MimeVcpu *vcpu);
 
 void mime_host_volume_label(char *out, size_t size)
@@ -234,23 +237,54 @@ static bool host_wants_xapic(uint32_t vcpu_count)
 /*
  * mwait run by the guest itself: an idle processor that waits in it is woken by a write of another one with no
  * exit on either side, where a halt costs both an exit and the wait for a thread of the host. only mwaitx ends
- * such a wait by a timer of its own, so the guest is told of that one alone. it must be asked for before the
- * first vcpu exists.
+ * such a wait by a timer of its own, so the guest is told of that one alone. on dedicated vcpus pause exits are
+ * closed too, as a spin loop would otherwise leave the guest on every iteration. it must be asked for before
+ * the first vcpu exists.
  */
+static bool configure_disabled_exits(MimeVm *vm, bool want_mwait)
+{
+    int exits = ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
+    if (exits <= 0)
+        return false;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    const char *pin_env = getenv("MIME_PIN_VCPUS");
+    bool dedicated = (pin_env && pin_env[0] == '1') || (online > 0 && vm->vcpu_count <= (uint32_t)online);
+    uint64_t mask = 0;
+    if (want_mwait && (exits & KVM_X86_DISABLE_EXITS_MWAIT))
+        mask |= KVM_X86_DISABLE_EXITS_MWAIT;
+    if (dedicated && (exits & KVM_X86_DISABLE_EXITS_PAUSE))
+        mask |= KVM_X86_DISABLE_EXITS_PAUSE;
+    if (!mask)
+        return false;
+    struct kvm_enable_cap cap = {.cap = KVM_CAP_X86_DISABLE_EXITS, .args = {mask}};
+    if (ioctl(vm->vm_fd, KVM_ENABLE_CAP, &cap) == 0)
+        return (mask & KVM_X86_DISABLE_EXITS_MWAIT) != 0;
+    if ((mask & KVM_X86_DISABLE_EXITS_MWAIT) && (mask & KVM_X86_DISABLE_EXITS_PAUSE)) {
+        cap.args[0] = KVM_X86_DISABLE_EXITS_MWAIT;
+        if (ioctl(vm->vm_fd, KVM_ENABLE_CAP, &cap) == 0)
+            return true;
+        cap.args[0] = KVM_X86_DISABLE_EXITS_PAUSE;
+        (void)ioctl(vm->vm_fd, KVM_ENABLE_CAP, &cap);
+    }
+    return false;
+}
+
 static bool guest_runs_mwaitx(MimeVm *vm)
 {
     uint32_t host[4];
+    bool has_mwaitx = false;
     host_cpuid(0x80000000, 0, host);
-    if (host[0] < 0x80000001)
-        return false;
-    host_cpuid(0x80000001, 0, host);
-    if (!(host[2] & (1u << 29)))
-        return false;
-    int exits = ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
-    if (exits <= 0 || !(exits & KVM_X86_DISABLE_EXITS_MWAIT))
-        return false;
-    struct kvm_enable_cap cap = {.cap = KVM_CAP_X86_DISABLE_EXITS, .args = {KVM_X86_DISABLE_EXITS_MWAIT}};
-    return ioctl(vm->vm_fd, KVM_ENABLE_CAP, &cap) == 0;
+    if (host[0] >= 0x80000001) {
+        host_cpuid(0x80000001, 0, host);
+        has_mwaitx = (host[2] & (1u << 29)) != 0;
+    }
+    bool has_mwait = has_mwaitx;
+    if (!has_mwait) {
+        host_cpuid(1, 0, host);
+        has_mwait = (host[2] & (1u << 3)) != 0;
+    }
+    bool enabled = configure_disabled_exits(vm, has_mwait);
+    return has_mwaitx && enabled;
 }
 
 /* kvm leaves the brand string to the machine when it has the leaves; without them the guest would read zeros. */
@@ -583,6 +617,13 @@ void mime_vm_destroy(MimeVm *vm)
         if (vm->vcpus[i].fd > 0)
             close(vm->vcpus[i].fd);
     }
+    pthread_mutex_lock(&g_prefault_lock);
+    if (g_prefault_fd >= 0) {
+        close(g_prefault_fd);
+        g_prefault_fd = -1;
+    }
+    g_prefault_supported = false;
+    pthread_mutex_unlock(&g_prefault_lock);
     if (vm->irq_fd >= 0)
         close(vm->irq_fd);
     if (vm->vm_fd >= 0)
@@ -1037,16 +1078,13 @@ static sem_t g_profile_sem;
  * avoids first-read exits and page-cache lookups, 3 to 4 microseconds per page; Helium startup reads 30 thousand
  * such pages.
  */
-static int g_prefault_fd = -1;
-static pthread_mutex_t g_prefault_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool g_prefault_supported;
-
 void mime_kvm_prefault_open(MimeVm *vm)
 {
+    pthread_mutex_lock(&g_prefault_lock);
     g_prefault_supported = ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0;
-    if (!g_prefault_supported)
-        return;
-    g_prefault_fd = ioctl(vm->vm_fd, KVM_CREATE_VCPU, (unsigned long)vm->vcpu_count);
+    if (g_prefault_supported)
+        g_prefault_fd = ioctl(vm->vm_fd, KVM_CREATE_VCPU, (unsigned long)vm->vcpu_count);
+    pthread_mutex_unlock(&g_prefault_lock);
 }
 
 /* maps [gpa, gpa + size) into the tables of the guest. false when KVM cannot. */

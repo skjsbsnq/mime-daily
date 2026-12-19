@@ -31,6 +31,7 @@ EXPORTS
     ImmIsUIMessageA=_ImmIsUIMessageA@16
     ImmIsUIMessageW=_ImmIsUIMessageW@16
     ImmNotifyIME=_ImmNotifyIME@16
+    ImmRegisterClient=_ImmRegisterClient@8
     ImmReleaseContext=_ImmReleaseContext@8
     ImmRequestMessageW=_ImmRequestMessageW@12
     ImmSetCandidateWindow=_ImmSetCandidateWindow@8

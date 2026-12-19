@@ -8,6 +8,8 @@
 #define SAFER_COMPARE_ONLY 2
 #define SAFER_MAKE_INERT 4
 #define SAFER_WANT_FLAGS 8
+#define SAFER_HASH_MD5 0x8003
+#define SAFER_HASH_SHA256 0x800C
 
 typedef struct SAFER_LEVEL {
     struct SAFER_LEVEL *Next;
@@ -62,6 +64,21 @@ ADVAPI BOOL WINAPI SaferIdentifyLevel(DWORD count, PVOID records, PHANDLE result
     if (count && !*(DWORD *)records)
         return AdvSetStatus(STATUS_INVALID_PARAMETER);
     return SaferCreateLevel(1, SAFER_FULLYTRUSTED, 1, result, nullptr);
+}
+
+/*
+ * wintrust looks the hash of an image up in the hash rules of the policy. the hash is md5 or sha256, and with no
+ * policy no rule matches.
+ */
+ADVAPI BOOL WINAPI SaferiSearchMatchingHashRules(DWORD algorithm, PBYTE hash, DWORD size, DWORD image_size,
+                                                 PDWORD level, PDWORD flags)
+{
+    BOOL known = (algorithm == SAFER_HASH_MD5 && size == 16) || (algorithm == SAFER_HASH_SHA256 && size == 32);
+    if (!hash || !known)
+        return AdvSetStatus(STATUS_INVALID_PARAMETER);
+    if (!level || !flags)
+        return AdvSetStatus(STATUS_ACCESS_VIOLATION);
+    return AdvSetStatus(STATUS_NOT_FOUND);
 }
 
 ADVAPI BOOL WINAPI SaferGetLevelInformation(HANDLE handle, DWORD information, PVOID buffer, DWORD size, PDWORD returned)

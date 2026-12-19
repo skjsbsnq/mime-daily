@@ -37,6 +37,30 @@ DECLSPEC_EXPORT BOOL WINAPI CertDllVerifyCTLUsage(DWORD dwEncodingType, DWORD dw
     return CnFail(CRYPT_E_NO_VERIFY_USAGE_CHECK);
 }
 
+/*
+ * crypt32 asks before it fetches a url. 2 when an interface other than the loopback is up with its medium, 0 when
+ * none is. a table that cannot be read keeps the answer windows starts with, connected.
+ */
+DECLSPEC_EXPORT DWORD WINAPI I_CryptNetGetConnectivity(void)
+{
+    PMIB_IF_TABLE2 table = nullptr;
+    if (GetIfTable2(&table) != NO_ERROR)
+        return 2;
+    DWORD connectivity = 0;
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IF_ROW2 *row = &table->Table[i];
+        BOOL medium = row->InUcastPkts || row->OutUcastPkts || !row->InterfaceAndOperStatusFlags.NotMediaConnected;
+        BOOL filter = row->InterfaceAndOperStatusFlags.FilterInterface &&
+                      !row->InterfaceAndOperStatusFlags.HardwareInterface;
+        if (row->OperStatus == IfOperStatusUp && medium && row->Type != IF_TYPE_SOFTWARE_LOOPBACK && !filter) {
+            connectivity = 2;
+            break;
+        }
+    }
+    FreeMibTable(table);
+    return connectivity;
+}
+
 /* retrievals are synchronous, so there is never one to cancel. */
 DECLSPEC_EXPORT BOOL WINAPI CryptCancelAsyncRetrieval(HANDLE hAsyncRetrieval)
 {

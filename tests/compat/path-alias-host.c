@@ -23,6 +23,27 @@ size_t mime_drives_scan(const MimePaths *paths, bool assign, MimeHostDrive *out,
     snprintf(out[0].root, sizeof(out[0].root), "%s", mounted_root);
     return 1;
 }
+size_t mime_strlcpy(char *dst, const char *src, size_t size)
+{
+    size_t n = strlen(src);
+    if (size) {
+        size_t copy = n < size - 1 ? n : size - 1;
+        memcpy(dst, src, copy);
+        dst[copy] = 0;
+    }
+    return n;
+}
+void *mime_read_file(const char *path, size_t *size_out)
+{
+    (void)path;
+    (void)size_out;
+    return nullptr;
+}
+bool mime_dir_exists(const char *path)
+{
+    (void)path;
+    return false;
+}
 static void check(const MimePaths *paths, const char *input, const char *expected, const char *label)
 {
     char output[MIME_PATH_MAX * 2];

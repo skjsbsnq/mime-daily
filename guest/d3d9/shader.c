@@ -8,20 +8,41 @@ static D9Shader *impl(void *iface) { return CONTAINING_RECORD((IDirect3DVertexSh
 
 D9Shader *D9ShaderFrom(void *iface) { return iface ? impl(iface) : nullptr; }
 
+/* Both keys are object addresses. Either can be reused after release. */
+static void destroy_layout(D9Device *device, D9Layout *l)
+{
+  RemoveEntryList(&l->by_decl);
+  RemoveEntryList(&l->by_shader);
+  if (device->bound_layout == l->layout)
+    device->bound_layout = nullptr;
+  if (l->layout)
+    l->layout->lpVtbl->Release(l->layout);
+  HeapFree(GetProcessHeap(), 0, l);
+}
+
 static void destroy(D9Shader *s)
 {
-    for (D9Variant *v = s->variants, *next; v; v = next) {
-        next = v->next;
-        if (v->shader)
-            v->shader->lpVtbl->Release(v->shader);
-        if (v->stream_out)
-            v->stream_out->lpVtbl->Release(v->stream_out);
-        HeapFree(GetProcessHeap(), 0, v->dxbc);
-        HeapFree(GetProcessHeap(), 0, v);
+  D9Device *device = s->base.device;
+  for (D9Variant *v = s->variants, *next; v; v = next) {
+    next = v->next;
+    if (device->bound_vs == v)
+      device->bound_vs = nullptr;
+    if (device->bound_ps == v)
+      device->bound_ps = nullptr;
+    while (!IsListEmpty(&v->layouts)) {
+      LIST_ENTRY *e = v->layouts.Flink;
+      destroy_layout(device, CONTAINING_RECORD(e, D9Layout, by_shader));
     }
-    D9FreeShaderInfo(&s->info);
-    D9ResourceClear(&s->base);
-    HeapFree(GetProcessHeap(), 0, s);
+    if (v->shader)
+      v->shader->lpVtbl->Release(v->shader);
+    if (v->stream_out)
+      v->stream_out->lpVtbl->Release(v->stream_out);
+    HeapFree(GetProcessHeap(), 0, v->dxbc);
+    HeapFree(GetProcessHeap(), 0, v);
+  }
+  D9FreeShaderInfo(&s->info);
+  D9ResourceClear(&s->base);
+  HeapFree(GetProcessHeap(), 0, s);
 }
 
 static void destroy_resource(D9Resource *r) { destroy(CONTAINING_RECORD(r, D9Shader, base)); }
@@ -36,6 +57,7 @@ D9Variant *D9ShaderVariant(D9Shader *s, const D9ShaderKey *key)
     D9Variant *v = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*v));
     if (!v)
         return nullptr;
+    InitializeListHead(&v->layouts);
     v->key = *key;
     v->info = &s->info;
     D9Device *device = s->base.device;
@@ -137,14 +159,12 @@ D9VertexDecl *D9VertexDeclFrom(IDirect3DVertexDeclaration9 *iface) { return ifac
 
 static void destroy_decl(D9VertexDecl *d)
 {
-    for (D9Layout *l = d->layouts, *next; l; l = next) {
-        next = l->next;
-        if (l->layout)
-            l->layout->lpVtbl->Release(l->layout);
-        HeapFree(GetProcessHeap(), 0, l);
-    }
-    D9ResourceClear(&d->base);
-    HeapFree(GetProcessHeap(), 0, d);
+  while (!IsListEmpty(&d->layouts)) {
+    LIST_ENTRY *e = d->layouts.Flink;
+    destroy_layout(d->base.device, CONTAINING_RECORD(e, D9Layout, by_decl));
+  }
+  D9ResourceClear(&d->base);
+  HeapFree(GetProcessHeap(), 0, d);
 }
 
 static void destroy_decl_resource(D9Resource *r) { destroy_decl(CONTAINING_RECORD(r, D9VertexDecl, base)); }
@@ -244,6 +264,7 @@ HRESULT D9CreateVertexDecl(D9Device *device, const D3DVERTEXELEMENT9 *elements, 
     if (!d)
         return E_OUTOFMEMORY;
     d->iface.lpVtbl = &decl_vtbl;
+    InitializeListHead(&d->layouts);
     D9ResourceInit(&d->base, device, 0, D3DPOOL_DEFAULT, 0, D3DFMT_UNKNOWN, destroy_decl_resource);
     memcpy(d->elements, elements, count * sizeof(*elements));
     d->count = count;
@@ -373,9 +394,12 @@ UINT D9DeclIntegerInputs(const D9VertexDecl *d, const D9ShaderInfo *vs)
 
 ID3D11InputLayout *D9DeclLayout(D9VertexDecl *d, D9Device *device, D9Variant *vs, UINT instanced, const UINT *rates)
 {
-    for (D9Layout *l = d->layouts; l; l = l->next)
-        if (l->variant == vs && l->instanced == instanced && !memcmp(l->rates, rates, sizeof(l->rates)))
-            return l->layout;
+    for (LIST_ENTRY *e = d->layouts.Flink; e != &d->layouts; e = e->Flink) {
+      D9Layout *l = CONTAINING_RECORD(e, D9Layout, by_decl);
+      if (l->variant == vs && l->instanced == instanced &&
+          !memcmp(l->rates, rates, sizeof(l->rates)))
+        return l->layout;
+    }
     D3D11_INPUT_ELEMENT_DESC descs[MAXD3DDECLLENGTH + 16];
     UINT n = 0;
     for (UINT i = 0; i < d->count; i++) {
@@ -411,7 +435,7 @@ ID3D11InputLayout *D9DeclLayout(D9VertexDecl *d, D9Device *device, D9Variant *vs
         D9Log("d3d9: no input layout of a declaration of %u elements: %08x", d->count, hr);
         l->layout = nullptr;
     }
-    l->next = d->layouts;
-    d->layouts = l;
+    InsertHeadList(&d->layouts, &l->by_decl);
+    InsertHeadList(&vs->layouts, &l->by_shader);
     return l->layout;
 }

@@ -57,6 +57,8 @@ static_assert(sizeof(WORKER_FACTORY_BASIC_INFORMATION) == 0x78);
 NTSTATUS NTAPI NtAlpcSendWaitReceivePort(HANDLE handle, ULONG flags, PVOID send, PVOID send_attributes, PVOID receive,
                                          PSIZE_T length, PVOID receive_attributes, PLARGE_INTEGER timeout);
 
+#define WORKER_FACTORY_SEND_ALPC 0x1
+
 typedef struct WORKER_FACTORY_DEFERRED_WORK {
     PVOID AlpcSendMessage;
     PVOID AlpcSendMessagePort;
@@ -506,11 +508,8 @@ NTSTATUS NTAPI NtWaitForWorkViaWorkerFactory(HANDLE handle, PVOID packets, ULONG
     NTSTATUS status = ObReferenceHandleFor(handle, WORKER_FACTORY_WAIT, ExWorkerFactoryType, KeGetPreviousMode(), &factory);
     if (!NT_SUCCESS(status))
         return status;
-    /*
-     * the reply of an alpc callback goes out before the worker waits again: ntdll's TpCallbackSendAlpcMessageOnCompletion
-     * leaves it here, and rpcrt4's servers answer every call that way.
-     */
-    if (work.AlpcSendMessage)
+    /* ntdll clears the send flag but can leave the previous reply pointer. */
+    if ((work.Flags & WORKER_FACTORY_SEND_ALPC) && work.AlpcSendMessage)
         NtAlpcSendWaitReceivePort((HANDLE)work.AlpcSendMessagePort, work.AlpcSendMessageFlags, work.AlpcSendMessage,
                                   nullptr, nullptr, nullptr, nullptr, nullptr);
     if (count > WAIT_PACKETS)

@@ -74,7 +74,7 @@ DNS_RR *DnsRrClone(const DNS_RR *list)
             goto fail;
         if (list->admin && !(rr->admin = DnsDuplicate(list->admin)))
             goto fail;
-        if (list->type == DNS_TYPE_TXT) {
+        if (list->strings) {
             if (!(rr->strings = DnsAllocate(sizeof(char *) * (list->count ? list->count : 1))))
                 goto fail;
             for (DWORD i = 0; i < list->count; i++)
@@ -144,7 +144,7 @@ DWORD DnsRrPack(const DNS_RR *list, BYTE *buffer, DWORD capacity)
         pack_text(&p, rr->name);
         pack_text(&p, rr->host);
         pack_text(&p, rr->admin);
-        BYTE kind = rr->type == DNS_TYPE_TXT ? 1 : rr->raw ? 2 : 0;
+        BYTE kind = rr->strings ? 1 : rr->raw ? 2 : 0;
         pack(&p, &kind, sizeof(kind));
         for (DWORD i = 0; kind == 1 && i < rr->count; i++)
             pack_text(&p, rr->strings[i]);

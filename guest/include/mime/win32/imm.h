@@ -143,5 +143,6 @@ IMMAPI BOOL WINAPI ImmConfigureIMEW(HKL hkl, HWND hwnd, DWORD mode, LPVOID data)
 IMMAPI BOOL WINAPI ImmSimulateHotKey(HWND hwnd, DWORD id);
 IMMAPI LRESULT WINAPI ImmRequestMessageW(HIMC himc, WPARAM wparam, LPARAM lparam);
 IMMAPI BOOL WINAPI ImmGenerateMessage(HIMC himc);
+IMMAPI BOOL WINAPI ImmRegisterClient(PVOID shared, HINSTANCE instance);
 
 #endif
