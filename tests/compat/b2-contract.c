@@ -1,4 +1,4 @@
-/* B2 contract: XDG profile directory mapping, profile I/O flush, and PnP Device Parameters keys. */
+/* B2 contract: legacy C: profile directory mapping, profile I/O flush, and PnP Device Parameters keys. */
 #include <mime/nt.h>
 #include <mime/ntapi.h>
 #include <mime/win32/winbase.h>
@@ -22,6 +22,18 @@ static void test_profile_dirs(void)
     check(n > 0 && profile[0] != 0, "USERPROFILE is set");
     if (!n || !profile[0])
         return;
+    static const WCHAR prefix[] = L"C:\\Users\\";
+    BOOL under_c_users = n > (DWORD)(RTL_NUMBER_OF(prefix) - 1);
+    for (DWORD i = 0; under_c_users && i < (DWORD)(RTL_NUMBER_OF(prefix) - 1); i++) {
+        WCHAR a = profile[i], b = prefix[i];
+        if (a >= L'a' && a <= L'z')
+            a = (WCHAR)(a - (L'a' - L'A'));
+        if (b >= L'a' && b <= L'z')
+            b = (WCHAR)(b - (L'a' - L'A'));
+        if (a != b)
+            under_c_users = FALSE;
+    }
+    check(under_c_users, "USERPROFILE stays on C: drive");
     static const WCHAR *const dirs[] = {L"Desktop", L"Documents", L"Downloads", L"Music", L"Pictures", L"Videos"};
     for (unsigned i = 0; i < RTL_NUMBER_OF(dirs); i++) {
         WCHAR path[MAX_PATH];

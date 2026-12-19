@@ -88,7 +88,6 @@ typedef struct MimeFsHandle {
     uint32_t volume;
     bool is_dir;
     bool is_link; /* opened as the symbolic link or junction itself, see fsreparse.c. */
-    bool is_user_profile; /* the profile directory of the user, which merges the host's XDG directories. */
     bool delete_on_close;
     char *host_path;
     void *dir_entries; /* cached directory listing. */
