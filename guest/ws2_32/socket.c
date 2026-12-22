@@ -320,16 +320,6 @@ static int from_address(const MIME_AFD_ADDRESS *a, struct sockaddr *addr, int *l
     return 0;
 }
 
-static BOOL address_is_any(const MIME_AFD_ADDRESS *a)
-{
-    const SOCKADDR_IN *in = (const SOCKADDR_IN *)a;
-    const SOCKADDR_IN6 *in6 = (const SOCKADDR_IN6 *)a;
-    static const BYTE zero[16] = {};
-    if (a->Family == AF_INET)
-        return in->sin_addr.S_un.S_addr == 0;
-    return !memcmp(&in6->sin6_addr, zero, 16);
-}
-
 /* ------------------------------------------------------------------ creation and closing */
 
 static int resolve_kind(int *af, int *type, int *protocol)
@@ -410,15 +400,15 @@ SOCKET WSAAPI socket(int af, int type, int protocol)
 static void protocol_info_a(const WSAPROTOCOL_INFOW *w, WSAPROTOCOL_INFOA *a);
 
 /* WSADuplicateSocket has already installed this handle in the target process. */
-static SOCKET adopt_socket(const WSAPROTOCOL_INFOW *info)
+static SOCKET adopt_socket(DWORD handle, int family, int type, int protocol)
 {
     int error = WsCheckStarted();
     if (error) {
         SetLastError(error);
         return INVALID_SOCKET;
     }
-    HANDLE h = (HANDLE)(ULONG_PTR)info->dwProviderReserved;
-    if (!register_socket(h, info->iAddressFamily, info->iSocketType, info->iProtocol)) {
+    HANDLE h = (HANDLE)(ULONG_PTR)handle;
+    if (!register_socket(h, family, type, protocol)) {
         SetLastError(WSAENOBUFS);
         return INVALID_SOCKET;
     }
@@ -431,7 +421,7 @@ SOCKET WSAAPI WSASocketW(int af, int type, int protocol, LPWSAPROTOCOL_INFOW inf
     if (info) {
         if (af == FROM_PROTOCOL_INFO && type == FROM_PROTOCOL_INFO && protocol == FROM_PROTOCOL_INFO &&
             info->dwProviderReserved)
-            return adopt_socket(info);
+            return adopt_socket(info->dwProviderReserved, info->iAddressFamily, info->iSocketType, info->iProtocol);
         if (af == FROM_PROTOCOL_INFO)
             af = info->iAddressFamily;
         if (type == FROM_PROTOCOL_INFO)
@@ -479,6 +469,9 @@ int WSAAPI WSADuplicateSocketA(SOCKET s, DWORD process_id, LPWSAPROTOCOL_INFOA i
 SOCKET WSAAPI WSASocketA(int af, int type, int protocol, LPWSAPROTOCOL_INFOA info, GROUP g, DWORD flags)
 {
     if (info) {
+        if (af == FROM_PROTOCOL_INFO && type == FROM_PROTOCOL_INFO && protocol == FROM_PROTOCOL_INFO &&
+            info->dwProviderReserved)
+            return adopt_socket(info->dwProviderReserved, info->iAddressFamily, info->iSocketType, info->iProtocol);
         if (af == FROM_PROTOCOL_INFO)
             af = info->iAddressFamily;
         if (type == FROM_PROTOCOL_INFO)
@@ -511,7 +504,6 @@ int WSAAPI closesocket(SOCKET s)
     EnterCriticalSection(&lock);
     sock->closed = TRUE;
     unlink_record(sock);
-    sock->refs--;
     LeaveCriticalSection(&lock);
     NtClose((HANDLE)s);
     return succeed(sock);
@@ -572,12 +564,9 @@ int WSAAPI connect(SOCKET s, const struct sockaddr *name, int namelen)
     MIME_AFD_CONNECT c;
     memset(&c, 0, sizeof(c));
     if (sock->type == SOCK_DGRAM && name && namelen >= (int)sizeof(SOCKADDR_IN) && name->sa_family == AF_UNSPEC) {
-        c.Address.Family = AF_UNSPEC;
-    } else {
-        if ((error = to_address(sock, name, namelen, &c.Address)))
-            return fail(sock, error);
-        if (sock->type == SOCK_DGRAM && address_is_any(&c.Address) && ((const SOCKADDR_IN *)&c.Address)->sin_port == 0)
-            memset(&c.Address, 0, sizeof(c.Address));
+        c.Address.Family = (USHORT)sock->family;
+    } else if ((error = to_address(sock, name, namelen, &c.Address))) {
+        return fail(sock, error);
     }
     error = MimeAfdError(socket_call(sock, IOCTL_AFD_CONNECT, &c, sizeof(c), nullptr, 0, nullptr));
     return error ? fail(sock, error) : succeed(sock);
@@ -592,9 +581,25 @@ int WSAAPI WSAConnect(SOCKET s, const struct sockaddr *name, int namelen, LPWSAB
     return connect(s, name, namelen);
 }
 
-/* an accepted socket takes over the listener's selection, like windows. */
+/* an accepted socket takes over the listener's properties, like windows. */
 static void inherit(WS_SOCKET *listener, SOCKET s)
 {
+    int error;
+    WS_SOCKET *accepted = acquire(s, &error);
+    if (accepted) {
+        accepted->linger = listener->linger;
+        accepted->rcvtimeo = listener->rcvtimeo;
+        accepted->sndtimeo = listener->sndtimeo;
+        accepted->reuseaddr = listener->reuseaddr;
+        accepted->exclusive = listener->exclusive;
+
+        ULONG nb = 0;
+        if (!host_option(listener, MIME_AFD_OPTION_NONBLOCKING, FALSE, 0, &nb) && nb)
+            host_option(accepted, MIME_AFD_OPTION_NONBLOCKING, TRUE, 1, nullptr);
+
+        release(accepted);
+    }
+
     if (listener->select_event)
         WSAEventSelect(s, listener->select_event, listener->select_events);
     else if (listener->hwnd)
@@ -748,7 +753,8 @@ int WSAAPI getpeername(SOCKET s, struct sockaddr *name, int *namelen)
 /* message is the WSAMSG of WSARecvMsg, whose control data and flags the driver writes. */
 static int transfer_message(SOCKET s, BOOL send, LPWSABUF buffers, DWORD count, LPDWORD done, LPDWORD flags,
                             const struct sockaddr *to, int tolen, struct sockaddr *from, LPINT fromlen,
-                            LPWSAOVERLAPPED overlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE routine, LPWSAMSG message)
+                            LPWSAOVERLAPPED overlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE routine, LPWSAMSG message,
+                            BOOL receive_from)
 {
     int error;
     WS_SOCKET *sock = acquire(s, &error);
@@ -762,7 +768,8 @@ static int transfer_message(SOCKET s, BOOL send, LPWSABUF buffers, DWORD count, 
         return fail(sock, WSAEOPNOTSUPP);
     if ((f & MSG_OOB) && sock->type != SOCK_STREAM)
         return fail(sock, WSAEOPNOTSUPP);
-    if ((f & MSG_WAITALL) && (sock->type != SOCK_STREAM || overlapped))
+    if ((f & MSG_WAITALL) &&
+        (sock->type != SOCK_STREAM || overlapped || (f & (MSG_OOB | MSG_PEEK | MSG_PARTIAL))))
         return fail(sock, WSAEOPNOTSUPP);
     MIME_AFD_TRANSFER t;
     memset(&t, 0, sizeof(t));
@@ -770,6 +777,8 @@ static int transfer_message(SOCKET s, BOOL send, LPWSABUF buffers, DWORD count, 
     t.BufferCount = count;
     t.Flags = f & ~MSG_PARTIAL;
     t.AfdFlags = overlapped ? MIME_AFD_OVERLAPPED : 0;
+    if (receive_from)
+        t.AfdFlags |= MIME_AFD_RECV_FROM;
     MIME_AFD_ADDRESS dest;
     if (send && to && sock->type == SOCK_DGRAM) {
         if ((error = to_address(sock, to, tolen, &dest)))
@@ -813,7 +822,7 @@ static int transfer(SOCKET s, BOOL send, LPWSABUF buffers, DWORD count, LPDWORD 
                     LPWSAOVERLAPPED overlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE routine)
 {
     return transfer_message(s, send, buffers, count, done, flags, to, tolen, from, fromlen, overlapped, routine,
-                            nullptr);
+                            nullptr, FALSE);
 }
 
 int WSAAPI send(SOCKET s, const char *buf, int len, int flags)
@@ -864,7 +873,7 @@ int WSAAPI recvfrom(SOCKET s, char *buf, int len, int flags, struct sockaddr *fr
         return WsFail(WSAEINVAL);
     WSABUF b = {(ULONG)len, buf};
     DWORD got = 0, f = (DWORD)flags;
-    int r = transfer(s, FALSE, &b, 1, &got, &f, nullptr, 0, from, fromlen, nullptr, nullptr);
+    int r = transfer_message(s, FALSE, &b, 1, &got, &f, nullptr, 0, from, fromlen, nullptr, nullptr, nullptr, TRUE);
     return r ? r : (int)got;
 }
 
@@ -878,7 +887,8 @@ int WSAAPI WSARecvFrom(SOCKET s, LPWSABUF buffers, DWORD count, LPDWORD received
                        struct sockaddr *from, LPINT fromlen, LPWSAOVERLAPPED overlapped,
                        LPWSAOVERLAPPED_COMPLETION_ROUTINE routine)
 {
-    return transfer(s, FALSE, buffers, count, received, flags, nullptr, 0, from, fromlen, overlapped, routine);
+    return transfer_message(s, FALSE, buffers, count, received, flags, nullptr, 0, from, fromlen, overlapped, routine,
+                            nullptr, TRUE);
 }
 
 BOOL WSAAPI WSAGetOverlappedResult(SOCKET s, LPWSAOVERLAPPED overlapped, LPDWORD transferred, BOOL wait,
@@ -1132,48 +1142,45 @@ static const GUID guid_wsa_recv_msg = {0xF689D7C8, 0x6F1F, 0x436B, {0x8A, 0x53, 
 static const GUID guid_wsa_send_msg = {0xA441E712, 0x754F, 0x43CA, {0x84, 0xA7, 0x0D, 0xEE, 0x44, 0xCF, 0x60, 0x6D}};
 static const GUID guid_disconnect_ex = {0x7FDA2E11, 0x8630, 0x436F, {0xA0, 0x31, 0xF5, 0x36, 0xA6, 0xEE, 0xC1, 0x57}};
 
-/*
- * datagram WSARecvMsg and WSASendMsg carry addresses. a receive gets the control data of the socket's receive options,
- * written by the driver when it completes; a send ignores its control data, the type of service among it. measured
- * on windows 11 26100: a control length without a buffer is WSAEFAULT, and the datagram stays.
- */
+static int message_error(SOCKET s, const WSAMSG *msg)
+{
+    if (!msg)
+        return WSAEFAULT;
+    int error;
+    WS_SOCKET *sock = acquire(s, &error);
+    if (!sock)
+        return error;
+    BOOL stream = sock->type == SOCK_STREAM;
+    release(sock);
+
+    /* Windows checks the control buffer and length before the socket type. */
+    if ((msg->Control.buf != nullptr) != (msg->Control.len != 0))
+        return WSAEFAULT;
+    return stream ? WSAEINVAL : 0;
+}
+
 static int WSAAPI wsa_recv_msg(SOCKET s, LPWSAMSG msg, LPDWORD received, LPWSAOVERLAPPED overlapped,
                                LPWSAOVERLAPPED_COMPLETION_ROUTINE routine)
 {
-    int error;
-    if (!msg) {
-        SetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    WS_SOCKET *sock = acquire(s, &error);
-    if (!sock)
+    int error = message_error(s, msg);
+    if (error)
         return WsFail(error);
-    BOOL stream = sock->type == SOCK_STREAM;
-    release(sock);
-    if (stream)
-        return WsFail(WSAEOPNOTSUPP);
-    if (msg->Control.len && !msg->Control.buf)
-        return WsFail(WSAEFAULT);
     DWORD flags = msg->dwFlags;
     return transfer_message(s, FALSE, msg->lpBuffers, msg->dwBufferCount, received, &flags, nullptr, 0, msg->name,
-                            msg->name ? &msg->namelen : nullptr, overlapped, routine, msg);
+                            msg->name ? &msg->namelen : nullptr, overlapped, routine, msg, TRUE);
 }
 
 static int WSAAPI wsa_send_msg(SOCKET s, LPWSAMSG msg, DWORD flags, LPDWORD sent, LPWSAOVERLAPPED overlapped,
                                LPWSAOVERLAPPED_COMPLETION_ROUTINE routine)
 {
-    int error;
-    if (!msg) {
-        SetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    WS_SOCKET *sock = acquire(s, &error);
-    if (!sock)
+    int error = message_error(s, msg);
+    if (error)
         return WsFail(error);
-    BOOL stream = sock->type == SOCK_STREAM;
-    release(sock);
-    if (stream)
-        return WsFail(WSAEOPNOTSUPP);
+    if (!msg->name || !msg->namelen) {
+        MIME_AFD_STATE st;
+        if (!afd_state(s, &st) || st.State != MIME_AFD_STATE_CONNECTED)
+            return WsFail(WSAEINVAL);
+    }
     return transfer(s, TRUE, msg->lpBuffers, msg->dwBufferCount, sent, &flags, msg->name, msg->namelen, nullptr, nullptr,
                     overlapped, routine);
 }
@@ -1295,7 +1302,7 @@ int WSAAPI WSAPoll(LPWSAPOLLFD fds, ULONG count, INT timeout)
     if (count > WS_MAX_POLL)
         return WsFail(WSAENOBUFS);
     for (ULONG i = 0; i < count; i++) {
-        if (fds[i].events & ~(POLLRDNORM | POLLRDBAND | POLLPRI | POLLWRNORM | POLLWRBAND))
+        if (fds[i].events & ~(POLLRDNORM | POLLRDBAND | POLLWRNORM | POLLWRBAND))
             return WsFail(WSAEINVAL);
     }
     MIME_AFD_POLL *p = WsAllocZero(sizeof(*p) + (count ? count : 1) * sizeof(MIME_AFD_POLL_ENTRY));
@@ -1308,8 +1315,10 @@ int WSAAPI WSAPoll(LPWSAPOLLFD fds, ULONG count, INT timeout)
         if (fds[i].fd == INVALID_SOCKET)
             continue;
         ULONG events = MIME_AFD_POLL_HUP | MIME_AFD_POLL_ERROR;
-        if (fds[i].events & (POLLRDNORM | POLLRDBAND))
+        if (fds[i].events & POLLRDNORM)
             events |= MIME_AFD_POLL_READ;
+        if (fds[i].events & POLLRDBAND)
+            events |= MIME_AFD_POLL_OOB;
         if (fds[i].events & POLLWRNORM)
             events |= MIME_AFD_POLL_WRITE;
         p->Entries[n].Socket = (ULONG64)fds[i].fd;
@@ -1334,7 +1343,10 @@ int WSAAPI WSAPoll(LPWSAPOLLFD fds, ULONG count, INT timeout)
             revents = POLLNVAL;
         if ((r & MIME_AFD_POLL_DATA) && (fds[i].events & POLLRDNORM))
             revents |= POLLRDNORM;
-        if ((r & MIME_AFD_POLL_WRITE) && (fds[i].events & POLLWRNORM))
+        if ((r & MIME_AFD_POLL_OOB) && (fds[i].events & POLLRDBAND))
+            revents |= POLLRDBAND;
+        BOOL failed_connect = (r & MIME_AFD_POLL_EXCEPT) && (r & MIME_AFD_POLL_ERROR);
+        if (((r & MIME_AFD_POLL_WRITE) || failed_connect) && (fds[i].events & POLLWRNORM))
             revents |= POLLWRNORM;
         if (r & MIME_AFD_POLL_HUP)
             revents |= POLLHUP;
@@ -1644,7 +1656,8 @@ int WSAAPI ioctlsocket(SOCKET s, long cmd, u_long *argp)
         *argp = v;
         break;
     case SIOCATMARK:
-        *argp = TRUE;
+        error = host_option(sock, MIME_AFD_OPT_ATMARK, FALSE, 0, &v);
+        *argp = v;
         break;
     default:
         error = WSAEINVAL;
@@ -1699,7 +1712,7 @@ int WSAAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in, DWORD in_size, LPVOID out, 
             if (error == WSAENOTCONN || error == WSAEINVAL)
                 error = 0, v = 0;
         } else {
-            v = TRUE;
+            error = host_option(sock, MIME_AFD_OPT_ATMARK, FALSE, 0, &v);
         }
         *(u_long *)out = v;
         size = sizeof(u_long);
@@ -2131,8 +2144,26 @@ int WSAAPI setsockopt(SOCKET s, int level, int name, const char *value, int leng
     /* the context updates of AcceptEx and ConnectEx take no value. */
     if (level == SOL_SOCKET && name == SO_UPDATE_CONNECT_CONTEXT)
         return succeed(sock);
-    if (level == SOL_SOCKET && name == SO_UPDATE_ACCEPT_CONTEXT)
-        return value && length >= (int)sizeof(SOCKET) ? succeed(sock) : fail(sock, WSAEFAULT);
+    if (level == SOL_SOCKET && name == SO_UPDATE_ACCEPT_CONTEXT) {
+        if (!value || length < (int)sizeof(SOCKET))
+            return fail(sock, WSAEFAULT);
+
+        SOCKET listener_handle;
+        memcpy(&listener_handle, value, sizeof(SOCKET));
+        WS_SOCKET *listener = acquire(listener_handle, &error);
+        if (!listener)
+            return fail(sock, error);
+
+        MIME_AFD_STATE state;
+        if (sock->type != SOCK_STREAM || !afd_state(s, &state) || state.State != MIME_AFD_STATE_CONNECTED) {
+            release(listener);
+            return fail(sock, WSAENOTCONN);
+        }
+
+        inherit(listener, s);
+        release(listener);
+        return succeed(sock);
+    }
     if ((error = read_int(value, length, &v)))
         return fail(sock, error);
     ULONG option = host_option_id(sock, level, name, &error);

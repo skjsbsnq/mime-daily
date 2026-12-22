@@ -888,6 +888,7 @@ enum {
     MIME_NET_ERROR = 1u << 3,   /* the pending socket error, taken into error; can also be watched on Linux. */
     MIME_NET_INVALID = 1u << 4, /* no such socket. */
     MIME_NET_RDHUP = 1u << 5,   /* the peer closed its send side, with data possibly still waiting (Linux). */
+    MIME_NET_OOB = 1u << 6,     /* urgent data outside the normal stream. */
 };
 
 typedef struct MimeNetPoll {
@@ -896,6 +897,11 @@ typedef struct MimeNetPoll {
     uint16_t revents;
     int32_t error;
 } MimeNetPoll;
+
+/* MIME_HC_NET_POLL arm value: arm watches only for entries whose requested events are not ready yet. */
+#define MIME_NET_POLL_ARM_IF_IDLE 2u
+/* Arm after checking readiness without consuming another socket error. */
+#define MIME_NET_POLL_ARM_ONLY 3u
 
 enum {
     MIME_NET_OPT_REUSEADDR = 1,

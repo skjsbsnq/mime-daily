@@ -173,6 +173,28 @@ static const IPH_ADDRESS *local_address(const IPH_SNAPSHOT *s, const IPH_ADAPTER
     return nullptr;
 }
 
+static int compare_forward_row(const MIB_IPFORWARDROW *a, const MIB_IPFORWARDROW *b)
+{
+    int cmp = memcmp(&a->dwForwardDest, &b->dwForwardDest, 4);
+    if (cmp)
+        return cmp;
+    if (a->dwForwardProto != b->dwForwardProto)
+        return a->dwForwardProto < b->dwForwardProto ? -1 : 1;
+    if (a->dwForwardPolicy != b->dwForwardPolicy)
+        return a->dwForwardPolicy < b->dwForwardPolicy ? -1 : 1;
+    cmp = memcmp(&a->dwForwardNextHop, &b->dwForwardNextHop, 4);
+    if (cmp)
+        return cmp;
+    cmp = memcmp(&a->dwForwardMask, &b->dwForwardMask, 4);
+    if (cmp)
+        return cmp;
+    if (a->dwForwardIfIndex != b->dwForwardIfIndex)
+        return a->dwForwardIfIndex < b->dwForwardIfIndex ? -1 : 1;
+    if (a->dwForwardMetric1 != b->dwForwardMetric1)
+        return a->dwForwardMetric1 < b->dwForwardMetric1 ? -1 : 1;
+    return 0;
+}
+
 DWORD WINAPI GetIpForwardTable(PMIB_IPFORWARDTABLE table, PULONG size, BOOL order)
 {
     if (!size)
@@ -201,6 +223,15 @@ DWORD WINAPI GetIpForwardTable(PMIB_IPFORWARDTABLE table, PULONG size, BOOL orde
             row->dwForwardType = direct ? MIB_IPROUTE_TYPE_DIRECT : MIB_IPROUTE_TYPE_INDIRECT;
             row->dwForwardProto = r->protocol;
             row->dwForwardMetric1 = r->metric + (a ? a->metric : 0);
+        }
+        if (order) {
+            for (ULONG i = 1; i < count; i++) {
+                MIB_IPFORWARDROW row = table->table[i];
+                ULONG j = i;
+                for (; j && compare_forward_row(&table->table[j - 1], &row) > 0; j--)
+                    table->table[j] = table->table[j - 1];
+                table->table[j] = row;
+            }
         }
         table->dwNumEntries = count;
         if (!count)

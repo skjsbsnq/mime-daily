@@ -1,19 +1,29 @@
-; mswsock.dll: the Microsoft extensions of winsock, forwarded to wsock32 where they are implemented.
+; mswsock.dll: the Microsoft extensions of winsock and the legacy name service entry points.
 LIBRARY mswsock.dll
 EXPORTS
-    AcceptEx=wsock32.AcceptEx
-    EnumProtocolsA=wsock32.EnumProtocolsA
-    EnumProtocolsW=wsock32.EnumProtocolsW
-    GetAcceptExSockaddrs=wsock32.GetAcceptExSockaddrs
-    GetNameByTypeA=wsock32.GetNameByTypeA
-    GetNameByTypeW=wsock32.GetNameByTypeW
-    GetServiceA=wsock32.GetServiceA
-    GetServiceW=wsock32.GetServiceW
-    GetTypeByNameA=wsock32.GetTypeByNameA
-    GetTypeByNameW=wsock32.GetTypeByNameW
-    MigrateWinsockConfiguration=wsock32.MigrateWinsockConfiguration
-    NPLoadNameSpaces=wsock32.NPLoadNameSpaces
-    SetServiceA=wsock32.SetServiceA
-    SetServiceW=wsock32.SetServiceW
-    TransmitFile=wsock32.TransmitFile
-    WSARecvEx=wsock32.WSARecvEx
+    AcceptEx
+    EnumProtocolsA
+    EnumProtocolsW
+    GetAcceptExSockaddrs
+    GetAddressByNameA
+    GetAddressByNameW
+    GetNameByTypeA
+    GetNameByTypeW
+    GetServiceA
+    GetServiceW
+    GetTypeByNameA
+    GetTypeByNameW
+    MigrateWinsockConfiguration
+    NPLoadNameSpaces
+    SetServiceA
+    SetServiceW
+    TransmitFile
+    WSARecvEx
+    dn_expand
+    getnetbyname
+    inet_network
+    rcmd
+    rexec
+    rresvport
+    s_perror
+    sethostname

@@ -594,6 +594,488 @@ struct protoent *WSAAPI getprotobynumber(int number)
     return nullptr;
 }
 
+typedef LONG WS_DNS_STATUS;
+
+typedef struct _WS_DNS_RECORD {
+  struct _WS_DNS_RECORD *pNext;
+  PVOID pName;
+  WORD wType;
+  WORD wDataLength;
+  DWORD dwFlags;
+  DWORD dwTtl;
+  DWORD dwReserved;
+  union {
+    DWORD IpAddress;
+    BYTE Ip6Address[16];
+    struct {
+      PSTR pNameHost;
+    } PTR;
+  } Data;
+} WS_DNS_RECORD;
+
+#define WS_DNS_TYPE_A 0x0001
+#define WS_DNS_TYPE_CNAME 0x0005
+#define WS_DNS_TYPE_PTR 0x000C
+#define WS_DNS_TYPE_AAAA 0x001C
+#define WS_DNS_FREE_RECORD_LIST 1
+#define WS_DNS_SECTION_ANSWER 1
+#define WS_DNS_ERROR_SERVER_FAILURE 9002L
+#define WS_DNS_ERROR_NAME_ERROR 9003L
+#define WS_DNS_INFO_NO_RECORDS 9501L
+#define WS_DNS_ERROR_NO_SERVERS 9852L
+
+typedef WS_DNS_STATUS(WINAPI *WS_DNS_QUERY_UTF8_FN)(
+  PCSTR, WORD, DWORD, PVOID, WS_DNS_RECORD **, PVOID *
+);
+typedef void(WINAPI *WS_DNS_FREE_LIST_FN)(WS_DNS_RECORD *, int);
+
+static BOOL load_dnsapi(
+  WS_DNS_QUERY_UTF8_FN *query_fn,
+  WS_DNS_FREE_LIST_FN *free_fn
+)
+{
+  HMODULE mod = GetModuleHandleW(L"dnsapi.dll");
+  if (!mod) {
+    mod = LoadLibraryW(L"dnsapi.dll");
+  }
+
+  if (!mod) {
+    return FALSE;
+  }
+
+  *query_fn =
+    (WS_DNS_QUERY_UTF8_FN)(void *)GetProcAddress(mod, "DnsQuery_UTF8");
+  *free_fn =
+    (WS_DNS_FREE_LIST_FN)(void *)GetProcAddress(mod, "DnsRecordListFree");
+  return *query_fn != nullptr && *free_fn != nullptr;
+}
+
+static char *read_guest_hosts(void)
+{
+  WCHAR path[MAX_PATH + 32];
+  UINT n = GetSystemDirectoryW(path, MAX_PATH);
+  if (!n || n >= MAX_PATH) {
+    return nullptr;
+  }
+
+  wcscpy(path + n, L"\\drivers\\etc\\hosts");
+  HANDLE file = CreateFileW(
+    path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+  );
+  if (file == INVALID_HANDLE_VALUE) {
+    return nullptr;
+  }
+
+  DWORD size = GetFileSize(file, nullptr);
+  DWORD got = 0;
+  char *text = size && size < (1u << 20)
+    ? WsAllocZero((SIZE_T)size + 1)
+    : nullptr;
+  if (text && (!ReadFile(file, text, size, &got, nullptr) || got != size)) {
+    WsFree(text);
+    text = nullptr;
+  }
+
+  CloseHandle(file);
+  return text;
+}
+
+static BOOL is_hosts_space(char c)
+{
+  return c == ' ' || c == '\t';
+}
+
+static void strip_trailing_dot(char *s)
+{
+  SIZE_T n = strlen(s);
+  if (n > 1 && s[n - 1] == '.') {
+    s[n - 1] = 0;
+  }
+}
+
+static void add_unique_addr(
+  MIME_AFD_ADDRESS *out,
+  int *count,
+  int max,
+  const MIME_AFD_ADDRESS *item
+)
+{
+  if (*count >= max) {
+    return;
+  }
+
+  for (int i = 0; i < *count; i++) {
+    if (out[i].Family == item->Family &&
+        !memcmp(out[i].Data, item->Data, sizeof(item->Data))) {
+      return;
+    }
+  }
+
+  out[(*count)++] = *item;
+}
+
+static int hosts_forward(
+  const char *name,
+  int family,
+  MIME_AFD_ADDRESS *out,
+  int max,
+  char *canon,
+  SIZE_T canon_size
+)
+{
+  char *text = read_guest_hosts();
+  if (!text) {
+    return -1;
+  }
+
+  int count = 0;
+  BOOL known = FALSE;
+  for (char *line = text; *line;) {
+    char *end = line;
+    while (*end && *end != '\r' && *end != '\n') {
+      end++;
+    }
+
+    char *next = *end ? end + 1 : end;
+    *end = 0;
+    char *hash = strchr(line, '#');
+    if (hash) {
+      *hash = 0;
+    }
+
+    char *tokens[10];
+    int tok_n = 0;
+    char *p = line;
+    while (tok_n < 10) {
+      while (is_hosts_space(*p)) {
+        p++;
+      }
+
+      if (!*p) {
+        break;
+      }
+
+      tokens[tok_n++] = p;
+      while (*p && !is_hosts_space(*p)) {
+        p++;
+      }
+
+      if (*p) {
+        *p++ = 0;
+      }
+    }
+
+    line = next;
+    if (tok_n < 2) {
+      continue;
+    }
+
+    MIME_AFD_ADDRESS addr = {};
+    IN_ADDR a4;
+    IN6_ADDR a6;
+    const char *aend = nullptr;
+    if (strchr(tokens[0], ':')) {
+      if (!WsParseIpv6(tokens[0], &a6)) {
+        continue;
+      }
+
+      SOCKADDR_IN6 *in6 = (SOCKADDR_IN6 *)&addr;
+      in6->sin6_family = AF_INET6;
+      in6->sin6_addr = a6;
+    }
+    else {
+      if (!WsParseIpv4(tokens[0], TRUE, &a4, &aend) || *aend) {
+        continue;
+      }
+
+      SOCKADDR_IN *in4 = (SOCKADDR_IN *)&addr;
+      in4->sin_family = AF_INET;
+      in4->sin_addr = a4;
+    }
+
+    BOOL matched = FALSE;
+    for (int i = 1; i < tok_n; i++) {
+      if (same_name(name, tokens[i])) {
+        matched = TRUE;
+        break;
+      }
+    }
+
+    if (!matched) {
+      continue;
+    }
+
+    known = TRUE;
+    if (canon && canon_size && !canon[0]) {
+      copy_name(canon, canon_size, tokens[1]);
+      strip_trailing_dot(canon);
+    }
+
+    if (family == AF_UNSPEC || family == addr.Family) {
+      add_unique_addr(out, &count, max, &addr);
+    }
+  }
+
+  WsFree(text);
+  if (count > 0) {
+    return count;
+  }
+
+  return known ? 0 : -1;
+}
+
+static BOOL hosts_reverse(
+  int family,
+  const BYTE *wanted,
+  char *out,
+  SIZE_T out_size
+)
+{
+  char *text = read_guest_hosts();
+  if (!text) {
+    return FALSE;
+  }
+
+  BOOL found = FALSE;
+  for (char *line = text; *line && !found;) {
+    char *end = line;
+    while (*end && *end != '\r' && *end != '\n') {
+      end++;
+    }
+
+    char *next = *end ? end + 1 : end;
+    *end = 0;
+    char *hash = strchr(line, '#');
+    if (hash) {
+      *hash = 0;
+    }
+
+    char *p = line;
+    while (is_hosts_space(*p)) {
+      p++;
+    }
+
+    char *addr_tok = p;
+    while (*p && !is_hosts_space(*p)) {
+      p++;
+    }
+
+    if (*p) {
+      *p++ = 0;
+    }
+
+    while (is_hosts_space(*p)) {
+      p++;
+    }
+
+    char *host_tok = p;
+    while (*p && !is_hosts_space(*p)) {
+      p++;
+    }
+
+    *p = 0;
+    line = next;
+    if (!*addr_tok || !*host_tok) {
+      continue;
+    }
+
+    if (family == AF_INET) {
+      IN_ADDR a4;
+      const char *aend = nullptr;
+      if (WsParseIpv4(addr_tok, TRUE, &a4, &aend) && !*aend &&
+          !memcmp(&a4, wanted, 4)) {
+        copy_name(out, out_size, host_tok);
+        strip_trailing_dot(out);
+        found = TRUE;
+      }
+    }
+    else if (family == AF_INET6) {
+      IN6_ADDR a6;
+      if (WsParseIpv6(addr_tok, &a6) && !memcmp(&a6, wanted, 16)) {
+        copy_name(out, out_size, host_tok);
+        strip_trailing_dot(out);
+        found = TRUE;
+      }
+    }
+  }
+
+  WsFree(text);
+  return found;
+}
+
+static int dns_status_to_wsa(WS_DNS_STATUS status)
+{
+  if (status == WS_DNS_INFO_NO_RECORDS) {
+    return WSANO_DATA;
+  }
+
+  if (status == WS_DNS_ERROR_SERVER_FAILURE ||
+      status == WS_DNS_ERROR_NO_SERVERS ||
+      status == ERROR_TIMEOUT) {
+    return WSATRY_AGAIN;
+  }
+
+  return WSAHOST_NOT_FOUND;
+}
+
+static int dns_resolve_forward(
+  const char *name,
+  int family,
+  MIME_AFD_ADDRESS *out,
+  int max,
+  char *canon,
+  SIZE_T canon_size
+)
+{
+  if (canon && canon_size) {
+    canon[0] = 0;
+  }
+
+  WS_DNS_QUERY_UTF8_FN dns_query = nullptr;
+  WS_DNS_FREE_LIST_FN dns_free = nullptr;
+  if (!load_dnsapi(&dns_query, &dns_free)) {
+    int h = hosts_forward(name, family, out, max, canon, canon_size);
+    if (h > 0) {
+      return h;
+    }
+
+    return h == 0 ? -WSANO_DATA : -WSAHOST_NOT_FOUND;
+  }
+
+  WORD types[2];
+  int type_count = 0;
+  if (family == AF_UNSPEC || family == AF_INET6) {
+    types[type_count++] = WS_DNS_TYPE_AAAA;
+  }
+
+  if (family == AF_UNSPEC || family == AF_INET) {
+    types[type_count++] = WS_DNS_TYPE_A;
+  }
+
+  int count = 0;
+  WS_DNS_STATUS last_status = WS_DNS_ERROR_NAME_ERROR;
+  BOOL saw_no_records = FALSE;
+  for (int t = 0; t < type_count; t++) {
+    WS_DNS_RECORD *recs = nullptr;
+    WS_DNS_STATUS st = dns_query(name, types[t], 0, nullptr, &recs, nullptr);
+    if (st == ERROR_SUCCESS && recs) {
+      for (WS_DNS_RECORD *r = recs; r; r = r->pNext) {
+        if ((r->dwFlags & 3u) != WS_DNS_SECTION_ANSWER) {
+          continue;
+        }
+
+        if (r->wType == WS_DNS_TYPE_CNAME && r->Data.PTR.pNameHost &&
+            canon && canon_size) {
+          copy_name(canon, canon_size, r->Data.PTR.pNameHost);
+          strip_trailing_dot(canon);
+        }
+        else if (r->wType == WS_DNS_TYPE_A && family != AF_INET6) {
+          MIME_AFD_ADDRESS item = {};
+          SOCKADDR_IN *in4 = (SOCKADDR_IN *)&item;
+          in4->sin_family = AF_INET;
+          in4->sin_addr.S_un.S_addr = r->Data.IpAddress;
+          add_unique_addr(out, &count, max, &item);
+          if (canon && canon_size && !canon[0] && r->pName) {
+            copy_name(canon, canon_size, (const char *)r->pName);
+            strip_trailing_dot(canon);
+          }
+        }
+        else if (r->wType == WS_DNS_TYPE_AAAA && family != AF_INET) {
+          MIME_AFD_ADDRESS item = {};
+          SOCKADDR_IN6 *in6 = (SOCKADDR_IN6 *)&item;
+          in6->sin6_family = AF_INET6;
+          memcpy(&in6->sin6_addr, r->Data.Ip6Address, 16);
+          add_unique_addr(out, &count, max, &item);
+          if (canon && canon_size && !canon[0] && r->pName) {
+            copy_name(canon, canon_size, (const char *)r->pName);
+            strip_trailing_dot(canon);
+          }
+        }
+      }
+    }
+    else if (st == WS_DNS_INFO_NO_RECORDS) {
+      saw_no_records = TRUE;
+    }
+    else if (st != ERROR_SUCCESS) {
+      last_status = st;
+    }
+
+    if (recs) {
+      dns_free(recs, WS_DNS_FREE_RECORD_LIST);
+    }
+  }
+
+  if (count > 0) {
+    return count;
+  }
+
+  if (saw_no_records) {
+    return -WSANO_DATA;
+  }
+
+  return -dns_status_to_wsa(last_status);
+}
+
+static BOOL dns_resolve_reverse(
+  const SOCKADDR *addr,
+  char *out,
+  SIZE_T out_size
+)
+{
+  char rev[96] = {};
+  const BYTE *bytes = nullptr;
+  if (addr->sa_family == AF_INET) {
+    bytes = (const BYTE *)&((const SOCKADDR_IN *)addr)->sin_addr;
+    _snprintf(
+      rev, sizeof(rev) - 1, "%u.%u.%u.%u.in-addr.arpa",
+      bytes[3], bytes[2], bytes[1], bytes[0]
+    );
+  }
+  else if (addr->sa_family == AF_INET6) {
+    bytes = ((const SOCKADDR_IN6 *)addr)->sin6_addr.u.Byte;
+    char *p = rev;
+    for (int i = 15; i >= 0; i--) {
+      p += _snprintf(p, 8, "%x.%x.", bytes[i] & 15, bytes[i] >> 4);
+    }
+
+    strcpy(p, "ip6.arpa");
+  }
+  else {
+    return FALSE;
+  }
+
+  WS_DNS_QUERY_UTF8_FN dns_query = nullptr;
+  WS_DNS_FREE_LIST_FN dns_free = nullptr;
+  if (!load_dnsapi(&dns_query, &dns_free)) {
+    return hosts_reverse(addr->sa_family, bytes, out, out_size);
+  }
+
+  WS_DNS_RECORD *recs = nullptr;
+  WS_DNS_STATUS st = dns_query(
+    rev, WS_DNS_TYPE_PTR, 0, nullptr, &recs, nullptr
+  );
+  BOOL found = FALSE;
+  if (st == ERROR_SUCCESS && recs) {
+    for (WS_DNS_RECORD *r = recs; r; r = r->pNext) {
+      if ((r->dwFlags & 3u) == WS_DNS_SECTION_ANSWER &&
+          r->wType == WS_DNS_TYPE_PTR && r->Data.PTR.pNameHost &&
+          r->Data.PTR.pNameHost[0]) {
+        copy_name(out, out_size, r->Data.PTR.pNameHost);
+        strip_trailing_dot(out);
+        found = TRUE;
+        break;
+      }
+    }
+  }
+
+  if (recs) {
+    dns_free(recs, WS_DNS_FREE_RECORD_LIST);
+  }
+
+  return found;
+}
+
 /* ------------------------------------------------------------------ gethostbyname and gethostbyaddr */
 
 static struct hostent *fill_hostent(const char *name, short family, const void *addresses, int count)
@@ -636,16 +1118,22 @@ struct hostent *WSAAPI gethostbyname(const char *name)
     if (WsParseIpv4(name, FALSE, &addr, &end) && !*end)
         return fill_hostent(name, AF_INET, &addr, 1);
     if (!WsIsLocalName(name)) {
-        MIME_AFD_ADDRESS found[WS_HOST_ADDRESSES];
-        int n = WsResolve(name, AF_INET, found, WS_HOST_ADDRESSES);
-        if (n <= 0) {
-            SetLastError(n < 0 ? -n : WSANO_DATA);
-            return nullptr;
-        }
-        IN_ADDR list[WS_HOST_ADDRESSES];
-        for (int i = 0; i < n; i++)
-            list[i] = ((SOCKADDR_IN *)&found[i])->sin_addr;
-        return fill_hostent(name, AF_INET, list, n);
+      MIME_AFD_ADDRESS found[WS_HOST_ADDRESSES];
+      char canon[512] = {};
+      int n = dns_resolve_forward(
+        name, AF_INET, found, WS_HOST_ADDRESSES, canon, sizeof(canon)
+      );
+      if (n <= 0) {
+        SetLastError(n < 0 ? -n : WSANO_DATA);
+        return nullptr;
+      }
+
+      IN_ADDR list[WS_HOST_ADDRESSES];
+      for (int i = 0; i < n; i++) {
+        list[i] = ((SOCKADDR_IN *)&found[i])->sin_addr;
+      }
+
+      return fill_hostent(canon[0] ? canon : name, AF_INET, list, n);
     }
     char canonical[512];
     local_canonical(name, canonical, sizeof(canonical));
@@ -686,8 +1174,26 @@ struct hostent *WSAAPI gethostbyaddr(const char *addr, int len, int type)
         return nullptr;
     }
     if (!loopback) {
-        SetLastError(WSAHOST_NOT_FOUND);
-        return nullptr;
+      SOCKADDR_STORAGE ss = {};
+      if (type == AF_INET) {
+        SOCKADDR_IN *in4 = (SOCKADDR_IN *)&ss;
+        in4->sin_family = AF_INET;
+        memcpy(&in4->sin_addr, addr, 4);
+      }
+      else {
+        SOCKADDR_IN6 *in6 = (SOCKADDR_IN6 *)&ss;
+        in6->sin6_family = AF_INET6;
+        memcpy(&in6->sin6_addr, addr, 16);
+      }
+
+      char resolved[512] = {};
+      if (dns_resolve_reverse(
+            (const SOCKADDR *)&ss, resolved, sizeof(resolved))) {
+        return fill_hostent(resolved, (short)type, addr, 1);
+      }
+
+      SetLastError(WSAHOST_NOT_FOUND);
+      return nullptr;
     }
     char full[512];
     WsFullHostName(full, sizeof(full));
@@ -896,37 +1402,69 @@ static int lookup(const char *node, const char *service, const ADDRINFOW *hints,
     if (flags & AI_NUMERICHOST)
         return WSAHOST_NOT_FOUND;
 
-    /* other names go to the host's resolver; the local ones resolve to the loopback. */
+    BOOL map_v4 = family == AF_INET6 && (flags & AI_V4MAPPED);
     if (!WsIsLocalName(node)) {
-        MIME_AFD_ADDRESS found[32];
-        int n = WsResolve(node, family, found, 32);
-        if (n < 0)
-            return -n;
-        PADDRINFOW first = nullptr;
+      MIME_AFD_ADDRESS found[32];
+      char canon[512] = {};
+      int n = dns_resolve_forward(
+        node, map_v4 ? AF_UNSPEC : family, found, 32, canon, sizeof(canon)
+      );
+      if (n < 0) {
+        return -n;
+      }
+
+      if (map_v4 && !(flags & AI_ALL)) {
         for (int i = 0; i < n; i++) {
-            PADDRINFOW added = nullptr;
-            if (found[i].Family == AF_INET && family != AF_INET6) {
-                added = append_v4(&g, ((SOCKADDR_IN *)&found[i])->sin_addr, 0);
-            } else if (found[i].Family == AF_INET6 && family != AF_INET) {
-                const SOCKADDR_IN6 *in6 = (const SOCKADDR_IN6 *)&found[i];
-                added = append_v6(&g, &in6->sin6_addr, in6->sin6_scope_id, 0);
-            } else {
-                continue;
-            }
-            if (!added)
-                return WSA_NOT_ENOUGH_MEMORY;
-            if (!first)
-                first = added;
+          if (found[i].Family == AF_INET6) {
+            map_v4 = FALSE;
+            break;
+          }
         }
-        if (first && (flags & (AI_CANONNAME | AI_FQDN)))
-            return set_canonname(first, node);
-        return 0;
+      }
+
+      PADDRINFOW first = nullptr;
+      for (int i = 0; i < n; i++) {
+        PADDRINFOW added = nullptr;
+        if (found[i].Family == AF_INET && map_v4) {
+          IN6_ADDR v6 = mapped(((SOCKADDR_IN *)&found[i])->sin_addr);
+          added = append_v6(&g, &v6, 0, 0);
+        }
+        else if (found[i].Family == AF_INET && family != AF_INET6) {
+          added = append_v4(&g, ((SOCKADDR_IN *)&found[i])->sin_addr, 0);
+        }
+        else if (found[i].Family == AF_INET6 && family != AF_INET) {
+          const SOCKADDR_IN6 *in6 = (const SOCKADDR_IN6 *)&found[i];
+          added = append_v6(&g, &in6->sin6_addr, in6->sin6_scope_id, 0);
+        }
+        else {
+          continue;
+        }
+
+        if (!added) {
+          return WSA_NOT_ENOUGH_MEMORY;
+        }
+
+        if (!first) {
+          first = added;
+        }
+      }
+
+      if (first && (flags & (AI_CANONNAME | AI_FQDN))) {
+        return set_canonname(first, canon[0] ? canon : node);
+      }
+
+      return 0;
     }
     PADDRINFOW first = nullptr;
     if (family != AF_INET && !(first = append_v6(&g, &in6_loopback, 0, 0)))
         return WSA_NOT_ENOUGH_MEMORY;
     IN_ADDR v4 = {.S_un.S_addr = htonl(INADDR_LOOPBACK)};
     PADDRINFOW added = nullptr;
+    if (map_v4 && (flags & AI_ALL)) {
+      IN6_ADDR v6 = mapped(v4);
+      if (!append_v6(&g, &v6, 0, 0))
+        return WSA_NOT_ENOUGH_MEMORY;
+    }
     if (family != AF_INET6 && !(added = append_v4(&g, v4, 0)))
         return WSA_NOT_ENOUGH_MEMORY;
     if (!first)
@@ -1024,25 +1562,60 @@ static int name_info(const SOCKADDR *addr, socklen_t addrlen, char *host, DWORD 
     if ((!host || !hostlen) && (!serv || !servlen))
         return WSAHOST_NOT_FOUND;
     if (host && hostlen) {
-        char text[512];
-        if (!(flags & NI_NUMERICHOST) && loopback) {
-            if (flags & NI_NOFQDN)
-                WsHostName(text, sizeof(text));
-            else
-                WsFullHostName(text, sizeof(text));
-        } else if (!(flags & NI_NUMERICHOST) && (flags & NI_NAMEREQD)) {
-            return WSAHOST_NOT_FOUND;
-        } else if (addr->sa_family == AF_INET) {
-            WsFormatIpv4(&((const SOCKADDR_IN *)addr)->sin_addr, text);
-        } else {
-            const SOCKADDR_IN6 *in6 = (const SOCKADDR_IN6 *)addr;
-            int n = WsFormatIpv6(&in6->sin6_addr, text);
-            if (in6->sin6_scope_id)
-                _snprintf(text + n, sizeof(text) - n - 1, "%%%u", in6->sin6_scope_id);
+      char text[512] = {};
+      BOOL resolved = FALSE;
+      if (!(flags & NI_NUMERICHOST) && loopback) {
+        if (flags & NI_NOFQDN) {
+          WsHostName(text, sizeof(text));
         }
-        if (strlen(text) >= hostlen)
-            return WSAEFAULT;
-        memcpy(host, text, strlen(text) + 1);
+        else {
+          WsFullHostName(text, sizeof(text));
+        }
+
+        resolved = TRUE;
+      }
+      else if (!(flags & NI_NUMERICHOST)) {
+        if (dns_resolve_reverse(addr, text, sizeof(text))) {
+          if (flags & NI_NOFQDN) {
+            char dom[256];
+            DWORD dn = sizeof(dom);
+            if (GetComputerNameExA(ComputerNameDnsDomain, dom, &dn) && dn) {
+              SIZE_T tl = strlen(text);
+              if (tl > dn + 1 && text[tl - dn - 1] == '.' &&
+                  !_stricmp(text + tl - dn, dom)) {
+                text[tl - dn - 1] = 0;
+              }
+            }
+          }
+
+          resolved = TRUE;
+        }
+        else if (flags & NI_NAMEREQD) {
+          return WSAHOST_NOT_FOUND;
+        }
+      }
+
+      if (!resolved) {
+        if (addr->sa_family == AF_INET) {
+          WsFormatIpv4(&((const SOCKADDR_IN *)addr)->sin_addr, text);
+        }
+        else {
+          const SOCKADDR_IN6 *in6 = (const SOCKADDR_IN6 *)addr;
+          int n = WsFormatIpv6(&in6->sin6_addr, text);
+          if (in6->sin6_scope_id) {
+            _snprintf(
+              text + n, sizeof(text) - (SIZE_T)n - 1, "%%%u",
+              in6->sin6_scope_id
+            );
+          }
+        }
+      }
+
+      if (strlen(text) >= hostlen) {
+        return WSAEFAULT;
+      }
+
+      memcpy(host, text, strlen(text) + 1);
     }
     if (serv && servlen) {
         char text[32];

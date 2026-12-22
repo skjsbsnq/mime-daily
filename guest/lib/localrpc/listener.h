@@ -6,11 +6,13 @@ WINBASEAPI BOOL WINAPI ConvertStringSecurityDescriptorToSecurityDescriptorW(
     LPCWSTR text, DWORD revision, PSECURITY_DESCRIPTOR *sd, PULONG size);
 
 /* rpcrt4 owns the listener for the lifetime of the host. ServiceMain may run again. */
-static BOOL endpoint_created;
+static const WCHAR *local_rpc_endpoints[8];
+static unsigned local_rpc_endpoint_count;
 static inline RPC_STATUS local_rpc_listen(const WCHAR *endpoint, const WCHAR *descriptor)
 {
-    if (endpoint_created)
-        return RPC_S_OK;
+    for (unsigned i = 0; i < local_rpc_endpoint_count; i++)
+        if (!_wcsicmp(local_rpc_endpoints[i], endpoint))
+            return RPC_S_OK;
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor, 1, &sd, nullptr))
         return GetLastError();
@@ -18,7 +20,8 @@ static inline RPC_STATUS local_rpc_listen(const WCHAR *endpoint, const WCHAR *de
     RPC_STATUS error = RpcServerUseProtseqEpExW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
                                                  (RPC_WSTR)endpoint, sd, &policy);
     LocalFree(sd);
-    endpoint_created = !error;
+    if (!error && local_rpc_endpoint_count < RTL_NUMBER_OF(local_rpc_endpoints))
+        local_rpc_endpoints[local_rpc_endpoint_count++] = endpoint;
     return error;
 }
 

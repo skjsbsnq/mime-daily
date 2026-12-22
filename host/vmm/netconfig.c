@@ -88,40 +88,73 @@ static void add_route(Config *c, uint32_t index, int family, const void *destina
 
 /* ------------------------------------------------------------ the resolver. */
 
-static void read_resolver(Config *c)
+static bool is_loopback_dns(int family, const uint8_t *b)
 {
-    FILE *f = fopen("/etc/resolv.conf", "r");
+    if (family == AF_INET) {
+        if (b[0] == 127)
+            return true;
+        return (b[0] | b[1] | b[2] | b[3]) == 0;
+    }
+    static const uint8_t zero6[16] = {};
+    static const uint8_t loop6[16] = {[15] = 1};
+    return !memcmp(b, zero6, 16) || !memcmp(b, loop6, 16);
+}
+
+static void add_dns_server(Config *c, int family, const uint8_t *bytes, uint32_t scope, bool allow_loopback)
+{
+    if (c->head.servers >= MIME_NET_MAX_DNS || (!allow_loopback && is_loopback_dns(family, bytes)))
+        return;
+    MimeNetAddr cand;
+    set_addr(&cand, family, bytes, scope);
+    for (uint32_t i = 0; i < c->head.servers; i++)
+        if (memcmp(&c->head.server[i], &cand, sizeof(cand)) == 0)
+            return;
+    c->head.server[c->head.servers++] = cand;
+}
+
+static void parse_dns_token(Config *c, const char *tok, bool allow_loopback)
+{
+    char value[80];
+    mime_strlcpy(value, tok, sizeof(value));
+    uint32_t scope = 0;
+    char *percent = strchr(value, '%');
+    if (percent) {
+        *percent = 0;
+        scope = if_nametoindex(percent + 1);
+        if (!scope)
+            scope = (uint32_t)strtoul(percent + 1, nullptr, 10);
+    }
+    uint8_t bytes[16];
+    if (inet_pton(AF_INET, value, bytes) == 1)
+        add_dns_server(c, AF_INET, bytes, 0, allow_loopback);
+    else if (inet_pton(AF_INET6, value, bytes) == 1)
+        add_dns_server(c, AF_INET6, bytes, scope, allow_loopback);
+}
+
+static void parse_resolv_file(Config *c, const char *path, bool read_domains, bool allow_loopback)
+{
+    FILE *f = fopen(path, "r");
     if (!f)
         return;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "#;")] = 0;
         char *save = nullptr;
         char *key = strtok_r(line, " \t\r\n", &save);
-        if (!key || key[0] == '#' || key[0] == ';')
+        if (!key)
             continue;
         if (!strcmp(key, "nameserver")) {
             char *value = strtok_r(nullptr, " \t\r\n", &save);
-            if (!value || c->head.servers >= MIME_NET_MAX_DNS)
-                continue;
-            uint32_t scope = 0;
-            char *percent = strchr(value, '%');
-            if (percent) {
-                *percent = 0;
-                scope = if_nametoindex(percent + 1);
-                if (!scope)
-                    scope = (uint32_t)strtoul(percent + 1, nullptr, 10);
-            }
-            uint8_t bytes[16];
-            if (inet_pton(AF_INET, value, bytes) == 1)
-                set_addr(&c->head.server[c->head.servers++], AF_INET, bytes, 0);
-            else if (inet_pton(AF_INET6, value, bytes) == 1)
-                set_addr(&c->head.server[c->head.servers++], AF_INET6, bytes, scope);
-        } else if (!strcmp(key, "domain")) {
-            char *value = strtok_r(nullptr, " \t\r\n", &save);
             if (value)
+                parse_dns_token(c, value, allow_loopback);
+        } else if (read_domains && !strcmp(key, "domain")) {
+            char *value = strtok_r(nullptr, " \t\r\n", &save);
+            if (value) {
+                c->head.search[0] = 0;
                 mime_strlcpy(c->head.domain, value, sizeof(c->head.domain));
-        } else if (!strcmp(key, "search")) {
-            /* the last search line wins, as in the host's resolver. */
+            }
+        } else if (read_domains && !strcmp(key, "search")) {
+            c->head.domain[0] = 0;
             c->head.search[0] = 0;
             for (char *value; (value = strtok_r(nullptr, " \t\r\n", &save));) {
                 size_t used = strlen(c->head.search);
@@ -134,6 +167,71 @@ static void read_resolver(Config *c)
         }
     }
     fclose(f);
+}
+
+#ifndef __APPLE__
+static bool file_value(const char *path, const char *key, char *out, size_t size);
+#endif
+
+static bool has_dns_server(const Config *c)
+{
+    for (uint32_t i = 0; i < c->head.servers; i++) {
+        const MimeNetAddr *a = &c->head.server[i];
+        const uint8_t *b = a->family == WIN_AF_INET ? a->data + 2 : a->data + 6;
+        size_t len = a->family == WIN_AF_INET ? 4 : 16;
+        for (size_t k = 0; k < len; k++)
+            if (b[k])
+                return true;
+    }
+    return false;
+}
+
+static void read_resolver(Config *c)
+{
+    /* Keep the host's stub resolver (e.g. systemd-resolved's 127.0.0.53) usable by the guest's DNS client, which
+       runs on host sockets, and keep it in the adapter DNS list returned by iphlpapi. */
+    parse_resolv_file(c, "/etc/resolv.conf", true, true);
+#ifndef __APPLE__
+    static const char *const upstreams[] = {
+        "/run/systemd/resolve/resolv.conf",
+        "/run/NetworkManager/resolv.conf",
+        "/run/NetworkManager/no-stub-resolv.conf",
+    };
+    for (size_t i = 0; !has_dns_server(c) && i < sizeof(upstreams) / sizeof(upstreams[0]); i++)
+        parse_resolv_file(c, upstreams[i], false, false);
+    if (!has_dns_server(c)) {
+        for (uint32_t i = 0; i < c->head.links && !has_dns_server(c); i++) {
+            if (c->links[i].flags & MIME_NET_IF_LOOPBACK)
+                continue;
+            char path[128], dns[256] = {};
+            snprintf(path, sizeof(path), "/run/NetworkManager/devices/%u", c->links[i].index);
+            if (!file_value(path, "dhcp4.domain_name_servers", dns, sizeof(dns))) {
+                snprintf(path, sizeof(path), "/run/systemd/netif/leases/%u", c->links[i].index);
+                file_value(path, "DNS", dns, sizeof(dns));
+            }
+            char *save = nullptr;
+            for (char *tok = strtok_r(dns, " ,\t\r\n", &save); tok; tok = strtok_r(nullptr, " ,\t\r\n", &save))
+                parse_dns_token(c, tok, false);
+        }
+    }
+#endif
+    if (!has_dns_server(c)) {
+        for (uint32_t i = 0; i < c->head.routes; i++) {
+            const MimeNetRoute *r = &c->routes[i];
+            if (r->prefix == 0 && r->gateway.family == WIN_AF_INET)
+                add_dns_server(c, AF_INET, r->gateway.data + 2, 0, false);
+        }
+    }
+    if (!has_dns_server(c)) {
+        for (uint32_t i = 0; i < c->head.links; i++) {
+            if (!(c->links[i].flags & MIME_NET_IF_LOOPBACK) && (c->links[i].flags & MIME_NET_IF_UP) &&
+                (c->links[i].flags & MIME_NET_IF_RUNNING)) {
+                static const uint8_t fallback_dns[4] = {1, 1, 1, 1};
+                add_dns_server(c, AF_INET, fallback_dns, 0, false);
+                break;
+            }
+        }
+    }
 }
 
 #ifdef __APPLE__

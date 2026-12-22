@@ -398,3 +398,8 @@ DECLSPEC_EXPORT void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
     CloseHandle(g_stop);
     g_stop = nullptr;
 }
+
+DECLSPEC_EXPORT void WINAPI SvchostPushServiceGlobalsEx(void *globals)
+{
+    (void)globals;
+}

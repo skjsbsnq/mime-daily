@@ -5,6 +5,7 @@
  * - Private COM service objects (CLSID_NetworkListManagerService) and local authenticated IPC backend for netprofm.dll.
  */
 #include "netprofmsvc.h"
+#include <mime/win32/objidl.h>
 
 #define NCSI_REG_PATH    L"SYSTEM\\CurrentControlSet\\Services\\NlaSvc\\Parameters\\Internet"
 #define PROFILES_REG_KEY L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles"
@@ -1066,12 +1067,17 @@ typedef struct NP_INTERFACE_INFO {
     ULONG Cost;
 } NP_INTERFACE_INFO;
 
-typedef struct NP_OBJECT {
+typedef struct NP_OBJECT NP_OBJECT;
+typedef struct NP_MANAGER NP_MANAGER;
+typedef struct NP_CONN_POINT NP_CONN_POINT;
+
+struct NP_OBJECT {
     const void *const *Table;
     LIST_ENTRY Links;
     LONG Refs;
     const GUID *Iid;
-} NP_OBJECT;
+    void (*Destroy)(NP_OBJECT *);
+};
 
 typedef struct NP_INTERFACE {
     NP_OBJECT Object;
@@ -1126,8 +1132,11 @@ static ULONG STDMETHODCALLTYPE object_release(NP_OBJECT *o)
     if (!refs)
         RemoveEntryList(&o->Links);
     ReleaseSRWLockExclusive(&g_lock);
-    if (!refs)
+    if (!refs) {
+        if (o->Destroy)
+            o->Destroy(o);
         LocalFree(o);
+    }
     return (ULONG)refs;
 }
 
@@ -1376,8 +1385,439 @@ static HRESULT STDMETHODCALLTYPE manager_cost(NP_OBJECT *m, ULONG *out)
     return hr;
 }
 
+#define NP_CP_COUNT 6
+
+typedef struct NP_SINK_NODE {
+  LIST_ENTRY Link;
+  IUnknown *Sink;
+  DWORD Cookie;
+} NP_SINK_NODE;
+
+struct NP_CONN_POINT {
+  NP_OBJECT Object;
+  NP_MANAGER *Manager;
+  GUID EventIid;
+  LIST_ENTRY Sinks;
+  DWORD NextCookie;
+};
+
+struct NP_MANAGER {
+  NP_OBJECT Object;
+  const void *const *CpcTable;
+  NP_CONN_POINT *Points[NP_CP_COUNT];
+};
+
+typedef struct NP_ENUM_CPS {
+  NP_OBJECT Object;
+  ULONG At;
+  ULONG Count;
+  NP_CONN_POINT *Items[NP_CP_COUNT];
+} NP_ENUM_CPS;
+
+typedef struct NP_ENUM_CONNS {
+  NP_OBJECT Object;
+  ULONG At;
+  ULONG Count;
+  CONNECTDATA Items[];
+} NP_ENUM_CONNS;
+
+static const GUID *const g_cp_iids[NP_CP_COUNT] = {
+  &IID_INotifyNetworkListManagerEventsPrivate,
+  &IID_INotifyNetworkEventsPrivate,
+  &IID_INotifyNetworkSignatureEventsPrivate,
+  &IID_INotifyNetworkInterfaceEventsPrivate,
+  &IID_INotifyNetworkGlobalCostEventsPrivate,
+  &IID_INotifyNetworkGlobalStateEventsPrivate,
+};
+
+static const void *const g_cpc_table[5];
+static const void *const g_cp_table[8];
+static const void *const g_enum_cps_table[7];
+static const void *const g_enum_conns_table[7];
+
+static void enum_conns_destroy(NP_OBJECT *o) {
+  NP_ENUM_CONNS *e = (NP_ENUM_CONNS *)o;
+  for (ULONG i = 0; i < e->Count; i++) {
+    if (e->Items[i].pUnk)
+      e->Items[i].pUnk->lpVtbl->Release(e->Items[i].pUnk);
+  }
+}
+
+static NP_ENUM_CONNS *enum_conns_new(const CONNECTDATA *items, ULONG count,
+                                     ULONG at) {
+  NP_ENUM_CONNS *e = object_new(sizeof(*e) + count * sizeof(*items),
+                                g_enum_conns_table, &IID_IEnumConnections);
+  if (!e)
+    return nullptr;
+  e->Object.Destroy = enum_conns_destroy;
+  e->At = at;
+  e->Count = count;
+  for (ULONG i = 0; i < count; i++) {
+    e->Items[i] = items[i];
+    if (e->Items[i].pUnk)
+      e->Items[i].pUnk->lpVtbl->AddRef(e->Items[i].pUnk);
+  }
+  return e;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_conns_next(NP_ENUM_CONNS *e, ULONG count,
+                                                 CONNECTDATA *out,
+                                                 ULONG *fetched) {
+  if (!out || (!fetched && count != 1))
+    return E_POINTER;
+  AcquireSRWLockExclusive(&g_lock);
+  ULONG at = e->At;
+  ULONG avail = e->Count - at < count ? e->Count - at : count;
+  e->At += avail;
+  ReleaseSRWLockExclusive(&g_lock);
+  for (ULONG i = 0; i < avail; i++) {
+    out[i] = e->Items[at + i];
+    if (out[i].pUnk)
+      out[i].pUnk->lpVtbl->AddRef(out[i].pUnk);
+  }
+  if (fetched)
+    *fetched = avail;
+  return avail == count ? S_OK : S_FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_conns_skip(NP_ENUM_CONNS *e,
+                                                 ULONG count) {
+  AcquireSRWLockExclusive(&g_lock);
+  ULONG avail = e->Count - e->At < count ? e->Count - e->At : count;
+  e->At += avail;
+  ReleaseSRWLockExclusive(&g_lock);
+  return avail == count ? S_OK : S_FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_conns_reset(NP_ENUM_CONNS *e) {
+  AcquireSRWLockExclusive(&g_lock);
+  e->At = 0;
+  ReleaseSRWLockExclusive(&g_lock);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_conns_clone(NP_ENUM_CONNS *e,
+                                                  IEnumConnections **out) {
+  if (!out)
+    return E_POINTER;
+  *out = (IEnumConnections *)enum_conns_new(e->Items, e->Count, e->At);
+  return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+static const void *const g_enum_conns_table[7] = {
+  object_qi,        object_addref,    object_release,  enum_conns_next,
+  enum_conns_skip,  enum_conns_reset, enum_conns_clone,
+};
+
+static void cp_destroy(NP_OBJECT *o) {
+  NP_CONN_POINT *cp = (NP_CONN_POINT *)o;
+  LIST_ENTRY dead;
+  InitializeListHead(&dead);
+  AcquireSRWLockExclusive(&g_lock);
+  while (!IsListEmpty(&cp->Sinks)) {
+    LIST_ENTRY *e = RemoveHeadList(&cp->Sinks);
+    InsertTailList(&dead, e);
+  }
+  ReleaseSRWLockExclusive(&g_lock);
+  while (!IsListEmpty(&dead)) {
+    NP_SINK_NODE *n = CONTAINING_RECORD(RemoveHeadList(&dead), NP_SINK_NODE,
+                                        Link);
+    if (n->Sink)
+      n->Sink->lpVtbl->Release(n->Sink);
+    LocalFree(n);
+  }
+}
+
+static HRESULT STDMETHODCALLTYPE cp_get_interface(NP_CONN_POINT *cp,
+                                                  GUID *out) {
+  if (!out)
+    return E_POINTER;
+  *out = cp->EventIid;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE
+cp_get_container(NP_CONN_POINT *cp, IConnectionPointContainer **out) {
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  AcquireSRWLockExclusive(&g_lock);
+  NP_MANAGER *m = cp->Manager;
+  if (m && InterlockedIncrement(&m->Object.Refs) > 1) {
+    *out = (IConnectionPointContainer *)&m->CpcTable;
+  }
+  else {
+    if (m)
+      InterlockedDecrement(&m->Object.Refs);
+    m = nullptr;
+  }
+  ReleaseSRWLockExclusive(&g_lock);
+  return m ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_READY);
+}
+
+static HRESULT set_proxy_blanket(IUnknown *proxy)
+{
+  HRESULT hr = CoSetProxyBlanket(
+    proxy, 0xFFFFFFFFu, 0u, (OLECHAR *)(LONG_PTR)-1, 0u, 3u, nullptr, 0x20u);
+  return hr == E_NOINTERFACE ? S_OK : hr;
+}
+
+static HRESULT STDMETHODCALLTYPE cp_advise(NP_CONN_POINT *cp, IUnknown *unk,
+                                           DWORD *cookie)
+{
+  if (!cookie)
+    return E_POINTER;
+  *cookie = 0;
+  if (!unk)
+    return E_INVALIDARG;
+  HRESULT imp = CoImpersonateClient();
+  BOOL impersonated = (imp == S_OK);
+  if (FAILED(imp) && imp != (HRESULT)0x80010117L)
+    return imp;
+  set_proxy_blanket(unk);
+  void *sink = nullptr;
+  HRESULT hr = unk->lpVtbl->QueryInterface(unk, &cp->EventIid, &sink);
+  if (hr == E_NOINTERFACE)
+    hr = CONNECT_E_CANNOTCONNECT;
+  if (SUCCEEDED(hr))
+    set_proxy_blanket((IUnknown *)sink);
+  if (impersonated)
+    CoRevertToSelf();
+  if (FAILED(hr))
+    return hr;
+  NP_SINK_NODE *node = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(*node));
+  if (!node) {
+    ((IUnknown *)sink)->lpVtbl->Release((IUnknown *)sink);
+    return E_OUTOFMEMORY;
+  }
+  node->Sink = (IUnknown *)sink;
+  AcquireSRWLockExclusive(&g_lock);
+  for (;;) {
+    DWORD c = cp->NextCookie++;
+    if (c == 0 || c == (DWORD)-1)
+      continue;
+    node->Cookie = c;
+    break;
+  }
+  InsertTailList(&cp->Sinks, &node->Link);
+  ReleaseSRWLockExclusive(&g_lock);
+  *cookie = node->Cookie;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE cp_unadvise(NP_CONN_POINT *cp, DWORD cookie) {
+  NP_SINK_NODE *found = nullptr;
+  AcquireSRWLockExclusive(&g_lock);
+  for (LIST_ENTRY *e = cp->Sinks.Flink; e != &cp->Sinks; e = e->Flink) {
+    NP_SINK_NODE *n = CONTAINING_RECORD(e, NP_SINK_NODE, Link);
+    if (n->Cookie == cookie) {
+      RemoveEntryList(&n->Link);
+      found = n;
+      break;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_lock);
+  if (!found)
+    return (HRESULT)0x80070490L;
+  if (found->Sink)
+    found->Sink->lpVtbl->Release(found->Sink);
+  LocalFree(found);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE cp_enum_connections(NP_CONN_POINT *cp,
+                                                     IEnumConnections **out) {
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  AcquireSRWLockExclusive(&g_lock);
+  ULONG count = 0;
+  for (LIST_ENTRY *e = cp->Sinks.Flink; e != &cp->Sinks; e = e->Flink)
+    count++;
+  CONNECTDATA *items = count ? LocalAlloc(LMEM_FIXED, count * sizeof(*items))
+                             : nullptr;
+  if (count && !items) {
+    ReleaseSRWLockExclusive(&g_lock);
+    return E_OUTOFMEMORY;
+  }
+  ULONG n = 0;
+  for (LIST_ENTRY *e = cp->Sinks.Flink; e != &cp->Sinks; e = e->Flink) {
+    NP_SINK_NODE *node = CONTAINING_RECORD(e, NP_SINK_NODE, Link);
+    items[n].pUnk = node->Sink;
+    items[n].dwCookie = node->Cookie;
+    if (items[n].pUnk)
+      items[n].pUnk->lpVtbl->AddRef(items[n].pUnk);
+    n++;
+  }
+  ReleaseSRWLockExclusive(&g_lock);
+  NP_ENUM_CONNS *en = enum_conns_new(items, n, 0);
+  for (ULONG i = 0; i < n; i++) {
+    if (items[i].pUnk)
+      items[i].pUnk->lpVtbl->Release(items[i].pUnk);
+  }
+  if (items)
+    LocalFree(items);
+  if (!en)
+    return E_OUTOFMEMORY;
+  *out = (IEnumConnections *)en;
+  return S_OK;
+}
+
+static const void *const g_cp_table[8] = {
+  object_qi,       object_addref,  object_release,      cp_get_interface,
+  cp_get_container, cp_advise,     cp_unadvise,         cp_enum_connections,
+};
+
+static void enum_cps_destroy(NP_OBJECT *o) {
+  NP_ENUM_CPS *e = (NP_ENUM_CPS *)o;
+  for (ULONG i = 0; i < e->Count; i++) {
+    if (e->Items[i])
+      object_release(&e->Items[i]->Object);
+  }
+}
+
+static NP_ENUM_CPS *enum_cps_new(NP_CONN_POINT *const *items, ULONG count,
+                                 ULONG at) {
+  NP_ENUM_CPS *e =
+      object_new(sizeof(*e), g_enum_cps_table, &IID_IEnumConnectionPoints);
+  if (!e)
+    return nullptr;
+  e->Object.Destroy = enum_cps_destroy;
+  e->At = at;
+  e->Count = count;
+  for (ULONG i = 0; i < count; i++) {
+    e->Items[i] = items[i];
+    object_addref(&items[i]->Object);
+  }
+  return e;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_cps_next(NP_ENUM_CPS *e, ULONG count,
+                                               IConnectionPoint **out,
+                                               ULONG *fetched) {
+  if (!out || (!fetched && count != 1))
+    return E_POINTER;
+  AcquireSRWLockExclusive(&g_lock);
+  ULONG at = e->At;
+  ULONG avail = e->Count - at < count ? e->Count - at : count;
+  e->At += avail;
+  ReleaseSRWLockExclusive(&g_lock);
+  for (ULONG i = 0; i < avail; i++) {
+    object_addref(&e->Items[at + i]->Object);
+    out[i] = (IConnectionPoint *)e->Items[at + i];
+  }
+  if (fetched)
+    *fetched = avail;
+  return avail == count ? S_OK : S_FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_cps_skip(NP_ENUM_CPS *e, ULONG count) {
+  AcquireSRWLockExclusive(&g_lock);
+  ULONG avail = e->Count - e->At < count ? e->Count - e->At : count;
+  e->At += avail;
+  ReleaseSRWLockExclusive(&g_lock);
+  return avail == count ? S_OK : S_FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_cps_reset(NP_ENUM_CPS *e) {
+  AcquireSRWLockExclusive(&g_lock);
+  e->At = 0;
+  ReleaseSRWLockExclusive(&g_lock);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE enum_cps_clone(NP_ENUM_CPS *e,
+                                                IEnumConnectionPoints **out) {
+  if (!out)
+    return E_POINTER;
+  *out = (IEnumConnectionPoints *)enum_cps_new(e->Items, e->Count, e->At);
+  return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+static const void *const g_enum_cps_table[7] = {
+  object_qi,      object_addref,  object_release, enum_cps_next,
+  enum_cps_skip,  enum_cps_reset, enum_cps_clone,
+};
+
+static HRESULT STDMETHODCALLTYPE manager_qi(NP_MANAGER *m, REFIID iid,
+                                            void **out) {
+  if (!out)
+    return E_POINTER;
+  if (IsEqualGUID(iid, &IID_IUnknown) ||
+      IsEqualGUID(iid, &IID_INetworkListManagerPrivate)) {
+    InterlockedIncrement(&m->Object.Refs);
+    *out = &m->Object;
+    return S_OK;
+  }
+  if (IsEqualGUID(iid, &IID_IConnectionPointContainer)) {
+    InterlockedIncrement(&m->Object.Refs);
+    *out = &m->CpcTable;
+    return S_OK;
+  }
+  *out = nullptr;
+  return E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE cpc_qi(void *self, REFIID iid, void **out) {
+  return manager_qi(CONTAINING_RECORD(self, NP_MANAGER, CpcTable), iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE cpc_addref(void *self) {
+  return object_addref(&CONTAINING_RECORD(self, NP_MANAGER, CpcTable)->Object);
+}
+
+static ULONG STDMETHODCALLTYPE cpc_release(void *self) {
+  return object_release(&CONTAINING_RECORD(self, NP_MANAGER, CpcTable)->Object);
+}
+
+static HRESULT STDMETHODCALLTYPE
+cpc_enum_points(void *self, IEnumConnectionPoints **out) {
+  if (!out)
+    return E_POINTER;
+  NP_MANAGER *m = CONTAINING_RECORD(self, NP_MANAGER, CpcTable);
+  *out = (IEnumConnectionPoints *)enum_cps_new(m->Points, NP_CP_COUNT, 0);
+  return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT STDMETHODCALLTYPE cpc_find_point(void *self, REFIID iid,
+                                                IConnectionPoint **out) {
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  NP_MANAGER *m = CONTAINING_RECORD(self, NP_MANAGER, CpcTable);
+  for (ULONG i = 0; i < NP_CP_COUNT; i++) {
+    if (IsEqualGUID(iid, &m->Points[i]->EventIid)) {
+      object_addref(&m->Points[i]->Object);
+      *out = (IConnectionPoint *)m->Points[i];
+      return S_OK;
+    }
+  }
+  return CONNECT_E_NOCONNECTION;
+}
+
+static const void *const g_cpc_table[5] = {
+  cpc_qi, cpc_addref, cpc_release, cpc_enum_points, cpc_find_point,
+};
+
+static void manager_destroy(NP_OBJECT *o) {
+  NP_MANAGER *m = (NP_MANAGER *)o;
+  NP_CONN_POINT *points[NP_CP_COUNT];
+  AcquireSRWLockExclusive(&g_lock);
+  for (ULONG i = 0; i < NP_CP_COUNT; i++) {
+    points[i] = m->Points[i];
+    if (points[i])
+      points[i]->Manager = nullptr;
+    m->Points[i] = nullptr;
+  }
+  ReleaseSRWLockExclusive(&g_lock);
+  for (ULONG i = 0; i < NP_CP_COUNT; i++) {
+    if (points[i])
+      object_release(&points[i]->Object);
+  }
+}
+
 static const void *const g_manager_table[MANAGER_METHODS] = {
-    object_qi,       object_addref,   object_release,  not_implemented, not_implemented,
+    manager_qi,      object_addref,   object_release,  not_implemented, not_implemented,
     [MANAGER_ENUM_NETWORK_INTERFACES] = manager_enum,
     not_implemented, not_implemented, not_implemented, not_implemented, not_implemented,
     not_implemented, not_implemented, not_implemented, not_implemented,
@@ -1391,13 +1831,35 @@ static const void *const g_manager_table[MANAGER_METHODS] = {
     not_implemented, not_implemented, not_implemented, not_implemented,
 };
 
-HRESULT NpManagerCreate(REFIID iid, void **out)
-{
-    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_INetworkListManagerPrivate))
-        return E_NOINTERFACE;
-    NP_OBJECT *m = object_new(sizeof(*m), g_manager_table, &IID_INetworkListManagerPrivate);
-    if (!m)
-        return E_OUTOFMEMORY;
-    *out = m;
-    return S_OK;
+HRESULT NpManagerCreate(REFIID iid, void **out) {
+  if (!IsEqualGUID(iid, &IID_IUnknown) &&
+      !IsEqualGUID(iid, &IID_INetworkListManagerPrivate) &&
+      !IsEqualGUID(iid, &IID_IConnectionPointContainer)) {
+    return E_NOINTERFACE;
+  }
+  NP_MANAGER *m =
+      object_new(sizeof(*m), g_manager_table, &IID_INetworkListManagerPrivate);
+  if (!m)
+    return E_OUTOFMEMORY;
+  m->Object.Destroy = manager_destroy;
+  m->CpcTable = g_cpc_table;
+  for (ULONG i = 0; i < NP_CP_COUNT; i++) {
+    NP_CONN_POINT *cp =
+        object_new(sizeof(*cp), g_cp_table, &IID_IConnectionPoint);
+    if (!cp) {
+      object_release(&m->Object);
+      return E_OUTOFMEMORY;
+    }
+    cp->Object.Destroy = cp_destroy;
+    cp->Manager = m;
+    cp->EventIid = *g_cp_iids[i];
+    InitializeListHead(&cp->Sinks);
+    cp->NextCookie = 1;
+    m->Points[i] = cp;
+  }
+  if (IsEqualGUID(iid, &IID_IConnectionPointContainer))
+    *out = &m->CpcTable;
+  else
+    *out = &m->Object;
+  return S_OK;
 }

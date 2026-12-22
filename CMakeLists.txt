@@ -955,6 +955,7 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(includes_winhttp guest/lib)
     set(libs_winhttp ${MIME_LIB_${arch}}/ws2_32.lib)
     set(libs_wsock32 ${MIME_LIB_${arch}}/ws2_32.lib)
+    set(libs_mswsock ${MIME_LIB_${arch}}/ws2_32.lib)
     set(libs_wersvc ${MIME_LIB_${arch}}/advapi32.lib)
     set(libs_dnsapi ${MIME_LIB_${arch}}/ws2_32.lib ${MIME_LIB_${arch}}/rpcrt4.lib)
     set(objects_wininet ${arch}-lib-png:guest/lib/png/inflate.c)
@@ -1525,6 +1526,7 @@ mime_dll(user32 x86 BASE 0x72000000 SOURCES ${sources} OBJECTS x86-chkstk x86-li
 mime_dll(imageres x86 BASE 0x71a00000 ENTRY /noentry NOIMPLIB DEF ${CMAKE_SOURCE_DIR}/guest/imageres/imageres.def)
 
 set(all_five ntdll kernel32 user32 gdi32 win32u)
+set(mswsock_imports ntdll kernel32 ws2_32)
 set(MIME_X86_DLLS
     shlwapi:0x71900000:all_five shell32:0x71780000:shell32_imports winmm:0x71680000:all_five version:0x71600000:all_five
     advapi32:0x71400000:all_five sechost:0x71380000:base ws2_32:0x71280000:all_five uxtheme:0x71180000:all_five
@@ -1538,7 +1540,7 @@ set(MIME_X86_DLLS
     dinput8:0x6e800000:all_five dinput:0x6e700000:all_five hid:0x6e680000:base xinput1_4:0x6e600000:xinput
     xinput1_3:0x6e580000:xinput xinput1_2:0x6e500000:xinput xinput1_1:0x6e480000:xinput xinput9_1_0:0x6e400000:base
     winhttp:0x6e300000:http windows_storage:0x6e200000:storage_imports explorerframe:0x6e100000:explorerframe_imports ieframe:0x6e080000:ieframe_imports
-    dwmapi:0x6e000000:all_five prntvpt:0x6df80000:all_five psapi:0x6df00000:base lz32:0x6de80000:base wsock32:0x6de00000:http mswsock:0x6dd80000:base
+    dwmapi:0x6e000000:all_five prntvpt:0x6df80000:all_five psapi:0x6df00000:base lz32:0x6de80000:base wsock32:0x6de00000:http mswsock:0x6dd80000:mswsock_imports
     propsys:0x6dc00000:propsys_imports shcore:0x6db80000:shcore_imports powrprof:0x6db00000:all_five
     bcryptprimitives:0x6da80000:all_five pdh:0x6da00000:all_five wevtapi:0x6d980000:all_five tbs:0x6d900000:all_five
     ncrypt:0x6d880000:ncrypt_imports credui:0x6d800000:all_five cryptui:0x6d780000:all_five ndfapi:0x6d700000:all_five

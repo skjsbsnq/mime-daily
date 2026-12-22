@@ -254,9 +254,16 @@ void DnsCacheCheckNetworkChange(void)
 
 /* ------------------------------------------------------------------ the wire */
 
-typedef enum { EXCHANGE_ANSWER, EXCHANGE_TIMEOUT, EXCHANGE_FAILED, EXCHANGE_CANCELLED } EXCHANGE;
-
-static const DWORD retry_timeouts[] = {1000, 1000, 2000, 4000, 4000};
+typedef struct {
+  const char *name;
+  WORD type;
+  WORD id;
+  ULONGLONG options;
+  volatile LONG *cancelled;
+  BYTE query[512];
+  int length;
+  BYTE *buffer;
+} DNS_EXCHANGE;
 
 static WORD random_id(void)
 {
@@ -273,169 +280,121 @@ static WORD random_id(void)
     return id;
 }
 
-/* waits for a socket in slices so that a cancelled query leaves soon: 1 ready, 0 time is up, -1 cancelled. */
-static int wait_socket(SOCKET s, BOOL for_write, ULONGLONG until, volatile LONG *cancelled)
+static BOOL wait_ready(WSAPOLLFD *fds, int count, ULONGLONG until,
+                       volatile LONG *cancelled)
 {
-    for (;;) {
-        if (cancelled && *cancelled)
-            return -1;
-        ULONGLONG now = GetTickCount64();
-        if (now >= until)
-            return 0;
-        ULONGLONG left = until - now;
-        if (left > 50)
-            left = 50;
-        fd_set set;
-        FD_ZERO(&set);
-        FD_SET(s, &set);
-        TIMEVAL tv = {0, (long)left * 1000};
-        int r = for_write ? select(0, nullptr, &set, nullptr, &tv) : select(0, &set, nullptr, nullptr, &tv);
-        if (r > 0)
-            return 1;
-        if (r < 0)
-            return 0;
+  while (!cancelled || !*cancelled) {
+    ULONGLONG now = GetTickCount64();
+    if (now >= until) {
+      break;
     }
+    int left = (int)(until - now);
+    int wait = cancelled && left > 50 ? 50 : left;
+    int ready = WSAPoll(fds, count, wait);
+    if (ready != 0) {
+      return ready > 0;
+    }
+  }
+  return FALSE;
 }
 
-static EXCHANGE udp_exchange(const DNS_SERVER *server, const BYTE *query, int query_length, WORD id, const char *name,
-                             WORD type, DWORD timeout, volatile LONG *cancelled, BYTE *buffer, DNS_ANSWER *answer,
-                             BOOL *truncated, int *message_length)
+static SOCKET open_server(const DNS_SERVER *server, int type)
 {
-    const SOCKADDR *to = (const SOCKADDR *)server->address;
-    SOCKET s = socket(to->sa_family, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET)
-        return EXCHANGE_FAILED;
-    u_long nonblocking = 1;
-    ioctlsocket(s, FIONBIO, &nonblocking);
-    EXCHANGE result = EXCHANGE_FAILED;
-    if (sendto(s, (const char *)query, query_length, 0, to, server->length) == query_length) {
-        ULONGLONG until = GetTickCount64() + timeout;
-        result = EXCHANGE_TIMEOUT;
-        for (;;) {
-            int ready = wait_socket(s, FALSE, until, cancelled);
-            if (ready < 0) {
-                result = EXCHANGE_CANCELLED;
-                break;
-            }
-            if (!ready)
-                break;
-            int n = recv(s, (char *)buffer, 4096, 0);
-            if (n < 0) {
-                /* a refused port is reported to the sender of the datagram on some hosts. */
-                if (WSAGetLastError() == WSAECONNRESET)
-                    continue;
-                result = EXCHANGE_FAILED;
-                break;
-            }
-            DNS_ANSWER parsed = {};
-            if (DnsWireParse(buffer, n, id, name, type, truncated, &parsed)) {
-                *answer = parsed;
-                *message_length = n;
-                result = EXCHANGE_ANSWER;
-                break;
-            }
-        }
+  const SOCKADDR *to = (const SOCKADDR *)server->address;
+  SOCKET s = socket(to->sa_family, type, 0);
+  if (s == INVALID_SOCKET) {
+    return s;
+  }
+
+  u_long nonblocking = 1;
+  if (!ioctlsocket(s, FIONBIO, &nonblocking)) {
+    if (!connect(s, to, server->length)) {
+      return s;
     }
-    closesocket(s);
-    return result;
+    int error = WSAGetLastError();
+    if (type == SOCK_STREAM &&
+        (error == WSAEWOULDBLOCK || error == WSAEINPROGRESS)) {
+      return s;
+    }
+  }
+  closesocket(s);
+  return INVALID_SOCKET;
 }
 
-static BOOL send_all(SOCKET s, const BYTE *data, int length, ULONGLONG until, volatile LONG *cancelled)
+static BOOL transfer(SOCKET s, BOOL write, BYTE *data, int length,
+                     ULONGLONG until, volatile LONG *cancelled)
 {
-    while (length > 0) {
-        int ready = wait_socket(s, TRUE, until, cancelled);
-        if (ready <= 0)
-            return FALSE;
-        int n = send(s, (const char *)data, length, 0);
-        if (n < 0) {
-            if (WSAGetLastError() == WSAEWOULDBLOCK)
-                continue;
-            return FALSE;
-        }
-        data += n;
-        length -= n;
+  WSAPOLLFD fd = {s, write ? POLLWRNORM : POLLRDNORM, 0};
+  while (length > 0) {
+    if (!wait_ready(&fd, 1, until, cancelled)) {
+      return FALSE;
     }
-    return TRUE;
+    int n = write ? send(s, (const char *)data, length, 0)
+                  : recv(s, (char *)data, length, 0);
+    if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+      continue;
+    }
+    if (n <= 0) {
+      return FALSE;
+    }
+    data += n;
+    length -= n;
+  }
+  return TRUE;
 }
 
-static BOOL receive_all(SOCKET s, BYTE *data, int length, ULONGLONG until, volatile LONG *cancelled)
+static void save_transport(const DNS_EXCHANGE *q, DNS_ANSWER *answer,
+                           const DNS_SERVER *server, SOCKET s, BOOL tcp)
 {
-    while (length > 0) {
-        int ready = wait_socket(s, FALSE, until, cancelled);
-        if (ready <= 0)
-            return FALSE;
-        int n = recv(s, (char *)data, length, 0);
-        if (n == 0)
-            return FALSE;
-        if (n < 0) {
-            if (WSAGetLastError() == WSAEWOULDBLOCK)
-                continue;
-            return FALSE;
-        }
-        data += n;
-        length -= n;
-    }
-    return TRUE;
+  if (!(q->options & DNS_QUERY_RETURN_MESSAGE))
+    return;
+
+  DNS_TRANSPORT *t = &answer->transport;
+  t->tcp = tcp;
+  if (server->length > 0 && server->length <= (int)sizeof(t->remote.address)) {
+    t->remote.length = server->length;
+    memcpy(t->remote.address, server->address, server->length);
+  }
+  t->local.length = sizeof(t->local.address);
+  if (getsockname(s, (SOCKADDR *)t->local.address, &t->local.length))
+    t->local.length = 0;
 }
 
-static EXCHANGE tcp_exchange(const DNS_SERVER *server, const BYTE *query, int query_length, WORD id, const char *name,
-                             WORD type, DWORD timeout, volatile LONG *cancelled, BYTE *buffer, DNS_ANSWER *answer,
-                             BOOL *truncated, int *message_length)
+static int tcp_exchange(const DNS_EXCHANGE *q, const DNS_SERVER *server,
+                        ULONGLONG until, DNS_ANSWER *answer)
 {
-    const SOCKADDR *to = (const SOCKADDR *)server->address;
-    SOCKET s = socket(to->sa_family, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET)
-        return EXCHANGE_FAILED;
-    u_long nonblocking = 1;
-    ioctlsocket(s, FIONBIO, &nonblocking);
-    EXCHANGE result = EXCHANGE_FAILED;
-    ULONGLONG until = GetTickCount64() + timeout;
-    if (connect(s, to, server->length) && WSAGetLastError() != WSAEWOULDBLOCK && WSAGetLastError() != WSAEINPROGRESS)
-        goto done;
-    int ready = wait_socket(s, TRUE, until, cancelled);
-    if (ready < 0) {
-        result = EXCHANGE_CANCELLED;
-        goto done;
-    }
-    if (ready == 0) {
-        result = EXCHANGE_TIMEOUT;
-        goto done;
-    }
-    int failure = 0, size = sizeof(failure);
-    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&failure, &size) || failure)
-        goto done;
-    BYTE framed[2 + 512];
-    if (query_length > 512)
-        goto done;
-    framed[0] = (BYTE)(query_length >> 8);
-    framed[1] = (BYTE)query_length;
-    memcpy(framed + 2, query, (SIZE_T)query_length);
-    if (!send_all(s, framed, query_length + 2, until, cancelled))
-        goto done;
-    for (;;) {
-        BYTE prefix[2];
-        if (!receive_all(s, prefix, 2, until, cancelled)) {
-            result = cancelled && *cancelled ? EXCHANGE_CANCELLED : EXCHANGE_TIMEOUT;
-            goto done;
+  SOCKET s = open_server(server, SOCK_STREAM);
+  if (s == INVALID_SOCKET) {
+    return 0;
+  }
+  BYTE frame[2 + sizeof(q->query)];
+  frame[0] = (BYTE)(q->length >> 8);
+  frame[1] = (BYTE)q->length;
+  memcpy(frame + 2, q->query, q->length);
+
+  int length = 0;
+  if (transfer(s, TRUE, frame, q->length + 2, until, q->cancelled)) {
+    while (transfer(s, FALSE, frame, 2, until, q->cancelled)) {
+      int n = (frame[0] << 8) | frame[1];
+      if (n < 12 || !transfer(s, FALSE, q->buffer, n, until, q->cancelled)) {
+        break;
+      }
+      BOOL truncated;
+      if (DnsWireParse(q->buffer, n, q->id, q->name, q->type, &truncated,
+                       answer)) {
+        if (truncated && !(q->options & DNS_QUERY_ACCEPT_TRUNCATED_RESPONSE)) {
+          DnsAnswerFree(answer);
         }
-        int n = (prefix[0] << 8) | prefix[1];
-        if (n < 12 || n > MESSAGE_SIZE)
-            goto done;
-        if (!receive_all(s, buffer, n, until, cancelled)) {
-            result = cancelled && *cancelled ? EXCHANGE_CANCELLED : EXCHANGE_TIMEOUT;
-            goto done;
+        else {
+          length = n;
+          save_transport(q, answer, server, s, TRUE);
         }
-        DNS_ANSWER parsed = {};
-        if (DnsWireParse(buffer, n, id, name, type, truncated, &parsed)) {
-            *answer = parsed;
-            *message_length = n;
-            result = EXCHANGE_ANSWER;
-            goto done;
-        }
+        break;
+      }
     }
-done:
-    closesocket(s);
-    return result;
+  }
+  closesocket(s);
+  return length;
 }
 
 static void set_message(DNS_ANSWER *answer, const BYTE *message, int length)
@@ -447,89 +406,192 @@ static void set_message(DNS_ANSWER *answer, const BYTE *message, int length)
         memcpy(answer->message, message, (SIZE_T)length);
 }
 
-/* asks the servers for a name, in rounds with the timeouts windows gives them. */
-static DNS_STATUS wire_query(const DNS_CONFIG *config, const char *name, WORD type, ULONGLONG options,
+static BOOL retry_server(DNS_STATUS status)
+{
+  return status == DNS_ERROR_RCODE_SERVER_FAILURE ||
+         status == DNS_ERROR_RCODE_REFUSED ||
+         status == DNS_ERROR_RCODE_NOT_IMPLEMENTED ||
+         status == DNS_ERROR_RCODE_FORMAT_ERROR;
+}
+
+static int receive_udp(const DNS_EXCHANGE *q, const DNS_SERVER *server,
+                       SOCKET s, ULONGLONG deadline, DNS_ANSWER *answer)
+{
+  int n = recv(s, (char *)q->buffer, MESSAGE_SIZE, 0);
+  if (n < 0) {
+    return WSAGetLastError() == WSAEWOULDBLOCK ? 0 : -1;
+  }
+  BOOL truncated;
+  if (!DnsWireParse(q->buffer, n, q->id, q->name, q->type, &truncated,
+                    answer)) {
+    return 0;
+  }
+  if (!truncated || (q->options & DNS_QUERY_ACCEPT_TRUNCATED_RESPONSE)) {
+    save_transport(q, answer, server, s, FALSE);
+    return n;
+  }
+
+  DnsAnswerFree(answer);
+  ULONGLONG until = GetTickCount64() + 5000;
+  if (until > deadline) {
+    until = deadline;
+  }
+  n = tcp_exchange(q, server, until, answer);
+  return n ? n : -1;
+}
+
+typedef struct {
+  WSAPOLLFD fds[DNS_MAX_SERVERS];
+  int tried;
+  int active;
+} UDP_SOCKETS;
+
+static void close_udp(UDP_SOCKETS *udp, int i)
+{
+  if (udp->fds[i].fd != INVALID_SOCKET) {
+    closesocket(udp->fds[i].fd);
+    udp->fds[i].fd = INVALID_SOCKET;
+    udp->active--;
+  }
+}
+
+static void send_udp(const DNS_CONFIG *config, const DNS_EXCHANGE *q,
+                     UDP_SOCKETS *udp, BOOL all)
+{
+  int first = all ? 0 : udp->tried;
+  if (first == config->server_count) {
+    do {
+      first--;
+    } while (first && udp->fds[first].fd == INVALID_SOCKET);
+  }
+  for (int i = first; i < config->server_count; i++) {
+    if (i == udp->tried) {
+      SOCKET s = open_server(&config->servers[i], SOCK_DGRAM);
+      udp->fds[udp->tried++] = (WSAPOLLFD){s, POLLRDNORM, 0};
+      if (s != INVALID_SOCKET) {
+        udp->active++;
+      }
+    }
+    SOCKET s = udp->fds[i].fd;
+    if (s == INVALID_SOCKET) {
+      continue;
+    }
+    if (send(s, (const char *)q->query, q->length, 0) != q->length) {
+      close_udp(udp, i);
+    }
+    else if (!all) {
+      return;
+    }
+  }
+}
+
+static const DWORD round_ends[] = {1000, 2000, 4000, 8000, 10000};
+
+static DNS_STATUS query_servers(const DNS_CONFIG *config, const DNS_EXCHANGE *q,
+                                DNS_ANSWER *answer)
+{
+  ULONGLONG start = GetTickCount64();
+  ULONGLONG deadline = start + round_ends[RTL_NUMBER_OF(round_ends) - 1];
+  DNS_STATUS status = ERROR_TIMEOUT;
+  int count = config->server_count;
+  int length = 0;
+  UDP_SOCKETS udp = {};
+
+  if (q->options & DNS_QUERY_USE_TCP_ONLY) {
+    for (int i = 0; i < count; i++) {
+      ULONGLONG now = GetTickCount64();
+      if (now >= deadline || (q->cancelled && *q->cancelled)) {
+        break;
+      }
+      ULONGLONG until = now + (deadline - now) / (count - i);
+      length = tcp_exchange(q, &config->servers[i], until, answer);
+      if (length) {
+        status = answer->status;
+        if (!retry_server(status)) {
+          goto done;
+        }
+        DnsAnswerFree(answer);
+      }
+    }
+    goto done;
+  }
+
+  /* Keep listening for late replies as more servers join the query. */
+  for (int round = 0; round < (int)RTL_NUMBER_OF(round_ends); round++) {
+    ULONGLONG until = start + round_ends[round];
+    if (q->cancelled && *q->cancelled) {
+      break;
+    }
+    if (GetTickCount64() >= until) {
+      continue;
+    }
+    send_udp(config, q, &udp, round >= 3);
+    while (udp.active && wait_ready(udp.fds, udp.tried, until, q->cancelled)) {
+      for (int i = 0; i < udp.tried; i++) {
+        if (!udp.fds[i].revents) {
+          continue;
+        }
+        length = receive_udp(q, &config->servers[i], udp.fds[i].fd,
+                             deadline, answer);
+        if (!length) {
+          continue;
+        }
+        if (length > 0) {
+          status = answer->status;
+          if (!retry_server(status)) {
+            goto done;
+          }
+          DnsAnswerFree(answer);
+        }
+        close_udp(&udp, i);
+        if (udp.tried < count && !(q->cancelled && *q->cancelled)) {
+          send_udp(config, q, &udp, FALSE);
+        }
+      }
+    }
+    if (!udp.active) {
+      break;
+    }
+  }
+
+done:
+  for (int i = 0; i < udp.tried; i++) {
+    close_udp(&udp, i);
+  }
+  if (q->cancelled && *q->cancelled) {
+    DnsAnswerFree(answer);
+    return ERROR_CANCELLED;
+  }
+  if (length > 0 && !retry_server(status) &&
+      (q->options & DNS_QUERY_RETURN_MESSAGE)) {
+    set_message(answer, q->buffer, length);
+  }
+  return status;
+}
+
+static DNS_STATUS wire_query(const DNS_CONFIG *config, const char *name,
+                             WORD type, ULONGLONG options,
                              volatile LONG *cancelled, DNS_ANSWER *answer)
 {
-    if (!config->server_count || !start_winsock())
-        return DNS_ERROR_NO_DNS_SERVERS;
-    BYTE *buffer = DnsAllocate(MESSAGE_SIZE);
-    if (!buffer)
-        return ERROR_NOT_ENOUGH_MEMORY;
-    WORD id = random_id();
-    BYTE query[512];
-    int query_length = DnsWireQuery(query, sizeof(query), id, name, type, !(options & DNS_QUERY_NO_RECURSION));
-    if (query_length < 0) {
-        DnsRelease(buffer);
-        return ERROR_INVALID_NAME;
-    }
-    BOOL dead[DNS_MAX_SERVERS] = {};
-    DNS_STATUS status = ERROR_TIMEOUT;
-    BOOL got_failure = FALSE;
-    for (int round = 0; round < (int)RTL_NUMBER_OF(retry_timeouts); round++) {
-        int tried = 0, silent = 0;
-        for (int i = 0; i < config->server_count; i++) {
-            /* the first round asks one server, the next rounds all of them. */
-            if (dead[i] || (!round && tried))
-                continue;
-            tried++;
-            BOOL truncated = FALSE;
-            int length = 0;
-            DNS_ANSWER got = {};
-            EXCHANGE e;
-            if (options & DNS_QUERY_USE_TCP_ONLY)
-                e = tcp_exchange(&config->servers[i], query, query_length, id, name, type, 5000, cancelled, buffer,
-                                 &got, &truncated, &length);
-            else
-                e = udp_exchange(&config->servers[i], query, query_length, id, name, type, retry_timeouts[round],
-                                 cancelled, buffer, &got, &truncated, &length);
-            if (e == EXCHANGE_ANSWER && truncated && !(options & (DNS_QUERY_ACCEPT_TRUNCATED_RESPONSE |
-                                                                   DNS_QUERY_USE_TCP_ONLY))) {
-                DNS_ANSWER whole = {};
-                BOOL again = FALSE;
-                int whole_length = 0;
-                if (tcp_exchange(&config->servers[i], query, query_length, id, name, type, 5000, cancelled, buffer,
-                                 &whole, &again, &whole_length) == EXCHANGE_ANSWER) {
-                    DnsRrFree(got.records);
-                    got = whole;
-                    length = whole_length;
-                }
-            }
-            if (e == EXCHANGE_CANCELLED) {
-                DnsRelease(buffer);
-                return ERROR_CANCELLED;
-            }
-            if (e == EXCHANGE_FAILED) {
-                dead[i] = TRUE;
-                continue;
-            }
-            if (e == EXCHANGE_TIMEOUT) {
-                silent++;
-                continue;
-            }
-            /* a server that fails the query leaves it to the next. */
-            if (got.status == DNS_ERROR_RCODE_SERVER_FAILURE || got.status == DNS_ERROR_RCODE_REFUSED ||
-                got.status == DNS_ERROR_RCODE_NOT_IMPLEMENTED || got.status == DNS_ERROR_RCODE_FORMAT_ERROR) {
-                status = got.status;
-                got_failure = TRUE;
-                DnsRrFree(got.records);
-                continue;
-            }
-            *answer = got;
-            if (options & DNS_QUERY_RETURN_MESSAGE)
-                set_message(answer, buffer, length);
-            DnsRelease(buffer);
-            return got.status;
-        }
-        if (!tried) {
-            DnsRelease(buffer);
-            return DNS_ERROR_NO_DNS_SERVERS;
-        }
-        if (!silent && got_failure)
-            break;
-    }
-    DnsRelease(buffer);
-    return status;
+  if (!config->server_count || !start_winsock()) {
+    return DNS_ERROR_NO_DNS_SERVERS;
+  }
+  DNS_EXCHANGE q = {
+    .name = name, .type = type, .id = random_id(),
+    .options = options, .cancelled = cancelled
+  };
+  q.length = DnsWireQuery(q.query, sizeof(q.query), q.id, name, type,
+                          !(options & DNS_QUERY_NO_RECURSION));
+  if (q.length < 0) {
+    return ERROR_INVALID_NAME;
+  }
+  q.buffer = DnsAllocate(MESSAGE_SIZE);
+  if (!q.buffer) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  DNS_STATUS status = query_servers(config, &q, answer);
+  DnsRelease(q.buffer);
+  return status;
 }
 
 /* ------------------------------------------------------------------ the cache */
@@ -1123,7 +1185,8 @@ static DNS_STATUS lookup_candidate(const DNS_CONFIG *config, const char *name, W
             return answer->status = status;
         }
     }
-    if (!(options & DNS_QUERY_BYPASS_CACHE) && cache_get(name, type, answer))
+    if (!own_servers && !(options & DNS_QUERY_BYPASS_CACHE) &&
+        cache_get(name, type, answer))
         return answer->status;
     if (options & DNS_QUERY_NO_WIRE_QUERY)
         return DNS_ERROR_RECORD_DOES_NOT_EXIST;
@@ -1233,6 +1296,7 @@ DNS_STATUS DnsLookup(const char *given, WORD type, ULONGLONG options, const DNS_
             DnsRelease(answer->message);
             answer->message = got.message;
             answer->message_length = got.message_length;
+            answer->transport = got.transport;
             got.message = nullptr;
         }
         DnsAnswerFree(&got);

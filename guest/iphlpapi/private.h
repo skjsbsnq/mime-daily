@@ -116,6 +116,14 @@ IPH_SNAPSHOT *IphAcquire(void);
 /* a new snapshot of the host, for change detection. */
 IPH_SNAPSHOT *IphFresh(void);
 void IphRelease(IPH_SNAPSHOT *s);
+BOOL IphAdapterDhcp(
+  const IPH_SNAPSHOT *s,
+  const IPH_ADAPTER *a,
+  SOCKADDR_INET *v4_server,
+  SOCKADDR_INET *v6_server,
+  ULONG64 *obtained,
+  ULONG64 *expires
+);
 HANDLE IphDevice(void);
 NTSTATUS IphDeviceControl(ULONG code, void *output, ULONG out_len, ULONG_PTR *information);
 

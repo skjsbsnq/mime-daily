@@ -1,2 +1,28 @@
 LIBRARY mswsock.dll
 EXPORTS
+    AcceptEx@32 @1
+    EnumProtocolsA@12 @2
+    EnumProtocolsW@12 @3
+    GetAcceptExSockaddrs@32 @4
+    GetNameByTypeA@12 @5
+    GetNameByTypeW@12 @6
+    GetServiceA@28 @7
+    GetServiceW@28 @8
+    GetTypeByNameA@8 @9
+    GetTypeByNameW@8 @10
+    MigrateWinsockConfiguration@12 @11
+    NPLoadNameSpaces@12 @12
+    SetServiceA@24 @13
+    SetServiceW@24 @14
+    TransmitFile@28 @15
+    WSARecvEx@16 @16
+    GetAddressByNameA@40 @17
+    GetAddressByNameW@40 @18
+    dn_expand@20 @19
+    getnetbyname@4 @20
+    inet_network@4 @21
+    rcmd@24 @22
+    rexec@24 @23
+    rresvport@4 @24
+    s_perror@8 @25
+    sethostname@8 @26

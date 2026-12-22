@@ -63,13 +63,24 @@ static ULONG adapter_flags(const IPH_ADAPTER *a, ULONG flags)
     return f;
 }
 
-/* the connection specific suffix: the resolver's domain, or else its first search domain. */
-static void dns_suffix(const IPH_SNAPSHOT *s, WCHAR *out, SIZE_T count)
+static void dns_suffix_a(const IPH_SNAPSHOT *s, char *out, SIZE_T count)
 {
     const char *from = s->domain[0] ? s->domain : s->search;
     SIZE_T i = 0;
     for (; from[i] && from[i] != ' ' && from[i] != ',' && i + 1 < count; i++)
-        out[i] = (BYTE)from[i];
+        out[i] = from[i];
+    out[i] = 0;
+}
+
+/* the connection specific suffix: the resolver's domain, or else its first search domain. */
+static void dns_suffix(const IPH_SNAPSHOT *s, WCHAR *out, SIZE_T count)
+{
+    char narrow[MAX_DNS_SUFFIX_STRING_LENGTH];
+    SIZE_T limit = count < sizeof(narrow) ? count : sizeof(narrow);
+    dns_suffix_a(s, narrow, limit);
+    SIZE_T i = 0;
+    for (; narrow[i] && i + 1 < count; i++)
+        out[i] = (BYTE)narrow[i];
     out[i] = 0;
 }
 
@@ -136,16 +147,18 @@ static void layout_adapter(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER *
         memcpy(name, a->name, strlen(a->name) + 1);
         out->AdapterName = name;
     }
-    if (a->dhcp_server[0] | a->dhcp_server[1] | a->dhcp_server[2] | a->dhcp_server[3]) {
+    SOCKADDR_INET v4_srv = {}, v6_srv = {};
+    if (a->type != IF_TYPE_SOFTWARE_LOOPBACK && a->dhcp)
+        IphAdapterDhcp(s, a, &v4_srv, &v6_srv, nullptr, nullptr);
+    if (a->ipv4 && v4_srv.si_family == AF_INET && IphFamilyWanted(family, AF_INET)) {
         SOCKADDR_IN *sa = take(l, (sizeof(*sa) + 7) & ~(SIZE_T)7, 8);
         if (out && sa) {
-            SOCKADDR_INET full;
-            IphSockaddr(&full, AF_INET, a->dhcp_server, 0);
-            memcpy(sa, &full.Ipv4, sizeof(*sa));
+            memcpy(sa, &v4_srv.Ipv4, sizeof(*sa));
             out->Dhcpv4Server.lpSockaddr = (SOCKADDR *)sa;
             out->Dhcpv4Server.iSockaddrLength = (INT)sizeof(*sa);
         }
     }
+    BOOL lease_v6 = FALSE;
     if (lease) {
         if (out) {
             memcpy(out->Dhcpv6ClientDuid, lease->client, lease->client_size);
@@ -153,6 +166,7 @@ static void layout_adapter(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER *
             out->Dhcpv6Iaid = lease->iaid;
         }
         if (memcmp(lease->server_address, (const BYTE[16]){}, 16)) {
+            lease_v6 = TRUE;
             SOCKADDR_IN6 *sa = take(l, sizeof(*sa), 8);
             if (out && sa) {
                 SOCKADDR_INET full;
@@ -163,6 +177,14 @@ static void layout_adapter(LAYOUT *l, const IPH_SNAPSHOT *s, const IPH_ADAPTER *
                 out->Dhcpv6Server.lpSockaddr = (SOCKADDR *)sa;
                 out->Dhcpv6Server.iSockaddrLength = sizeof(*sa);
             }
+        }
+    }
+    if (!lease_v6 && a->ipv6 && v6_srv.si_family == AF_INET6 && IphFamilyWanted(family, AF_INET6)) {
+        SOCKADDR_IN6 *sa = take(l, (sizeof(*sa) + 7) & ~(SIZE_T)7, 8);
+        if (out && sa) {
+            memcpy(sa, &v6_srv.Ipv6, sizeof(*sa));
+            out->Dhcpv6Server.lpSockaddr = (SOCKADDR *)sa;
+            out->Dhcpv6Server.iSockaddrLength = (INT)sizeof(*sa);
         }
     }
     if (!(flags & GAA_FLAG_SKIP_UNICAST)) {
@@ -528,12 +550,22 @@ ULONG WINAPI GetAdaptersInfo(PIP_ADAPTER_INFO info, PULONG size)
                 address_string(&e->GatewayList, any4, broadcast4);
                 e->GatewayList.Context = 0;
             }
-            if (memcmp(a->dhcp_server, any4, 4)) {
-                address_string(&e->DhcpServer, a->dhcp_server, broadcast4);
-                if (a->dhcp_obtained) {
-                    e->LeaseObtained = (LONGLONG)a->dhcp_obtained;
-                    e->LeaseExpires = (LONGLONG)(a->dhcp_obtained + a->dhcp_lease);
+            if (a->dhcp) {
+                SOCKADDR_INET v4_srv = {};
+                ULONG64 obtained = 0;
+                ULONG64 expires = 0;
+                IphAdapterDhcp(s, a, &v4_srv, nullptr, &obtained, &expires);
+                if (v4_srv.si_family == AF_INET) {
+                    address_string(&e->DhcpServer, (const BYTE *)&v4_srv.Ipv4.sin_addr, broadcast4);
+                    e->DhcpServer.Context = 0;
                 }
+#ifdef _WIN64
+                e->LeaseObtained = (LONGLONG)obtained;
+                e->LeaseExpires = (LONGLONG)expires;
+#else
+                e->LeaseObtained = (LONG)obtained;
+                e->LeaseExpires = (LONG)expires;
+#endif
             }
         }
     }
@@ -587,6 +619,8 @@ DWORD WINAPI GetNetworkParams(PFIXED_INFO info, PULONG size)
         length = sizeof(info->DomainName);
         if (!GetComputerNameExA(ComputerNameDnsDomain, info->DomainName, &length))
             info->DomainName[0] = 0;
+        if (!info->DomainName[0])
+            dns_suffix_a(s, info->DomainName, sizeof(info->DomainName));
         server_list(&info->DnsServerList, (BYTE *)(info + 1), list, n);
         /* netbt's default NodeType when the registry has none. */
         info->NodeType = HYBRID_NODETYPE;
@@ -698,17 +732,54 @@ DWORD WINAPI GetFriendlyIfIndex(DWORD index)
     return index & 0xFFFFFF;
 }
 
-/* mime has no dhcp client service, so there is no lease to release or renew. */
-DWORD WINAPI IpReleaseAddress(PIP_ADAPTER_INDEX_MAP adapter)
+static DWORD dhcp_adapter_action(PIP_ADAPTER_INDEX_MAP adapter, const char *proc_name)
 {
     if (!adapter || wcsnlen(adapter->Name, MAX_ADAPTER_NAME) <= 14)
         return ERROR_INVALID_PARAMETER;
-    return RPC_S_SERVER_UNAVAILABLE;
+
+    IPH_SNAPSHOT *s = IphAcquire();
+    const IPH_ADAPTER *found = nullptr;
+    for (ULONG i = 0; i < s->adapter_count; i++) {
+        WCHAR full[MAX_ADAPTER_NAME];
+        device_name(full, &s->adapters[i]);
+        if (!_wcsicmp(full + 14, adapter->Name + 14)) {
+            found = &s->adapters[i];
+            break;
+        }
+    }
+
+    if (!found && adapter->Index)
+        found = IphAdapterByIndex(s, adapter->Index);
+
+    WCHAR guid[40] = {};
+    if (found) {
+        SIZE_T i = 0;
+        for (; found->name[i] && i + 1 < RTL_NUMBER_OF(guid); i++)
+            guid[i] = (BYTE)found->name[i];
+        guid[i] = 0;
+    }
+
+    IphRelease(s);
+    if (!found || !guid[0])
+        return ERROR_FILE_NOT_FOUND;
+
+    HMODULE mod = LoadLibraryW(L"dhcpcsvc.dll");
+    if (!mod)
+        return RPC_S_SERVER_UNAVAILABLE;
+
+    typedef DWORD(WINAPI * DHCP_ACTION_FN)(WCHAR *);
+    DHCP_ACTION_FN fn = (DHCP_ACTION_FN)(void *)GetProcAddress(mod, proc_name);
+    DWORD error = fn ? fn(guid) : RPC_S_SERVER_UNAVAILABLE;
+    FreeLibrary(mod);
+    return error;
+}
+
+DWORD WINAPI IpReleaseAddress(PIP_ADAPTER_INDEX_MAP adapter)
+{
+    return dhcp_adapter_action(adapter, "DhcpReleaseParameters");
 }
 
 DWORD WINAPI IpRenewAddress(PIP_ADAPTER_INDEX_MAP adapter)
 {
-    if (!adapter || wcsnlen(adapter->Name, MAX_ADAPTER_NAME) <= 14)
-        return ERROR_INVALID_PARAMETER;
-    return RPC_S_SERVER_UNAVAILABLE;
+    return dhcp_adapter_action(adapter, "DhcpAcquireParameters");
 }

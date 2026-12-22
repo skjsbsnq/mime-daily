@@ -5,6 +5,7 @@
 static SERVICE_STATUS_HANDLE g_handle;
 static SERVICE_STATUS g_status;
 static BOOL g_rpc_registered;
+static BOOL g_rpc4_registered;
 static HANDLE g_stop_event;
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
@@ -20,15 +21,24 @@ static void update_status(void)
 
 static RPC_STATUS start_rpc(void)
 {
-    RPC_STATUS status = local_rpc_listen(L"dhcpcsvc6", L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x12019b;;;AU)");
+    static const WCHAR descriptor[] = L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x12019b;;;AU)";
+    RPC_STATUS status = local_rpc_listen(L"dhcpcsvc6", descriptor);
     if (!status)
         status = I_RpcMimeRegisterLocalInterface(Dhcpv6_s_ifspec, L"dhcpcsvc6", 1048576, local_rpc_authorize);
     g_rpc_registered = !status;
+    if (!status)
+        status = local_rpc_listen(L"dhcpcsvc", descriptor);
+    if (!status)
+        status = I_RpcMimeRegisterLocalInterface(Dhcpv4_s_ifspec, L"dhcpcsvc", 1048576, local_rpc_authorize);
+    g_rpc4_registered = !status;
     return status;
 }
 
 static void stopped(DWORD error)
 {
+    if (g_rpc4_registered)
+        RpcServerUnregisterIfEx(Dhcpv4_s_ifspec, nullptr, 1);
+    g_rpc4_registered = FALSE;
     if (g_rpc_registered)
         RpcServerUnregisterIfEx(Dhcpv6_s_ifspec, nullptr, 1);
     g_rpc_registered = FALSE;

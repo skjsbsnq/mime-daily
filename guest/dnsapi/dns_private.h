@@ -173,12 +173,24 @@ typedef struct DNS_RR {
 } DNS_RR;
 
 typedef struct {
+    BYTE address[32];
+    int length;
+} DNS_ENDPOINT;
+
+typedef struct {
+    DNS_ENDPOINT remote;
+    DNS_ENDPOINT local;
+    BOOL tcp;
+} DNS_TRANSPORT;
+
+typedef struct {
     DNS_RR *records;
     DNS_STATUS status;
     DWORD negative_ttl;
     BOOL has_soa;
     BYTE *message;
     DWORD message_length;
+    DNS_TRANSPORT transport;
 } DNS_ANSWER;
 
 void *DnsAllocate(SIZE_T size);

@@ -59,6 +59,7 @@ typedef struct NetSocket {
     uint32_t gen;
     bool stream;
     bool listening;
+    bool oob_inline;
     bool queued; /* in the ring. */
     bool remote;  /* connected, or connecting, to another host than this one. */
     bool severed; /* a remote connection aborted when the machine went offline. */
@@ -271,6 +272,79 @@ static bool reachable(const struct sockaddr_storage *ss)
     return !__atomic_load_n(&g_offline, __ATOMIC_ACQUIRE) || loopback(ss);
 }
 
+static int disconnect_udp(int fd)
+{
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (getsockname(fd, (struct sockaddr *)&local, &len))
+        return -1;
+
+    struct sockaddr_storage empty = {.ss_family = AF_UNSPEC};
+    if (connect(fd, (struct sockaddr *)&empty, len) < 0) {
+#ifdef __APPLE__
+        /* Darwin may reject AF_UNSPEC after removing the old peer. */
+        socklen_t size = sizeof(empty);
+        if (errno != EAFNOSUPPORT || !getpeername(fd, (struct sockaddr *)&empty, &size) || errno != ENOTCONN)
+#endif
+            return -1;
+    }
+
+    /* Linux can release an ephemeral port on disconnect. Keep the local address the kernel restored. */
+    struct sockaddr_storage after;
+    socklen_t size = sizeof(after);
+    if (getsockname(fd, (struct sockaddr *)&after, &size))
+        return -1;
+    if (after.ss_family == AF_INET) {
+        struct sockaddr_in *v4 = (struct sockaddr_in *)&after;
+        if (v4->sin_port)
+            return 0;
+        v4->sin_port = ((struct sockaddr_in *)&local)->sin_port;
+    } else {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&after;
+        if (v6->sin6_port)
+            return 0;
+        v6->sin6_port = ((struct sockaddr_in6 *)&local)->sin6_port;
+    }
+    return bind(fd, (struct sockaddr *)&after, size);
+}
+
+static int connect_udp(NetSocket *s, const struct sockaddr_storage *to, socklen_t len)
+{
+    struct sockaddr_storage old = {};
+    socklen_t size = sizeof(old);
+    bool connected = !getpeername(s->fd, (struct sockaddr *)&old, &size);
+    bool disconnect = unspecified(to);
+    if (connected && size == len && !memcmp(&old, to, len))
+        return 0;
+    if (connected) {
+        if (disconnect_udp(s->fd))
+            return -1;
+    }
+    if (!disconnect && connect(s->fd, (const struct sockaddr *)to, len)) {
+        int error = errno;
+        if (connected)
+            connect(s->fd, (const struct sockaddr *)&old, size);
+        errno = error;
+        return -1;
+    }
+    s->remote = !disconnect && !loopback(to);
+
+    /* After a disconnect the old peer can keep sending. Bound the time spent draining its queue under the lock. */
+    if (connected) {
+        for (int i = 0; i < 1024; i++) {
+            struct sockaddr_storage from = {};
+            socklen_t n = sizeof(from);
+            char byte;
+            if (recvfrom(s->fd, &byte, 1, MSG_PEEK, (struct sockaddr *)&from, &n) < 0 || n != size ||
+                memcmp(&from, &old, size))
+                break;
+            if (recv(s->fd, &byte, 1, 0) < 0)
+                break;
+        }
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------ the socket table and the ring. */
 
 static NetSocket *lookup(uint64_t id)
@@ -409,6 +483,7 @@ static NetSocket *add_socket(int fd, bool stream)
             s->gen = 1;
         s->stream = stream;
         s->listening = false;
+        s->oob_inline = false;
         s->queued = false;
         s->remote = false;
         s->severed = false;
@@ -470,6 +545,15 @@ static int host_flags(uint64_t flags)
     if (flags & WIN_MSG_DONTROUTE)
         f |= MSG_DONTROUTE;
     return f;
+}
+
+static uint64_t recv_error(const NetSocket *s, uint64_t flags, uint64_t *value)
+{
+    if (!s->stream && errno == ECONNREFUSED)
+        return fail(value, 10054);
+    if ((flags & WIN_MSG_OOB) && errno == EINVAL && !s->oob_inline)
+        return fail(value, 10035);
+    return fail_errno(value);
 }
 
 static uint64_t net_send(MimeVm *vm, NetSocket *s, uint64_t pa, uint64_t len, uint64_t flags, uint64_t addr_pa,
@@ -595,12 +679,8 @@ static uint64_t net_recv(MimeVm *vm, NetSocket *s, uint64_t pa, uint64_t len, ui
         if (flags & WIN_MSG_PEEK)
             recv(s->fd, &dummy, 1, 0);
     }
-    if (n < 0) {
-        /* an ICMP port unreachable of a datagram reports as a reset on windows. */
-        if (!s->stream && errno == ECONNREFUSED)
-            return fail(value, 10054);
-        return fail_errno(value);
-    }
+    if (n < 0)
+        return recv_error(s, flags, value);
     if (a) {
         if (msg.msg_namelen)
             from_host((struct sockaddr *)&ss, a);
@@ -707,6 +787,8 @@ static uint64_t net_option(NetSocket *s, uint64_t option, bool set, uint64_t v, 
         break;
     case MIME_NET_OPT_OOBINLINE:
         r = sockopt_int(fd, SOL_SOCKET, SO_OOBINLINE, set, (int)v, value);
+        if (set && !r)
+            s->oob_inline = v != 0;
         break;
     case MIME_NET_OPT_KEEPIDLE:
 #ifdef __APPLE__
@@ -765,9 +847,9 @@ static uint64_t net_option(NetSocket *s, uint64_t option, bool set, uint64_t v, 
         break;
     }
     case MIME_NET_OPT_ATMARK: {
-        int at = 0;
-        r = ioctl(fd, SIOCATMARK, &at);
-        *value = at != 0;
+        struct pollfd p = {.fd = fd, .events = POLLPRI};
+        r = poll(&p, 1, 0);
+        *value = !(p.revents & POLLPRI);
         break;
     }
     default:
@@ -789,7 +871,17 @@ static uint16_t readiness(NetSocket *s, short revents, int32_t *error)
         *error = 10053;
         return MIME_NET_ERROR;
     }
-    int peek_err = 0;
+    /* MSG_PEEK can consume a reset. Save the pending error first. */
+    if (revents & (POLLERR | POLLHUP)) {
+        int e = 0;
+        socklen_t el = sizeof(e);
+        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && e) {
+            r |= MIME_NET_ERROR;
+            *error = !s->stream && e == ECONNREFUSED ? 10054 : wsa_error(e);
+        }
+    }
+    if ((revents & POLLPRI) && !s->oob_inline)
+        r |= MIME_NET_OOB;
     if (revents & POLLIN) {
         if (!s->stream || s->listening) {
             r |= MIME_NET_READ;
@@ -797,7 +889,7 @@ static uint16_t readiness(NetSocket *s, short revents, int32_t *error)
             int n = 0;
             if (ioctl(s->fd, FIONREAD, &n) == 0 && n > 0) {
                 r |= MIME_NET_READ;
-            } else {
+            } else if (!(r & MIME_NET_ERROR)) {
                 char c;
                 ssize_t got = recv(s->fd, &c, 1, MSG_PEEK);
                 if (got > 0)
@@ -805,37 +897,24 @@ static uint16_t readiness(NetSocket *s, short revents, int32_t *error)
                 else if (got == 0)
                     r |= MIME_NET_HUP;
                 else if (errno != EWOULDBLOCK && errno != EINTR) {
-                    /* Linux recv(MSG_PEEK) clears sk_err when returning it; keep errno for SO_ERROR below. */
-                    peek_err = errno;
-                    revents |= POLLERR;
+                    r |= MIME_NET_ERROR;
+                    *error = wsa_error(errno);
                 }
             }
         }
     }
     if (revents & POLLOUT)
         r |= MIME_NET_WRITE;
-    if (revents & (POLLERR | POLLHUP)) {
-        int e = 0;
-        socklen_t el = sizeof(e);
-        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0)
-            e = 0;
-        if (!e)
-            e = peek_err;
-        if (e) {
-            r |= MIME_NET_ERROR;
-            *error = wsa_error(e);
-        } else if ((revents & POLLHUP) && s->stream && !s->listening && !(r & MIME_NET_READ)) {
-            r |= MIME_NET_HUP;
-        }
-    }
 #ifndef __APPLE__
     if (s->stream && !s->listening && (revents & (POLLRDHUP | POLLHUP)) && !(r & MIME_NET_ERROR))
         r |= MIME_NET_RDHUP;
 #endif
+    if ((revents & POLLHUP) && s->stream && !s->listening && !(r & (MIME_NET_READ | MIME_NET_ERROR)))
+        r |= MIME_NET_HUP;
     return r;
 }
 
-static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint64_t *value)
+static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t arm, uint64_t *value)
 {
     if (count > NET_MAX_POLL)
         return MIME_HC_STATUS_INVALID;
@@ -866,7 +945,7 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint
             socks[i]->polled_at = (uint32_t)i;
         }
     }
-    if (count)
+    if (count && arm != MIME_NET_POLL_ARM_ONLY)
         poll(fds, (nfds_t)count, 0);
     for (uint64_t i = 0; i < count; i++) {
         if (socks[i] && socks[i]->polled_at != i) {
@@ -876,7 +955,7 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint
     }
     uint64_t ready = 0;
 #ifdef __APPLE__
-    struct kevent changes[2 * NET_MAX_POLL];
+    struct kevent changes[3 * NET_MAX_POLL];
     int nchanges = 0;
 #else
     uint16_t arm_events[NET_MAX_POLL];
@@ -885,32 +964,40 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint
 #endif
     for (uint64_t i = 0; i < count; i++) {
         MimeNetPoll *e = &entries[i];
-        if (socks[i] && socks[i]->polled_at != i) {
-            e->revents = entries[socks[i]->polled_at].revents;
-            e->error = entries[socks[i]->polled_at].error;
+        if (arm == MIME_NET_POLL_ARM_ONLY) {
+            e->revents = 0;
+            e->error = 0;
+        } else if (socks[i] && socks[i]->polled_at != i) {
+            MimeNetPoll *first = &entries[socks[i]->polled_at];
+            e->revents = first->revents;
+            e->error = first->error;
         } else {
             int32_t error = 0;
             e->revents = socks[i] ? readiness(socks[i], fds[i].revents, &error) : MIME_NET_INVALID;
             e->error = error;
         }
-        bool read_done = e->revents & (MIME_NET_READ | MIME_NET_HUP | MIME_NET_ERROR | MIME_NET_INVALID);
-        bool write_done = e->revents & (MIME_NET_WRITE | MIME_NET_ERROR | MIME_NET_INVALID);
-        bool disconnect_done = e->revents & (MIME_NET_RDHUP | MIME_NET_HUP | MIME_NET_ERROR | MIME_NET_INVALID);
         bool error_done = e->revents & (MIME_NET_ERROR | MIME_NET_INVALID);
-        if (((e->events & MIME_NET_READ) && read_done) || ((e->events & MIME_NET_WRITE) && write_done) ||
-            ((e->events & MIME_NET_RDHUP) && disconnect_done) || ((e->events & MIME_NET_ERROR) && error_done))
+        bool entry_ready = (e->events & e->revents) ||
+                           (e->events && (e->revents & (MIME_NET_ERROR | MIME_NET_INVALID))) ||
+                           ((e->events & (MIME_NET_READ | MIME_NET_RDHUP)) && (e->revents & MIME_NET_HUP));
+        if (entry_ready)
             ready++;
-        if (!arm || !socks[i])
+        if (!arm || !socks[i] || (arm == MIME_NET_POLL_ARM_IF_IDLE && entry_ready))
             continue;
         /* armed even when ready: a watch that fires at once costs a wakeup, a missed one a stall. */
 #ifdef __APPLE__
         void *udata = (void *)(uintptr_t)e->socket;
+        int fd = socks[i]->fd;
         if (e->events & MIME_NET_READ)
-            EV_SET(&changes[nchanges++], fds[i].fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, udata);
+            EV_SET(&changes[nchanges++], fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, udata);
         if (e->events & MIME_NET_WRITE)
-            EV_SET(&changes[nchanges++], fds[i].fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, udata);
+            EV_SET(&changes[nchanges++], fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, udata);
+        if ((e->events & MIME_NET_OOB) && !socks[i]->oob_inline)
+            EV_SET(&changes[nchanges++], fd, EVFILT_EXCEPT, EV_ADD | EV_ONESHOT, NOTE_OOB, 0, udata);
 #else
-        uint16_t interest = e->events & (MIME_NET_READ | MIME_NET_WRITE | MIME_NET_RDHUP | MIME_NET_ERROR);
+        uint16_t interest = e->events & (MIME_NET_READ | MIME_NET_WRITE | MIME_NET_RDHUP | MIME_NET_ERROR | MIME_NET_OOB);
+        if ((interest & MIME_NET_OOB) && socks[i]->oob_inline)
+            interest &= (uint16_t)~MIME_NET_OOB;
         /* EPOLLHUP is unconditional and remains set after the socket is fully closed. */
         if ((fds[i].revents & POLLHUP) && !error_done)
             interest &= (uint16_t)~MIME_NET_ERROR;
@@ -938,6 +1025,8 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint
                 ev.events |= EPOLLOUT;
             if (want & MIME_NET_RDHUP)
                 ev.events |= EPOLLRDHUP;
+            if (want & MIME_NET_OOB)
+                ev.events |= EPOLLPRI;
             if (epoll_ctl(g_kq, EPOLL_CTL_MOD, s->fd, &ev) == 0 ||
                 (errno == ENOENT && epoll_ctl(g_kq, EPOLL_CTL_ADD, s->fd, &ev) == 0))
                 s->armed = want;
@@ -1420,8 +1509,11 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             status = fail(&value, 10047);
         } else if (s->severed) {
             status = fail(&value, 10053);
-        } else if (!reachable(&ss)) {
+        } else if (!reachable(&ss) && (s->stream || !unspecified(&ss))) {
             status = fail(&value, 10051);
+        } else if (!s->stream) {
+            if (connect_udp(s, &ss, sl))
+                status = fail_errno(&value);
         } else {
             int r = connect(s->fd, (struct sockaddr *)&ss, sl);
             if (r == 0 || errno == EINPROGRESS)
@@ -1455,6 +1547,7 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             break;
         }
         c->remote = !loopback(&ss);
+        c->oob_inline = s->oob_inline;
         if (a)
             from_host((struct sockaddr *)&ss, a);
         value = socket_id(c);
@@ -1490,7 +1583,7 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         status = net_option(s, regs[2], regs[3] != 0, regs[4], &value);
         break;
     case MIME_HC_NET_POLL:
-        status = g_kq >= 0 ? net_poll(vm, regs[1], regs[2], regs[3] != 0, &value) : MIME_HC_STATUS_OK;
+        status = g_kq >= 0 ? net_poll(vm, regs[1], regs[2], regs[3], &value) : MIME_HC_STATUS_OK;
         break;
     case MIME_HC_NET_EVENTS:
         status = net_events(vm, regs[1], regs[2], &value);

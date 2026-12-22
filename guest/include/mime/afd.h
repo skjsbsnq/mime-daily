@@ -56,6 +56,7 @@ typedef struct MIME_AFD_BUFFER {
 } MIME_AFD_BUFFER;
 
 #define MIME_AFD_OVERLAPPED 0x1 /* the request may pend even on a non blocking socket */
+#define MIME_AFD_RECV_FROM 0x2
 
 typedef struct MIME_AFD_CONNECT {
     MIME_AFD_ADDRESS Address;
@@ -124,6 +125,7 @@ typedef struct MIME_AFD_OPTION {
 #define MIME_AFD_POLL_ERROR 0x10   /* the connection broke or never formed */
 #define MIME_AFD_POLL_INVALID 0x20 /* not a socket */
 #define MIME_AFD_POLL_DATA 0x40    /* bytes or a connection are waiting, not only the end */
+#define MIME_AFD_POLL_OOB 0x80
 
 typedef struct MIME_AFD_POLL_ENTRY {
     ULONG64 Socket;

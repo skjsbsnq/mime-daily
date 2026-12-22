@@ -1,3 +1,4 @@
 LIBRARY netprofmsvc.dll
 EXPORTS
     ServiceMain @1
+    SvchostPushServiceGlobalsEx @2

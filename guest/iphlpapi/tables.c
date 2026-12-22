@@ -668,9 +668,26 @@ static DWORD tcp_state(const MIME_AFD_SOCKET_INFO *k)
     case MIME_AFD_STATE_CONNECTING:
         return MIB_TCP_STATE_SYN_SENT;
     case MIME_AFD_STATE_CONNECTED:
-        if (k->Flags & 1)
+        if ((k->Flags & 3u) == 3u) {
+            if (k->Flags & 4u)
+                return MIB_TCP_STATE_TIME_WAIT;
+            else if (k->Flags & 8u)
+                return MIB_TCP_STATE_CLOSING;
+            return MIB_TCP_STATE_LAST_ACK;
+        }
+        if (k->Flags & 1u)
             return MIB_TCP_STATE_CLOSE_WAIT;
-        return (k->Flags & 2) ? MIB_TCP_STATE_FIN_WAIT2 : MIB_TCP_STATE_ESTAB;
+        if (k->Flags & 2u)
+            return (k->Flags & 16u) ? MIB_TCP_STATE_FIN_WAIT1 : MIB_TCP_STATE_FIN_WAIT2;
+        return MIB_TCP_STATE_ESTAB;
+    case MIB_TCP_STATE_SYN_RCVD:
+    case MIB_TCP_STATE_FIN_WAIT1:
+    case MIB_TCP_STATE_FIN_WAIT2:
+    case MIB_TCP_STATE_CLOSE_WAIT:
+    case MIB_TCP_STATE_CLOSING:
+    case MIB_TCP_STATE_LAST_ACK:
+    case MIB_TCP_STATE_TIME_WAIT:
+        return k->State;
     }
     return 0;
 }
@@ -725,24 +742,87 @@ static void endpoint(const MIME_AFD_ADDRESS *a, BYTE *bytes, DWORD *port, DWORD 
     }
 }
 
+static ULONGLONG hash_module_path(const WCHAR *path)
+{
+    ULONGLONG h = 0xCBF29CE484222325ull;
+    for (const WCHAR *p = path; *p; p++) {
+        WCHAR c = *p;
+        if (c >= L'A' && c <= L'Z')
+            c = (WCHAR)(c + (L'a' - L'A'));
+        h = (h ^ (ULONGLONG)(USHORT)c) * 0x100000001B3ull;
+    }
+    return h ? h : 1ull;
+}
+
+static void fill_owner_module(const MIME_AFD_SOCKET_INFO *k, LARGE_INTEGER *timestamp,
+                              ULONGLONG info[TCPIP_OWNING_MODULE_SIZE])
+{
+    memset(info, 0, TCPIP_OWNING_MODULE_SIZE * sizeof(ULONGLONG));
+    FILETIME now_ft = {};
+    GetSystemTimeAsFileTime(&now_ft);
+    ULONGLONG sys_now = ((ULONGLONG)now_ft.dwHighDateTime << 32) | now_ft.dwLowDateTime;
+    ULONGLONG tick_now = GetTickCount64() * 10000ull;
+
+    timestamp->QuadPart = 0;
+    if (k->ConnectTime && tick_now >= k->ConnectTime)
+        timestamp->QuadPart = (LONGLONG)(sys_now - (tick_now - k->ConnectTime));
+
+    BOOL own = k->ProcessId == GetCurrentProcessId();
+    HANDLE proc = own ? GetCurrentProcess()
+                      : (k->ProcessId ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, k->ProcessId) : nullptr);
+    if (proc) {
+        if (!timestamp->QuadPart) {
+            FILETIME created = {}, exited = {}, kernel = {}, user = {};
+            if (GetProcessTimes(proc, &created, &exited, &kernel, &user))
+                timestamp->QuadPart = (LONGLONG)(((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime);
+        }
+        if (own) {
+            info[0] = (ULONGLONG)(ULONG_PTR)GetModuleHandleW(nullptr);
+        } else {
+            PROCESS_BASIC_INFORMATION pbi = {};
+            if (NT_SUCCESS(NtQueryInformationProcess(proc, ProcessBasicInformation, &pbi, sizeof(pbi), nullptr)))
+                info[0] = (ULONGLONG)(ULONG_PTR)pbi.PebBaseAddress;
+        }
+        WCHAR path[MAX_PATH] = {};
+        DWORD len = RTL_NUMBER_OF(path);
+        if (QueryFullProcessImageNameW(proc, 0, path, &len) && len) {
+            ULONGLONG h = hash_module_path(path);
+            if (!info[0])
+                info[0] = h;
+            else
+                info[1] = h;
+        }
+        if (!own)
+            CloseHandle(proc);
+    }
+    if (!timestamp->QuadPart)
+        timestamp->QuadPart = (LONGLONG)sys_now;
+    if (!info[0] && k->ProcessId)
+        info[0] = 0x10000ull | (ULONGLONG)k->ProcessId;
+}
+
 static void tcp_row(BYTE *row, ADDRESS_FAMILY family, int kind, const MIME_AFD_SOCKET_INFO *k)
 {
     DWORD state = tcp_state(k);
-    if (family == AF_INET6 && kind == ROW_BASIC) {
-        MIB_TCP6ROW *r = (MIB_TCP6ROW *)row;
-        r->dwState = state;
-        endpoint(&k->Local, (BYTE *)&r->LocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
-        if (k->Remote.Family)
-            endpoint(&k->Remote, (BYTE *)&r->RemoteAddr, &r->dwRemotePort, &r->dwRemoteScopeId);
-        return;
-    }
     if (family == AF_INET6) {
+        if (kind == ROW_BASIC) {
+            MIB_TCP6ROW *r = (MIB_TCP6ROW *)row;
+            r->dwState = state;
+            endpoint(&k->Local, (BYTE *)&r->LocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
+            if (k->Remote.Family)
+                endpoint(&k->Remote, (BYTE *)&r->RemoteAddr, &r->dwRemotePort, &r->dwRemoteScopeId);
+            return;
+        }
         MIB_TCP6ROW_OWNER_PID *r = (MIB_TCP6ROW_OWNER_PID *)row;
         endpoint(&k->Local, r->ucLocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
         if (k->Remote.Family)
             endpoint(&k->Remote, r->ucRemoteAddr, &r->dwRemotePort, &r->dwRemoteScopeId);
         r->dwState = state;
         r->dwOwningPid = k->ProcessId;
+        if (kind == ROW_MODULE) {
+            MIB_TCP6ROW_OWNER_MODULE *m = (MIB_TCP6ROW_OWNER_MODULE *)row;
+            fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+        }
         return;
     }
     MIB_TCPROW_OWNER_PID *r = (MIB_TCPROW_OWNER_PID *)row;
@@ -752,6 +832,10 @@ static void tcp_row(BYTE *row, ADDRESS_FAMILY family, int kind, const MIME_AFD_S
         endpoint(&k->Remote, (BYTE *)&r->dwRemoteAddr, &r->dwRemotePort, nullptr);
     if (kind != ROW_BASIC)
         r->dwOwningPid = k->ProcessId;
+    if (kind == ROW_MODULE) {
+        MIB_TCPROW_OWNER_MODULE *m = (MIB_TCPROW_OWNER_MODULE *)row;
+        fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+    }
 }
 
 static void udp_row(BYTE *row, ADDRESS_FAMILY family, int kind, const MIME_AFD_SOCKET_INFO *k)
@@ -761,12 +845,22 @@ static void udp_row(BYTE *row, ADDRESS_FAMILY family, int kind, const MIME_AFD_S
         endpoint(&k->Local, r->ucLocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
         if (kind != ROW_BASIC)
             r->dwOwningPid = k->ProcessId;
+        if (kind == ROW_MODULE) {
+            MIB_UDP6ROW_OWNER_MODULE *m = (MIB_UDP6ROW_OWNER_MODULE *)row;
+            fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+            m->SpecificPortBind = r->dwLocalPort ? 1 : 0;
+        }
         return;
     }
     MIB_UDPROW_OWNER_PID *r = (MIB_UDPROW_OWNER_PID *)row;
     endpoint(&k->Local, (BYTE *)&r->dwLocalAddr, &r->dwLocalPort, nullptr);
     if (kind != ROW_BASIC)
         r->dwOwningPid = k->ProcessId;
+    if (kind == ROW_MODULE) {
+        MIB_UDPROW_OWNER_MODULE *m = (MIB_UDPROW_OWNER_MODULE *)row;
+        fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+        m->SpecificPortBind = r->dwLocalPort ? 1 : 0;
+    }
 }
 
 /* which: listeners 1, connections 2, both 3. */
