@@ -4,6 +4,9 @@
 
 #include "../ntos.h"
 
+/* true when the host supplied its own firmware tables, false for the built-in reference tables. */
+BOOLEAN KiFirmwareFromHost(VOID);
+
 /* acpi tables, and one by index with its signature and length. */
 ULONG KiFirmwareAcpiCount(VOID);
 const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size);

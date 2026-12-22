@@ -511,31 +511,35 @@ static void find_ecam(void)
     return;
   KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
   if (!g_ecam_searched) {
-    for (ULONG i = 0; i < KiFirmwareAcpiCount(); i++) {
-      ULONG signature, size;
-      const UCHAR *table = KiFirmwareAcpi(i, &signature, &size);
-      if (!table || signature != 0x4746434Du)
-        continue;
-      for (ULONG at = 44; at + 16 <= size; at += 16) {
-        ULONG64 base;
-        USHORT segment;
-        memcpy(&base, table + at, sizeof(base));
-        memcpy(&segment, table + at + 8, sizeof(segment));
-        UCHAR start_bus = table[at + 10];
-        UCHAR end_bus = table[at + 11];
-        if (end_bus < start_bus)
+    /* Without a host firmware snapshot the reference MCFG has no host ECAM window behind it:
+       the unprivileged fallback serves PCI configuration through CF8 only. */
+    if (KiFirmwareFromHost()) {
+      for (ULONG i = 0; i < KiFirmwareAcpiCount(); i++) {
+        ULONG signature, size;
+        const UCHAR *table = KiFirmwareAcpi(i, &signature, &size);
+        if (!table || signature != 0x4746434Du)
           continue;
-        ULONG64 start = base + ((ULONG64)start_bus << 20);
-        ULONG64 end = base + (((ULONG64)end_bus + 1) << 20);
-        BOOLEAN ram = start < HalBootInfo->ram_base + HalBootInfo->ram_size &&
-                      end > HalBootInfo->ram_base;
-        BOOLEAN windows = start < MIME_WINDOW_BASE + MIME_WINDOW_SIZE &&
-                          end > MIME_WINDOW_BASE;
-        if (ram || windows)
-          continue;
-        if (g_ecam_count < RTL_NUMBER_OF(g_ecams)) {
-          g_ecams[g_ecam_count++] =
-            (PCI_ECAM_RANGE){base, segment, start_bus, end_bus};
+        for (ULONG at = 44; at + 16 <= size; at += 16) {
+          ULONG64 base;
+          USHORT segment;
+          memcpy(&base, table + at, sizeof(base));
+          memcpy(&segment, table + at + 8, sizeof(segment));
+          UCHAR start_bus = table[at + 10];
+          UCHAR end_bus = table[at + 11];
+          if (end_bus < start_bus)
+            continue;
+          ULONG64 start = base + ((ULONG64)start_bus << 20);
+          ULONG64 end = base + (((ULONG64)end_bus + 1) << 20);
+          BOOLEAN ram = start < HalBootInfo->ram_base + HalBootInfo->ram_size &&
+                        end > HalBootInfo->ram_base;
+          BOOLEAN windows = start < MIME_WINDOW_BASE + MIME_WINDOW_SIZE &&
+                            end > MIME_WINDOW_BASE;
+          if (ram || windows)
+            continue;
+          if (g_ecam_count < RTL_NUMBER_OF(g_ecams)) {
+            g_ecams[g_ecam_count++] =
+              (PCI_ECAM_RANGE){base, segment, start_bus, end_bus};
+          }
         }
       }
     }
@@ -567,24 +571,41 @@ static BOOLEAN serial_number(USHORT segment, ULONG bus, ULONG devfn,
                              PULONG64 serial)
 {
   ULONG64 pa = ecam_address_for(segment, (UCHAR)bus, devfn);
-  if (!pa)
-    return FALSE;
-  volatile ULONG *space = MmMapIoSpace(pa, PAGE_SIZE, MmNonCached);
-  if (!space)
+  if (pa) {
+    volatile ULONG *space = MmMapIoSpace(pa, PAGE_SIZE, MmNonCached);
+    if (!space)
+      return FALSE;
+    BOOLEAN found = FALSE;
+    ULONG at = 0x100;
+    for (ULONG n = 0; n < 256 && at >= 0x100 && at < PAGE_SIZE && !found; n++) {
+      ULONG header = space[at / 4];
+      if (!header || header == 0xFFFFFFFF)
+        break;
+      if ((header & 0xFFFF) == 3) {
+        *serial = space[at / 4 + 1] | (ULONG64)space[at / 4 + 2] << 32;
+        found = TRUE;
+      }
+      at = header >> 20 & 0xFFC;
+    }
+    MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
+    return found;
+  }
+  if (segment != 0)
     return FALSE;
   BOOLEAN found = FALSE;
   ULONG at = 0x100;
-  for (ULONG n = 0; n < 256 && at >= 0x100 && at < PAGE_SIZE && !found; n++) {
-    ULONG header = space[at / 4];
-    if (!header || header == 0xFFFFFFFF)
+  for (ULONG n = 0; n < 256 && at >= 0x100 && at < 0x1000 && !found; n++) {
+    ULONG header = seg_config_read(0, bus, devfn, at);
+    if (!header || header == 0xFFFFFFFFu)
       break;
-    if ((header & 0xFFFF) == 3) {
-      *serial = space[at / 4 + 1] | (ULONG64)space[at / 4 + 2] << 32;
+    if ((header & 0xFFFFu) == 3) {
+      ULONG lo = seg_config_read(0, bus, devfn, at + 4);
+      ULONG hi = seg_config_read(0, bus, devfn, at + 8);
+      *serial = lo | (ULONG64)hi << 32;
       found = TRUE;
     }
-    at = header >> 20 & 0xFFC;
+    at = header >> 20 & 0xFFCu;
   }
-  MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
   return found;
 }
 

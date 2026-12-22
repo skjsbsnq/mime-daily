@@ -495,6 +495,11 @@ static const MimeFirmware *runtime_firmware(VOID)
     return found;
 }
 
+BOOLEAN KiFirmwareFromHost(VOID)
+{
+    return runtime_firmware() != nullptr;
+}
+
 ULONG KiFirmwareAcpiCount(VOID)
 {
     const MimeFirmware *firmware = runtime_firmware();
