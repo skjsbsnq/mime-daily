@@ -63,6 +63,8 @@ bool mime_ui_vk_copy(uint32_t id, uint8_t *dst, uint32_t width, uint32_t height,
 void mime_vk_window_lost(uint32_t id);
 /* called on the main thread when a window hides: its presenters free what is the window's size until it shows. */
 void mime_vk_window_hidden(uint32_t id);
+/* called on the main thread when a mapped window minimizes: suspends presents while keeping its swapchain buffer. */
+void mime_vk_window_minimized(uint32_t id);
 /* called on the main thread when a window shows again: restores retained swapchain contents if needed. */
 void mime_vk_window_shown(uint32_t id);
 /* called on the main thread when a visible window's layer mode changes and needs its retained frame re-presented. */

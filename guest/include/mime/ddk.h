@@ -6,6 +6,7 @@
 #define MIME_DDK_H
 
 #include <mime/nt.h>
+#include <mime/device_property.h>
 
 #define NTKERNELAPI DECLSPEC_IMPORT
 #ifdef MIME_KERNEL
@@ -1201,6 +1202,9 @@ NTKERNELAPI NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension
                                           ULONG type, ULONG characteristics, BOOLEAN exclusive,
                                           PDEVICE_OBJECT *device);
 NTKERNELAPI void NTAPI IoDeleteDevice(PDEVICE_OBJECT device);
+NTKERNELAPI NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type, ACCESS_MASK access, PHANDLE key);
+NTKERNELAPI NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, DEVICE_REGISTRY_PROPERTY property, ULONG length,
+                                              PVOID buffer, PULONG result);
 NTKERNELAPI NTSTATUS NTAPI IoCreateSymbolicLink(PUNICODE_STRING link, PUNICODE_STRING target);
 NTKERNELAPI NTSTATUS NTAPI IoDeleteSymbolicLink(PUNICODE_STRING link);
 NTKERNELAPI NTSTATUS FASTCALL IofCallDriver(PDEVICE_OBJECT device, PIRP irp);

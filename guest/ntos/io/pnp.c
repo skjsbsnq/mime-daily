@@ -9,6 +9,7 @@
 #define MIME_KERNEL_PNP
 #include "../cm/cm.h"
 #include <mime/pnp.h>
+#include "pnp_property.h"
 
 #define INSTANCE_CHARS 200
 #define LINK_CHARS 260
@@ -741,6 +742,26 @@ void IopPnpDetachDeviceNode(PDEVICE_OBJECT device)
     unlock();
 }
 
+static const IOP_PCI_DEVICE *find_pci_device(PCWSTR instance)
+{
+    const IOP_PCI_DEVICE *list = nullptr;
+    ULONG count = IopPciDevices(&list);
+    for (ULONG i = 0; i < count; i++)
+        if (!_wcsicmp(list[i].Instance, instance))
+            return &list[i];
+    return nullptr;
+}
+
+static BOOLEAN query_enum_dword(PCWSTR instance, PCWSTR value_name, ULONG *out)
+{
+    ULONG value = 0, reg_type = 0, bytes = sizeof(value);
+    if (!NT_SUCCESS(query_enum_value(instance, value_name, &reg_type, &value, sizeof(value), &bytes)) ||
+        reg_type != REG_DWORD || bytes != sizeof(value))
+        return FALSE;
+    *out = value;
+    return TRUE;
+}
+
 NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property, ULONG length, PVOID buffer, PULONG result)
 {
     if (result)
@@ -748,29 +769,26 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property, ULONG lengt
     WCHAR instance[INSTANCE_CHARS];
     if (!lookup_devnode_instance(pdo, instance, RTL_NUMBER_OF(instance)))
         return STATUS_INVALID_DEVICE_REQUEST;
-    ULONG reg_type = 0;
-    switch (property & 0xFFFu) {
-    case 0: /* DevicePropertyDeviceDescription */
-        return query_enum_value(instance, L"DeviceDesc", &reg_type, buffer, length, result);
-    case 1: /* DevicePropertyHardwareID */
-        return query_enum_value(instance, L"HardwareID", &reg_type, buffer, length, result);
-    case 2: /* DevicePropertyCompatibleIDs */
-        return query_enum_value(instance, L"CompatibleIDs", &reg_type, buffer, length, result);
-    case 4: /* DevicePropertyService */
-        return query_enum_value(instance, L"Service", &reg_type, buffer, length, result);
-    case 7: /* DevicePropertyClassName */
-        return query_enum_value(instance, L"Class", &reg_type, buffer, length, result);
-    case 8: /* DevicePropertyClassGuid */
-        return query_enum_value(instance, L"ClassGUID", &reg_type, buffer, length, result);
-    case 9: /* DevicePropertyDriverKeyName */
-        return query_enum_value(instance, L"Driver", &reg_type, buffer, length, result);
-    case 10: /* DevicePropertyManufacturer */
-        return query_enum_value(instance, L"Mfg", &reg_type, buffer, length, result);
-    case 11: /* DevicePropertyFriendlyName */
-        return query_enum_value(instance, L"FriendlyName", &reg_type, buffer, length, result);
-    case 12: /* DevicePropertyLocationInformation */
-        return query_enum_value(instance, L"LocationInformation", &reg_type, buffer, length, result);
-    case 14: { /* DevicePropertyBusTypeGuid */
+    IOP_PNP_PROPERTY_KIND kind = IopPnpPropertyKind(property);
+    if (kind == IopPnpPropertyRegistryString) {
+        PCWSTR value_name = (PCWSTR)IopPnpRegistryPropertyValue(property);
+        ULONG reg_type = 0;
+        return query_enum_value(instance, value_name, &reg_type, buffer, length, result);
+    }
+    switch (kind) {
+    case IopPnpPropertyPhysicalDeviceObjectName: {
+        WCHAR name[LINK_CHARS] = {};
+        UNICODE_STRING object_name = {};
+        NTSTATUS status = ObpQueryNameString(pdo, &object_name, name, RTL_NUMBER_OF(name));
+        if (!NT_SUCCESS(status))
+            return status;
+        if (!object_name.Length)
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        ULONG chars = object_name.Length / sizeof(WCHAR);
+        name[chars] = 0;
+        return copy_prop_bytes(name, (chars + 1) * sizeof(WCHAR), length, buffer, result);
+    }
+    case IopPnpPropertyBusTypeGuid: {
         static const GUID guid_pci = {
             0xc8ebdfb0, 0xb510, 0x11d0, {0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3}};
         static const GUID guid_acpi = {
@@ -785,25 +803,23 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property, ULONG lengt
                                                             : &guid_acpi;
         return copy_prop_bytes(g, sizeof(GUID), length, buffer, result);
     }
-    case 15: { /* DevicePropertyLegacyBusType */
-        ULONG bus = !_wcsnicmp(instance, L"PCI\\", 4) ? 5u : 15u;
+    case IopPnpPropertyLegacyBusType: {
+        /* INTERFACE_TYPE from wdm.h: PCIBus 5, PNPBus 16, ACPIBus 18. */
+        ULONG bus = !_wcsnicmp(instance, L"PCI\\", 4) ? 5u
+                    : !_wcsnicmp(instance, L"ACPI\\", 5) ? 18u
+                                                         : 16u;
         return copy_prop_bytes(&bus, sizeof(bus), length, buffer, result);
     }
-    case 16: { /* DevicePropertyBusNumber */
+    case IopPnpPropertyBusNumber: {
         ULONG bus_num = 0;
-        if (!_wcsnicmp(instance, L"PCI\\", 4)) {
-            const IOP_PCI_DEVICE *list = nullptr;
-            ULONG count = IopPciDevices(&list);
-            for (ULONG i = 0; i < count; i++) {
-                if (!_wcsicmp(list[i].Instance, instance)) {
-                    bus_num = list[i].Bus;
-                    break;
-                }
-            }
-        }
+        const IOP_PCI_DEVICE *pci = find_pci_device(instance);
+        if (pci)
+            bus_num = pci->Bus;
+        else
+            query_enum_dword(instance, L"BusNumber", &bus_num);
         return copy_prop_bytes(&bus_num, sizeof(bus_num), length, buffer, result);
     }
-    case 17: { /* DevicePropertyEnumeratorName */
+    case IopPnpPropertyEnumeratorName: {
         WCHAR en[32] = {};
         ULONG n = 0;
         while (instance[n] && instance[n] != L'\\' && n < RTL_NUMBER_OF(en) - 1) {
@@ -813,16 +829,37 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property, ULONG lengt
         en[n] = 0;
         return copy_prop_bytes(en, (n + 1) * sizeof(WCHAR), length, buffer, result);
     }
-    case 18: /* DevicePropertyAddress */
-        return query_enum_value(instance, L"Address", &reg_type, buffer, length, result);
+    case IopPnpPropertyAddress: {
+        ULONG address = 0xFFFFFFFFu;
+        const IOP_PCI_DEVICE *pci = find_pci_device(instance);
+        if (pci)
+            address = ((ULONG)(pci->Devfn >> 3) << 16) | (pci->Devfn & 7u);
+        else
+            query_enum_dword(instance, L"Address", &address);
+        return copy_prop_bytes(&address, sizeof(address), length, buffer, result);
+    }
+    case IopPnpPropertyUINumber: {
+        ULONG number = 0xFFFFFFFFu;
+        query_enum_dword(instance, L"UINumber", &number);
+        return copy_prop_bytes(&number, sizeof(number), length, buffer, result);
+    }
+    case IopPnpPropertyInstallState: {
+        ULONG state = 0; /* InstallStateInstalled */
+        return copy_prop_bytes(&state, sizeof(state), length, buffer, result);
+    }
+    case IopPnpPropertyRemovalPolicy: {
+        ULONG policy = 0; /* RemovalPolicyExpectNoRemoval */
+        return copy_prop_bytes(&policy, sizeof(policy), length, buffer, result);
+    }
     default:
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return STATUS_INVALID_PARAMETER_2;
     }
 }
 
-NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, ULONG property, ULONG length, PVOID buffer, PULONG result)
+NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, DEVICE_REGISTRY_PROPERTY property, ULONG length, PVOID buffer,
+                                  PULONG result)
 {
-    return IopPnpGetDeviceProperty(device, property, length, buffer, result);
+    return IopPnpGetDeviceProperty(device, (ULONG)property, length, buffer, result);
 }
 
 NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type, ACCESS_MASK access, PHANDLE key)

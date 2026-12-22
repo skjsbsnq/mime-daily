@@ -127,8 +127,7 @@ void mime_wl_window_destroy(MimeWlWindow *w);
 void *mime_wl_window_user(const MimeWlWindow *w);
 bool mime_wl_has_placement_anchor(void);
 void mime_wl_tray_anchor(MimeWlWindow *w, bool enable, int x, int y);
-/* centre a normal toplevel in a work area, and optionally keep its centre across early client resizes. */
-void mime_wl_window_center_anchor(MimeWlWindow *w, bool enable, int x, int y);
+/* keep a normal toplevel centred across early client resizes without setting a popup placement anchor. */
 void mime_wl_window_resize_center(MimeWlWindow *w, bool enable);
 struct wl_surface *mime_wl_window_surface(const MimeWlWindow *w);
 MimeWlWindow *mime_wl_window_of(const struct wl_surface *surface);

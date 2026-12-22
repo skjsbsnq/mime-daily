@@ -14,8 +14,9 @@ base = ["-std=gnu23", "-g", "-O1", "-fsanitize=address,undefined", "-fno-sanitiz
         "-I", str(root / "include"), "-I", str(root / "host"),
         "-I", str(root / "host/vmm"), "-I", str(root / "guest/include")]
 
-for name in ("b2-paths-host", "b2-pci-host", "b2-linux-pci-host"):
+for name in ("b2-paths-host", "b2-pci-host", "b2-linux-pci-host", "b2-pnp-property-host"):
     exe = out / name
-    subprocess.run(["clang", *base, str(here / (name + ".c")), "-o", str(exe)], check=True)
+    flags = base + (["-fshort-wchar"] if name == "b2-pnp-property-host" else [])
+    subprocess.run(["clang", *flags, str(here / (name + ".c")), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=30)
 print("b2-host: PASS")

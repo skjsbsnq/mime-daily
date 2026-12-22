@@ -1098,7 +1098,8 @@ NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry,
 void IopDeleteDriverObject(PVOID object);
 void IopInitializePnpTree(void);
 NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type, ACCESS_MASK access, PHANDLE key);
-NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, ULONG property, ULONG length, PVOID buffer, PULONG result);
+NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, DEVICE_REGISTRY_PROPERTY property, ULONG length, PVOID buffer,
+                                  PULONG result);
 NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property, ULONG length, PVOID buffer, PULONG result);
 PVOID IopDeviceGetPnpNode(PDEVICE_OBJECT device);
 void IopDeviceSetPnpNode(PDEVICE_OBJECT device, PVOID node);

@@ -20,7 +20,7 @@ if prior:
     start = config_at + prior.start()
 stop = ui.index('    if (!w->window && !(cfg->flags & MIME_WIN_VISIBLE)', start)
 pre_update = ui[start:stop]
-a = ui.index('    if (cfg->flags & MIME_WIN_MINIMIZED) {\n        if (w->vk)', stop)
+a = ui.index('    if (cfg->flags & MIME_WIN_MINIMIZED) {\n        if (cfg->flags & MIME_WIN_VISIBLE) {', stop)
 b = ui.index('    bool fullscreen = ', a)
 
 prefix = r'''
@@ -47,11 +47,12 @@ typedef struct {
     uint64_t shown_ms;
     int geometry_w, geometry_h;
 } UiWindow;
-static bool presenter_hidden;
-static unsigned hidden_calls, shown_calls, native_unminimize_calls, failures;
+static bool presenter_hidden, presenter_keep_images;
+static unsigned hidden_calls, minimized_calls, shown_calls, native_unminimize_calls, failures;
 static void note_pointer_config(UiWindow *w, uint32_t flags) {}
 static void mark_dirty(UiWindow *w) {}
 static void set_geometry(UiWindow *w) {}
+static void reset_placeholder(UiWindow *w) {}
 static uint64_t now_ms(void) { return 10; }
 static void show_host(UiWindow *w) {}
 static void raise_window(UiWindow *w) {}
@@ -62,8 +63,9 @@ static void mime_wl_window_maximize(MockWayland *w, bool v) {}
 static void mime_wl_window_minimize(MockWayland *w) { w->minimized = true; }
 static bool mime_wl_window_minimized(const MockWayland *w) { return w->minimized; }
 static void unminimize(UiWindow *w, bool active) { ++native_unminimize_calls; w->window->minimized = false; }
-static void mime_vk_window_hidden(uint32_t id) { assert(id == 17); presenter_hidden = true; ++hidden_calls; }
-static void mime_vk_window_shown(uint32_t id) { assert(id == 17); presenter_hidden = false; ++shown_calls; }
+static void mime_vk_window_hidden(uint32_t id) { assert(id == 17); presenter_hidden = true; presenter_keep_images = false; ++hidden_calls; }
+static void mime_vk_window_minimized(uint32_t id) { assert(id == 17); presenter_hidden = true; presenter_keep_images = true; ++minimized_calls; }
+static void mime_vk_window_shown(uint32_t id) { assert(id == 17); presenter_hidden = false; presenter_keep_images = false; ++shown_calls; }
 static void configure(UiWindow *w, uint32_t flags)
 {
     const MimeWinConfig cfg_value = {.flags = flags}, *cfg = &cfg_value;
@@ -79,7 +81,8 @@ static void check(bool ok, const char *name)
 static void reset(UiWindow *w, MockWayland *native, bool vk)
 {
     presenter_hidden = false;
-    hidden_calls = shown_calls = native_unminimize_calls = 0;
+    presenter_keep_images = false;
+    hidden_calls = minimized_calls = shown_calls = native_unminimize_calls = 0;
     native->minimized = false;
     w->vk = vk;
     w->shown = w->configured = true;
@@ -91,10 +94,11 @@ int main(void)
     UiWindow w = {.window = &native, .id = 17, .lock = PTHREAD_MUTEX_INITIALIZER};
     reset(&w, &native, true);
     configure(&w, MIME_WIN_VISIBLE | MIME_WIN_MINIMIZED);
-    check(presenter_hidden && hidden_calls == 1 && w.shown, "minimize suspends the presenter");
+    check(presenter_hidden && presenter_keep_images && minimized_calls == 1 && !hidden_calls && w.shown,
+          "visible minimize suspends presenter while keeping swapchain buffer");
     native.minimized = false; /* xdg_configure consumed ACTIVATED first; no resize. */
     configure(&w, MIME_WIN_VISIBLE | MIME_WIN_ACTIVATE);
-    check(!presenter_hidden && shown_calls == 1 && !native_unminimize_calls,
+    check(!presenter_hidden && !presenter_keep_images && shown_calls == 1 && !native_unminimize_calls,
           "compositor-first restore resumes presenter without remapping");
     configure(&w, MIME_WIN_VISIBLE);
     check(shown_calls <= 1, "ordinary config does not repeatedly reshow the window");
@@ -109,15 +113,21 @@ int main(void)
     configure(&w, MIME_WIN_VISIBLE | MIME_WIN_MINIMIZED);
     native.minimized = false;
     configure(&w, 0);
-    check(presenter_hidden && !w.shown && !shown_calls, "explicitly hidden window stays suspended");
+    check(presenter_hidden && !presenter_keep_images && hidden_calls == 1 && !w.shown && !shown_calls,
+          "explicitly hidden window releases images and stays suspended");
     configure(&w, MIME_WIN_VISIBLE);
     check(!presenter_hidden && shown_calls == 1, "normal show still resumes a hidden presenter");
+
+    reset(&w, &native, true);
+    configure(&w, MIME_WIN_MINIMIZED);
+    check(presenter_hidden && !presenter_keep_images && hidden_calls == 1 && !minimized_calls && !w.shown,
+          "hidden minimized window uses hidden path to release images");
 
     reset(&w, &native, false);
     configure(&w, MIME_WIN_VISIBLE | MIME_WIN_MINIMIZED);
     native.minimized = false;
     configure(&w, MIME_WIN_VISIBLE);
-    check(!shown_calls && !hidden_calls, "software-only window does not receive GPU callbacks");
+    check(!shown_calls && !hidden_calls && !minimized_calls, "software-only window does not receive GPU callbacks");
     pthread_mutex_destroy(&w.lock);
     return failures != 0;
 }

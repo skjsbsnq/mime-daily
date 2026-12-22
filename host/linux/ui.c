@@ -849,33 +849,6 @@ bool mime_ui_screen_to_guest(int32_t hx, int32_t hy, int32_t *gx, int32_t *gy)
     return found;
 }
 
-static bool work_center_of_rect(const MimeRect *r, int *cx, int *cy)
-{
-    uint32_t display = display_of_rect(r);
-    MimeWlOutput outputs[MIME_MAX_MONITORS];
-    uint32_t count = mime_wl_outputs(outputs, MIME_MAX_MONITORS);
-    const MimeWlOutput *chosen = nullptr;
-    for (uint32_t i = 0; i < count; i++) {
-        if (outputs[i].id == display) {
-            chosen = &outputs[i];
-            break;
-        }
-    }
-    if (!chosen && count)
-        chosen = &outputs[0];
-    if (!chosen)
-        return false;
-    if (chosen->work_width > 0 && chosen->work_height > 0 &&
-        chosen->work_width <= chosen->width && chosen->work_height <= chosen->height) {
-        *cx = chosen->work_x + chosen->work_width / 2;
-        *cy = chosen->work_y + chosen->work_height / 2;
-    } else {
-        *cx = chosen->x + chosen->width / 2;
-        *cy = chosen->y + chosen->height / 2;
-    }
-    return true;
-}
-
 /* returns -1 when the display is absent from the guest list. */
 static int monitor_index(uint32_t id)
 {
@@ -2078,13 +2051,12 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         return;
     if (fresh && !w->popup && !w->panel && !w->layer && !w->tray_anchored && !w->owner &&
         !(cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_MAXIMIZED)) && mime_wl_has_placement_anchor()) {
-        int cx, cy;
-        if (work_center_of_rect(&cfg->rect, &cx, &cy)) {
-            mime_wl_window_center_anchor(w->window, true, cx, cy);
-            mime_wl_window_resize_center(w->window, true);
-            w->center_resize = true;
-            mime_wl_timer(1000, release_resize_center_main, (void *)(uintptr_t)w->id);
-        }
+        /* Cutefish centres a new normal toplevel in its work area on its own; setting a placement anchor
+         * marks the window as a popup animation and breaks restore animations. Only keep the centre
+         * across early client resizes. */
+        mime_wl_window_resize_center(w->window, true);
+        w->center_resize = true;
+        mime_wl_timer(1000, release_resize_center_main, (void *)(uintptr_t)w->id);
     }
     if (anchor) {
         mime_wl_window_parent(w->window, nullptr);
@@ -2154,9 +2126,9 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     /* the compositor places a top level window itself, and stacks it. */
 
     if (cfg->flags & MIME_WIN_MINIMIZED) {
-        if (w->vk)
-            mime_vk_window_hidden(w->id);
         if (cfg->flags & MIME_WIN_VISIBLE) {
+            if (w->vk)
+                mime_vk_window_minimized(w->id);
             bool opening = !w->shown;
             mime_wl_window_minimize(w->window);
             if (opening) {
@@ -2164,6 +2136,8 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
                 set_geometry(w);
             }
         } else {
+            if (w->vk)
+                mime_vk_window_hidden(w->id);
             mime_wl_window_hide(w->window);
         }
         w->shown = (cfg->flags & MIME_WIN_VISIBLE) != 0;
@@ -3727,11 +3701,8 @@ static void release_resize_center_main(void *arg)
     if (!w || !w->center_resize)
         return;
     w->center_resize = false;
-    if (w->window && !w->popup) {
+    if (w->window && !w->popup)
         mime_wl_window_resize_center(w->window, false);
-        if (!w->tray_anchored)
-            mime_wl_window_center_anchor(w->window, false, 0, 0);
-    }
 }
 
 /*

@@ -1091,17 +1091,6 @@ void mime_wl_tray_anchor(MimeWlWindow *w, bool enable, int x, int y)
         cutefish_window_hints_v1_unset_placement_anchor(g.window_hints, w->surface);
 }
 
-void mime_wl_window_center_anchor(MimeWlWindow *w, bool enable, int x, int y)
-{
-    if (!g.window_hints || !w || !w->surface || w->kind != MIME_WL_TOPLEVEL)
-        return;
-    if (enable)
-        cutefish_window_hints_v1_set_placement_anchor(g.window_hints, w->surface, x, y, 0, 0,
-            CUTEFISH_WINDOW_HINTS_V1_PLACEMENT_EDGE_NONE, CUTEFISH_WINDOW_HINTS_V1_PLACEMENT_EDGE_NONE);
-    else
-        cutefish_window_hints_v1_unset_placement_anchor(g.window_hints, w->surface);
-}
-
 void mime_wl_window_resize_center(MimeWlWindow *w, bool enable)
 {
     if (!g.window_hints || !w || !w->surface || w->kind != MIME_WL_TOPLEVEL)

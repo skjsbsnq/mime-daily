@@ -215,6 +215,7 @@ struct Presenter {
     uint32_t generation;
     bool attached;
     bool hidden;
+    bool keep_images; /* minimized while still mapped: keep swapchain buffer attached for restore animations. */
     bool needs_reshow;
     bool reshow_queued;
     bool hide_scheduled;
@@ -1180,7 +1181,8 @@ static void *parking_main(void *arg)
             pthread_mutex_lock(&hide_gone->lock);
             hide_gone->hide_scheduled = false;
             uint64_t cur = mime_now_ns();
-            if (hide_gone->hidden && hide_gone->hide_until <= cur && has_window_images(hide_gone)) {
+            if (hide_gone->hidden && !hide_gone->keep_images && hide_gone->hide_until <= cur &&
+                has_window_images(hide_gone)) {
                 if (hide_gone->last_queue) {
                     MvkQueueGuard guard = MvkQueueEnter(c, hide_gone->last_queue);
                     c->fn.vkQueueWaitIdle(hide_gone->last_queue);
@@ -1191,7 +1193,8 @@ static void *parking_main(void *arg)
                     MvkDeviceLeave(&guard);
                 }
                 drop_window_images(c, hide_gone);
-            } else if (hide_gone->hidden && hide_gone->hide_until > cur && has_window_images(hide_gone)) {
+            } else if (hide_gone->hidden && !hide_gone->keep_images && hide_gone->hide_until > cur &&
+                       has_window_images(hide_gone)) {
                 hide_gone->hide_scheduled = true;
                 hide_gone->refs++;
                 re_park = true;
@@ -1321,6 +1324,7 @@ void mime_vk_window_lost(uint32_t id)
         p->generation++;
         p->attached = false;
         p->hidden = false;
+        p->keep_images = false;
         p->needs_reshow = false;
         /* the presenting thread's last present may still use the host swapchain: the queues go idle first. */
         if (p->surface || has_window_images(p)) {
@@ -1347,6 +1351,7 @@ void mime_vk_window_hidden(uint32_t id)
             continue;
         pthread_mutex_lock(&p->lock);
         p->hidden = true;
+        p->keep_images = false;
         p->needs_reshow = true;
         /* The caller can still leave the Wayland surface mapped while an
          * already dispatched FIFO present waits for its frame callback. */
@@ -1364,6 +1369,23 @@ void mime_vk_window_hidden(uint32_t id)
         presenter_hide_park(to_hide[i]->conn, to_hide[i]);
 }
 
+void mime_vk_window_minimized(uint32_t id)
+{
+    pthread_mutex_lock(&g_presenters_lock);
+    for (int i = 0; i < MAX_PRESENTERS; i++) {
+        Presenter *p = g_presenters[i];
+        if (!p || p->window != id)
+            continue;
+        pthread_mutex_lock(&p->lock);
+        p->hidden = true;
+        p->keep_images = true;
+        p->needs_reshow = true;
+        finish_fifo_present(p->conn, p);
+        pthread_mutex_unlock(&p->lock);
+    }
+    pthread_mutex_unlock(&g_presenters_lock);
+}
+
 void mime_vk_window_shown(uint32_t id)
 {
     Presenter *to_show[MAX_PRESENTERS];
@@ -1375,6 +1397,7 @@ void mime_vk_window_shown(uint32_t id)
             continue;
         pthread_mutex_lock(&p->lock);
         p->hidden = false;
+        p->keep_images = false;
         if (p->needs_reshow && p->shown_from && p->last_queue) {
             p->refs++;
             to_show[count++] = p;
