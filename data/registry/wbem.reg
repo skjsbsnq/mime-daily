@@ -70,7 +70,8 @@
 @="{76A64158-CB41-11D1-8B02-00600806D9B6}"
 
 [HKLM\SOFTWARE\Microsoft\WBEM]
-"Build Version"="26100.7309"
+"BUILD"="26100.9278"
+"Build Version"="26100.9278"
 "Installation Directory"=expand:"%SystemRoot%\\System32\\wbem"
 
 [HKLM\SOFTWARE\Microsoft\WBEM\CIMOM]

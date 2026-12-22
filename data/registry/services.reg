@@ -230,6 +230,25 @@
 "Security"=hex:01,00,14,80,b4,00,00,00,d4,00,00,00,14,00,00,00,30,00,00,00,02,00,1c,00,01,00,00,00,02,80,14,00,ff,01,0f,00,01,01,00,00,00,00,00,01,00,00,00,00,02,00,84,00,05,00,00,00,00,00,28,00,ff,01,0f,00,01,06,00,00,00,00,00,05,50,00,00,00,b5,89,fb,38,19,84,c2,cb,5c,6c,23,6d,57,00,77,6e,c0,02,64,87,00,00,14,00,fd,01,02,00,01,01,00,00,00,00,00,05,12,00,00,00,00,00,18,00,fd,01,02,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,04,00,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,06,00,00,00,01,06,00,00,00,00,00,05,50,00,00,00,b5,89,fb,38,19,84,c2,cb,5c,6c,23,6d,57,00,77,6e,c0,02,64,87,01,06,00,00,00,00,00,05,50,00,00,00,b5,89,fb,38,19,84,c2,cb,5c,6c,23,6d,57,00,77,6e,c0,02,64,87
 
 ; the logs of the event log service. programs install the sources of their events below them; no events are kept yet.
+; the logs of the event log service. programs install the sources of their events below them; no events are kept yet.
+[HKLM\SYSTEM\CurrentControlSet\Services\EventLog]
+"Description"="@%SystemRoot%\\system32\\wevtsvc.dll,-201"
+"DisplayName"="@%SystemRoot%\\system32\\wevtsvc.dll,-200"
+"ErrorControl"=dword:00000001
+"Group"="Event Log"
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p"
+"ObjectName"="NT AUTHORITY\\LocalService"
+"PlugPlayServiceType"=dword:00000003
+"RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege","SeAuditPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\wevtsvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+"ServiceMain"="ServiceMain"
+
 [HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application]
 
 [HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Security]
@@ -568,3 +587,47 @@
 ; Default service rights plus query status and demand start for authenticated clients.
 [HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc\Security]
 "Security"=hex:01,00,14,80,a0,00,00,00,ac,00,00,00,14,00,00,00,30,00,00,00,02,00,1c,00,01,00,00,00,02,80,14,00,ff,01,0f,00,01,01,00,00,00,00,00,01,00,00,00,00,02,00,70,00,05,00,00,00,00,00,14,00,fd,01,02,00,01,01,00,00,00,00,00,05,12,00,00,00,00,00,18,00,ff,01,0f,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00,00,00,14,00,8d,01,02,00,01,01,00,00,00,00,00,05,04,00,00,00,00,00,14,00,8d,01,02,00,01,01,00,00,00,00,00,05,06,00,00,00,00,00,14,00,14,00,00,00,01,01,00,00,00,00,00,05,0b,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00
+
+[HKLM\SYSTEM\CurrentControlSet\Services\MMCSS]
+"Description"="Enables relative prioritization of work based on system-wide task priorities. This is intended mainly for multimedia applications. If this service is stopped, individual tasks resort to their default priority."
+"DisplayName"="Multimedia Class Scheduler"
+"ErrorControl"=dword:00000001
+"Group"="AudioGroup"
+"ImagePath"=expand:"\\SystemRoot\\system32\\drivers\\mmcss.sys"
+"Start"=dword:00000001
+"Type"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\pcw]
+"DisplayName"="Performance Counters for Windows Driver"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"System32\\drivers\\pcw.sys"
+"Start"=dword:00000000
+"Type"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfOS\Performance]
+"Close"="CloseOSObject"
+"Collect"="CollectOSObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfos.dll"
+"Object List"="2 4 86 238 260 700"
+"Open"="OpenOSObject"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfProc\Performance]
+"Close"="CloseSysProcessObject"
+"Collect"="CollectSysProcessObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfproc.dll"
+"Object List"="230 232 786 740 816 1408 1500 1548 1760"
+"Open"="OpenSysProcessObject"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfDisk\Performance]
+"Close"="CloseDiskObject"
+"Collect"="CollectDiskObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfdisk.dll"
+"Object List"="234 236"
+"Open"="OpenDiskObject"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfNet\Performance]
+"Close"="CloseNetSvcsObject"
+"Collect"="CollectNetSvcsObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfnet.dll"
+"Object List"="52 262 330 1300"
+"Open"="OpenNetSvcsObject"

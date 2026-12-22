@@ -1474,6 +1474,7 @@ void IoInitialize(void)
     IopInitializePads();
     IopInitializeCameras();
     IopInitializeCodec();
+    IoCreateMmcssDevice();
 
     NTSTATUS status = IoCreateDriver(L"\\FileSystem\\Ntfs", MimeFsDriverEntry, nullptr);
     if (!NT_SUCCESS(status))

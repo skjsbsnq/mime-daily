@@ -300,19 +300,6 @@ WNs *wr_create_ns(const WCHAR *path)
         clean = nullptr;
         WB_GROW(g_ns, g_ns_count, g_ns_capacity);
         g_ns[g_ns_count++] = ns;
-        /* the system classes are in every namespace. */
-        WNs *root = wr_find_ns(L"root");
-        if (root && root != ns) {
-            for (UINT i = 0; i < root->class_count; i++) {
-                if (is_system_class(root->classes[i])) {
-                    WObj *copy = wo_clone(root->classes[i]);
-                    wb_free(copy->ns);
-                    copy->ns = wb_wcsdup(ns->path);
-                    WB_GROW(ns->classes, ns->class_count, ns->class_capacity);
-                    ns->classes[ns->class_count++] = copy;
-                }
-            }
-        }
     }
     wb_free(clean);
     return ns;
@@ -337,12 +324,40 @@ BOOL wr_delete_ns(const WCHAR *path)
 
 /* ------------------------------------------------------------------ classes */
 
-WObj *wr_find_class(WNs *ns, const WCHAR *name)
+static WObj *find_class_local(WNs *ns, const WCHAR *name)
 {
     for (UINT i = 0; i < ns->class_count; i++)
         if (wb_eq(ns->classes[i]->name, name))
             return ns->classes[i];
     return nullptr;
+}
+
+WObj *wr_find_class(WNs *ns, const WCHAR *name)
+{
+    WObj *local = find_class_local(ns, name);
+    if (local || !name || name[0] != '_' || name[1] != '_')
+        return local;
+    /* system classes are shared from root instead of copied into every namespace. */
+    for (UINT i = 0; i < g_ns_count; i++) {
+        if (!wb_eq(g_ns[i]->path, L"root"))
+            continue;
+        if (g_ns[i] == ns)
+            return nullptr;
+        for (UINT k = 0; k < g_ns[i]->class_count; k++)
+            if (is_system_class(g_ns[i]->classes[k]) && wb_eq(g_ns[i]->classes[k]->name, name))
+                return g_ns[i]->classes[k];
+        return nullptr;
+    }
+    return nullptr;
+}
+
+static BOOL subclass_match(const WObj *c, const WCHAR *name, BOOL deep)
+{
+    if (!name || !*name)
+        return deep || !c->super;
+    if (deep)
+        return wo_inherits(c, name) && !wb_eq(c->name, name);
+    return c->super && wb_eq(c->super, name);
 }
 
 UINT wr_subclasses(WNs *ns, const WCHAR *name, BOOL deep, WObj ***out)
@@ -351,16 +366,22 @@ UINT wr_subclasses(WNs *ns, const WCHAR *name, BOOL deep, WObj ***out)
     UINT n = 0, capacity = 0;
     for (UINT i = 0; i < ns->class_count; i++) {
         WObj *c = ns->classes[i];
-        BOOL match;
-        if (!name || !*name)
-            match = deep || !c->super;
-        else if (deep)
-            match = wo_inherits(c, name) && !wb_eq(c->name, name);
-        else
-            match = c->super && wb_eq(c->super, name);
-        if (match) {
+        if (subclass_match(c, name, deep)) {
             WB_GROW(list, n, capacity);
             list[n++] = c;
+        }
+    }
+    for (UINT i = 0; i < g_ns_count; i++) {
+        if (g_ns[i] == ns || !wb_eq(g_ns[i]->path, L"root"))
+            continue;
+        for (UINT k = 0; k < g_ns[i]->class_count; k++) {
+            WObj *c = g_ns[i]->classes[k];
+            if (!is_system_class(c) || find_class_local(ns, c->name))
+                continue;
+            if (subclass_match(c, name, deep)) {
+                WB_GROW(list, n, capacity);
+                list[n++] = c;
+            }
         }
     }
     *out = list;
@@ -375,7 +396,7 @@ HRESULT wr_put_class(WNs *ns, const WObj *c, LONG flags)
         return WBEM_E_INVALID_SUPERCLASS;
     write_begin();
     HRESULT hr = S_OK;
-    WObj *existing = wr_find_class(ns, c->name);
+    WObj *existing = find_class_local(ns, c->name);
     if (existing && (flags & 3) == WBEM_FLAG_CREATE_ONLY) {
         hr = WBEM_E_ALREADY_EXISTS;
     } else if (!existing && (flags & 3) == WBEM_FLAG_UPDATE_ONLY) {
@@ -403,9 +424,44 @@ HRESULT wr_put_class(WNs *ns, const WObj *c, LONG flags)
     return hr;
 }
 
+HRESULT wr_put_class_take(WNs *ns, WObj *c, LONG flags)
+{
+    if (!c || !c->is_class || !c->name || !*c->name)
+        return WBEM_E_INVALID_CLASS;
+    if (c->super && !wr_find_class(ns, c->super))
+        return WBEM_E_INVALID_SUPERCLASS;
+    write_begin();
+    HRESULT hr = S_OK;
+    WObj *existing = find_class_local(ns, c->name);
+    if (existing && (flags & 3) == WBEM_FLAG_CREATE_ONLY) {
+        hr = WBEM_E_ALREADY_EXISTS;
+    } else if (!existing && (flags & 3) == WBEM_FLAG_UPDATE_ONLY) {
+        hr = WBEM_E_NOT_FOUND;
+    } else {
+        wb_free(c->ns);
+        c->ns = wb_wcsdup(ns->path);
+        if (existing) {
+            for (UINT i = 0; i < ns->class_count; i++) {
+                if (ns->classes[i] == existing) {
+                    wo_free(existing);
+                    ns->classes[i] = c;
+                    break;
+                }
+            }
+        } else {
+            WB_GROW(ns->classes, ns->class_count, ns->class_capacity);
+            ns->classes[ns->class_count++] = c;
+        }
+        if (!c->builtin)
+            wr_save();
+    }
+    write_end();
+    return hr;
+}
+
 HRESULT wr_delete_class(WNs *ns, const WCHAR *name)
 {
-    WObj *c = wr_find_class(ns, name);
+    WObj *c = find_class_local(ns, name);
     if (!c)
         return WBEM_E_NOT_FOUND;
     write_begin();

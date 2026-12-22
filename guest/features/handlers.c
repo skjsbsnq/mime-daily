@@ -301,15 +301,153 @@ static uint32_t netfx_remove(RUN *run)
 
 /* ------------------------------------------------------------------ Windows PowerShell */
 
+static uint32_t powershell_remove(RUN *run);
+
+static uint32_t rd_u32(const BYTE *p)
+{
+  uint32_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static uint16_t rd_u16(const BYTE *p)
+{
+  uint16_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static BOOL read_file_at(HANDLE h, ULONGLONG off, void *buf, DWORD len)
+{
+  LARGE_INTEGER li;
+  li.QuadPart = (LONGLONG)off;
+  if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN))
+    return FALSE;
+  DWORD done = 0;
+  while (done < len) {
+    DWORD got = 0;
+    if (!ReadFile(h, (BYTE *)buf + done, len - done, &got, nullptr) || !got)
+      return FALSE;
+    done += got;
+  }
+  return TRUE;
+}
+
+static BOOL pe_version_at_least(PCWSTR path, uint16_t min_maj, uint16_t min_min,
+                                uint16_t min_build)
+{
+  HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BOOL ok = FALSE;
+  LARGE_INTEGER fsz = {};
+  BYTE *hdr = nullptr;
+  BYTE *rsrc = nullptr;
+  if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0x100)
+    goto out;
+  DWORD hlen = fsz.QuadPart < 0x1000 ? (DWORD)fsz.QuadPart : 0x1000u;
+  hdr = HeapAlloc(GetProcessHeap(), 0, hlen);
+  if (!hdr || !read_file_at(h, 0, hdr, hlen))
+    goto out;
+  if (rd_u16(hdr) != 0x5A4Du)
+    goto out;
+  uint32_t lf = rd_u32(hdr + 0x3C);
+  if (lf > hlen - 24u || rd_u32(hdr + lf) != 0x00004550u)
+    goto out;
+  uint16_t nsec = rd_u16(hdr + lf + 6);
+  uint16_t opt_size = rd_u16(hdr + lf + 20);
+  uint32_t opt_off = lf + 24u;
+  if (opt_off + opt_size > hlen || opt_size < 112u)
+    goto out;
+  uint16_t magic = rd_u16(hdr + opt_off);
+  uint32_t dd_off = magic == 0x020Bu ? opt_off + 112u
+                                     : (magic == 0x010Bu ? opt_off + 96u : 0u);
+  if (!dd_off || dd_off + 24u > opt_off + opt_size)
+    goto out;
+  uint32_t rsrc_rva = rd_u32(hdr + dd_off + 16u);
+  uint32_t rsrc_size = rd_u32(hdr + dd_off + 20u);
+  if (!rsrc_rva || !rsrc_size)
+    goto out;
+  uint32_t sec_off = opt_off + opt_size;
+  uint32_t raw_off = 0, raw_len = 0;
+  for (uint16_t i = 0; i < nsec; i++) {
+    uint32_t s = sec_off + (uint32_t)i * 40u;
+    if (s + 40u > hlen)
+      break;
+    uint32_t va = rd_u32(hdr + s + 12u);
+    uint32_t vs = rd_u32(hdr + s + 8u);
+    uint32_t rs = rd_u32(hdr + s + 16u);
+    uint32_t rp = rd_u32(hdr + s + 20u);
+    uint32_t span = vs > rs ? vs : rs;
+    if (rsrc_rva >= va && rsrc_rva - va < span) {
+      uint32_t delta = rsrc_rva - va;
+      if (delta < rs) {
+        raw_off = rp + delta;
+        raw_len = rs - delta;
+        if (raw_len > rsrc_size)
+          raw_len = rsrc_size;
+      }
+      break;
+    }
+  }
+  if (!raw_len || (ULONGLONG)raw_off + raw_len > (ULONGLONG)fsz.QuadPart)
+    goto out;
+  if (raw_len > 0x80000u)
+    raw_len = 0x80000u;
+  rsrc = HeapAlloc(GetProcessHeap(), 0, raw_len);
+  if (!rsrc || !read_file_at(h, raw_off, rsrc, raw_len))
+    goto out;
+  for (uint32_t pos = 0; pos + 52u <= raw_len; pos += 4u) {
+    if (rd_u32(rsrc + pos) != 0xFEEF04BDu ||
+        rd_u32(rsrc + pos + 4u) != 0x00010000u)
+      continue;
+    uint32_t ms = rd_u32(rsrc + pos + 8u);
+    uint32_t ls = rd_u32(rsrc + pos + 12u);
+    uint16_t maj = (uint16_t)(ms >> 16);
+    uint16_t min = (uint16_t)(ms & 0xFFFFu);
+    uint16_t bld = (uint16_t)(ls >> 16);
+    ok = maj > min_maj ||
+         (maj == min_maj &&
+          (min > min_min || (min == min_min && bld >= min_build)));
+    break;
+  }
+out:
+  if (rsrc)
+    HeapFree(GetProcessHeap(), 0, rsrc);
+  if (hdr)
+    HeapFree(GetProcessHeap(), 0, hdr);
+  CloseHandle(h);
+  return ok;
+}
+
 static BOOL powershell_present(RUN *run)
 {
-    WCHAR path[MAX_PATH];
-    netfx_path(run, L"Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", path, RTL_NUMBER_OF(path));
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
-        return FALSE;
-    netfx_path(run, L"Windows\\Microsoft.NET\\assembly\\GAC_MSIL\\System.Management.Automation", path,
-               RTL_NUMBER_OF(path));
-    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+  WCHAR path[MAX_PATH];
+  netfx_path(run, L"Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+             path, RTL_NUMBER_OF(path));
+  if (!pe_version_at_least(path, 10, 0, 26100))
+    return FALSE;
+  netfx_path(run, L"Windows\\SysWOW64\\WindowsPowerShell\\v1.0\\powershell.exe",
+             path, RTL_NUMBER_OF(path));
+  if (!pe_version_at_least(path, 10, 0, 26100))
+    return FALSE;
+  netfx_path(
+      run,
+      L"Windows\\System32\\WindowsPowerShell\\v1.0\\Modules\\"
+      L"Microsoft.PowerShell.LocalAccounts\\1.0.0.0\\"
+      L"Microsoft.PowerShell.LocalAccounts.dll",
+      path, RTL_NUMBER_OF(path));
+  if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES &&
+      !pe_version_at_least(path, 10, 0, 26100))
+    return FALSE;
+  netfx_path(
+      run,
+      L"Windows\\Microsoft.NET\\assembly\\GAC_MSIL\\"
+      L"System.Management.Automation",
+      path, RTL_NUMBER_OF(path));
+  return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
 /* A feature the shell needs is asked for first when it is not there, by the program itself like a program would. */
@@ -343,32 +481,109 @@ static BOOL CALLBACK powershell_progress(void *context, ULONGLONG done, ULONGLON
     return !run->Cancel;
 }
 
-static uint32_t powershell_install(RUN *run, PCWSTR package)
+static uint32_t powershell_install(RUN *run, PCWSTR package,
+                                   const char *version)
 {
-    DWORD error = powershell_needs(run, L"NetFx4", L"Waiting for the .NET Framework", netfx_present);
-    if (!error)
-        error = powershell_needs(run, L"ManagementInfrastructure", L"Waiting for the Management Infrastructure",
-                                 ManagementPresent);
-    if (error)
-        return error;
-    run->Cancellable = TRUE;
-    error = PowerShellInstallFromPackage(package, run->Root, powershell_progress, run);
-    if (error == ERROR_SUCCESS && !powershell_present(run))
-        return FEATURE_ERROR_INSTALL_FAILURE;
+  DWORD error = powershell_needs(run, L"NetFx4",
+                                 L"Waiting for the .NET Framework",
+                                 netfx_present);
+  if (!error)
+    error = powershell_needs(run, L"ManagementInfrastructure",
+                             L"Waiting for the Management Infrastructure",
+                             ManagementPresent);
+  if (error)
     return error;
+  if (!powershell_present(run))
+    powershell_remove(run);
+  run->Cancellable = TRUE;
+  error = PowerShellInstallFromPackage(package, run->Root, version,
+                                       powershell_progress, run);
+  if (error == ERROR_SUCCESS && !powershell_present(run))
+    return FEATURE_ERROR_INSTALL_FAILURE;
+  return error;
 }
 
 /* The folders of the shell, and the entries of the cache of assemblies that the package puts there. */
+static DWORD g_ps_moved_seq;
+
+static void sweep_stale_ps_temps(RUN *run)
+{
+  WCHAR pattern[MAX_PATH], path[MAX_PATH];
+  _snwprintf(pattern, RTL_NUMBER_OF(pattern), L"%lsWindows\\Temp\\psold-*.tmp",
+             run->Root);
+  pattern[RTL_NUMBER_OF(pattern) - 1] = 0;
+  WIN32_FIND_DATAW data;
+  HANDLE find = FindFirstFileExW(pattern, FindExInfoBasic, &data,
+                                 FindExSearchNameMatch, nullptr, 0);
+  if (find == INVALID_HANDLE_VALUE)
+    return;
+  do {
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+      continue;
+    _snwprintf(path, RTL_NUMBER_OF(path), L"%lsWindows\\Temp\\%ls", run->Root,
+               data.cFileName);
+    path[RTL_NUMBER_OF(path) - 1] = 0;
+    DeleteFileW(path);
+  } while (FindNextFileW(find, &data));
+  FindClose(find);
+}
+
+static void move_locked_tree(RUN *run, PCWSTR dir)
+{
+  WCHAR pattern[MAX_PATH];
+  _snwprintf(pattern, RTL_NUMBER_OF(pattern), L"%ls\\*", dir);
+  pattern[RTL_NUMBER_OF(pattern) - 1] = 0;
+  WIN32_FIND_DATAW data;
+  HANDLE find = FindFirstFileExW(pattern, FindExInfoBasic, &data,
+                                 FindExSearchNameMatch, nullptr, 0);
+  if (find == INVALID_HANDLE_VALUE)
+    return;
+  do {
+    if (data.cFileName[0] == L'.' &&
+        (!data.cFileName[1] ||
+         (data.cFileName[1] == L'.' && !data.cFileName[2])))
+      continue;
+    WCHAR child[MAX_PATH];
+    _snwprintf(child, RTL_NUMBER_OF(child), L"%ls\\%ls", dir, data.cFileName);
+    child[RTL_NUMBER_OF(child) - 1] = 0;
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        move_locked_tree(run, child);
+      RemoveDirectoryW(child);
+      continue;
+    }
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+      SetFileAttributesW(child,
+                         data.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+    if (DeleteFileW(child))
+      continue;
+    WCHAR temp_dir[MAX_PATH], temp_file[MAX_PATH];
+    _snwprintf(temp_dir, RTL_NUMBER_OF(temp_dir), L"%lsWindows\\Temp",
+               run->Root);
+    temp_dir[RTL_NUMBER_OF(temp_dir) - 1] = 0;
+    CreateDirectoryW(temp_dir, nullptr);
+    _snwprintf(temp_file, RTL_NUMBER_OF(temp_file),
+               L"%ls\\psold-%lu-%lu.tmp", temp_dir, GetCurrentProcessId(),
+               ++g_ps_moved_seq);
+    temp_file[RTL_NUMBER_OF(temp_file) - 1] = 0;
+    if (MoveFileExW(child, temp_file, MOVEFILE_REPLACE_EXISTING))
+      MoveFileExW(temp_file, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+  } while (FindNextFileW(find, &data));
+  FindClose(find);
+}
+
 static uint32_t powershell_remove(RUN *run)
 {
     static const WCHAR *const folders[] = {
         L"Windows\\System32\\WindowsPowerShell", L"Windows\\SysWOW64\\WindowsPowerShell",
         L"Program Files\\WindowsPowerShell", L"Program Files (x86)\\WindowsPowerShell",
     };
+    sweep_stale_ps_temps(run);
     WCHAR path[MAX_PATH];
     for (SIZE_T i = 0; i < RTL_NUMBER_OF(folders); i++) {
         netfx_path(run, folders[i], path, RTL_NUMBER_OF(path));
         DeleteTree(path);
+        move_locked_tree(run, path);
     }
     WCHAR cache[MAX_PATH], pattern[MAX_PATH];
     netfx_path(run, L"Windows\\Microsoft.NET\\assembly\\GAC_MSIL", cache, RTL_NUMBER_OF(cache));
@@ -386,6 +601,8 @@ static uint32_t powershell_remove(RUN *run)
                     _snwprintf(path, RTL_NUMBER_OF(path), L"%ls\\%ls", cache, data.cFileName);
                     path[RTL_NUMBER_OF(path) - 1] = 0;
                     DeleteTree(path);
+                    move_locked_tree(run, path);
+                    RemoveDirectoryW(path);
                     break;
                 }
             }
@@ -467,7 +684,7 @@ uint32_t HandlerInstall(RUN *run, const FEATURE_DEF *feature, PCWSTR package)
     case FEATURE_HANDLER_NETFX:
         return netfx_install(run, package);
     case FEATURE_HANDLER_POWERSHELL:
-        return powershell_install(run, package);
+        return powershell_install(run, package, feature->Version);
     case FEATURE_HANDLER_MANAGEMENT:
         return ManagementInstall(run, feature, package);
     case FEATURE_HANDLER_FONTS:

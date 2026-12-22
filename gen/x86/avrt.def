@@ -1,8 +1,22 @@
 LIBRARY avrt.dll
 EXPORTS
+    AvCreateTaskIndex=_AvCreateTaskIndex@12
+    AvQuerySystemResponsiveness=_AvQuerySystemResponsiveness@8
+    AvQueryTaskIndexValue=_AvQueryTaskIndexValue@8
     AvRevertMmThreadCharacteristics=_AvRevertMmThreadCharacteristics@4
+    AvRtCreateThreadOrderingGroup=_AvRtCreateThreadOrderingGroup@16
+    AvRtCreateThreadOrderingGroupExA=_AvRtCreateThreadOrderingGroupExA@20
+    AvRtCreateThreadOrderingGroupExW=_AvRtCreateThreadOrderingGroupExW@20
+    AvRtDeleteThreadOrderingGroup=_AvRtDeleteThreadOrderingGroup@4
+    AvRtJoinThreadOrderingGroup=_AvRtJoinThreadOrderingGroup@12
+    AvRtLeaveThreadOrderingGroup=_AvRtLeaveThreadOrderingGroup@4
+    AvRtWaitOnThreadOrderingGroup=_AvRtWaitOnThreadOrderingGroup@4
     AvSetMmMaxThreadCharacteristicsA=_AvSetMmMaxThreadCharacteristicsA@12
     AvSetMmMaxThreadCharacteristicsW=_AvSetMmMaxThreadCharacteristicsW@12
     AvSetMmThreadCharacteristicsA=_AvSetMmThreadCharacteristicsA@8
     AvSetMmThreadCharacteristicsW=_AvSetMmThreadCharacteristicsW@8
     AvSetMmThreadPriority=_AvSetMmThreadPriority@8
+    AvSetMultimediaMode=_AvSetMultimediaMode@8
+    AvTaskIndexYield=_AvTaskIndexYield@12
+    AvTaskIndexYieldCancel=_AvTaskIndexYieldCancel@4
+    AvThreadOpenTaskIndex=_AvThreadOpenTaskIndex@4

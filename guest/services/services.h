@@ -436,6 +436,11 @@ DWORD TriggerWriteInfo(HKEY service, SCM_WRITER *w);
 void ShutdownInit(void);
 void TimerAdd(DWORD delay, void (*callback)(void *), void *context);
 void TimerInit(void);
+/* nlasvc.c, srvsvc.c, wevtsvc.c: network location awareness and the server and event log rpc services. */
+void SrvSvcStart(void);
+void WevtSvcStart(void);
+void NlaStart(void);
+void NlaWaitRegistered(DWORD milliseconds);
 
 /* main.c */
 void MainWake(void);

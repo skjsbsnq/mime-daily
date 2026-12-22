@@ -9,11 +9,13 @@
 #include <spa/param/route.h>
 #include <spa/pod/iter.h>
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #define MAX_ROUTES 8
@@ -34,8 +36,13 @@ typedef struct Object {
     struct spa_hook listener;
     /* a node. */
     bool capture;
+    bool is_virtual;
     char name[256];
     char description[sizeof(((MimeAudioDevice *)0)->name)];
+    char media_class[48];
+    char factory[64];
+    char mixer[64];
+    char bus[24];
     uint32_t device;       /* the id of the card's object. */
     uint32_t route_device; /* the number its routes know the node by. */
     uint32_t resolution;
@@ -43,6 +50,9 @@ typedef struct Object {
     /* a card. */
     char adapter[sizeof(((MimeAudioDevice *)0)->adapter)];
     char form[24];
+    char vendor[64];
+    char product[64];
+    uint32_t vendor_id;
     Route routes[MAX_ROUTES];
     uint32_t route_count;
 } Object;
@@ -274,9 +284,32 @@ static void node_info(void *data, const struct pw_node_info *info)
         return;
     const char *name = spa_dict_lookup(info->props, PW_KEY_NODE_NAME);
     const char *description = spa_dict_lookup(info->props, PW_KEY_NODE_DESCRIPTION);
+    const char *virt = spa_dict_lookup(info->props, PW_KEY_NODE_VIRTUAL);
+    const char *media = spa_dict_lookup(info->props, PW_KEY_MEDIA_CLASS);
+    const char *factory = spa_dict_lookup(info->props, PW_KEY_FACTORY_NAME);
+    const char *mixer = spa_dict_lookup(info->props, "alsa.mixer_name");
+    if (!mixer || !mixer[0]) {
+      mixer = spa_dict_lookup(info->props, "alsa.card_name");
+    }
+    const char *bus = spa_dict_lookup(info->props, PW_KEY_DEVICE_BUS);
     pthread_mutex_lock(&g_lock);
     copy(o->name, sizeof(o->name), name);
     copy(o->description, sizeof(o->description), description ? description : name);
+    if (virt && (!strcasecmp(virt, "true") || !strcmp(virt, "1"))) {
+      o->is_virtual = true;
+    }
+    if (media && media[0]) {
+      copy(o->media_class, sizeof(o->media_class), media);
+    }
+    if (factory && factory[0]) {
+      copy(o->factory, sizeof(o->factory), factory);
+    }
+    if (mixer && mixer[0]) {
+      copy(o->mixer, sizeof(o->mixer), mixer);
+    }
+    if (bus && bus[0]) {
+      copy(o->bus, sizeof(o->bus), bus);
+    }
     o->device = number(info->props, PW_KEY_DEVICE_ID, SPA_ID_INVALID);
     o->route_device = number(info->props, "card.profile.device", SPA_ID_INVALID);
     o->resolution = number(info->props, "alsa.resolution_bits", 0);
@@ -295,10 +328,35 @@ static void device_info(void *data, const struct pw_device_info *info)
     Object *o = data;
     if (!(info->change_mask & PW_DEVICE_CHANGE_MASK_PROPS) || !info->props)
         return;
+    const char *bus = spa_dict_lookup(info->props, PW_KEY_DEVICE_BUS);
+    const char *vendor = spa_dict_lookup(
+      info->props, PW_KEY_DEVICE_VENDOR_NAME);
+    const char *product = spa_dict_lookup(
+      info->props, PW_KEY_DEVICE_PRODUCT_NAME);
+    const char *vid = spa_dict_lookup(info->props, PW_KEY_DEVICE_VENDOR_ID);
+    const char *mixer = spa_dict_lookup(info->props, "alsa.mixer_name");
+    if (!mixer || !mixer[0]) {
+      mixer = spa_dict_lookup(info->props, "alsa.card_name");
+    }
     pthread_mutex_lock(&g_lock);
     copy(o->adapter, sizeof(o->adapter), spa_dict_lookup(info->props, PW_KEY_DEVICE_DESCRIPTION));
     copy(o->form, sizeof(o->form), spa_dict_lookup(info->props, PW_KEY_DEVICE_FORM_FACTOR));
     note_change_locked();
+    if (bus && bus[0]) {
+      copy(o->bus, sizeof(o->bus), bus);
+    }
+    if (vendor && vendor[0]) {
+      copy(o->vendor, sizeof(o->vendor), vendor);
+    }
+    if (product && product[0]) {
+      copy(o->product, sizeof(o->product), product);
+    }
+    if (mixer && mixer[0]) {
+      copy(o->mixer, sizeof(o->mixer), mixer);
+    }
+    if (vid && vid[0]) {
+      o->vendor_id = (uint32_t)strtoul(vid, nullptr, 0);
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -382,6 +440,19 @@ static void registry_global(void *data, uint32_t id, uint32_t permissions, const
     o->kind = kind;
     o->capture = capture;
     o->device = o->route_device = SPA_ID_INVALID;
+    if (kind == KIND_NODE) {
+      const char *virt = spa_dict_lookup(props, PW_KEY_NODE_VIRTUAL);
+      const char *factory = spa_dict_lookup(props, PW_KEY_FACTORY_NAME);
+      if (virt && (!strcasecmp(virt, "true") || !strcmp(virt, "1"))) {
+        o->is_virtual = true;
+      }
+      if (media && media[0]) {
+        copy(o->media_class, sizeof(o->media_class), media);
+      }
+      if (factory && factory[0]) {
+        copy(o->factory, sizeof(o->factory), factory);
+      }
+    }
     uint32_t wanted = kind == KIND_NODE ? PW_VERSION_NODE : kind == KIND_DEVICE ? PW_VERSION_DEVICE : PW_VERSION_METADATA;
     o->proxy = pw_registry_bind(g_registry, id, type, wanted < version ? wanted : version, 0);
     if (!o->proxy) {
@@ -570,6 +641,379 @@ static uint32_t form_of(const char *type)
     return MIME_AUDIO_FORM_UNKNOWN;
 }
 
+static bool contains_ci(const char *hay, const char *needle)
+{
+  if (!hay || !hay[0]) {
+    return false;
+  }
+  size_t nlen = strlen(needle);
+  if (!nlen) {
+    return true;
+  }
+  for (const char *p = hay; *p; p++) {
+    if (strncasecmp(p, needle, nlen) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool ends_with_ci(const char *text, const char *suffix)
+{
+  if (!text || !suffix) {
+    return false;
+  }
+  size_t tlen = strlen(text);
+  size_t slen = strlen(suffix);
+  return tlen >= slen && strcasecmp(text + tlen - slen, suffix) == 0;
+}
+
+static bool has_alc_codec(const char *text)
+{
+  if (!text) {
+    return false;
+  }
+  for (const char *p = text; p[0] && p[1] && p[2] && p[3]; p++) {
+    if (strncasecmp(p, "alc", 3) == 0 && isdigit((unsigned char)p[3])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool audio_meta_has(
+  const Object *node, const Object *card, const char *needle)
+{
+  if (contains_ci(node->mixer, needle) ||
+      contains_ci(node->description, needle) ||
+      contains_ci(node->name, needle)) {
+    return true;
+  }
+  if (!card) {
+    return false;
+  }
+  return contains_ci(card->mixer, needle) ||
+         contains_ci(card->adapter, needle) ||
+         contains_ci(card->vendor, needle) ||
+         contains_ci(card->product, needle);
+}
+
+static bool is_virtual_node(const Object *node, const Object *card)
+{
+  if (node->is_virtual) {
+    return true;
+  }
+  if (contains_ci(node->media_class, "virtual") ||
+      contains_ci(node->media_class, "monitor")) {
+    return true;
+  }
+  if (contains_ci(node->factory, "null-audio-sink") ||
+      contains_ci(node->factory, "loopback") ||
+      contains_ci(node->factory, "virtual")) {
+    return true;
+  }
+  if (ends_with_ci(node->name, ".monitor") ||
+      strcasecmp(node->name, "null") == 0 ||
+      strcasecmp(node->description, "null") == 0) {
+    return true;
+  }
+
+  static const char *const bad_names[] = {
+    "auto_null", "auto-null", "null_sink", "null-sink", "null_source",
+    "null-source", "sink.null", "source.null", "dummy", "easyeffects",
+    "ee_soe", "ee_sie", "jamesdsp", "pulseeffects", "loopback", "virtual",
+    "echo-cancel", "echo_cancel", "filter-chain", "filter_chain", "combine",
+    "rnnoise", "noisetorch", "deepfilternet", "cadence", "jack_out",
+    "jack_in", "pipewire-pulse", "tunnel.", "raop_sink", "roc-", "monitor",
+  };
+  for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
+    if (contains_ci(node->name, bad_names[i])) {
+      return true;
+    }
+  }
+
+  static const char *const bad_descs[] = {
+    "dummy output", "dummy input", "auto-null", "auto_null", "null output",
+    "null input", "null sink", "null source", "null audio", "easyeffects",
+    "jamesdsp", "pulseeffects", "loopback", "monitor of ", "virtual sink",
+    "virtual source", "virtual speaker", "virtual mic", "virtual audio",
+    "virtual surround", "echo-cancel", "echo cancel", "noisetorch",
+    "simultaneous output", "combined sink", "filter chain", "pipewire",
+  };
+  for (size_t i = 0; i < sizeof(bad_descs) / sizeof(bad_descs[0]); i++) {
+    if (contains_ci(node->description, bad_descs[i])) {
+      return true;
+    }
+  }
+
+  if (card) {
+    static const char *const bad_cards[] = {
+      "dummy", "null", "easyeffects", "jamesdsp", "pulseeffects",
+      "loopback", "virtual", "pipewire",
+    };
+    for (size_t i = 0; i < sizeof(bad_cards) / sizeof(bad_cards[0]); i++) {
+      if (contains_ci(card->adapter, bad_cards[i])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static uint32_t infer_form(
+  const Object *node, const Object *card, const char *route_desc,
+  const char *route_type, bool capture)
+{
+  uint32_t form = route_type && route_type[0]
+    ? form_of(route_type)
+    : MIME_AUDIO_FORM_UNKNOWN;
+  if (form == MIME_AUDIO_FORM_UNKNOWN && card && card->form[0]) {
+    form = form_of(card->form);
+  }
+  if (form != MIME_AUDIO_FORM_UNKNOWN) {
+    return form;
+  }
+
+  const char *texts[3] = {route_desc, node->description, node->name};
+  for (size_t i = 0; i < 3; i++) {
+    const char *t = texts[i];
+    if (!t || !t[0]) {
+      continue;
+    }
+    if (contains_ci(t, "headset") || contains_ci(t, "handsfree") ||
+        contains_ci(t, "hands-free")) {
+      return MIME_AUDIO_FORM_HEADSET;
+    }
+    if (contains_ci(t, "headphone")) {
+      return MIME_AUDIO_FORM_HEADPHONES;
+    }
+    if (contains_ci(t, "hdmi") || contains_ci(t, "displayport") ||
+        contains_ci(t, "dp-")) {
+      return MIME_AUDIO_FORM_DISPLAY;
+    }
+    if (contains_ci(t, "spdif") || contains_ci(t, "s/pdif") ||
+        contains_ci(t, "iec958") || contains_ci(t, "optical") ||
+        contains_ci(t, "digital")) {
+      return MIME_AUDIO_FORM_SPDIF;
+    }
+    if (contains_ci(t, "line in") || contains_ci(t, "line-in") ||
+        contains_ci(t, "line out") || contains_ci(t, "line-out") ||
+        contains_ci(t, "aux")) {
+      return MIME_AUDIO_FORM_LINE;
+    }
+    if (contains_ci(t, "mic")) {
+      return MIME_AUDIO_FORM_MICROPHONE;
+    }
+    if (contains_ci(t, "speaker")) {
+      return MIME_AUDIO_FORM_SPEAKERS;
+    }
+  }
+  return capture ? MIME_AUDIO_FORM_MICROPHONE : MIME_AUDIO_FORM_SPEAKERS;
+}
+
+static void normalize_port(uint32_t form, bool capture, char *out, size_t size)
+{
+  const char *port = nullptr;
+  if (capture) {
+    switch (form) {
+      case MIME_AUDIO_FORM_HEADSET:
+        port = "Headset Microphone";
+        break;
+      case MIME_AUDIO_FORM_LINE:
+        port = "Line In";
+        break;
+      case MIME_AUDIO_FORM_SPDIF:
+        port = "Digital Audio";
+        break;
+      default:
+        port = "Microphone";
+        break;
+    }
+  }
+  else {
+    switch (form) {
+      case MIME_AUDIO_FORM_HEADPHONES:
+        port = "Headphones";
+        break;
+      case MIME_AUDIO_FORM_HEADSET:
+        port = "Headset Earphone";
+        break;
+      case MIME_AUDIO_FORM_HANDSET:
+        port = "Handset";
+        break;
+      case MIME_AUDIO_FORM_LINE:
+        port = "Line Out";
+        break;
+      case MIME_AUDIO_FORM_SPDIF:
+      case MIME_AUDIO_FORM_DISPLAY:
+        port = "Digital Audio";
+        break;
+      default:
+        port = "Speakers";
+        break;
+    }
+  }
+  copy(out, size, port);
+}
+
+static void strip_alsa_suffix(char *text)
+{
+  static const char *const suffixes[] = {
+    " Digital Stereo (IEC958)",
+    " Digital Stereo (HDMI)",
+    " Analog Stereo",
+    " Analog Mono",
+    " Digital Stereo",
+    " Surround 7.1",
+    " Surround 5.1",
+    " Surround 4.0",
+    " Multichannel",
+    " Mono",
+    " Stereo",
+    " IEC958",
+    " Pro",
+  };
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    size_t len = strlen(text);
+    while (len && (text[len - 1] == ' ' || text[len - 1] == '\t')) {
+      text[--len] = 0;
+    }
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+      if (ends_with_ci(text, suffixes[i])) {
+        text[len - strlen(suffixes[i])] = 0;
+        changed = true;
+        break;
+      }
+    }
+  }
+}
+
+static void normalize_adapter(
+  const Object *node, const Object *card, uint32_t form, char *out,
+  size_t size)
+{
+  const char *bus = (card && card->bus[0]) ? card->bus : node->bus;
+  bool is_usb_bt = !strcasecmp(bus, "usb") || !strcasecmp(bus, "bluetooth");
+  if (is_usb_bt) {
+    const char *raw = (card && card->product[0]) ? card->product
+                      : (card && card->adapter[0]) ? card->adapter
+                                                   : node->description;
+    if (raw && raw[0] && !contains_ci(raw, "alsa_") &&
+        !contains_ci(raw, "pci-") && !contains_ci(raw, "built-in audio") &&
+        !contains_ci(raw, "hd audio controller")) {
+      char clean[64];
+      copy(clean, sizeof(clean), raw);
+      strip_alsa_suffix(clean);
+      if (clean[0]) {
+        if (!strcasecmp(clean, "usb audio")) {
+          copy(out, size, "USB Audio Device");
+        }
+        else {
+          copy(out, size, clean);
+        }
+        return;
+      }
+    }
+    copy(out, size, "USB Audio Device");
+    return;
+  }
+
+  uint32_t vid = card ? card->vendor_id : 0;
+  bool is_display = form == MIME_AUDIO_FORM_DISPLAY;
+  bool has_realtek = audio_meta_has(node, card, "realtek") ||
+                     has_alc_codec(node->mixer) ||
+                     (card && has_alc_codec(card->mixer));
+  if (has_realtek && !is_display) {
+    copy(out, size, "Realtek(R) Audio");
+    return;
+  }
+
+  if (vid == 0x10DEu || audio_meta_has(node, card, "nvidia")) {
+    copy(out, size, "NVIDIA High Definition Audio");
+    return;
+  }
+
+  bool is_amd = vid == 0x1002u || vid == 0x1022u ||
+                audio_meta_has(node, card, "amd") ||
+                audio_meta_has(node, card, "radeon") ||
+                audio_meta_has(node, card, "navi") ||
+                audio_meta_has(node, card, "ati ") ||
+                audio_meta_has(node, card, "starship") ||
+                audio_meta_has(node, card, "matisse") ||
+                audio_meta_has(node, card, "family 17h") ||
+                audio_meta_has(node, card, "family 19h") ||
+                audio_meta_has(node, card, "family 1ah") ||
+                audio_meta_has(node, card, "rembrandt") ||
+                audio_meta_has(node, card, "raphael") ||
+                audio_meta_has(node, card, "renoir") ||
+                audio_meta_has(node, card, "cezanne") ||
+                audio_meta_has(node, card, "phoenix");
+  if (is_amd) {
+    if (is_display || vid == 0x1002u || audio_meta_has(node, card, "radeon") ||
+        audio_meta_has(node, card, "navi")) {
+      copy(out, size, "AMD High Definition Audio Device");
+    }
+    else {
+      copy(out, size, "High Definition Audio Device");
+    }
+    return;
+  }
+
+  bool is_intel = vid == 0x8086u || audio_meta_has(node, card, "intel") ||
+                  audio_meta_has(node, card, "smart sound") ||
+                  audio_meta_has(node, card, "tiger lake") ||
+                  audio_meta_has(node, card, "alder lake") ||
+                  audio_meta_has(node, card, "raptor lake") ||
+                  audio_meta_has(node, card, "meteor lake") ||
+                  audio_meta_has(node, card, "arrow lake") ||
+                  audio_meta_has(node, card, "comet lake") ||
+                  audio_meta_has(node, card, "cannon lake") ||
+                  audio_meta_has(node, card, "coffee lake") ||
+                  audio_meta_has(node, card, "kaby lake") ||
+                  audio_meta_has(node, card, "skylake");
+  if (is_intel) {
+    if (is_display || audio_meta_has(node, card, "hdmi") ||
+        audio_meta_has(node, card, "displayport")) {
+      copy(out, size, "Intel(R) Display Audio");
+    }
+    else if (audio_meta_has(node, card, "smart sound") ||
+             audio_meta_has(node, card, "sof")) {
+      copy(out, size, "Intel(R) Smart Sound Technology");
+    }
+    else {
+      copy(out, size, "High Definition Audio Device");
+    }
+    return;
+  }
+
+  if (audio_meta_has(node, card, "conexant")) {
+    copy(out, size, "Conexant SmartAudio HD");
+    return;
+  }
+  if (audio_meta_has(node, card, "cirrus")) {
+    copy(out, size, "Cirrus Logic Superior High Definition Audio");
+    return;
+  }
+  if (audio_meta_has(node, card, "creative") ||
+      audio_meta_has(node, card, "sound blaster")) {
+    copy(out, size, "Sound Blaster Audio");
+    return;
+  }
+  if (audio_meta_has(node, card, "c-media") ||
+      audio_meta_has(node, card, "cmedia")) {
+    copy(out, size, "C-Media Audio");
+    return;
+  }
+  if (audio_meta_has(node, card, "via ")) {
+    copy(out, size, "VIA High Definition Audio");
+    return;
+  }
+
+  copy(out, size, "High Definition Audio Device");
+}
+
 void mime_pipewire_list(bool capture, MimeAudioDeviceList *out)
 {
     memset(out, 0, sizeof(*out));
@@ -578,10 +1022,15 @@ void mime_pipewire_list(bool capture, MimeAudioDeviceList *out)
     for (const Object *node = g_alive ? g_objects : nullptr; node && out->count < MIME_AUDIO_MAX_DEVICES; node = node->next) {
         if (node->kind != KIND_NODE || node->capture != capture || !node->description[0])
             continue;
+        const Object *card = nullptr;
+        for (const Object *o = g_objects; o && !card; o = o->next)
+            if (o->kind == KIND_DEVICE && o->id == node->device)
+                card = o;
+        if (is_virtual_node(node, card))
+            continue;
+
         MimeAudioDevice *d = &out->devices[out->count++];
         d->id = node->id;
-        /* the cut may fall inside a character, which the guest's conversion replaces. */
-        copy(d->name, sizeof(d->name), node->description);
         /* what the server mixes in, for a device that tells no format of its own. */
         d->rate = 48000;
         d->channels = 2;
@@ -602,22 +1051,25 @@ void mime_pipewire_list(bool capture, MimeAudioDeviceList *out)
         }
         if (!chosen && g_default[capture][0] && !strcmp(g_default[capture], node->name))
             chosen = d;
-        const Object *card = nullptr;
-        for (const Object *o = g_objects; o && !card; o = o->next)
-            if (o->kind == KIND_DEVICE && o->id == node->device)
-                card = o;
-        if (!card)
-            continue;
-        copy(d->adapter, sizeof(d->adapter), card->adapter);
-        d->form = form_of(card->form);
-        for (uint32_t i = 0; i < card->route_count; i++) {
+
+        const char *route_desc = nullptr;
+        const char *route_type = nullptr;
+        if (card) {
+          for (uint32_t i = 0; i < card->route_count; i++) {
             const Route *route = &card->routes[i];
-            if (route->device != node->route_device || (route->direction == SPA_DIRECTION_INPUT) != capture)
-                continue;
-            copy(d->port, sizeof(d->port), route->description);
-            if (form_of(route->type) != MIME_AUDIO_FORM_UNKNOWN)
-                d->form = form_of(route->type);
+            if (route->device != node->route_device ||
+                (route->direction == SPA_DIRECTION_INPUT) != capture) {
+              continue;
+            }
+            route_desc = route->description;
+            route_type = route->type;
+          }
         }
+
+        d->form = infer_form(node, card, route_desc, route_type, capture);
+        normalize_port(d->form, capture, d->port, sizeof(d->port));
+        normalize_adapter(node, card, d->form, d->adapter, sizeof(d->adapter));
+        snprintf(d->name, sizeof(d->name), "%s (%s)", d->port, d->adapter);
     }
     if (!chosen && out->count)
         chosen = &out->devices[0];

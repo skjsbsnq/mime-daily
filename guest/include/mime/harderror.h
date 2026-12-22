@@ -4,6 +4,7 @@
 #include <mime/nt.h>
 
 #define MIME_HARD_ERROR_PARAMETERS 5
+#define MIME_HARD_ERROR_OPTION_WTS 9u
 
 /*
  * a hard error as the csrss of the session gets it, which the kernel hands harderror.exe in the runtime data of its

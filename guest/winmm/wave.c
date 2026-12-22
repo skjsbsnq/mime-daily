@@ -33,6 +33,7 @@ typedef struct ACM {
 typedef struct WAVE_OUT {
     struct WAVE_OUT *next;
     RTL_CRITICAL_SECTION lock;
+    UINT device_id;
     DWORD callback, flags;
     DWORD_PTR target, instance;
     WAVEFORMATEXTENSIBLE format; /* what the program writes. */
@@ -51,6 +52,8 @@ typedef struct WAVE_OUT {
     BOOL paused;
     UINT64 base;                 /* the stream frame position zero is at. */
     WORD left, right;            /* volume. */
+    DWORD pitch, rate;           /* 16.16 fixed-point multipliers. */
+    UINT32 phase;                /* 16.16 resampling phase accumulator. */
     HANDLE thread, wake;
     volatile BOOL quit;
 } WAVE_OUT;
@@ -182,7 +185,6 @@ static BOOL load_acm(void)
     return TRUE;
 }
 
-#define ACMERR_NOTPOSSIBLE 512
 #define ACM_FORMATSUGGESTF_WFORMATTAG 0x00010000
 #define ACM_STREAMCONVERTF_BLOCKALIGN 0x00000004
 #define ACM_STREAMSIZEF_SOURCE 0x00000000
@@ -278,6 +280,37 @@ static void convert(WAVE_OUT *w, BYTE *dst, const BYTE *src, UINT32 frames, UINT
     }
 }
 
+static UINT32 convert_resampled(WAVE_OUT *w, BYTE *dst, const BYTE *src,
+                                UINT32 avail_in, UINT32 room_out,
+                                UINT32 in_bits, BOOL is_float,
+                                UINT32 *consumed)
+{
+  UINT64 step64 = ((UINT64)w->rate * (UINT64)w->pitch) >> 16;
+  if (step64 < 0x1000u)
+    step64 = 0x1000u;
+  else if (step64 > 0x100000u)
+    step64 = 0x100000u;
+  UINT32 step = (UINT32)step64;
+  UINT32 out_frame = w->widen8 ? w->format.Format.nChannels * 2u : w->in_frame;
+  UINT32 written = 0;
+  UINT32 phase = w->phase;
+  while (written < room_out) {
+    UINT32 idx = phase >> 16;
+    if (idx >= avail_in)
+      break;
+    convert(w, dst + (SIZE_T)written * out_frame,
+            src + (SIZE_T)idx * w->in_frame, 1, in_bits, is_float);
+    written++;
+    phase += step;
+  }
+  UINT32 used = phase >> 16;
+  if (used > avail_in)
+    used = avail_in;
+  w->phase = phase - (used << 16);
+  *consumed = used;
+  return written;
+}
+
 static void push_done(WAVE_OUT *w, WAVEHDR *h, UINT64 end)
 {
     if (w->done_count == w->done_cap) {
@@ -344,12 +377,22 @@ static void feed(WAVE_OUT *w)
         BYTE *dst = MimeOutputBegin(&w->out, &room);
         if (!room)
             break;
+        BOOL resample = w->pitch != 0x00010000u || w->rate != 0x00010000u;
         if (w->mapped) {
             ACM *a = &w->acm;
             if (a->out_offset < a->out_ready) {
-                UINT32 frames = (a->out_ready - a->out_offset) / w->in_frame;
-                if (frames > room)
-                    frames = room;
+                UINT32 avail = (a->out_ready - a->out_offset) / w->in_frame;
+                if (resample && avail) {
+                  UINT32 consumed = 0;
+                  UINT32 written = convert_resampled(
+                      w, dst, a->out + a->out_offset, avail, room, in_bits,
+                      FALSE, &consumed);
+                  if (written)
+                    MimeOutputCommit(&w->out, written);
+                  a->out_offset += consumed * w->in_frame;
+                  continue;
+                }
+                UINT32 frames = avail > room ? room : avail;
                 convert(w, dst, a->out + a->out_offset, frames, in_bits, FALSE);
                 MimeOutputCommit(&w->out, frames);
                 a->out_offset += frames * w->in_frame;
@@ -369,13 +412,24 @@ static void feed(WAVE_OUT *w)
                 break;
             continue;
         }
-        UINT32 frames = (h->dwBufferLength - w->offset) / w->in_frame;
-        if (frames > room)
-            frames = room;
-        if (frames) {
-            convert(w, dst, (const BYTE *)h->lpData + w->offset, frames, in_bits, is_float);
+        UINT32 avail = (h->dwBufferLength - w->offset) / w->in_frame;
+        if (resample && avail) {
+          UINT32 consumed = 0;
+          UINT32 written = convert_resampled(
+              w, dst, (const BYTE *)h->lpData + w->offset, avail, room, in_bits,
+              is_float, &consumed);
+          if (written)
+            MimeOutputCommit(&w->out, written);
+          w->offset += consumed * w->in_frame;
+        }
+        else {
+          UINT32 frames = avail > room ? room : avail;
+          if (frames) {
+            convert(w, dst, (const BYTE *)h->lpData + w->offset, frames,
+                    in_bits, is_float);
             MimeOutputCommit(&w->out, frames);
             w->offset += frames * w->in_frame;
+          }
         }
         if (w->offset + w->in_frame > h->dwBufferLength)
             header_finished(w);
@@ -455,16 +509,18 @@ static BOOL endpoint_at(BOOL capture, UINT_PTR number, MimeAudioEndpoint *out)
     return found;
 }
 
-static void fill_caps(const WCHAR *name, WAVEOUTCAPSW *c)
+static void fill_caps(const MimeAudioEndpoint *ep, WAVEOUTCAPSW *c)
 {
+    const WCHAR *name = ep ? ep->name : nullptr;
     memset(c, 0, sizeof(*c));
     c->wMid = MM_MICROSOFT;
     c->wPid = name ? MM_MSFT_WDMAUDIO_WAVEOUT : MM_WAVE_MAPPER;
     c->vDriverVersion = 0x0A00;
     lstrcpynW(c->szPname, name ? name : MAPPER_NAME, MAXPNAMELEN);
     c->dwFormats = 0x000FFFFF;
-    c->wChannels = 2;
-    c->dwSupport = WAVECAPS_VOLUME | WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE;
+    c->wChannels = (ep && ep->channels) ? (WORD)ep->channels : 2;
+    c->dwSupport = WAVECAPS_PITCH | WAVECAPS_PLAYBACKRATE | WAVECAPS_VOLUME |
+                   WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE;
 }
 
 WINMMAPI UINT WINAPI waveOutGetNumDevs(void)
@@ -472,31 +528,33 @@ WINMMAPI UINT WINAPI waveOutGetNumDevs(void)
     return endpoint_count(FALSE);
 }
 
-/* accepts a device number, the mapper or an open device handle. the mapper has no name of its own. */
-static MMRESULT caps_device(BOOL capture, UINT_PTR id, MimeAudioEndpoint *e, const WCHAR **name)
+static UINT open_handle_device_id(BOOL capture, UINT_PTR id, BOOL *is_open);
+
+static MMRESULT caps_device(BOOL capture, UINT_PTR id, MimeAudioEndpoint *e, BOOL *is_mapper)
 {
-    *name = nullptr;
-    /* the mapper stands for the devices: without any, windows tells there is no driver. */
-    if (id == WAVE_MAPPER || id == (UINT_PTR)(UINT)WAVE_MAPPER)
+    *is_mapper = FALSE;
+    if (id == WAVE_MAPPER || id == (UINT_PTR)(UINT)WAVE_MAPPER) {
+        *is_mapper = TRUE;
         return endpoint_count(capture) ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER;
-    *name = e->name;
+    }
     if (endpoint_at(capture, id, e))
         return MMSYSERR_NOERROR;
-    BOOL open = capture ? find_in((HWAVEIN)id) != nullptr : find_out((HWAVEOUT)id) != nullptr;
-    return open && endpoint_at(capture, 0, e) ? MMSYSERR_NOERROR : MMSYSERR_BADDEVICEID;
+    BOOL open = FALSE;
+    UINT dev_id = open_handle_device_id(capture, id, &open);
+    return open && endpoint_at(capture, dev_id, e) ? MMSYSERR_NOERROR : MMSYSERR_BADDEVICEID;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutGetDevCapsW(UINT_PTR id, LPWAVEOUTCAPSW caps, UINT size)
 {
     MimeAudioEndpoint e;
-    const WCHAR *name;
-    MMRESULT r = caps_device(FALSE, id, &e, &name);
+    BOOL is_mapper = FALSE;
+    MMRESULT r = caps_device(FALSE, id, &e, &is_mapper);
     if (r)
         return r;
     if (!caps)
         return MMSYSERR_INVALPARAM;
     WAVEOUTCAPSW c;
-    fill_caps(name, &c);
+    fill_caps(is_mapper ? nullptr : &e, &c);
     memcpy(caps, &c, size < sizeof(c) ? size : sizeof(c));
     return MMSYSERR_NOERROR;
 }
@@ -504,14 +562,14 @@ WINMMAPI MMRESULT WINAPI waveOutGetDevCapsW(UINT_PTR id, LPWAVEOUTCAPSW caps, UI
 WINMMAPI MMRESULT WINAPI waveOutGetDevCapsA(UINT_PTR id, LPWAVEOUTCAPSA caps, UINT size)
 {
     MimeAudioEndpoint e;
-    const WCHAR *name;
-    MMRESULT r = caps_device(FALSE, id, &e, &name);
+    BOOL is_mapper = FALSE;
+    MMRESULT r = caps_device(FALSE, id, &e, &is_mapper);
     if (r)
         return r;
     if (!caps)
         return MMSYSERR_INVALPARAM;
     WAVEOUTCAPSW w;
-    fill_caps(name, &w);
+    fill_caps(is_mapper ? nullptr : &e, &w);
     WAVEOUTCAPSA c = {w.wMid, w.wPid, w.vDriverVersion};
     WideCharToMultiByte(CP_ACP, 0, w.szPname, -1, c.szPname, MAXPNAMELEN, nullptr, nullptr);
     c.dwFormats = w.dwFormats;
@@ -542,13 +600,21 @@ WINMMAPI MMRESULT WINAPI waveOutOpen(LPHWAVEOUT out, UINT id, LPCWAVEFORMATEX fo
     if (out && !(flags & WAVE_FORMAT_QUERY))
         *out = nullptr;
     MimeAudioEndpoint device = {0};
-    if (id != WAVE_MAPPER && !endpoint_at(FALSE, id, &device)) {
-        /* an open device's handle names its device. */
-        if (!find_out((HWAVEOUT)(UINT_PTR)id))
+    UINT dev_id = 0;
+    if (id == WAVE_MAPPER) {
+        if (!endpoint_at(FALSE, 0, &device))
             return MMSYSERR_BADDEVICEID;
+        dev_id = 0;
     }
-    if (id == WAVE_MAPPER && !endpoint_count(FALSE))
-        return MMSYSERR_BADDEVICEID;
+    else if (endpoint_at(FALSE, id, &device)) {
+        dev_id = id;
+    }
+    else {
+        WAVE_OUT *existing = find_out((HWAVEOUT)(UINT_PTR)id);
+        if (!existing || !endpoint_at(FALSE, existing->device_id, &device))
+            return MMSYSERR_BADDEVICEID;
+        dev_id = existing->device_id;
+    }
     if (!format)
         return MMSYSERR_INVALPARAM;
     MMRESULT r = check_callback(flags, callback);
@@ -599,11 +665,14 @@ WINMMAPI MMRESULT WINAPI waveOutOpen(LPHWAVEOUT out, UINT id, LPCWAVEFORMATEX fo
         HeapFree(heap(), 0, w);
         return status == STATUS_NO_SUCH_DEVICE ? MMSYSERR_BADDEVICEID : MMSYSERR_ALLOCATED;
     }
+    w->device_id = dev_id;
     w->callback = (flags & CALLBACK_TYPEMASK) >> 16;
     w->flags = flags;
     w->target = callback;
     w->instance = instance;
     w->left = w->right = 0xFFFF;
+    w->pitch = 0x00010000u;
+    w->rate = 0x00010000u;
     RtlInitializeCriticalSection(&w->lock);
     w->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     w->thread = CreateThread(nullptr, 0, feed_thread, w, 0, nullptr);
@@ -752,6 +821,7 @@ WINMMAPI MMRESULT WINAPI waveOutReset(HWAVEOUT handle)
         push_done(w, h, 0);
     w->head = w->tail = nullptr;
     w->offset = 0;
+    w->phase = 0;
     w->loop = nullptr;
     w->break_loop = FALSE;
     if (w->mapped)
@@ -862,31 +932,64 @@ WINMMAPI MMRESULT WINAPI waveOutSetVolume(HWAVEOUT handle, DWORD volume)
 
 WINMMAPI MMRESULT WINAPI waveOutGetPitch(HWAVEOUT handle, LPDWORD pitch)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  if (!pitch)
+    return MMSYSERR_INVALPARAM;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  RtlEnterCriticalSection(&w->lock);
+  *pitch = w->pitch;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutSetPitch(HWAVEOUT handle, DWORD pitch)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  if (!pitch)
+    return MMSYSERR_INVALPARAM;
+  RtlEnterCriticalSection(&w->lock);
+  w->pitch = pitch;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutGetPlaybackRate(HWAVEOUT handle, LPDWORD rate)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  if (!rate)
+    return MMSYSERR_INVALPARAM;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  RtlEnterCriticalSection(&w->lock);
+  *rate = w->rate;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutSetPlaybackRate(HWAVEOUT handle, DWORD rate)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  if (!rate)
+    return MMSYSERR_INVALPARAM;
+  RtlEnterCriticalSection(&w->lock);
+  w->rate = rate;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutGetID(HWAVEOUT handle, LPUINT id)
 {
     if (!id)
         return MMSYSERR_INVALPARAM;
-    if (!find_out(handle))
+    WAVE_OUT *w = find_out(handle);
+    if (!w)
         return MMSYSERR_INVALHANDLE;
-    *id = 0;
+    *id = w->device_id;
     return MMSYSERR_NOERROR;
 }
 
@@ -901,7 +1004,12 @@ static MMRESULT endpoint_message(BOOL capture, UINT_PTR handle, BOOL open, UINT 
                                  DWORD_PTR param2)
 {
     MimeAudioEndpoint e;
-    if (!endpoint_at(capture, open || handle == (UINT_PTR)(UINT)WAVE_MAPPER ? 0 : handle, &e))
+    UINT_PTR idx = handle == (UINT_PTR)(UINT)WAVE_MAPPER ? 0 : handle;
+    if (open) {
+        BOOL dummy = FALSE;
+        idx = open_handle_device_id(capture, handle, &dummy);
+    }
+    if (!endpoint_at(capture, idx, &e))
         return MMSYSERR_INVALHANDLE;
     WCHAR id[ENDPOINT_ID_CHARS], path[INTERFACE_CHARS];
     MimeAudioEndpointId(capture, &e.guid, id);
@@ -953,10 +1061,10 @@ WINMMAPI MMRESULT WINAPI waveOutGetErrorTextA(MMRESULT error, LPSTR text, UINT s
 
 /* ------------------------------------------------------------------ input */
 
-
 typedef struct WAVE_IN {
     struct WAVE_IN *next;
     RTL_CRITICAL_SECTION lock;
+    UINT device_id;
     DWORD callback;
     DWORD_PTR target, instance;
     WAVEFORMATEX format;
@@ -982,6 +1090,26 @@ static WAVE_IN *find_in(HWAVEIN h)
         w = w->next;
     RtlLeaveCriticalSection(&g_lock);
     return w;
+}
+
+static UINT open_handle_device_id(BOOL capture, UINT_PTR id, BOOL *is_open)
+{
+    if (capture) {
+        WAVE_IN *wi = find_in((HWAVEIN)id);
+        if (wi) {
+            *is_open = TRUE;
+            return wi->device_id;
+        }
+    }
+    else {
+        WAVE_OUT *wo = find_out((HWAVEOUT)id);
+        if (wo) {
+            *is_open = TRUE;
+            return wo->device_id;
+        }
+    }
+    *is_open = FALSE;
+    return 0;
 }
 
 static void notify_in(WAVE_IN *w, UINT message, DWORD_PTR param1)
@@ -1058,15 +1186,16 @@ static DWORD WINAPI record_thread(void *arg)
     return 0;
 }
 
-static void fill_in_caps(const WCHAR *name, WAVEINCAPSW *c)
+static void fill_in_caps(const MimeAudioEndpoint *ep, WAVEINCAPSW *c)
 {
+    const WCHAR *name = ep ? ep->name : nullptr;
     memset(c, 0, sizeof(*c));
     c->wMid = MM_MICROSOFT;
     c->wPid = name ? MM_MSFT_WDMAUDIO_WAVEIN : MM_WAVE_MAPPER;
     c->vDriverVersion = 0x0A00;
     lstrcpynW(c->szPname, name ? name : MAPPER_NAME, MAXPNAMELEN);
     c->dwFormats = 0x000FFFFF;
-    c->wChannels = 2;
+    c->wChannels = (ep && ep->channels) ? (WORD)ep->channels : 2;
 }
 
 WINMMAPI UINT WINAPI waveInGetNumDevs(void)
@@ -1077,14 +1206,14 @@ WINMMAPI UINT WINAPI waveInGetNumDevs(void)
 WINMMAPI MMRESULT WINAPI waveInGetDevCapsW(UINT_PTR id, LPWAVEINCAPSW caps, UINT size)
 {
     MimeAudioEndpoint e;
-    const WCHAR *name;
-    MMRESULT r = caps_device(TRUE, id, &e, &name);
+    BOOL is_mapper = FALSE;
+    MMRESULT r = caps_device(TRUE, id, &e, &is_mapper);
     if (r)
         return r;
     if (!caps)
         return MMSYSERR_INVALPARAM;
     WAVEINCAPSW c;
-    fill_in_caps(name, &c);
+    fill_in_caps(is_mapper ? nullptr : &e, &c);
     memcpy(caps, &c, size < sizeof(c) ? size : sizeof(c));
     return MMSYSERR_NOERROR;
 }
@@ -1092,14 +1221,14 @@ WINMMAPI MMRESULT WINAPI waveInGetDevCapsW(UINT_PTR id, LPWAVEINCAPSW caps, UINT
 WINMMAPI MMRESULT WINAPI waveInGetDevCapsA(UINT_PTR id, LPWAVEINCAPSA caps, UINT size)
 {
     MimeAudioEndpoint e;
-    const WCHAR *name;
-    MMRESULT r = caps_device(TRUE, id, &e, &name);
+    BOOL is_mapper = FALSE;
+    MMRESULT r = caps_device(TRUE, id, &e, &is_mapper);
     if (r)
         return r;
     if (!caps)
         return MMSYSERR_INVALPARAM;
     WAVEINCAPSW w;
-    fill_in_caps(name, &w);
+    fill_in_caps(is_mapper ? nullptr : &e, &w);
     WAVEINCAPSA c = {w.wMid, w.wPid, w.vDriverVersion};
     WideCharToMultiByte(CP_ACP, 0, w.szPname, -1, c.szPname, MAXPNAMELEN, nullptr, nullptr);
     c.dwFormats = w.dwFormats;
@@ -1114,10 +1243,21 @@ WINMMAPI MMRESULT WINAPI waveInOpen(LPHWAVEIN in, UINT id, LPCWAVEFORMATEX forma
     if (in && !(flags & WAVE_FORMAT_QUERY))
         *in = nullptr;
     MimeAudioEndpoint device = {0};
-    if (id != WAVE_MAPPER && !endpoint_at(TRUE, id, &device) && !find_in((HWAVEIN)(UINT_PTR)id))
-        return MMSYSERR_BADDEVICEID;
-    if (id == WAVE_MAPPER && !endpoint_count(TRUE))
-        return MMSYSERR_BADDEVICEID;
+    UINT dev_id = 0;
+    if (id == WAVE_MAPPER) {
+        if (!endpoint_at(TRUE, 0, &device))
+            return MMSYSERR_BADDEVICEID;
+        dev_id = 0;
+    }
+    else if (endpoint_at(TRUE, id, &device)) {
+        dev_id = id;
+    }
+    else {
+        WAVE_IN *existing = find_in((HWAVEIN)(UINT_PTR)id);
+        if (!existing || !endpoint_at(TRUE, existing->device_id, &device))
+            return MMSYSERR_BADDEVICEID;
+        dev_id = existing->device_id;
+    }
     if (!format)
         return MMSYSERR_INVALPARAM;
     MMRESULT r = check_callback(flags, callback);
@@ -1162,6 +1302,7 @@ WINMMAPI MMRESULT WINAPI waveInOpen(LPHWAVEIN in, UINT id, LPCWAVEFORMATEX forma
         HeapFree(heap(), 0, w);
         return status == STATUS_NO_SUCH_DEVICE ? MMSYSERR_BADDEVICEID : MMSYSERR_ALLOCATED;
     }
+    w->device_id = dev_id;
     w->callback = (flags & CALLBACK_TYPEMASK) >> 16;
     w->target = callback;
     w->instance = instance;
@@ -1346,9 +1487,10 @@ WINMMAPI MMRESULT WINAPI waveInGetID(HWAVEIN handle, LPUINT id)
 {
     if (!id)
         return MMSYSERR_INVALPARAM;
-    if (!find_in(handle))
+    WAVE_IN *w = find_in(handle);
+    if (!w)
         return MMSYSERR_INVALHANDLE;
-    *id = 0;
+    *id = w->device_id;
     return MMSYSERR_NOERROR;
 }
 

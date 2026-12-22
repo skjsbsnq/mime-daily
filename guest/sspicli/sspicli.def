@@ -49,6 +49,8 @@ EXPORTS
     QueryContextAttributesA=SECUR32.QueryContextAttributesA
     QueryContextAttributesW=SECUR32.QueryContextAttributesW
     QueryCredentialsAttributesA=SECUR32.QueryCredentialsAttributesA
+    QueryCredentialsAttributesExA=SECUR32.QueryCredentialsAttributesExA
+    QueryCredentialsAttributesExW=SECUR32.QueryCredentialsAttributesExW
     QueryCredentialsAttributesW=SECUR32.QueryCredentialsAttributesW
     QuerySecurityContextToken=SECUR32.QuerySecurityContextToken
     QuerySecurityPackageInfoA=SECUR32.QuerySecurityPackageInfoA
@@ -73,9 +75,11 @@ EXPORTS
     SspiCompareAuthIdentities=SECUR32.SspiCompareAuthIdentities
     SspiCopyAuthIdentity=SECUR32.SspiCopyAuthIdentity
     SspiDecryptAuthIdentity=SECUR32.SspiDecryptAuthIdentity
+    SspiDecryptAuthIdentityEx=SECUR32.SspiDecryptAuthIdentityEx
     SspiEncodeAuthIdentityAsStrings=SECUR32.SspiEncodeAuthIdentityAsStrings
     SspiEncodeStringsAsAuthIdentity=SECUR32.SspiEncodeStringsAsAuthIdentity
     SspiEncryptAuthIdentity=SECUR32.SspiEncryptAuthIdentity
+    SspiEncryptAuthIdentityEx=SECUR32.SspiEncryptAuthIdentityEx
     SspiExcludePackage=SECUR32.SspiExcludePackage
     SspiFreeAuthIdentity=SECUR32.SspiFreeAuthIdentity
     SspiGetTargetHostName=SECUR32.SspiGetTargetHostName

@@ -10,6 +10,18 @@ void wv_init(VARIANT *v)
 HRESULT wv_copy(VARIANT *dst, const VARIANT *src)
 {
     VariantInit(dst);
+    if (!src || src->vt == VT_EMPTY)
+        return S_OK;
+    if (src->vt == VT_NULL) {
+        *dst = *src;
+        return S_OK;
+    }
+    if (!(src->vt & (VT_ARRAY | VT_BYREF)) &&
+        src->vt != VT_BSTR && src->vt != VT_UNKNOWN &&
+        src->vt != VT_DISPATCH && src->vt != VT_VARIANT) {
+        *dst = *src;
+        return S_OK;
+    }
     return VariantCopy(dst, src);
 }
 

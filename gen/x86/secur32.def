@@ -52,6 +52,8 @@ EXPORTS
     QueryContextAttributesExW=_QueryContextAttributesExW@16
     QueryContextAttributesW=_QueryContextAttributesW@12
     QueryCredentialsAttributesA=_QueryCredentialsAttributesA@12
+    QueryCredentialsAttributesExA=_QueryCredentialsAttributesExA@16
+    QueryCredentialsAttributesExW=_QueryCredentialsAttributesExW@16
     QueryCredentialsAttributesW=_QueryCredentialsAttributesW@12
     QuerySecurityContextToken=_QuerySecurityContextToken@8
     QuerySecurityPackageInfoA=_QuerySecurityPackageInfoA@8

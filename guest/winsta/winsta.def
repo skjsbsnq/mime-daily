@@ -1,4 +1,3 @@
-; winsta.dll: the exports of build 26300. The calls that ask about the sessions are implemented, the rest fails with ERROR_NOT_SUPPORTED.
 LIBRARY winsta.dll
 EXPORTS
     LogonIdFromWinStationNameA
@@ -132,8 +131,8 @@ EXPORTS
     WinStationReportUIResult=WinStationUnsupported
     WinStationReset=WinStationUnsupported
     WinStationRevertFromServicesSession=WinStationUnsupported
-    WinStationSendMessageA=WinStationUnsupported
-    WinStationSendMessageW=WinStationUnsupported
+    WinStationSendMessageA
+    WinStationSendMessageW
     WinStationSendWindowMessage=WinStationUnsupported
     WinStationServerPing=WinStationUnsupported
     WinStationSetAutologonPassword=WinStationUnsupported

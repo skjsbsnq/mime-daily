@@ -1,0 +1,4 @@
+LIBRARY CapabilityAccessManagerClient.dll
+EXPORTS
+    DllCanUnloadNow @1 PRIVATE
+    DllGetActivationFactory @2 PRIVATE

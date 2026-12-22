@@ -3,11 +3,9 @@
  * open a log by its record are in sechost_trace.c. containers that isolate a process need app container profiles, which
  * the machine does not have.
  */
-#define MIME_BUILD_ADVAPI32 1
 #include "advapi32_private.h"
 
 #define INVALID_PROCESSTRACE_HANDLE_ ((ULONGLONG)-1)
-#define EVENT_TRACE_REAL_TIME_MODE_ 0x00000100
 
 /* the start of EVENT_TRACE_LOGFILE: the file and session names, then the mode of the log. */
 typedef struct TRACE_LOGFILEW_START {
@@ -45,38 +43,88 @@ static ULONGLONG open_trace_file(PCWSTR name)
     return trace_failed(ERROR_NOT_SUPPORTED);
 }
 
-ADVAPI ULONGLONG WINAPI OpenTraceFromFile(PCWSTR name, PVOID options, PVOID header)
+static void *sechost_trace_proc(PCSTR name, void *self)
 {
-    (void)header;
-    if (!options)
-        return trace_failed(ERROR_INVALID_PARAMETER);
-    return open_trace_file(name);
+  HMODULE mod = GetModuleHandleW(L"sechost.dll");
+  if (!mod) {
+    mod = LoadLibraryW(L"sechost.dll");
+  }
+  if (!mod) {
+    return nullptr;
+  }
+  void *fn = (void *)GetProcAddress(mod, name);
+  if (!fn || fn == self) {
+    return nullptr;
+  }
+  return fn;
 }
 
-ADVAPI ULONGLONG WINAPI OpenTraceFromBufferStream(PVOID options, PVOID callback, PVOID context)
+ADVAPI ULONGLONG WINAPI OpenTraceFromFile(
+  PCWSTR name, PVOID options, PVOID header)
 {
-    (void)context;
-    if (!options || !callback)
-        return trace_failed(ERROR_INVALID_PARAMETER);
-    return trace_failed(ERROR_NOT_SUPPORTED);
+  typedef ULONGLONG(WINAPI *OPEN_TRACE_FROM_FILE)(PCWSTR, PVOID, PVOID);
+  OPEN_TRACE_FROM_FILE fn = (OPEN_TRACE_FROM_FILE)sechost_trace_proc(
+    "OpenTraceFromFile", (void *)OpenTraceFromFile);
+  if (fn) {
+    return fn(name, options, header);
+  }
+  (void)header;
+  if (!options) {
+    return trace_failed(ERROR_INVALID_PARAMETER);
+  }
+  return open_trace_file(name);
 }
 
-ADVAPI ULONGLONG WINAPI OpenTraceFromRealTimeLoggerWithAllocationOptions(PCWSTR name, PVOID options, ULONG_PTR a3,
-                                                                         ULONG_PTR a4, PVOID header)
+ADVAPI ULONGLONG WINAPI OpenTraceFromBufferStream(
+  PVOID options, PVOID callback, PVOID context)
 {
-    (void)a3;
-    (void)a4;
-    (void)header;
-    if (!name)
-        return trace_failed(ERROR_INVALID_NAME);
-    if (!options)
-        return trace_failed(ERROR_INVALID_PARAMETER);
-    return trace_failed(ERROR_NOT_SUPPORTED);
+  typedef ULONGLONG(WINAPI *OPEN_TRACE_FROM_STREAM)(PVOID, PVOID, PVOID);
+  OPEN_TRACE_FROM_STREAM fn = (OPEN_TRACE_FROM_STREAM)sechost_trace_proc(
+    "OpenTraceFromBufferStream", (void *)OpenTraceFromBufferStream);
+  if (fn) {
+    return fn(options, callback, context);
+  }
+  (void)context;
+  if (!options || !callback) {
+    return trace_failed(ERROR_INVALID_PARAMETER);
+  }
+  return trace_failed(ERROR_NOT_SUPPORTED);
 }
 
-ADVAPI ULONGLONG WINAPI OpenTraceFromRealTimeLogger(PCWSTR name, PVOID options, PVOID header)
+ADVAPI ULONGLONG WINAPI OpenTraceFromRealTimeLoggerWithAllocationOptions(
+  PCWSTR name, PVOID options, ULONG_PTR a3, ULONG_PTR a4, PVOID header)
 {
-    return OpenTraceFromRealTimeLoggerWithAllocationOptions(name, options, 0, 0, header);
+  typedef ULONGLONG(WINAPI *OPEN_TRACE_RT_ALLOC)(
+    PCWSTR, PVOID, ULONG_PTR, ULONG_PTR, PVOID);
+  OPEN_TRACE_RT_ALLOC fn = (OPEN_TRACE_RT_ALLOC)sechost_trace_proc(
+    "OpenTraceFromRealTimeLoggerWithAllocationOptions",
+    (void *)OpenTraceFromRealTimeLoggerWithAllocationOptions);
+  if (fn) {
+    return fn(name, options, a3, a4, header);
+  }
+  (void)a3;
+  (void)a4;
+  (void)header;
+  if (!name) {
+    return trace_failed(ERROR_INVALID_NAME);
+  }
+  if (!options) {
+    return trace_failed(ERROR_INVALID_PARAMETER);
+  }
+  return trace_failed(ERROR_NOT_SUPPORTED);
+}
+
+ADVAPI ULONGLONG WINAPI OpenTraceFromRealTimeLogger(
+  PCWSTR name, PVOID options, PVOID header)
+{
+  typedef ULONGLONG(WINAPI *OPEN_TRACE_RT)(PCWSTR, PVOID, PVOID);
+  OPEN_TRACE_RT fn = (OPEN_TRACE_RT)sechost_trace_proc(
+    "OpenTraceFromRealTimeLogger", (void *)OpenTraceFromRealTimeLogger);
+  if (fn) {
+    return fn(name, options, header);
+  }
+  return OpenTraceFromRealTimeLoggerWithAllocationOptions(
+    name, options, 0, 0, header);
 }
 
 /* ------------------------------------------------------------------ isolation containers */

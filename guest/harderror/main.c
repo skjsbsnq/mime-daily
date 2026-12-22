@@ -111,10 +111,12 @@ static void read_parameters(void)
         if (!text)
             continue;
         memcpy(text, (const UCHAR *)r + r->Parameters[i], chars * sizeof(WCHAR));
-        if (!wcsncmp(text, L"\\Device", 7))
-            drive_of_device(text);
-        else if (chars > 4 && !_wcsnicmp(text, L"\\??\\", 4))
-            memmove(text, text + 4, (chars - 3) * sizeof(WCHAR));
+        if (r->Option != MIME_HARD_ERROR_OPTION_WTS) {
+            if (!wcsncmp(text, L"\\Device", 7))
+                drive_of_device(text);
+            else if (chars > 4 && !_wcsnicmp(text, L"\\??\\", 4))
+                memmove(text, text + 4, (chars - 3) * sizeof(WCHAR));
+        }
         if (wide) {
             g_args[i] = (ULONG_PTR)text;
             g_kinds[i] = 2;
@@ -349,9 +351,13 @@ static DWORD WINAPI show(void *unused)
 
 static BOOL request_is_whole(const MIME_HARD_ERROR *r, ULONG size)
 {
+    BOOL valid_option = r->Option <= OPTION_CANCEL_TRY_CONTINUE ||
+                        (r->Option == MIME_HARD_ERROR_OPTION_WTS &&
+                         r->Status == STATUS_SERVICE_NOTIFICATION &&
+                         r->Count == 4 && r->StringMask == 3);
     if (size < sizeof(*r) || r->Size != size || r->Count > MIME_HARD_ERROR_PARAMETERS ||
-        r->Option > OPTION_CANCEL_TRY_CONTINUE || r->ImageName < sizeof(*r) ||
-        r->ImageName > size || r->ImageNameLength > size - r->ImageName || (r->ImageNameLength & 1))
+        !valid_option || r->ImageName < sizeof(*r) || r->ImageName > size ||
+        r->ImageNameLength > size - r->ImageName || (r->ImageNameLength & 1))
         return FALSE;
     for (ULONG i = 0; i < r->Count; i++)
         if ((r->StringMask >> i & 1) && (r->Parameters[i] < sizeof(*r) || r->Parameters[i] > size ||
@@ -375,6 +381,16 @@ void entry(void)
         ExitProcess(RESPONSE_NOT_HANDLED);
     g_request = r;
     read_parameters();
+    if (r->Option == MIME_HARD_ERROR_OPTION_WTS) {
+        UINT style =
+          ((UINT)g_args[2] &
+           ~(MB_SERVICE_NOTIFICATION_FLAG | MB_DEFAULT_DESKTOP_ONLY_FLAG)) |
+          MB_TOPMOST;
+        int button = MessageBoxTimeoutW(
+          nullptr, (const WCHAR *)g_args[0], (const WCHAR *)g_args[1], style, 0,
+          (DWORD)g_args[3]);
+        ExitProcess((UINT)button);
+    }
     if (r->Status == STATUS_SERVICE_NOTIFICATION) {
         g_box_text = *(const WCHAR *)g_args[0] ? (const WCHAR *)g_args[0] : nullptr;
         g_box_caption = *(const WCHAR *)g_args[1] ? (const WCHAR *)g_args[1] : nullptr;

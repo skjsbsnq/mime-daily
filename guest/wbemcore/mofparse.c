@@ -37,14 +37,21 @@ typedef struct Parser {
     int first_line;
     /* the classes the file defines while it is only checked, kept as |name| so that instances of them are known. */
     WCHAR *defined;
+    WBuf scratch;
 } Parser;
 
 /* ------------------------------------------------------------------ lexer */
 
 static void tok_free(Token *t)
 {
-    wb_free(t->text);
     memset(t, 0, sizeof(*t));
+}
+
+static WCHAR *tok_scratch(Parser *p)
+{
+    p->scratch.length = 0;
+    wb_buf_addn(&p->scratch, L"", 0);
+    return p->scratch.text;
 }
 
 static WCHAR peek_char(Parser *p, SIZE_T offset)
@@ -156,7 +163,9 @@ static void lex(Parser *p)
         while (ident_char(peek_char(p, 0)))
             p->pos++;
         t->kind = T_IDENT;
-        t->text = wb_wcsndup(p->src + start, p->pos - start);
+        tok_scratch(p);
+        wb_buf_addn(&p->scratch, p->src + start, p->pos - start);
+        t->text = p->scratch.text;
         return;
     }
     if (c == '$') {
@@ -165,16 +174,17 @@ static void lex(Parser *p)
         while (ident_char(peek_char(p, 0)))
             p->pos++;
         t->kind = T_ALIAS;
-        t->text = wb_wcsndup(p->src + start, p->pos - start);
+        tok_scratch(p);
+        wb_buf_addn(&p->scratch, p->src + start, p->pos - start);
+        t->text = p->scratch.text;
         return;
     }
     if (c == '"') {
-        WBuf buf = {0};
+        tok_scratch(p);
         p->pos++;
         for (;;) {
             WCHAR d = peek_char(p, 0);
             if (p->pos >= p->length || d == '\n') {
-                wb_free(buf.text);
                 t->kind = T_ERROR;
                 return;
             }
@@ -182,33 +192,31 @@ static void lex(Parser *p)
             if (d == '"')
                 break;
             if (d == '\\') {
-                if (!lex_escape(p, &buf)) {
-                    wb_free(buf.text);
+                if (!lex_escape(p, &p->scratch)) {
                     t->kind = T_ERROR;
                     return;
                 }
             } else {
-                wb_buf_addc(&buf, d);
+                wb_buf_addc(&p->scratch, d);
             }
         }
         t->kind = T_STRING;
-        t->text = wb_buf_take(&buf);
+        t->text = p->scratch.text;
         return;
     }
     if (c == '\'') {
-        WBuf buf = {0};
+        tok_scratch(p);
         p->pos++;
         WCHAR d = peek_char(p, 0);
         p->pos++;
         if (d == '\\')
-            lex_escape(p, &buf);
+            lex_escape(p, &p->scratch);
         else
-            wb_buf_addc(&buf, d);
+            wb_buf_addc(&p->scratch, d);
         if (peek_char(p, 0) == '\'')
             p->pos++;
         t->kind = T_INT;
-        t->integer = buf.text ? buf.text[0] : 0;
-        wb_free(buf.text);
+        t->integer = p->scratch.text ? p->scratch.text[0] : 0;
         return;
     }
     if ((c >= '0' && c <= '9') || ((c == '-' || c == '+' || c == '.') && ((peek_char(p, 1) >= '0' && peek_char(p, 1) <= '9') ||
@@ -450,6 +458,21 @@ static void simple_qualifier_value(VARIANT *raw, VARIANT *out)
             out->vt = VT_I4;
             out->lVal = (LONG)raw->ullVal;
             return;
+        case VT_BSTR:
+            out->vt = VT_BSTR;
+            out->bstrVal = raw->bstrVal;
+            raw->vt = VT_EMPTY;
+            raw->bstrVal = nullptr;
+            return;
+        case VT_BOOL:
+        case VT_I2:
+        case VT_I4:
+        case VT_UI1:
+        case VT_R4:
+        case VT_R8:
+            *out = *raw;
+            VariantInit(raw);
+            return;
         default:
             VariantCopy(out, raw);
             return;
@@ -567,7 +590,8 @@ static BOOL parse_qualifiers(Parser *p, WQuals *quals)
         }
         if (ok) {
             simple_qualifier_value(&raw, &value);
-            wq_set(quals, name, &value, flavor);
+            wq_set_owned(quals, name, &value, flavor);
+            name = nullptr;
         }
         VariantClear(&raw);
         VariantClear(&value);
@@ -597,6 +621,13 @@ static BOOL parse_type(Parser *p, TypeSpec *spec)
     if (p->tok.kind != T_IDENT) {
         fail(p, WBEM_E_INVALID_SYNTAX);
         return FALSE;
+    }
+    CIMTYPE quick = wv_cim_from_name(p->tok.text);
+    if (quick != CIM_ILLEGAL && quick != CIM_REFERENCE &&
+        !(quick == CIM_OBJECT && is_word(p, L"ref"))) {
+        spec->type = quick;
+        lex(p);
+        return TRUE;
     }
     WCHAR *word = wb_wcsdup(p->tok.text);
     lex(p);
@@ -785,13 +816,29 @@ static BOOL parse_member(Parser *p, MemberDecl *m)
     return expect_punct(p, ';');
 }
 
-static HRESULT merge_quals(WQuals *dst, const WQuals *src)
+static HRESULT merge_quals(WQuals *dst, WQuals *src)
 {
     for (UINT i = 0; i < src->count; i++) {
-        WQual *old = wq_find(dst, src->items[i].name);
+        WQual *s = &src->items[i];
+        if (!s->name)
+            continue;
+        WQual *old = wq_find(dst, s->name);
         if (old && (old->flavor & WBEM_FLAVOR_ORIGIN_PROPAGATED) && (old->flavor & WBEM_FLAVOR_NOT_OVERRIDABLE))
             continue;
-        wq_set(dst, src->items[i].name, &src->items[i].value, src->items[i].flavor & ~WBEM_FLAVOR_MASK_ORIGIN);
+        WQual *q;
+        if (old) {
+            wb_free(old->name);
+            VariantClear(&old->value);
+            q = old;
+        } else {
+            WB_GROW(dst->items, dst->count, dst->capacity);
+            q = &dst->items[dst->count++];
+        }
+        *q = *s;
+        q->flavor = s->flavor & ~WBEM_FLAVOR_MASK_ORIGIN;
+        s->name = nullptr;
+        wv_init(&s->value);
+        s->flavor = 0;
     }
     return S_OK;
 }
@@ -877,7 +924,13 @@ static BOOL parse_class(Parser *p, WQuals *class_quals)
             wv_init(&kept);
             if (inherited && !m.has_value)
                 wv_copy(&kept, &old->value);
-            WProp *prop = wo_add_prop(c, m.name, type, m.has_value ? &value : (inherited ? &kept : nullptr), c->name);
+            WProp *prop;
+            if (inherited) {
+                prop = wo_add_prop(c, m.name, type, m.has_value ? &value : &kept, c->name);
+            } else {
+                prop = wo_add_prop_owned(c, m.name, type, m.has_value ? &value : nullptr, c->name);
+                m.name = nullptr;
+            }
             VariantClear(&kept);
             if (inherited) {
                 /* an override keeps what the parent's property passed on. */
@@ -899,10 +952,12 @@ static BOOL parse_class(Parser *p, WQuals *class_quals)
     if (ok) {
         LONG flags = p->class_flags;
         if (!(p->options & WBEM_FLAG_CHECK_ONLY)) {
-            HRESULT hr = wr_put_class(p->ns, c, flags);
+            HRESULT hr = wr_put_class_take(p->ns, c, flags);
             if (FAILED(hr)) {
                 fail(p, hr);
                 ok = FALSE;
+            } else {
+                c = nullptr;
             }
         } else {
             WCHAR *grown = wb_format(L"%ls|%ls|", p->defined ? p->defined : L"", name);
@@ -1214,5 +1269,6 @@ HRESULT wmof_compile(const WCHAR *text, SIZE_T length, const WCHAR *default_ns, 
     }
     wb_free(p.aliases);
     wb_free(p.defined);
+    wb_free(p.scratch.text);
     return p.error;
 }

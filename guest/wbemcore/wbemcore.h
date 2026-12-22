@@ -42,7 +42,21 @@ void wb_buf_addf(WBuf *buf, const WCHAR *format, ...);
 /* the text, owned by the caller; the buffer is empty afterwards. */
 WCHAR *wb_buf_take(WBuf *buf);
 
-#define wb_eq(a, b) (_wcsicmp((a), (b)) == 0)
+static inline BOOL wb_eq(const WCHAR *a, const WCHAR *b)
+{
+    if (a == b) return TRUE;
+    if (!a || !b) return FALSE;
+    for (; *a && *b; a++, b++) {
+        WCHAR ca = *a, cb = *b;
+        if (ca == cb) continue;
+        if (ca > 0x7F || cb > 0x7F)
+            return _wcsicmp(a, b) == 0;
+        if (ca >= L'A' && ca <= L'Z') ca += L'a' - L'A';
+        if (cb >= L'A' && cb <= L'Z') cb += L'a' - L'A';
+        if (ca != cb) return FALSE;
+    }
+    return *a == *b;
+}
 
 /* ------------------------------------------------------------------ qualifiers, properties, methods */
 
@@ -98,6 +112,7 @@ void wq_copy(WQuals *dst, const WQuals *src);
 WQual *wq_find(const WQuals *quals, const WCHAR *name);
 /* sets, replacing a qualifier of that name. */
 void wq_set(WQuals *quals, const WCHAR *name, const VARIANT *value, LONG flavor);
+void wq_set_owned(WQuals *quals, WCHAR *name, const VARIANT *value, LONG flavor);
 BOOL wq_remove(WQuals *quals, const WCHAR *name);
 /* true when the boolean qualifier is present and true. */
 BOOL wq_true(const WQuals *quals, const WCHAR *name);
@@ -124,6 +139,7 @@ void wo_free(WObj *object);
 WProp *wo_prop(const WObj *object, const WCHAR *name);
 WMeth *wo_meth(const WObj *object, const WCHAR *name);
 WProp *wo_add_prop(WObj *object, const WCHAR *name, CIMTYPE type, const VARIANT *value, const WCHAR *origin);
+WProp *wo_add_prop_owned(WObj *object, WCHAR *name, CIMTYPE type, const VARIANT *value, const WCHAR *origin);
 WMeth *wo_add_meth(WObj *object, const WCHAR *name, WObj *in, WObj *out, const WCHAR *origin);
 BOOL wo_remove_prop(WObj *object, const WCHAR *name);
 BOOL wo_remove_meth(WObj *object, const WCHAR *name);
@@ -214,6 +230,7 @@ WObj *wr_find_class(WNs *ns, const WCHAR *name);
 /* the class and every subclass; the classes are borrowed. */
 UINT wr_subclasses(WNs *ns, const WCHAR *name, BOOL deep, WObj ***out);
 HRESULT wr_put_class(WNs *ns, const WObj *class_object, LONG flags);
+HRESULT wr_put_class_take(WNs *ns, WObj *class_object, LONG flags);
 HRESULT wr_delete_class(WNs *ns, const WCHAR *name);
 WObj *wr_find_instance(WNs *ns, const WCHAR *relpath);
 HRESULT wr_put_instance(WNs *ns, const WObj *instance, LONG flags);

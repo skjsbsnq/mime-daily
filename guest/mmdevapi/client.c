@@ -42,6 +42,11 @@ typedef struct CLIENT {
     BYTE *scratch;
     BOOL bounced;
     BOOL capture;
+    BOOL loopback;
+    MimeAudioHeader lb_hdr;
+    LARGE_INTEGER lb_qpc_start;
+    LARGE_INTEGER lb_qpc_freq;
+    UINT64 lb_base;
     BOOL chosen; /* the stream stays on the endpoint named by device. */
     GUID device;
     UINT32 mix_rate, mix_channels;
@@ -109,8 +114,29 @@ static HRESULT alloc_mix_format(CLIENT *c, WAVEFORMATEX **format)
 
 /* ------------------------------------------------------------------ the stream */
 
+static void loopback_advance(CLIENT *c)
+{
+  if (!c->loopback || !c->started || !c->lb_qpc_freq.QuadPart)
+    return;
+  LARGE_INTEGER now = {};
+  QueryPerformanceCounter(&now);
+  LONGLONG delta = now.QuadPart - c->lb_qpc_start.QuadPart;
+  if (delta < 0)
+    delta = 0;
+  UINT64 elapsed_frames =
+    (UINT64)((double)delta * (double)c->rate / (double)c->lb_qpc_freq.QuadPart);
+  UINT64 target = c->lb_base + elapsed_frames;
+  UINT64 played = __atomic_load_n(&c->lb_hdr.played, __ATOMIC_ACQUIRE);
+  if (target > played + c->ring_frames) {
+    c->lb_hdr.underruns++;
+    target = played + c->ring_frames;
+  }
+  __atomic_store_n(&c->lb_hdr.written, target, __ATOMIC_RELEASE);
+}
+
 static UINT32 padding(CLIENT *c)
 {
+    loopback_advance(c);
     UINT64 queued = c->hdr->written - __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
     return queued > c->buffer_frames ? c->buffer_frames : (UINT32)queued;
 }
@@ -161,8 +187,12 @@ static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERE
         return E_POINTER;
     if (mode != AUDCLNT_SHAREMODE_SHARED && mode != AUDCLNT_SHAREMODE_EXCLUSIVE)
         return E_INVALIDARG;
-    if (flags & AUDCLNT_STREAMFLAGS_LOOPBACK)
-        return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+    if (flags & AUDCLNT_STREAMFLAGS_LOOPBACK) {
+        if (c->capture)
+            return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+        if (mode != AUDCLNT_SHAREMODE_SHARED)
+            return E_INVALIDARG;
+    }
     if (!parse_format(format, &f))
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     AcquireSRWLockExclusive(&c->lock);
@@ -179,6 +209,40 @@ static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERE
     UINT64 frames = (UINT64)duration * f.rate / 10000000;
     if (frames > ring_frames)
         frames = ring_frames;
+
+    if (flags & AUDCLNT_STREAMFLAGS_LOOPBACK) {
+        BYTE *lb_ring = HeapAlloc(heap(), HEAP_ZERO_MEMORY,
+                                  (SIZE_T)ring_frames * frame_bytes);
+        if (!lb_ring) {
+            ReleaseSRWLockExclusive(&c->lock);
+            return E_OUTOFMEMORY;
+        }
+        memset(&c->lb_hdr, 0, sizeof(c->lb_hdr));
+        c->lb_hdr.rate = f.rate;
+        c->lb_hdr.channels = f.channels;
+        c->lb_hdr.bits = f.bits;
+        c->lb_hdr.is_float = f.is_float;
+        c->lb_hdr.frames = ring_frames;
+        c->lb_hdr.volume = 65536;
+        c->lb_hdr.capture = 1;
+        QueryPerformanceFrequency(&c->lb_qpc_freq);
+        c->hdr = &c->lb_hdr;
+        c->ring = lb_ring;
+        c->loopback = TRUE;
+        c->flags = flags;
+        c->rate = f.rate;
+        c->channels = f.channels;
+        c->frame_bytes = frame_bytes;
+        c->ring_frames = ring_frames;
+        c->buffer_frames = (UINT32)frames;
+        memcpy(&c->format, format,
+               format->wFormatTag == WAVE_FORMAT_EXTENSIBLE
+                 ? sizeof(WAVEFORMATEXTENSIBLE)
+                 : sizeof(WAVEFORMATEX));
+        c->initialized = TRUE;
+        ReleaseSRWLockExclusive(&c->lock);
+        return S_OK;
+    }
 
     UINT32 host = 0;
     if (c->chosen && !MimeAudioEndpointHost(c->capture, &c->device, &host)) {
@@ -247,8 +311,12 @@ static ULONG STDMETHODCALLTYPE client_release(void *This)
         WaitForSingleObject(c->thread, INFINITE);
         CloseHandle(c->thread);
     }
-    if (c->initialized)
-        NtGdiMimeAudioControl(c->slot, MIME_AUDIO_CLOSE);
+    if (c->initialized) {
+        if (c->loopback)
+            HeapFree(heap(), 0, c->ring);
+        else
+            NtGdiMimeAudioControl(c->slot, MIME_AUDIO_CLOSE);
+    }
     for (int i = 0; i < MAX_SESSION_EVENTS; i++) {
         IUnknown *sink = c->session_events[i];
         if (sink) {
@@ -356,6 +424,10 @@ static HRESULT STDMETHODCALLTYPE client_start(void *This)
         hr = AUDCLNT_E_NOT_STOPPED;
     else if ((c->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !c->event)
         hr = AUDCLNT_E_EVENTHANDLE_NOT_SET;
+    else if (c->loopback) {
+        QueryPerformanceCounter(&c->lb_qpc_start);
+        c->lb_base = __atomic_load_n(&c->lb_hdr.written, __ATOMIC_ACQUIRE);
+    }
     else if (lost(c) || !NT_SUCCESS(NtGdiMimeAudioControl(c->slot, MIME_AUDIO_START)))
         hr = AUDCLNT_E_DEVICE_INVALIDATED;
     if (SUCCEEDED(hr)) {
@@ -379,7 +451,10 @@ static HRESULT STDMETHODCALLTYPE client_stop(void *This)
     else if (!c->started)
         hr = S_FALSE;
     else {
-        NtGdiMimeAudioControl(c->slot, MIME_AUDIO_STOP);
+        if (c->loopback)
+            loopback_advance(c);
+        else
+            NtGdiMimeAudioControl(c->slot, MIME_AUDIO_STOP);
         c->started = FALSE;
     }
     ReleaseSRWLockExclusive(&c->lock);
@@ -397,7 +472,7 @@ static HRESULT STDMETHODCALLTYPE client_reset(void *This)
         hr = AUDCLNT_E_NOT_STOPPED;
     else if (c->pending)
         hr = ((HRESULT)0x8889000B); /* AUDCLNT_E_BUFFER_OPERATION_PENDING */
-    else if (c->capture)
+    else if (c->capture || c->loopback)
         __atomic_store_n(&c->hdr->played, __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     else
         __atomic_store_n(&c->hdr->written, __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -427,9 +502,9 @@ static HRESULT STDMETHODCALLTYPE client_get_service(void *This, REFIID iid, void
     if (!c->initialized)
         return AUDCLNT_E_NOT_INITIALIZED;
     if (IsEqualGUID(iid, &IID_IAudioRenderClient))
-        *object = c->capture ? nullptr : &c->render;
+        *object = (c->capture || c->loopback) ? nullptr : &c->render;
     else if (IsEqualGUID(iid, &IID_IAudioCaptureClient))
-        *object = c->capture ? &c->capture_client : nullptr;
+        *object = (c->capture || c->loopback) ? &c->capture_client : nullptr;
     else if (IsEqualGUID(iid, &IID_IAudioClock))
         *object = &c->clock;
     else if (IsEqualGUID(iid, &IID_ISimpleAudioVolume))
@@ -616,6 +691,7 @@ static UINT32 packet_frames(CLIENT *c)
 
 static UINT32 waiting(CLIENT *c)
 {
+    loopback_advance(c);
     UINT64 queued = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE) - c->hdr->played;
     return queued > c->ring_frames ? c->ring_frames : (UINT32)queued;
 }
@@ -657,6 +733,8 @@ static HRESULT STDMETHODCALLTYPE capture_get_buffer(void *This, BYTE **data, UIN
         c->dropped = dropped;
         *flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
     }
+    if (c->loopback)
+        *flags |= AUDCLNT_BUFFERFLAGS_SILENT;
     *frames = packet;
     if (device_position)
         *device_position = played;
@@ -727,7 +805,8 @@ static HRESULT STDMETHODCALLTYPE clock_position(void *This, UINT64 *position, UI
     CLIENT *c = FROM(clock, This);
     if (!position)
         return E_POINTER;
-    *position = __atomic_load_n(c->capture ? &c->hdr->written : &c->hdr->played, __ATOMIC_ACQUIRE);
+    loopback_advance(c);
+    *position = __atomic_load_n((c->capture || c->loopback) ? &c->hdr->written : &c->hdr->played, __ATOMIC_ACQUIRE);
     if (qpc) {
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);

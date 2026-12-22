@@ -797,12 +797,170 @@ static int hold_end(void *context, void *file_context, const MIME_CAB_FILE *file
     return 0;
 }
 
-DWORD PowerShellInstallFromPackage(PCWSTR package, PCWSTR root, MIME_FEATURE_PROGRESS progress, void *context)
+static bool safe_rel_path(const char *name)
 {
-    if (!package || !root || !*root)
+  if (!name || !*name || name[0] == '\\' || name[0] == '/') {
+    return false;
+  }
+  const char *seg = name;
+  for (const char *p = name;; p++) {
+    if (*p == ':') {
+      return false;
+    }
+    if (*p == '\\' || *p == '/' || !*p) {
+      size_t len = (size_t)(p - seg);
+      if (!len || (len == 2 && seg[0] == '.' && seg[1] == '.')) {
+        return false;
+      }
+      if (!*p) {
+        return true;
+      }
+      seg = p + 1;
+    }
+  }
+}
+
+static int powershell_install_pack(
+  const uint8_t *data, size_t size, PCWSTR root, WIN_TARGET *w,
+  REPORTER *reporter, const char *ps_ver)
+{
+  if (size < 12) {
+    return CBS_BAD;
+  }
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  uint32_t count = 0;
+  memcpy(&magic, data, 4);
+  memcpy(&version, data + 4, 4);
+  memcpy(&count, data + 8, 4);
+  if (magic != 0x544E464Du || version != 1u || !count) {
+    return CBS_BAD;
+  }
+
+  size_t root_len = wcslen(root);
+  if (!root_len || root_len > 240) {
+    return CBS_BAD;
+  }
+  bool need_sep = root[root_len - 1] != L'\\' && root[root_len - 1] != L'/';
+
+  reporter->Base = 20;
+  reporter->Span = 960;
+  reporter->LastDone = 0;
+  reporter->LastTotal = 0;
+  set_step(reporter, "Installing PowerShell");
+
+  size_t at = 12;
+  for (uint32_t i = 0; i < count; i++) {
+    if (at + 4 > size) {
+      return CBS_CORRUPT;
+    }
+    uint32_t name_len = 0;
+    memcpy(&name_len, data + at, 4);
+    at += 4;
+    if (!name_len || name_len > 255 || at + name_len + 4 > size) {
+      return CBS_CORRUPT;
+    }
+    char name[256];
+    memcpy(name, data + at, name_len);
+    name[name_len] = 0;
+    at += name_len;
+
+    uint32_t length = 0;
+    memcpy(&length, data + at, 4);
+    at += 4;
+    if (length > size - at) {
+      return CBS_CORRUPT;
+    }
+    if (!safe_rel_path(name)) {
+      return CBS_BAD;
+    }
+
+    WCHAR rel[260];
+    if (!to_wide(name, rel, 260)) {
+      return fail(w) ? CBS_TARGET_FAILED : CBS_BAD;
+    }
+    for (WCHAR *p = rel; *p; p++) {
+      if (*p == L'/') {
+        *p = L'\\';
+      }
+    }
+    size_t rel_len = wcslen(rel);
+    if (root_len + (need_sep ? 1 : 0) + rel_len >= 512) {
+      return CBS_BAD;
+    }
+    WCHAR full[512];
+    memcpy(full, root, root_len * sizeof(WCHAR));
+    size_t pos = root_len;
+    if (need_sep) {
+      full[pos++] = L'\\';
+    }
+    memcpy(full + pos, rel, (rel_len + 1) * sizeof(WCHAR));
+
+    WCHAR *slash = nullptr;
+    for (WCHAR *p = full; *p; p++) {
+      if (*p == L'\\') {
+        slash = p;
+      }
+    }
+    if (slash && slash >= full + 3) {
+      *slash = 0;
+      if (create_directory_wide(w, full)) {
+        return CBS_TARGET_FAILED;
+      }
+      *slash = L'\\';
+    }
+
+    DWORD attrs = GetFileAttributesW(full);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+      SetFileAttributesW(full, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    HANDLE file = CreateFileW(
+      full, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+      nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+      fail(w);
+      return CBS_TARGET_FAILED;
+    }
+    const uint8_t *src = data + at;
+    uint32_t left = length;
+    while (left) {
+      DWORD written = 0;
+      if (!WriteFile(file, src, left, &written, nullptr) || !written) {
+        fail(w);
+        CloseHandle(file);
+        return CBS_TARGET_FAILED;
+      }
+      src += written;
+      left -= written;
+    }
+    CloseHandle(file);
+    at += length;
+
+    if (tell(reporter, i + 1, count)) {
+      return CBS_STOPPED;
+    }
+  }
+
+  static const char ps_key[] =
+    "SOFTWARE\\Microsoft\\PowerShell\\3\\PowerShellEngine";
+  size_t bytes = strlen(ps_ver) + 1;
+  if (t_set_value(w, 64, ps_key, "PowerShellVersion", CBS_REG_SZ, ps_ver,
+                  bytes) ||
+      t_set_value(w, 32, ps_key, "PowerShellVersion", CBS_REG_SZ, ps_ver,
+                  bytes))
+    return CBS_TARGET_FAILED;
+  tell(reporter, 1, 1);
+  return CBS_OK;
+}
+
+DWORD PowerShellInstallFromPackage(PCWSTR package, PCWSTR root,
+                                   const char *version,
+                                   MIME_FEATURE_PROGRESS progress,
+                                   void *context)
+{
+    if (!package || !root || !*root || !version || !*version)
         return ERROR_INVALID_PARAMETER;
     CBS_ARCH native = native_arch();
-    /* the package is for the x64 processor, and its Windows 8.1 manifests have no other. */
     if (native != CBS_ARCH_AMD64)
         return ERROR_NOT_SUPPORTED;
     WIN_TARGET w = {};
@@ -834,6 +992,13 @@ DWORD PowerShellInstallFromPackage(PCWSTR package, PCWSTR root, MIME_FEATURE_PRO
     DWORD error = map_file(package, &package_view);
     if (error != ERROR_SUCCESS)
         return error;
+    if (package_view.Size >= 12 && !memcmp(package_view.Data, "MFNT", 4)) {
+      int status = powershell_install_pack(
+        package_view.Data, package_view.Size, root, &w, &reporter, version);
+      close_key(&w);
+      unmap_file(&package_view);
+      return error_of(status, &w);
+    }
     /* the package is a cabinet that holds the cabinet of the update. */
     HOLD_FILE hold = {"x64.cab", nullptr, 0, 0};
     MIME_CAB *outer = nullptr;

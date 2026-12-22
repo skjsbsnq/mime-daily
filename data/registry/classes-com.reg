@@ -209,16 +209,15 @@
 [HKCR\TypeLib\{00020430-0000-0000-C000-000000000046}\2.0\HELPDIR]
 @="C:\\Windows\\System32\\"
 
-; the type libraries of the shell. Mime keeps the first in its own shell32.dll and the second, the part its shell windows
-; use, in explorerframe.dll, where Windows has ieframe.dll.
+; the type libraries of the shell and internet controls.
 [HKCR\TypeLib\{50A7E9B0-70EF-11D1-B75A-00A0C90564FE}\1.0\0\win32]
 @="C:\\Windows\\SysWOW64\\shell32.dll"
 [HKCR\TypeLib\{50A7E9B0-70EF-11D1-B75A-00A0C90564FE}\1.0\0\win64]
 @="C:\\Windows\\System32\\shell32.dll"
 [HKCR\TypeLib\{EAB22AC0-30C1-11CF-A7EB-0000C05BAE0B}\1.1\0\win32]
-@="C:\\Windows\\SysWOW64\\explorerframe.dll"
+@="C:\\Windows\\SysWOW64\\ieframe.dll"
 [HKCR\TypeLib\{EAB22AC0-30C1-11CF-A7EB-0000C05BAE0B}\1.1\0\win64]
-@="C:\\Windows\\System32\\explorerframe.dll"
+@="C:\\Windows\\System32\\ieframe.dll"
 
 ; the accessibility type library, which IAccessible's dispatch reads, kept in oleacc.dll as on Windows.
 [HKCR\TypeLib\{1EA4DBF0-3C3B-11CF-810C-00AA00389B71}\1.1]

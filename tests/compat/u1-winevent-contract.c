@@ -45,6 +45,11 @@ static void pump_once(void)
     PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE);
 }
 
+/* IsWinEventHookInstalled is a system-wide query.  Now that Explorer runs the
+ * user's startup apps on boot, background programs may legitimately hook the
+ * standard object events; use a private event range for lifecycle checks. */
+enum { TEST_EVENT_MIN = 0x8200, TEST_EVENT_MAX = 0x8205 };
+
 static HANDLE g_ready, g_go, g_done;
 static DWORD g_worker_tid;
 static HWINEVENTHOOK g_worker_hook;
@@ -53,7 +58,7 @@ static DWORD WINAPI worker(void *unused)
 {
     (void)unused;
     g_worker_tid = GetCurrentThreadId();
-    g_worker_hook = SetWinEventHook(0x8000, 0x8005, nullptr, on_event, 0, 0, 0);
+    g_worker_hook = SetWinEventHook(TEST_EVENT_MIN, TEST_EVENT_MAX, nullptr, on_event, 0, 0, 0);
     SetEvent(g_ready);
     WaitForSingleObject(g_go, 5000);
     for (int i = 0; i < 100 && !events; i++) {
@@ -183,25 +188,25 @@ void mainCRTStartup(void)
     check(!SetWinEventHook(0x8000, 0x8005, nullptr, on_event, 0, 0, 4) &&
               GetLastError() == ERROR_HOOK_NEEDS_HMOD, "in-context hook needs a module");
 
-    HWINEVENTHOOK hook = SetWinEventHook(0x8000, 0x8005, nullptr, on_event, 0, 0, 0);
+    HWINEVENTHOOK hook = SetWinEventHook(TEST_EVENT_MIN, TEST_EVENT_MAX, nullptr, on_event, 0, 0, 0);
     check(hook != nullptr, "install WinEvent hook");
-    check(IsWinEventHookInstalled(0x8002), "installed hook covers its range");
-    check(!IsWinEventHookInstalled(0x8006), "installed hook excludes events beyond its range");
+    check(IsWinEventHookInstalled(TEST_EVENT_MIN + 2), "installed hook covers its range");
+    check(!IsWinEventHookInstalled(TEST_EVENT_MAX + 1), "installed hook excludes events beyond its range");
     DWORD caller_tid = GetCurrentThreadId();
-    NotifyWinEvent(0x8002, nullptr, 2, 3);
+    NotifyWinEvent(TEST_EVENT_MIN + 2, nullptr, 2, 3);
     pump_once();
-    check(events == 1 && seen_event == 0x8002 && seen_hook == hook && seen_hwnd == nullptr && seen_object == 2 &&
-              seen_child == 3 && seen_thread == caller_tid && seen_time != 0,
+    check(events == 1 && seen_event == TEST_EVENT_MIN + 2 && seen_hook == hook && seen_hwnd == nullptr &&
+              seen_object == 2 && seen_child == 3 && seen_thread == caller_tid && seen_time != 0,
           "WinEvent callback receives event and source fields");
     check(UnhookWinEvent(hook), "unhook WinEvent");
-    check(!IsWinEventHookInstalled(0x8002), "unhooked range is not installed");
+    check(!IsWinEventHookInstalled(TEST_EVENT_MIN + 2), "unhooked range is not installed");
     check(!UnhookWinEvent((HWINEVENTHOOK)(ULONG_PTR)0x1234) && GetLastError() == ERROR_INVALID_HANDLE,
           "unknown WinEvent hook is rejected");
 
     events = 0;
-    HWINEVENTHOOK skip = SetWinEventHook(0x8000, 0x8005, nullptr, on_event, 0, 0, 2);
+    HWINEVENTHOOK skip = SetWinEventHook(TEST_EVENT_MIN, TEST_EVENT_MAX, nullptr, on_event, 0, 0, 2);
     check(skip != nullptr, "install skip-own-process hook");
-    NotifyWinEvent(0x8003, nullptr, 4, 5);
+    NotifyWinEvent(TEST_EVENT_MIN + 3, nullptr, 4, 5);
     pump_once();
     check(events == 0, "skip-own-process suppresses local events");
     if (skip)
@@ -216,10 +221,11 @@ void mainCRTStartup(void)
           "worker installs WinEvent hook");
     if (thread) {
         if (g_worker_hook) {
-            NotifyWinEvent(0x8004, nullptr, 6, 7);
+            NotifyWinEvent(TEST_EVENT_MIN + 4, nullptr, 6, 7);
             SetEvent(g_go);
-            check(WaitForSingleObject(g_done, 5000) == WAIT_OBJECT_0 && events == 1 && seen_event == 0x8004 &&
-                      seen_object == 6 && seen_child == 7 && seen_thread == caller_tid && callback_thread == g_worker_tid,
+            check(WaitForSingleObject(g_done, 5000) == WAIT_OBJECT_0 && events == 1 &&
+                      seen_event == TEST_EVENT_MIN + 4 && seen_object == 6 && seen_child == 7 &&
+                      seen_thread == caller_tid && callback_thread == g_worker_tid,
                   "WinEvent crosses to the thread that installed the hook");
         } else {
             SetEvent(g_go);

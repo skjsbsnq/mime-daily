@@ -1666,6 +1666,7 @@ extern POBJECT_TYPE IoDriverObjectType;
 extern POBJECT_TYPE IoFileObjectTypeObject;
 
 void IoInitialize(void);
+void IoCreateMmcssDevice(void);
 NTSTATUS IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init, PDRIVER_OBJECT *out);
 NTSTATUS IopCreateFile(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK iosb,
                        ULONG file_attributes, ULONG share, ULONG disposition, ULONG options, KPROCESSOR_MODE mode);

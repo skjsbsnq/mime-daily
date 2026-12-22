@@ -432,11 +432,25 @@ SECURITYAPI SECURITY_STATUS SEC_ENTRY SspiEncryptAuthIdentity(PSEC_WINNT_AUTH_ID
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 
+SECURITYAPI SECURITY_STATUS SEC_ENTRY SspiEncryptAuthIdentityEx(
+    ULONG options, PSEC_WINNT_AUTH_IDENTITY_OPAQUE identity)
+{
+    (void)options;
+    return SspiEncryptAuthIdentity(identity);
+}
+
 SECURITYAPI SECURITY_STATUS SEC_ENTRY SspiDecryptAuthIdentity(PSEC_WINNT_AUTH_IDENTITY_OPAQUE identity)
 {
     if (!identity)
         return SEC_E_INVALID_TOKEN;
     return SspiIsAuthIdentityEncrypted(identity) ? SEC_E_UNSUPPORTED_FUNCTION : SEC_E_OK;
+}
+
+SECURITYAPI SECURITY_STATUS SEC_ENTRY SspiDecryptAuthIdentityEx(
+    ULONG options, PSEC_WINNT_AUTH_IDENTITY_OPAQUE identity)
+{
+    (void)options;
+    return SspiDecryptAuthIdentity(identity);
 }
 
 /* there is no credential manager, so there is no target to prepare. */

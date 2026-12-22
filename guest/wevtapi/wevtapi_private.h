@@ -42,9 +42,12 @@ EVT_HANDLE EvtFailHandle(DWORD error);
 int EvtFindChannel(LPCWSTR path);
 DWORD EvtCheckSession(EVT_HANDLE session);
 DWORD EvtCheckSource(LPCWSTR path, BOOL file);
+void EvtEnsureLogsDir(void);
 
-#define CHANNEL_COUNT 5
-extern const LPCWSTR g_evt_channels[CHANNEL_COUNT];
+extern const LPCWSTR g_evt_channels[];
+extern const UINT g_evt_channel_count;
+extern const LPCWSTR g_evt_publishers[];
+extern const UINT g_evt_publisher_count;
 
 typedef struct {
     union {

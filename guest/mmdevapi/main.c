@@ -95,18 +95,62 @@ static HRESULT STDMETHODCALLTYPE store_query(void *This, REFIID riid, void **obj
 
 static ULONG STDMETHODCALLTYPE static_ref(void *This) { return 2; }
 
+#ifndef VT_CLSID
+#define VT_CLSID 72
+#endif
+#ifndef E_NOTFOUND
+#define E_NOTFOUND ((HRESULT)0x80070490)
+#endif
+
+static const GUID FMTID_DeviceContainer = {
+  0x8C7ED206, 0x3F8A, 0x4827,
+  {0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C}
+};
+static const GUID FMTID_DeviceInstance = {
+  0x78C34FC8, 0x104A, 0x4ACA,
+  {0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57}
+};
+
+static const GUID IID_IAudioSessionManager = {
+  0xBFA971F1, 0x4D5E, 0x40BB,
+  {0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4}
+};
+static const GUID IID_IAudioSessionManager2 = {
+  0x77AA99A0, 0x1BD6, 0x484F,
+  {0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F}
+};
+static const GUID IID_IAudioSessionEnumerator = {
+  0xE2F5BB11, 0x0570, 0x40CA,
+  {0xAC, 0xDD, 0x3A, 0xA0, 0x12, 0x77, 0xDE, 0xE8}
+};
+static const GUID IID_IAudioMeterInformation = {
+  0xC02216F6, 0x8C67, 0x4B5B,
+  {0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64}
+};
+static const GUID IID_IDeviceTopology = {
+  0x2A07407E, 0x6497, 0x4A18,
+  {0x97, 0x87, 0x32, 0xF7, 0x9B, 0xD0, 0xD9, 0x8F}
+};
+static const GUID IID_IConnector = {
+  0x9C2C4058, 0x23F5, 0x41DE,
+  {0x87, 0x7A, 0xDF, 0x3A, 0xF2, 0x36, 0xA0, 0x9E}
+};
+
 static const struct {
     const GUID *fmtid;
     DWORD pid;
 } STORE_KEYS[] = {
-    {&FMTID_Device, 14},         /* PKEY_Device_FriendlyName */
-    {&FMTID_Device, 2},          /* PKEY_Device_DeviceDesc */
-    {&FMTID_DeviceInterface, 2}, /* PKEY_DeviceInterface_FriendlyName */
-    {&FMTID_AudioEndpoint, 0},   /* PKEY_AudioEndpoint_FormFactor */
-    {&FMTID_AudioEngine, 0},     /* PKEY_AudioEngine_DeviceFormat */
-    {&FMTID_AudioEngine, 3},     /* PKEY_AudioEngine_OEMFormat */
-    {&FMTID_AudioEndpoint, 3},   /* PKEY_AudioEndpoint_PhysicalSpeakers */
-    {&FMTID_AudioEndpoint, 4},   /* PKEY_AudioEndpoint_GUID */
+    {&FMTID_Device, 14},          /* PKEY_Device_FriendlyName */
+    {&FMTID_Device, 2},           /* PKEY_Device_DeviceDesc */
+    {&FMTID_Device, 24},          /* PKEY_Device_EnumeratorName */
+    {&FMTID_DeviceContainer, 2},  /* PKEY_Device_ContainerId */
+    {&FMTID_DeviceInstance, 256}, /* PKEY_Device_InstanceId */
+    {&FMTID_DeviceInterface, 2},  /* PKEY_DeviceInterface_FriendlyName */
+    {&FMTID_AudioEndpoint, 0},    /* PKEY_AudioEndpoint_FormFactor */
+    {&FMTID_AudioEngine, 0},      /* PKEY_AudioEngine_DeviceFormat */
+    {&FMTID_AudioEngine, 3},      /* PKEY_AudioEngine_OEMFormat */
+    {&FMTID_AudioEndpoint, 3},    /* PKEY_AudioEndpoint_PhysicalSpeakers */
+    {&FMTID_AudioEndpoint, 4},    /* PKEY_AudioEndpoint_GUID */
 };
 
 static HRESULT STDMETHODCALLTYPE store_count(void *This, DWORD *count)
@@ -143,11 +187,29 @@ static HRESULT STDMETHODCALLTYPE store_get_value(void *This, REFPROPERTYKEY key,
         text = d->name;
     else if (IsEqualGUID(&key->fmtid, &FMTID_Device) && key->pid == 2)
         text = d->port;
+    else if (IsEqualGUID(&key->fmtid, &FMTID_Device) && key->pid == 24)
+        text = L"HDAUDIO";
     else if (IsEqualGUID(&key->fmtid, &FMTID_DeviceInterface) && key->pid == 2)
         text = d->adapter;
     if (text) {
         value->vt = VT_LPWSTR;
         return copy_string(text, &value->pwszVal);
+    }
+    if (IsEqualGUID(&key->fmtid, &FMTID_DeviceContainer) && key->pid == 2) {
+        CLSID *cid = MmTaskAlloc(sizeof(CLSID));
+        if (!cid)
+            return E_OUTOFMEMORY;
+        *cid = d->guid;
+        value->vt = VT_CLSID;
+        value->puuid = cid;
+        return S_OK;
+    }
+    if (IsEqualGUID(&key->fmtid, &FMTID_DeviceInstance) && key->pid == 256) {
+        WCHAR inst[96];
+        _snwprintf(inst, RTL_NUMBER_OF(inst), L"SWD\\MMDEVAPI\\%ls", d->id);
+        inst[RTL_NUMBER_OF(inst) - 1] = 0;
+        value->vt = VT_LPWSTR;
+        return copy_string(inst, &value->pwszVal);
     }
     if (IsEqualGUID(&key->fmtid, &FMTID_AudioEndpoint) && key->pid == 0) {
         value->vt = VT_UI4;
@@ -292,6 +354,709 @@ static HRESULT STDMETHODCALLTYPE endpoint_query(void *This, REFIID riid, void **
     return device_query(&DEVICE_OF(endpoint, This)->device, riid, object);
 }
 
+typedef struct SESSION_OBJ {
+  const IAudioSessionControl2Vtbl *ctrl;
+  const ISimpleAudioVolumeVtbl *vol;
+  LONG refs;
+  float master;
+  BOOL mute;
+  GUID grouping;
+  WCHAR display[128];
+  WCHAR icon[256];
+} SESSION_OBJ;
+
+#define SESS_OF(field, This) \
+  ((SESSION_OBJ *)((BYTE *)(This) - offsetof(SESSION_OBJ, field)))
+
+static ULONG STDMETHODCALLTYPE sess_add_ref(void *This)
+{
+  return (ULONG)InterlockedIncrement(&SESS_OF(ctrl, This)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE sess_release(void *This)
+{
+  SESSION_OBJ *s = SESS_OF(ctrl, This);
+  LONG r = InterlockedDecrement(&s->refs);
+  if (!r)
+    HeapFree(GetProcessHeap(), 0, s);
+  return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_query(
+  void *This, REFIID riid, void **obj)
+{
+  if (!obj)
+    return E_POINTER;
+  SESSION_OBJ *s = SESS_OF(ctrl, This);
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_IAudioSessionControl) ||
+      IsEqualGUID(riid, &IID_IAudioSessionControl2)) {
+    *obj = &s->ctrl;
+    InterlockedIncrement(&s->refs);
+    return S_OK;
+  }
+  if (IsEqualGUID(riid, &IID_ISimpleAudioVolume)) {
+    *obj = &s->vol;
+    InterlockedIncrement(&s->refs);
+    return S_OK;
+  }
+  *obj = nullptr;
+  return E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_state(void *This, int *state)
+{
+  if (!state)
+    return E_POINTER;
+  *state = 1;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_display(void *This, LPWSTR *name)
+{
+  if (!name)
+    return E_POINTER;
+  return copy_string(SESS_OF(ctrl, This)->display, name);
+}
+
+static HRESULT STDMETHODCALLTYPE sess_set_display(
+  void *This, LPCWSTR val, LPCGUID ctx)
+{
+  if (!val)
+    return E_POINTER;
+  lstrcpynW(SESS_OF(ctrl, This)->display, val, 128);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_icon(void *This, LPWSTR *path)
+{
+  if (!path)
+    return E_POINTER;
+  return copy_string(SESS_OF(ctrl, This)->icon, path);
+}
+
+static HRESULT STDMETHODCALLTYPE sess_set_icon(
+  void *This, LPCWSTR val, LPCGUID ctx)
+{
+  if (!val)
+    return E_POINTER;
+  lstrcpynW(SESS_OF(ctrl, This)->icon, val, 256);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_group(void *This, GUID *param)
+{
+  if (!param)
+    return E_POINTER;
+  *param = SESS_OF(ctrl, This)->grouping;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_set_group(
+  void *This, LPCGUID ov, LPCGUID ctx)
+{
+  if (!ov)
+    return E_POINTER;
+  SESS_OF(ctrl, This)->grouping = *ov;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_reg(void *This, void *notif)
+{
+  return notif ? S_OK : E_POINTER;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_unreg(void *This, void *notif)
+{
+  return notif ? S_OK : E_POINTER;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_id(void *This, LPWSTR *id)
+{
+  if (!id)
+    return E_POINTER;
+  return copy_string(L"", id);
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_pid(void *This, DWORD *pid)
+{
+  if (!pid)
+    return E_POINTER;
+  *pid = GetCurrentProcessId();
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_is_sys(void *This)
+{
+  return S_FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_duck(void *This, BOOL opt_out)
+{
+  return S_OK;
+}
+
+static const IAudioSessionControl2Vtbl g_sess_ctrl_vtbl = {
+  sess_query, sess_add_ref, sess_release, sess_get_state, sess_get_display,
+  sess_set_display, sess_get_icon, sess_set_icon, sess_get_group,
+  sess_set_group, sess_reg, sess_unreg, sess_get_id, sess_get_id,
+  sess_get_pid, sess_is_sys, sess_duck,
+};
+
+static HRESULT STDMETHODCALLTYPE sess_vol_query(
+  void *This, REFIID riid, void **obj)
+{
+  return sess_query(&SESS_OF(vol, This)->ctrl, riid, obj);
+}
+
+static ULONG STDMETHODCALLTYPE sess_vol_add_ref(void *This)
+{
+  return sess_add_ref(&SESS_OF(vol, This)->ctrl);
+}
+
+static ULONG STDMETHODCALLTYPE sess_vol_release(void *This)
+{
+  return sess_release(&SESS_OF(vol, This)->ctrl);
+}
+
+static HRESULT STDMETHODCALLTYPE sess_set_master(
+  void *This, float level, LPCGUID ctx)
+{
+  if (!(level >= 0.0f && level <= 1.0f))
+    return E_INVALIDARG;
+  SESS_OF(vol, This)->master = level;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_master(void *This, float *level)
+{
+  if (!level)
+    return E_POINTER;
+  *level = SESS_OF(vol, This)->master;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_set_mute(
+  void *This, BOOL mute, LPCGUID ctx)
+{
+  SESS_OF(vol, This)->mute = mute != FALSE;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE sess_get_mute(void *This, BOOL *mute)
+{
+  if (!mute)
+    return E_POINTER;
+  *mute = SESS_OF(vol, This)->mute;
+  return S_OK;
+}
+
+static const ISimpleAudioVolumeVtbl g_sess_vol_vtbl = {
+  sess_vol_query, sess_vol_add_ref, sess_vol_release, sess_set_master,
+  sess_get_master, sess_set_mute, sess_get_mute,
+};
+
+static SESSION_OBJ *create_session_obj(LPCGUID guid)
+{
+  SESSION_OBJ *s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
+  if (!s)
+    return nullptr;
+  s->ctrl = &g_sess_ctrl_vtbl;
+  s->vol = &g_sess_vol_vtbl;
+  s->refs = 1;
+  s->master = 1.0f;
+  if (guid)
+    s->grouping = *guid;
+  return s;
+}
+
+typedef struct IAudioSessionEnumeratorVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid,
+                                             void **obj);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *This);
+  ULONG(STDMETHODCALLTYPE *Release)(void *This);
+  HRESULT(STDMETHODCALLTYPE *GetCount)(void *This, int *count);
+  HRESULT(STDMETHODCALLTYPE *GetSession)(void *This, int index, void **session);
+} IAudioSessionEnumeratorVtbl;
+
+typedef struct SESSION_ENUM {
+  const IAudioSessionEnumeratorVtbl *vtbl;
+  LONG refs;
+} SESSION_ENUM;
+
+static HRESULT STDMETHODCALLTYPE senum_query(
+  void *This, REFIID riid, void **obj)
+{
+  if (!obj)
+    return E_POINTER;
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_IAudioSessionEnumerator)) {
+    *obj = This;
+    InterlockedIncrement(&((SESSION_ENUM *)This)->refs);
+    return S_OK;
+  }
+  *obj = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE senum_add_ref(void *This)
+{
+  return (ULONG)InterlockedIncrement(&((SESSION_ENUM *)This)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE senum_release(void *This)
+{
+  LONG r = InterlockedDecrement(&((SESSION_ENUM *)This)->refs);
+  if (!r)
+    HeapFree(GetProcessHeap(), 0, This);
+  return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE senum_count(void *This, int *count)
+{
+  if (!count)
+    return E_POINTER;
+  *count = 1;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE senum_item(
+  void *This, int index, void **session)
+{
+  if (!session)
+    return E_POINTER;
+  *session = nullptr;
+  if (index != 0)
+    return E_INVALIDARG;
+  SESSION_OBJ *s = create_session_obj(nullptr);
+  if (!s)
+    return E_OUTOFMEMORY;
+  *session = &s->ctrl;
+  return S_OK;
+}
+
+static const IAudioSessionEnumeratorVtbl g_senum_vtbl = {
+  senum_query, senum_add_ref, senum_release, senum_count, senum_item,
+};
+
+typedef struct IAudioSessionManager2Vtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid,
+                                             void **obj);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *This);
+  ULONG(STDMETHODCALLTYPE *Release)(void *This);
+  HRESULT(STDMETHODCALLTYPE *GetAudioSessionControl)(void *This, LPCGUID guid,
+                                                     DWORD flags, void **out);
+  HRESULT(STDMETHODCALLTYPE *GetSimpleAudioVolume)(void *This, LPCGUID guid,
+                                                   DWORD flags, void **out);
+  HRESULT(STDMETHODCALLTYPE *GetSessionEnumerator)(void *This, void **out);
+  HRESULT(STDMETHODCALLTYPE *RegisterSessionNotification)(void *This,
+                                                          void *notif);
+  HRESULT(STDMETHODCALLTYPE *UnregisterSessionNotification)(void *This,
+                                                            void *notif);
+  HRESULT(STDMETHODCALLTYPE *RegisterDuckNotification)(void *This, LPCWSTR id,
+                                                       void *notif);
+  HRESULT(STDMETHODCALLTYPE *UnregisterDuckNotification)(void *This,
+                                                         void *notif);
+} IAudioSessionManager2Vtbl;
+
+typedef struct SESSION_MGR {
+  const IAudioSessionManager2Vtbl *vtbl;
+  LONG refs;
+} SESSION_MGR;
+
+static HRESULT STDMETHODCALLTYPE smgr_query(
+  void *This, REFIID riid, void **obj)
+{
+  if (!obj)
+    return E_POINTER;
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_IAudioSessionManager) ||
+      IsEqualGUID(riid, &IID_IAudioSessionManager2)) {
+    *obj = This;
+    InterlockedIncrement(&((SESSION_MGR *)This)->refs);
+    return S_OK;
+  }
+  *obj = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE smgr_add_ref(void *This)
+{
+  return (ULONG)InterlockedIncrement(&((SESSION_MGR *)This)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE smgr_release(void *This)
+{
+  LONG r = InterlockedDecrement(&((SESSION_MGR *)This)->refs);
+  if (!r)
+    HeapFree(GetProcessHeap(), 0, This);
+  return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE smgr_get_ctrl(
+  void *This, LPCGUID guid, DWORD flags, void **out)
+{
+  if (!out)
+    return E_POINTER;
+  SESSION_OBJ *s = create_session_obj(guid);
+  if (!s)
+    return E_OUTOFMEMORY;
+  *out = &s->ctrl;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE smgr_get_vol(
+  void *This, LPCGUID guid, DWORD flags, void **out)
+{
+  if (!out)
+    return E_POINTER;
+  SESSION_OBJ *s = create_session_obj(guid);
+  if (!s)
+    return E_OUTOFMEMORY;
+  *out = &s->vol;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE smgr_get_enum(void *This, void **out)
+{
+  if (!out)
+    return E_POINTER;
+  SESSION_ENUM *e = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*e));
+  if (!e)
+    return E_OUTOFMEMORY;
+  e->vtbl = &g_senum_vtbl;
+  e->refs = 1;
+  *out = e;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE smgr_notif(void *This, void *notif)
+{
+  return notif ? S_OK : E_POINTER;
+}
+
+static HRESULT STDMETHODCALLTYPE smgr_duck_reg(
+  void *This, LPCWSTR id, void *notif)
+{
+  return notif ? S_OK : E_POINTER;
+}
+
+static const IAudioSessionManager2Vtbl g_smgr_vtbl = {
+  smgr_query, smgr_add_ref, smgr_release, smgr_get_ctrl, smgr_get_vol,
+  smgr_get_enum, smgr_notif, smgr_notif, smgr_duck_reg, smgr_notif,
+};
+
+typedef struct IAudioMeterInformationVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid,
+                                             void **obj);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *This);
+  ULONG(STDMETHODCALLTYPE *Release)(void *This);
+  HRESULT(STDMETHODCALLTYPE *GetPeakValue)(void *This, float *peak);
+  HRESULT(STDMETHODCALLTYPE *GetMeteringChannelCount)(void *This, UINT *count);
+  HRESULT(STDMETHODCALLTYPE *GetChannelsPeakValues)(void *This, UINT32 count,
+                                                    float *peaks);
+  HRESULT(STDMETHODCALLTYPE *QueryHardwareSupport)(void *This, DWORD *mask);
+} IAudioMeterInformationVtbl;
+
+typedef struct METER_OBJ {
+  const IAudioMeterInformationVtbl *vtbl;
+  LONG refs;
+  UINT channels;
+} METER_OBJ;
+
+static HRESULT STDMETHODCALLTYPE meter_query(
+  void *This, REFIID riid, void **obj)
+{
+  if (!obj)
+    return E_POINTER;
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_IAudioMeterInformation)) {
+    *obj = This;
+    InterlockedIncrement(&((METER_OBJ *)This)->refs);
+    return S_OK;
+  }
+  *obj = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE meter_add_ref(void *This)
+{
+  return (ULONG)InterlockedIncrement(&((METER_OBJ *)This)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE meter_release(void *This)
+{
+  LONG r = InterlockedDecrement(&((METER_OBJ *)This)->refs);
+  if (!r)
+    HeapFree(GetProcessHeap(), 0, This);
+  return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE meter_peak(void *This, float *peak)
+{
+  if (!peak)
+    return E_POINTER;
+  *peak = 0.0f;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE meter_count(void *This, UINT *count)
+{
+  if (!count)
+    return E_POINTER;
+  *count = ((METER_OBJ *)This)->channels;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE meter_channels(
+  void *This, UINT32 count, float *peaks)
+{
+  if (!peaks)
+    return E_POINTER;
+  if (count != ((METER_OBJ *)This)->channels)
+    return E_INVALIDARG;
+  memset(peaks, 0, count * sizeof(float));
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE meter_hw(void *This, DWORD *mask)
+{
+  if (!mask)
+    return E_POINTER;
+  *mask = 0;
+  return S_OK;
+}
+
+static const IAudioMeterInformationVtbl g_meter_vtbl = {
+  meter_query, meter_add_ref, meter_release, meter_peak, meter_count,
+  meter_channels, meter_hw,
+};
+
+typedef struct IConnectorVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid,
+                                             void **obj);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *This);
+  ULONG(STDMETHODCALLTYPE *Release)(void *This);
+  HRESULT(STDMETHODCALLTYPE *GetType)(void *This, int *type);
+  HRESULT(STDMETHODCALLTYPE *GetDataFlow)(void *This, int *flow);
+  HRESULT(STDMETHODCALLTYPE *ConnectTo)(void *This, void *other);
+  HRESULT(STDMETHODCALLTYPE *Disconnect)(void *This);
+  HRESULT(STDMETHODCALLTYPE *IsConnected)(void *This, BOOL *connected);
+  HRESULT(STDMETHODCALLTYPE *GetConnectedTo)(void *This, void **other);
+  HRESULT(STDMETHODCALLTYPE *GetConnectorIdConnectedTo)(void *This,
+                                                        LPWSTR *id);
+  HRESULT(STDMETHODCALLTYPE *GetDeviceIdConnectedTo)(void *This, LPWSTR *id);
+} IConnectorVtbl;
+
+typedef struct CONN_OBJ {
+  const IConnectorVtbl *vtbl;
+  LONG refs;
+  BOOL capture;
+} CONN_OBJ;
+
+static HRESULT STDMETHODCALLTYPE conn_query(
+  void *This, REFIID riid, void **obj)
+{
+  if (!obj)
+    return E_POINTER;
+  if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IConnector)) {
+    *obj = This;
+    InterlockedIncrement(&((CONN_OBJ *)This)->refs);
+    return S_OK;
+  }
+  *obj = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE conn_add_ref(void *This)
+{
+  return (ULONG)InterlockedIncrement(&((CONN_OBJ *)This)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE conn_release(void *This)
+{
+  LONG r = InterlockedDecrement(&((CONN_OBJ *)This)->refs);
+  if (!r)
+    HeapFree(GetProcessHeap(), 0, This);
+  return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE conn_type(void *This, int *type)
+{
+  if (!type)
+    return E_POINTER;
+  *type = 1; /* Physical_Internal */
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE conn_flow(void *This, int *flow)
+{
+  if (!flow)
+    return E_POINTER;
+  *flow = ((CONN_OBJ *)This)->capture ? 1 : 0;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE conn_connect(void *This, void *other)
+{
+  return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE conn_disconnect(void *This)
+{
+  return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE conn_is_conn(void *This, BOOL *connected)
+{
+  if (!connected)
+    return E_POINTER;
+  *connected = FALSE;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE conn_not_found_ptr(void *This, void **out)
+{
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  return E_NOTFOUND;
+}
+
+static HRESULT STDMETHODCALLTYPE conn_not_found_str(void *This, LPWSTR *out)
+{
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  return E_NOTFOUND;
+}
+
+static const IConnectorVtbl g_conn_vtbl = {
+  conn_query, conn_add_ref, conn_release, conn_type, conn_flow, conn_connect,
+  conn_disconnect, conn_is_conn, conn_not_found_ptr, conn_not_found_str,
+  conn_not_found_str,
+};
+
+typedef struct IDeviceTopologyVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid,
+                                             void **obj);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *This);
+  ULONG(STDMETHODCALLTYPE *Release)(void *This);
+  HRESULT(STDMETHODCALLTYPE *GetConnectorCount)(void *This, UINT *count);
+  HRESULT(STDMETHODCALLTYPE *GetConnector)(void *This, UINT index, void **conn);
+  HRESULT(STDMETHODCALLTYPE *GetSubunitCount)(void *This, UINT *count);
+  HRESULT(STDMETHODCALLTYPE *GetSubunit)(void *This, UINT index, void **sub);
+  HRESULT(STDMETHODCALLTYPE *GetPartById)(void *This, UINT id, void **part);
+  HRESULT(STDMETHODCALLTYPE *GetDeviceId)(void *This, LPWSTR *id);
+  HRESULT(STDMETHODCALLTYPE *GetSignalPath)(void *This, void *from, void *to,
+                                            BOOL reject, void **list);
+} IDeviceTopologyVtbl;
+
+typedef struct TOPO_OBJ {
+  const IDeviceTopologyVtbl *vtbl;
+  LONG refs;
+  DEVICE *dev;
+} TOPO_OBJ;
+
+static HRESULT STDMETHODCALLTYPE topo_query(
+  void *This, REFIID riid, void **obj)
+{
+  if (!obj)
+    return E_POINTER;
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_IDeviceTopology)) {
+    *obj = This;
+    InterlockedIncrement(&((TOPO_OBJ *)This)->refs);
+    return S_OK;
+  }
+  *obj = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE topo_add_ref(void *This)
+{
+  return (ULONG)InterlockedIncrement(&((TOPO_OBJ *)This)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE topo_release(void *This)
+{
+  LONG r = InterlockedDecrement(&((TOPO_OBJ *)This)->refs);
+  if (!r)
+    HeapFree(GetProcessHeap(), 0, This);
+  return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE topo_conn_count(void *This, UINT *count)
+{
+  if (!count)
+    return E_POINTER;
+  *count = 1;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE topo_conn_at(
+  void *This, UINT index, void **conn)
+{
+  if (!conn)
+    return E_POINTER;
+  *conn = nullptr;
+  if (index != 0)
+    return E_INVALIDARG;
+  CONN_OBJ *c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
+  if (!c)
+    return E_OUTOFMEMORY;
+  c->vtbl = &g_conn_vtbl;
+  c->refs = 1;
+  c->capture = ((TOPO_OBJ *)This)->dev->capture;
+  *conn = c;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE topo_sub_count(void *This, UINT *count)
+{
+  if (!count)
+    return E_POINTER;
+  *count = 0;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE topo_sub_at(void *This, UINT index, void **sub)
+{
+  if (!sub)
+    return E_POINTER;
+  *sub = nullptr;
+  return E_INVALIDARG;
+}
+
+static HRESULT STDMETHODCALLTYPE topo_part(void *This, UINT id, void **part)
+{
+  if (!part)
+    return E_POINTER;
+  *part = nullptr;
+  return E_NOTFOUND;
+}
+
+static HRESULT STDMETHODCALLTYPE topo_dev_id(void *This, LPWSTR *id)
+{
+  if (!id)
+    return E_POINTER;
+  return copy_string(((TOPO_OBJ *)This)->dev->id, id);
+}
+
+static HRESULT STDMETHODCALLTYPE topo_signal(
+  void *This, void *from, void *to, BOOL reject, void **list)
+{
+  if (!list)
+    return E_POINTER;
+  *list = nullptr;
+  return E_NOTFOUND;
+}
+
+static const IDeviceTopologyVtbl g_topo_vtbl = {
+  topo_query, topo_add_ref, topo_release, topo_conn_count, topo_conn_at,
+  topo_sub_count, topo_sub_at, topo_part, topo_dev_id, topo_signal,
+};
+
 static HRESULT STDMETHODCALLTYPE device_activate(void *This, REFIID iid, DWORD context, PROPVARIANT *params, void **object)
 {
     DEVICE *d = DEVICE_OF(device, This);
@@ -302,6 +1067,36 @@ static HRESULT STDMETHODCALLTYPE device_activate(void *This, REFIID iid, DWORD c
         return MmCreateAudioClient(d->capture, &d->guid, d->rate, d->channels, d->channel_mask, object);
     if (IsEqualGUID(iid, &IID_IAudioEndpointVolume)) {
         *object = MmEndpointVolume(d->capture);
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IAudioSessionManager) ||
+        IsEqualGUID(iid, &IID_IAudioSessionManager2)) {
+        SESSION_MGR *m = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*m));
+        if (!m)
+            return E_OUTOFMEMORY;
+        m->vtbl = &g_smgr_vtbl;
+        m->refs = 1;
+        *object = m;
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IAudioMeterInformation)) {
+        METER_OBJ *m = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*m));
+        if (!m)
+            return E_OUTOFMEMORY;
+        m->vtbl = &g_meter_vtbl;
+        m->refs = 1;
+        m->channels = d->channels ? d->channels : 2;
+        *object = m;
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IDeviceTopology)) {
+        TOPO_OBJ *t = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*t));
+        if (!t)
+            return E_OUTOFMEMORY;
+        t->vtbl = &g_topo_vtbl;
+        t->refs = 1;
+        t->dev = d;
+        *object = t;
         return S_OK;
     }
     return E_NOINTERFACE;
@@ -499,9 +1294,8 @@ typedef struct CHANGE {
 enum { CHANGE_ADDED, CHANGE_STATE, CHANGE_FORMAT, CHANGE_DEFAULT };
 
 /*
- * windows takes no reference on a client. FL Studio's driver registers an object whose count starts at zero, so a
- * reference given back would free it. a client is called without the list lock, which a callback takes when it
- * registers or unregisters, and unregistering waits for the call under way.
+ * Clients can register with a zero reference count. Releasing a borrowed
+ * reference would free them. Callbacks can unregister under the list lock.
  */
 static SRWLOCK g_telling;
 static DWORD g_teller;

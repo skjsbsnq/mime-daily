@@ -7,16 +7,55 @@
 #include <string.h>
 #endif
 
+#define WINDOWS_26300_ESD_URL \
+  "http://dl.delivery.mp.microsoft.com/filestreamingservice/files/" \
+  "3d9e62bb-e92f-443e-94da-fc4e03021048/" \
+  "26300.9457.260913-1737.26h2_ge_release_svc_refresh_" \
+  "CLIENTCONSUMER_RET_x64FRE_en-us.esd"
+
 static const FEATURE_FONT management_files[] = {
-    {
-        .File = "Microsoft.Management.Infrastructure.dll",
-        .Member = "runtimes/win10-x64/lib/net451/Microsoft.Management.Infrastructure.dll",
-        .Sha256 = "96b01d1d981c216d417f10fd0c49f6a45299465e70b384202897638c979c7a18",
-        .Size = 133280,
-    },
+  {
+    .File = "Microsoft.Management.Infrastructure.dll",
+    .Sha256 =
+      "70c6bd74e54a898649022fe18b2292aebb83bcb409ddc67374dbe642dc89c91c",
+    .Sha1 = "dabb26d7d3007cc8597dcf878d46d3c28c9ed77b",
+    .Size = 118272u,
+  },
 };
 
 #include "systemcatalogs.inc"
+
+
+#define PS_FILE(path, bytes, sha256, sha1) \
+  { .File = path, .Size = bytes, .Sha256 = sha256, .Sha1 = sha1 },
+
+#define PS_SYSTEM(dir, path, ...) \
+  PS_FILE("Windows\\" dir "\\WindowsPowerShell\\v1.0\\" path, __VA_ARGS__)
+
+static const FEATURE_FONT powershell_files[] = {
+#define PS_ASSEMBLY PS_FILE
+#define PS_NATIVE(...) PS_SYSTEM("System32", __VA_ARGS__)
+#define PS_WOW64(...)
+#define PS_SHARED PS_NATIVE
+#include "powershellcatalog.inc"
+#undef PS_SHARED
+#undef PS_WOW64
+#undef PS_NATIVE
+#undef PS_ASSEMBLY
+
+#define PS_ASSEMBLY(...)
+#define PS_NATIVE(...)
+#define PS_WOW64(...) PS_SYSTEM("SysWOW64", __VA_ARGS__)
+#define PS_SHARED PS_WOW64
+#include "powershellcatalog.inc"
+#undef PS_SHARED
+#undef PS_WOW64
+#undef PS_NATIVE
+#undef PS_ASSEMBLY
+};
+
+#undef PS_SYSTEM
+#undef PS_FILE
 
 static const FEATURE_DEF g_catalog[] = {
     {
@@ -50,43 +89,42 @@ static const FEATURE_DEF g_catalog[] = {
         .DownloadMB = 78,
         .Handler = FEATURE_HANDLER_NETFX,
     },
-    {
-        .Name = "PowerShell",
-        .DisplayName = "Windows PowerShell 5.1",
-        .Version = "5.1.14409.1005",
-        .Vendor = "Microsoft Corporation",
-        /*
-         * The update KB3191564 of the Windows Management Framework 5.1 for Windows 8.1 and Windows Server 2012 R2. It is
-         * not a program: Microsoft publishes the hash of the file, which the catalog names, and that is what decides.
-         */
-        .Url = {[FEATURE_ARCH_X64] = "https://go.microsoft.com/fwlink/?linkid=839516"},
-        .Signer = "Microsoft Corporation",
-        .MinSize = 15ull << 20,
-        .MaxSize = 40ull << 20,
-        .DownloadMB = 19,
-        .InstallMB = 130,
-        .Handler = FEATURE_HANDLER_POWERSHELL,
-        .Format = FEATURE_FORMAT_CABINET,
-        .Sha256 = "a8d788fa31b02a999cc676fb546fc782e86c2a0acd837976122a1891ceee42c0",
-    },
-    {
-        .Name = "ManagementInfrastructure",
-        .DisplayName = "Windows Management Infrastructure for PowerShell",
-        .Version = "1.0.0.0",
-        .Vendor = "Microsoft Corporation",
-        /*
-         * The package of NuGet that Microsoft publishes for PowerShell, of which one library is read by range. Windows
-         * has this library as a part of the system and the Management Framework does not carry it.
-         */
-        .Url = {[FEATURE_ARCH_X64] = "https://api.nuget.org/v3-flatcontainer/microsoft.management.infrastructure/1.0.0/microsoft.management.infrastructure.1.0.0.nupkg"},
-        .Format = FEATURE_FORMAT_ZIP,
-        .MinSize = 0ull, .MaxSize = 1099511627776ull,
-        .DownloadMB = 1,
-        .InstallMB = 1,
-        .Handler = FEATURE_HANDLER_MANAGEMENT,
-        .Terms = "This library is Microsoft's. The package names its license at https://github.com/PowerShell/PowerShell-Tests/blob/master/LICENSE.",
-        .Fonts = management_files, .FontCount = 1,
-    },
+  {
+    .Name = "PowerShell",
+    .DisplayName = "Windows PowerShell 5.1",
+    .Version = "5.1.26300.9457",
+    .Vendor = "Microsoft Corporation",
+    .Url = {[FEATURE_ARCH_X64] = WINDOWS_26300_ESD_URL},
+    .Format = FEATURE_FORMAT_WIM,
+    .MinSize = 0ull,
+    .MaxSize = 1099511627776ull,
+    .DownloadMB = 45,
+    .InstallMB = 45,
+    .Handler = FEATURE_HANDLER_POWERSHELL,
+    .Terms =
+      "Windows PowerShell is Microsoft's and licensed with Windows. "
+      "It is up to you to have the right to use it.",
+    .Fonts = powershell_files,
+    .FontCount = sizeof(powershell_files) / sizeof(powershell_files[0]),
+  },
+  {
+    .Name = "ManagementInfrastructure",
+    .DisplayName = "Windows Management Infrastructure for PowerShell",
+    .Version = "10.0.26300.9457",
+    .Vendor = "Microsoft Corporation",
+    .Url = {[FEATURE_ARCH_X64] = WINDOWS_26300_ESD_URL},
+    .Format = FEATURE_FORMAT_WIM,
+    .MinSize = 0ull,
+    .MaxSize = 1099511627776ull,
+    .DownloadMB = 1,
+    .InstallMB = 1,
+    .Handler = FEATURE_HANDLER_MANAGEMENT,
+    .Terms =
+      "This library is Microsoft's and licensed with Windows. "
+      "It is up to you to have the right to use it.",
+    .Fonts = management_files,
+    .FontCount = 1,
+  },
     {
         .Name = "VCRuntime.x64",
         .DisplayName = "Microsoft Visual C++ Runtime for x64 programs",

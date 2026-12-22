@@ -31,11 +31,7 @@ static HRESULT window_list_info(ITypeInfo **info)
     AcquireSRWLockExclusive(&g_library_lock);
     HRESULT hr = S_OK;
     if (!g_library) {
-        WCHAR path[MAX_PATH];
-        if (!GetModuleFileNameW(g_explorerframe, path, MAX_PATH))
-            hr = HRESULT_FROM_WIN32(GetLastError());
-        else
-            hr = LoadTypeLibEx(path, REGKIND_NONE, &g_library);
+        hr = LoadRegTypeLib(&LIBID_SHDocVw, 1, 1, 0, &g_library);
     }
     if (SUCCEEDED(hr))
         hr = g_library->lpVtbl->GetTypeInfoOfGuid(g_library, &IID_IShellWindows, info);

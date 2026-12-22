@@ -19,6 +19,8 @@ typedef struct ACCOUNT {
 #define NT_AUTHORITY L"NT AUTHORITY"
 #define BUILTIN L"BUILTIN"
 #define LABEL L"Mandatory Label"
+#define WINDOW_MANAGER L"Window Manager"
+#define FONT_DRIVER_HOST L"Font Driver Host"
 
 /* names as an english installation reports them. */
 static const ACCOUNT g_well_known[] = {
@@ -58,6 +60,9 @@ static const ACCOUNT g_well_known[] = {
     {L"Digest Authentication", NT_AUTHORITY, 5, 2, {64, 21}, SidTypeWellKnownGroup},
     {L"NT SERVICE", L"NT SERVICE", 5, 1, {80}, SidTypeDomain},
     {L"ALL SERVICES", L"NT SERVICE", 5, 2, {80, 0}, SidTypeWellKnownGroup},
+    {WINDOW_MANAGER, WINDOW_MANAGER, 5, 1, {90}, SidTypeDomain},
+    {L"Window Manager Group", WINDOW_MANAGER, 5, 2, {90, 0}, SidTypeWellKnownGroup},
+    {FONT_DRIVER_HOST, FONT_DRIVER_HOST, 5, 1, {96}, SidTypeDomain},
     {BUILTIN, BUILTIN, 5, 1, {32}, SidTypeDomain},
     {L"Administrators", BUILTIN, 5, 2, {32, 544}, SidTypeAlias},
     {L"Users", BUILTIN, 5, 2, {32, 545}, SidTypeAlias},
@@ -297,6 +302,27 @@ BOOL AdvLookupSid(const SID *sid, PWSTR name, DWORD name_size, PWSTR domain, DWO
         *use = SidTypeWellKnownGroup;
         return copy_name(domain, domain_size, NT_SERVICE_DOMAIN);
     }
+    if (sid->IdentifierAuthority.Value[5] == 5 &&
+        !sid->IdentifierAuthority.Value[0] && !sid->IdentifierAuthority.Value[1] &&
+        !sid->IdentifierAuthority.Value[2] && !sid->IdentifierAuthority.Value[3] &&
+        !sid->IdentifierAuthority.Value[4] && sid->SubAuthorityCount == 3 &&
+        sid->SubAuthority[1] == 0) {
+        WCHAR buf[32];
+        if (sid->SubAuthority[0] == 90) {
+            _snwprintf(buf, RTL_NUMBER_OF(buf), L"DWM-%lu",
+                       (unsigned long)sid->SubAuthority[2]);
+            *use = SidTypeUser;
+            return copy_name(name, name_size, buf) &&
+                   copy_name(domain, domain_size, WINDOW_MANAGER);
+        }
+        if (sid->SubAuthority[0] == 96) {
+            _snwprintf(buf, RTL_NUMBER_OF(buf), L"UMFD-%lu",
+                       (unsigned long)sid->SubAuthority[2]);
+            *use = SidTypeUser;
+            return copy_name(name, name_size, buf) &&
+                   copy_name(domain, domain_size, FONT_DRIVER_HOST);
+        }
+    }
     BYTE machine[SECURITY_MAX_SID_SIZE];
     if (!is_machine_domain(sid) || !AdvMachineSid((SID *)machine) ||
         memcmp(((SID *)machine)->SubAuthority, sid->SubAuthority, 16))
@@ -431,6 +457,36 @@ static BOOL lookup_name(PCWSTR account, SID *sid, PWSTR domain, DWORD domain_siz
         AdvMakeSid(sid, a->Authority, a->Count, a->Sub[0], a->Sub[1]);
         *use = a->Use;
         return copy_name(domain, domain_size, a->Domain);
+    }
+    if ((!slash || !_wcsicmp(wanted_domain, WINDOW_MANAGER)) &&
+        !_wcsnicmp(name, L"DWM-", 4) && name[4] >= L'0' && name[4] <= L'9') {
+        DWORD id = 0;
+        const WCHAR *p = name + 4;
+        while (*p >= L'0' && *p <= L'9') {
+            id = id * 10 + (DWORD)(*p++ - L'0');
+        }
+        if (!*p) {
+            AdvMakeSid(sid, 5, 2, 90, 0);
+            sid->SubAuthorityCount = 3;
+            sid->SubAuthority[2] = id;
+            *use = SidTypeUser;
+            return copy_name(domain, domain_size, WINDOW_MANAGER);
+        }
+    }
+    if ((!slash || !_wcsicmp(wanted_domain, FONT_DRIVER_HOST)) &&
+        !_wcsnicmp(name, L"UMFD-", 5) && name[5] >= L'0' && name[5] <= L'9') {
+        DWORD id = 0;
+        const WCHAR *p = name + 5;
+        while (*p >= L'0' && *p <= L'9') {
+            id = id * 10 + (DWORD)(*p++ - L'0');
+        }
+        if (!*p) {
+            AdvMakeSid(sid, 5, 2, 96, 0);
+            sid->SubAuthorityCount = 3;
+            sid->SubAuthority[2] = id;
+            *use = SidTypeUser;
+            return copy_name(domain, domain_size, FONT_DRIVER_HOST);
+        }
     }
     WCHAR computer[MAX_COMPUTERNAME_LENGTH + 1];
     if (!AdvMachineSid(sid) || !computer_name(computer, RTL_NUMBER_OF(computer)))

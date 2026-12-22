@@ -50,6 +50,8 @@ EXPORTS
     QueryContextAttributesExW=SECUR32.QueryContextAttributesExW
     QueryContextAttributesW=SECUR32.QueryContextAttributesW
     QueryCredentialsAttributesA=SECUR32.QueryCredentialsAttributesA
+    QueryCredentialsAttributesExA=SECUR32.QueryCredentialsAttributesExA
+    QueryCredentialsAttributesExW=SECUR32.QueryCredentialsAttributesExW
     QueryCredentialsAttributesW=SECUR32.QueryCredentialsAttributesW
     QuerySecurityContextToken=SECUR32.QuerySecurityContextToken
     QuerySecurityPackageInfoA=SECUR32.QuerySecurityPackageInfoA

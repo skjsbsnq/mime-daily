@@ -309,6 +309,26 @@ SECURITYAPI SECURITY_STATUS SEC_ENTRY QueryCredentialsAttributesA(PCredHandle cr
     return SEC_E_OK;
 }
 
+SECURITYAPI SECURITY_STATUS SEC_ENTRY QueryCredentialsAttributesExW(
+  PCredHandle credential,
+  ULONG attribute,
+  void *buffer,
+  ULONG size)
+{
+  (void)size;
+  return QueryCredentialsAttributesW(credential, attribute, buffer);
+}
+
+SECURITYAPI SECURITY_STATUS SEC_ENTRY QueryCredentialsAttributesExA(
+  PCredHandle credential,
+  ULONG attribute,
+  void *buffer,
+  ULONG size)
+{
+  (void)size;
+  return QueryCredentialsAttributesA(credential, attribute, buffer);
+}
+
 /* no package accepts credential attributes or extra credentials. */
 SECURITYAPI SECURITY_STATUS SEC_ENTRY SetCredentialsAttributesW(PCredHandle credential, ULONG attribute, void *buffer,
                                                                 ULONG size)

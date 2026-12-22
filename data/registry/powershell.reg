@@ -1,7 +1,3 @@
-; windows powershell, as the registry of a finished windows 11 describes it. the files of the shell are not there yet: powershell.exe
-; and the management assemblies are not part of the system, so a program that starts the shell finds no file. what reads only
-; these values, such as the installers that ask for a version of the shell, is answered.
-
 [HKLM\SOFTWARE\Microsoft\PowerShell\1]
 "Install"=dword:00000001
 
@@ -20,7 +16,7 @@
 "ApplicationBase"=expand:"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0"
 "ConsoleHostAssemblyName"="Microsoft.PowerShell.ConsoleHost, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35, ProcessorArchitecture=msil"
 "ConsoleHostModuleName"=expand:"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\Microsoft.PowerShell.ConsoleHost.dll"
-"PowerShellVersion"="5.1.26100.7309"
+"PowerShellVersion"="5.1.26100.8875"
 "PSCompatibleVersion"="1.0, 2.0, 3.0, 4.0, 5.0, 5.1"
 "PSPluginWkrModuleName"=expand:"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\system.management.automation.dll"
 "RuntimeVersion"="v4.0.30319"

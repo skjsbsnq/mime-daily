@@ -1,5 +1,5 @@
 /*
- * WerSvc.dll: windows error reporting, as the service of 26300 answers the crash reports of faultrep. it listens on
+ * WerSvc.dll: windows error reporting, as the service answers the crash reports of faultrep. it listens on
  * \WindowsErrorReportingServicePort, names it to the kernel through SystemErrorPortInformation and sets
  * \KernelObjects\SystemErrorPortReady, which ntdll waits on before it connects. a report of a crash, the message
  * 0x20000000 of ReportExceptionInternal, starts WerFault.exe -u -p <pid> -s <shared memory> as the user of the process
@@ -142,7 +142,7 @@ static BOOL virtual_account(HANDLE token)
 }
 
 /*
- * as WerpInitiateCrashReporting of faultrep 26300: the crash of an app container or of a token below medium integrity
+ * as WerpInitiateCrashReporting of faultrep: the crash of an app container or of a token below medium integrity
  * gets the token of its session's user, and keeps its own when the session has none.
  */
 static void user_token_for(HANDLE *token)
@@ -191,22 +191,41 @@ static NTSTATUS start_werfault(HANDLE client, HANDLE inherited, HANDLE *werfault
             UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited, sizeof(inherited), nullptr,
                                       nullptr))
             si.lpAttributeList = list;
-        PROCESS_INFORMATION pi;
-        if (CreateProcessAsUserW(primary, image, line, nullptr, nullptr, TRUE,
-                                 si.lpAttributeList ? EXTENDED_STARTUPINFO_PRESENT : 0, nullptr, system,
-                                 &si.StartupInfo, &pi)) {
-            CloseHandle(pi.hThread);
-            status = !werfault || DuplicateHandle(GetCurrentProcess(), pi.hProcess, client, werfault, SYNCHRONIZE,
-                                                  FALSE, 0)
-                         ? STATUS_SUCCESS
-                         : STATUS_INVALID_HANDLE;
-            if (ours)
-                *ours = pi.hProcess;
-            else
-                CloseHandle(pi.hProcess);
-        } else {
-            status = STATUS_UNSUCCESSFUL;
-        }
+    LPVOID env = nullptr;
+    HMODULE userenv = LoadLibraryExW(L"userenv.dll", nullptr, 0x800);
+    BOOL(WINAPI * create_env)(LPVOID *, HANDLE, BOOL) =
+      userenv ? (void *)GetProcAddress(userenv, "CreateEnvironmentBlock")
+              : nullptr;
+    BOOL(WINAPI * destroy_env)(LPVOID) =
+      userenv ? (void *)GetProcAddress(userenv, "DestroyEnvironmentBlock")
+              : nullptr;
+    BOOL have_env =
+      create_env && destroy_env && create_env(&env, primary, FALSE);
+    DWORD flags =
+      (si.lpAttributeList ? EXTENDED_STARTUPINFO_PRESENT : 0) |
+      (have_env ? CREATE_UNICODE_ENVIRONMENT : 0);
+    PROCESS_INFORMATION pi;
+    if (CreateProcessAsUserW(primary, image, line, nullptr, nullptr, TRUE,
+                             flags, have_env ? env : nullptr, system,
+                             &si.StartupInfo, &pi)) {
+      CloseHandle(pi.hThread);
+      status =
+        !werfault || DuplicateHandle(GetCurrentProcess(), pi.hProcess, client,
+                                     werfault, SYNCHRONIZE, FALSE, 0)
+          ? STATUS_SUCCESS
+          : STATUS_INVALID_HANDLE;
+      if (ours)
+        *ours = pi.hProcess;
+      else
+        CloseHandle(pi.hProcess);
+    }
+    else {
+      status = STATUS_UNSUCCESSFUL;
+    }
+    if (have_env)
+      destroy_env(env);
+    if (userenv)
+      FreeLibrary(userenv);
         if (si.lpAttributeList)
             DeleteProcThreadAttributeList(list);
         HeapFree(GetProcessHeap(), 0, list);
@@ -234,32 +253,48 @@ static NTSTATUS report_crash(HANDLE client, HANDLE section, HANDLE *werfault)
  * makes the shared memory faultrep would have made, the size, the process and the thread, and waits for WerFault.
  */
 #define SHARED_SIZE 0xF8
+#define SHARED_EXCEPTION_RECORD 0x10
+#define SHARED_EXCEPTION_SIZE 0x98
 #define SHARED_RESULT 0xB0
+#define SHARED_FLAGS 0xEC
+#define SHARED_FLAG_KERNEL_CRASH 0x80000000u
+#define KERNEL_MSG_EXCEPTION 0x30
 
 static void report_kernel_crash(PORT_MESSAGE *request)
 {
-    DWORD pid = (DWORD)(ULONG_PTR)request->ClientId.UniqueProcess;
-    HANDLE client = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
-    if (!client)
-        return;
-    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
-    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, SHARED_SIZE, nullptr);
-    PULONG view = section ? MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SHARED_SIZE) : nullptr;
-    if (view) {
-        view[0] = SHARED_SIZE;
-        view[1] = pid;
-        view[2] = (ULONG)(ULONG_PTR)request->ClientId.UniqueThread;
-        view[SHARED_RESULT / 4] = 0x80004005;
-        UnmapViewOfFile(view);
-        HANDLE werfault = nullptr;
-        if (NT_SUCCESS(start_werfault(client, section, nullptr, &werfault)) && werfault) {
-            WaitForSingleObject(werfault, 60000);
-            CloseHandle(werfault);
-        }
+  DWORD pid = (DWORD)(ULONG_PTR)request->ClientId.UniqueProcess;
+  HANDLE client = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+  if (!client)
+    return;
+  SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+  HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa,
+                                      PAGE_READWRITE, 0, SHARED_SIZE, nullptr);
+  PULONG view =
+    section ? MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SHARED_SIZE)
+            : nullptr;
+  if (view) {
+    memset(view, 0, SHARED_SIZE);
+    view[0] = SHARED_SIZE;
+    view[1] = pid;
+    view[2] = (ULONG)(ULONG_PTR)request->ClientId.UniqueThread;
+    if (request->TotalLength >= KERNEL_MSG_EXCEPTION + SHARED_EXCEPTION_SIZE) {
+      memcpy((PUCHAR)view + SHARED_EXCEPTION_RECORD,
+             (const UCHAR *)request + KERNEL_MSG_EXCEPTION,
+             SHARED_EXCEPTION_SIZE);
+      view[SHARED_FLAGS / 4] |= SHARED_FLAG_KERNEL_CRASH;
     }
-    if (section)
-        CloseHandle(section);
-    CloseHandle(client);
+    view[SHARED_RESULT / 4] = 0x80004005u;
+    UnmapViewOfFile(view);
+    HANDLE werfault = nullptr;
+    if (NT_SUCCESS(start_werfault(client, section, nullptr, &werfault)) &&
+        werfault) {
+      WaitForSingleObject(werfault, 60000);
+      CloseHandle(werfault);
+    }
+  }
+  if (section)
+    CloseHandle(section);
+  CloseHandle(client);
 }
 
 static void answer(PORT_MESSAGE *request, SIZE_T length)

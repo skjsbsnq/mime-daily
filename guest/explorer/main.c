@@ -293,8 +293,24 @@ static DWORD open_web_address(const WCHAR *address, const WCHAR *progid)
     return RtlNtStatusToDosError(NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&url, sizeof(url)));
 }
 
+void ShellRunStartupSync(HWND tray_window);
+
+static BOOL has_startup_flag(const WCHAR *line)
+{
+    for (; *line; line++) {
+        if (*line == L'/' && !_wcsnicmp(line + 1, L"startup", 7) &&
+            (!line[8] || line[8] == L' ' || line[8] == L'\t'))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 void entry(void)
 {
+    if (has_startup_flag(GetCommandLineW())) {
+        ShellRunStartupSync(nullptr);
+        ExitProcess(0);
+    }
     WCHAR object[PATH_CHARS], full[PATH_CHARS];
     static WCHAR address[URL_CHARS];
     BOOL select;

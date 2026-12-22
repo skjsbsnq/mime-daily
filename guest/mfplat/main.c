@@ -1,5 +1,7 @@
 /* mfplat.dll, the media foundation platform: startup, time, frame rate conversions and transform enumeration. */
 #include "mfplat_private.h"
+#include <mime/ntapi.h>
+#include <mime/win32/d3d11.h>
 
 /* floating point code references it and there is no crt to define it. */
 int _fltused = 0x9875;
@@ -217,15 +219,6 @@ HRESULT WINAPI MFTEnum(GUID category, UINT32 flags, MFT_REGISTER_TYPE_INFO *inpu
     return MfEnumTransforms(category, flags, input, output, clsids, count);
 }
 
-/* samples of video surfaces are allocated against a graphics device manager that is not here. */
-HRESULT WINAPI MFCreateVideoSampleAllocatorEx(REFIID iid, void **allocator)
-{
-    if (!allocator)
-        return E_POINTER;
-    *allocator = nullptr;
-    return E_NOTIMPL;
-}
-
 typedef struct SourceResolver {
     IMFSourceResolver iface;
     LONG refs;
@@ -360,4 +353,414 @@ HRESULT WINAPI MFCreateSourceResolver(IMFSourceResolver **resolver)
     r->refs = 1;
     *resolver = &r->iface;
     return S_OK;
+}
+
+static const GUID IID_MFVideoSampleAllocator = {
+    0x86CBC910,
+    0xE533,
+    0x4751,
+    {0x8E, 0x3B, 0xF1, 0x9B, 0x5B, 0x80, 0x6A, 0x03},
+};
+static const GUID IID_MFVideoSampleAllocatorEx = {
+    0x545B3A48,
+    0x3283,
+    0x4F62,
+    {0x86, 0x6F, 0xA6, 0x2D, 0x8F, 0x59, 0x8F, 0x9F},
+};
+static const GUID IID_MFVideoSampleAllocatorCallback = {
+    0x992388B4,
+    0x3372,
+    0x4F67,
+    {0x8B, 0x6F, 0xC8, 0x4C, 0x07, 0x1F, 0x47, 0x51},
+};
+
+typedef struct MfVideoSampleAllocatorEx MfVideoSampleAllocatorEx;
+typedef struct MfVideoSampleAllocatorCb MfVideoSampleAllocatorCb;
+
+typedef struct MfVideoSampleAllocatorExVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(MfVideoSampleAllocatorEx *This,
+                                             REFIID riid, void **out);
+  ULONG(STDMETHODCALLTYPE *AddRef)(MfVideoSampleAllocatorEx *This);
+  ULONG(STDMETHODCALLTYPE *Release)(MfVideoSampleAllocatorEx *This);
+  HRESULT(STDMETHODCALLTYPE *SetDirectXManager)(MfVideoSampleAllocatorEx *This,
+                                                IUnknown *manager);
+  HRESULT(STDMETHODCALLTYPE *UninitializeSampleAllocator)(
+      MfVideoSampleAllocatorEx *This);
+  HRESULT(STDMETHODCALLTYPE *InitializeSampleAllocator)(
+      MfVideoSampleAllocatorEx *This, DWORD count, IMFMediaType *type);
+  HRESULT(STDMETHODCALLTYPE *AllocateSample)(MfVideoSampleAllocatorEx *This,
+                                             IMFSample **sample);
+  HRESULT(STDMETHODCALLTYPE *InitializeSampleAllocatorEx)(
+      MfVideoSampleAllocatorEx *This, DWORD initial_samples, DWORD max_samples,
+      IMFAttributes *attributes, IMFMediaType *type);
+} MfVideoSampleAllocatorExVtbl;
+
+typedef struct MfVideoSampleAllocatorCbVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(MfVideoSampleAllocatorCb *This,
+                                             REFIID riid, void **out);
+  ULONG(STDMETHODCALLTYPE *AddRef)(MfVideoSampleAllocatorCb *This);
+  ULONG(STDMETHODCALLTYPE *Release)(MfVideoSampleAllocatorCb *This);
+  HRESULT(STDMETHODCALLTYPE *SetCallback)(MfVideoSampleAllocatorCb *This,
+                                          IUnknown *notify);
+  HRESULT(STDMETHODCALLTYPE *GetFreeSampleCount)(MfVideoSampleAllocatorCb *This,
+                                                 LONG *count);
+} MfVideoSampleAllocatorCbVtbl;
+
+struct MfVideoSampleAllocatorEx {
+  const MfVideoSampleAllocatorExVtbl *lpVtbl;
+};
+
+struct MfVideoSampleAllocatorCb {
+  const MfVideoSampleAllocatorCbVtbl *lpVtbl;
+};
+
+typedef struct VideoSampleAllocator {
+  MfVideoSampleAllocatorEx iface;
+  MfVideoSampleAllocatorCb cb_iface;
+  LONG refs;
+  CRITICAL_SECTION lock;
+  IMFDXGIDeviceManager *dxgi;
+  IUnknown *notify;
+  BOOL initialized;
+  UINT32 width;
+  UINT32 height;
+  DWORD max_samples;
+  DXGI_FORMAT dxgi_format;
+  UINT bind_flags;
+  DWORD frame_bytes;
+} VideoSampleAllocator;
+
+static VideoSampleAllocator *vsa_impl(MfVideoSampleAllocatorEx *iface)
+{
+  return CONTAINING_RECORD(iface, VideoSampleAllocator, iface);
+}
+
+static VideoSampleAllocator *vsa_cb_impl(MfVideoSampleAllocatorCb *iface)
+{
+  return CONTAINING_RECORD(iface, VideoSampleAllocator, cb_iface);
+}
+
+static DXGI_FORMAT subtype_to_dxgi(const GUID *sub, UINT32 width, UINT32 height,
+                                   DWORD *bytes)
+{
+  UINT64 pixels = (UINT64)width * height;
+  if (IsEqualGUID(sub, &MFVideoFormat_NV12)) {
+    *bytes = (DWORD)(pixels * 3 / 2);
+    return DXGI_FORMAT_NV12;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_P010)) {
+    *bytes = (DWORD)(pixels * 3);
+    return DXGI_FORMAT_P010;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_YUY2)) {
+    *bytes = (DWORD)(pixels * 2);
+    return DXGI_FORMAT_YUY2;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_ARGB32) ||
+      IsEqualGUID(sub, &MFVideoFormat_RGB32)) {
+    *bytes = (DWORD)(pixels * 4);
+    return DXGI_FORMAT_B8G8R8A8_UNORM;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_RGB24)) {
+    *bytes = (DWORD)(pixels * 3);
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_I420) ||
+      IsEqualGUID(sub, &MFVideoFormat_IYUV) ||
+      IsEqualGUID(sub, &MFVideoFormat_YV12)) {
+    *bytes = (DWORD)(pixels * 3 / 2);
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  *bytes = (DWORD)(pixels * 4);
+  return DXGI_FORMAT_B8G8R8A8_UNORM;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_query(MfVideoSampleAllocatorEx *iface,
+                                           REFIID riid, void **out)
+{
+  if (!out)
+    return E_POINTER;
+  VideoSampleAllocator *a = vsa_impl(iface);
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_MFVideoSampleAllocator) ||
+      IsEqualGUID(riid, &IID_MFVideoSampleAllocatorEx)) {
+    InterlockedIncrement(&a->refs);
+    *out = &a->iface;
+    return S_OK;
+  }
+  if (IsEqualGUID(riid, &IID_MFVideoSampleAllocatorCallback)) {
+    InterlockedIncrement(&a->refs);
+    *out = &a->cb_iface;
+    return S_OK;
+  }
+  *out = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE vsa_add_ref(MfVideoSampleAllocatorEx *iface)
+{
+  return InterlockedIncrement(&vsa_impl(iface)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE vsa_release(MfVideoSampleAllocatorEx *iface)
+{
+  VideoSampleAllocator *a = vsa_impl(iface);
+  ULONG refs = InterlockedDecrement(&a->refs);
+  if (!refs) {
+    if (a->dxgi)
+      a->dxgi->lpVtbl->Release(a->dxgi);
+    if (a->notify)
+      a->notify->lpVtbl->Release(a->notify);
+    DeleteCriticalSection(&a->lock);
+    MfFree(a);
+  }
+  return refs;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_set_dx_manager(
+    MfVideoSampleAllocatorEx *iface, IUnknown *manager)
+{
+  VideoSampleAllocator *a = vsa_impl(iface);
+  IMFDXGIDeviceManager *dxgi = nullptr;
+  if (manager) {
+    HRESULT hr = manager->lpVtbl->QueryInterface(
+        manager, &IID_IMFDXGIDeviceManager, (void **)&dxgi);
+    if (FAILED(hr))
+      return hr;
+  }
+  EnterCriticalSection(&a->lock);
+  IMFDXGIDeviceManager *old = a->dxgi;
+  a->dxgi = dxgi;
+  LeaveCriticalSection(&a->lock);
+  if (old)
+    old->lpVtbl->Release(old);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_uninit(MfVideoSampleAllocatorEx *iface)
+{
+  VideoSampleAllocator *a = vsa_impl(iface);
+  EnterCriticalSection(&a->lock);
+  a->initialized = FALSE;
+  a->width = 0;
+  a->height = 0;
+  a->max_samples = 0;
+  a->dxgi_format = DXGI_FORMAT_UNKNOWN;
+  a->frame_bytes = 0;
+  LeaveCriticalSection(&a->lock);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_init_ex(MfVideoSampleAllocatorEx *iface,
+                                             DWORD initial_samples,
+                                             DWORD max_samples,
+                                             IMFAttributes *attributes,
+                                             IMFMediaType *type)
+{
+  if (!type)
+    return E_INVALIDARG;
+  if (max_samples && initial_samples > max_samples)
+    return E_INVALIDARG;
+  UINT64 frame_size = 0;
+  if (FAILED(type->lpVtbl->GetUINT64(type, &MF_MT_FRAME_SIZE, &frame_size)))
+    return MF_E_INVALIDMEDIATYPE;
+  UINT32 width = (UINT32)(frame_size >> 32);
+  UINT32 height = (UINT32)frame_size;
+  if (!width || !height)
+    return MF_E_INVALIDMEDIATYPE;
+  GUID subtype = {};
+  if (FAILED(type->lpVtbl->GetGUID(type, &MF_MT_SUBTYPE, &subtype)))
+    return MF_E_INVALIDMEDIATYPE;
+
+  UINT32 bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  if (attributes) {
+    UINT32 custom = 0;
+    if (SUCCEEDED(attributes->lpVtbl->GetUINT32(attributes,
+                                                &MF_SA_D3D11_BINDFLAGS,
+                                                &custom)) &&
+        custom)
+      bind = custom;
+  }
+  DWORD bytes = 0;
+  DXGI_FORMAT fmt = subtype_to_dxgi(&subtype, width, height, &bytes);
+  if (!bytes)
+    return MF_E_INVALIDMEDIATYPE;
+
+  VideoSampleAllocator *a = vsa_impl(iface);
+  EnterCriticalSection(&a->lock);
+  a->width = width;
+  a->height = height;
+  a->max_samples = max_samples ? max_samples
+                               : (initial_samples ? initial_samples : 1);
+  a->dxgi_format = fmt;
+  a->bind_flags = bind;
+  a->frame_bytes = bytes;
+  a->initialized = TRUE;
+  LeaveCriticalSection(&a->lock);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_init(MfVideoSampleAllocatorEx *iface,
+                                          DWORD count, IMFMediaType *type)
+{
+  return vsa_init_ex(iface, count, count, nullptr, type);
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_allocate(MfVideoSampleAllocatorEx *iface,
+                                              IMFSample **out)
+{
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  VideoSampleAllocator *a = vsa_impl(iface);
+  EnterCriticalSection(&a->lock);
+  BOOL init = a->initialized;
+  UINT32 width = a->width;
+  UINT32 height = a->height;
+  DXGI_FORMAT fmt = a->dxgi_format;
+  UINT bind = a->bind_flags;
+  DWORD bytes = a->frame_bytes;
+  IMFDXGIDeviceManager *dxgi = a->dxgi;
+  if (dxgi)
+    dxgi->lpVtbl->AddRef(dxgi);
+  LeaveCriticalSection(&a->lock);
+  if (!init) {
+    if (dxgi)
+      dxgi->lpVtbl->Release(dxgi);
+    return MF_E_NOT_INITIALIZED;
+  }
+
+  IMFMediaBuffer *buf = nullptr;
+  HRESULT hr = E_FAIL;
+  if (dxgi && fmt != DXGI_FORMAT_UNKNOWN) {
+    HANDLE dev_handle = nullptr;
+    if (SUCCEEDED(dxgi->lpVtbl->OpenDeviceHandle(dxgi, &dev_handle))) {
+      ID3D11Device *d3d = nullptr;
+      if (SUCCEEDED(dxgi->lpVtbl->LockDevice(dxgi, dev_handle,
+                                             &IID_ID3D11Device, (void **)&d3d,
+                                             TRUE))) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = width;
+        td.Height = height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = bind;
+        ID3D11Texture2D *tex = nullptr;
+        hr = d3d->lpVtbl->CreateTexture2D(d3d, &td, nullptr, &tex);
+        if (SUCCEEDED(hr)) {
+          hr = MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)tex,
+                                         0, FALSE, &buf);
+          tex->lpVtbl->Release(tex);
+        }
+        d3d->lpVtbl->Release(d3d);
+        dxgi->lpVtbl->UnlockDevice(dxgi, dev_handle, FALSE);
+      }
+      dxgi->lpVtbl->CloseDeviceHandle(dxgi, dev_handle);
+    }
+  }
+  if (dxgi)
+    dxgi->lpVtbl->Release(dxgi);
+
+  if (FAILED(hr))
+    hr = MFCreateMemoryBuffer(bytes, &buf);
+  if (FAILED(hr))
+    return hr;
+
+  IMFSample *sample = nullptr;
+  hr = MFCreateSample(&sample);
+  if (SUCCEEDED(hr)) {
+    hr = sample->lpVtbl->AddBuffer(sample, buf);
+    if (FAILED(hr)) {
+      sample->lpVtbl->Release(sample);
+      sample = nullptr;
+    }
+  }
+  buf->lpVtbl->Release(buf);
+  if (SUCCEEDED(hr))
+    *out = sample;
+  return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_cb_query(MfVideoSampleAllocatorCb *iface,
+                                              REFIID riid, void **out)
+{
+  return vsa_query(&vsa_cb_impl(iface)->iface, riid, out);
+}
+
+static ULONG STDMETHODCALLTYPE vsa_cb_add_ref(MfVideoSampleAllocatorCb *iface)
+{
+  return vsa_add_ref(&vsa_cb_impl(iface)->iface);
+}
+
+static ULONG STDMETHODCALLTYPE vsa_cb_release(MfVideoSampleAllocatorCb *iface)
+{
+  return vsa_release(&vsa_cb_impl(iface)->iface);
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_cb_set(MfVideoSampleAllocatorCb *iface,
+                                            IUnknown *notify)
+{
+  VideoSampleAllocator *a = vsa_cb_impl(iface);
+  if (notify)
+    notify->lpVtbl->AddRef(notify);
+  EnterCriticalSection(&a->lock);
+  IUnknown *old = a->notify;
+  a->notify = notify;
+  LeaveCriticalSection(&a->lock);
+  if (old)
+    old->lpVtbl->Release(old);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_cb_free_count(
+    MfVideoSampleAllocatorCb *iface, LONG *count)
+{
+  if (!count)
+    return E_POINTER;
+  VideoSampleAllocator *a = vsa_cb_impl(iface);
+  EnterCriticalSection(&a->lock);
+  *count = a->initialized ? (LONG)a->max_samples : 0;
+  LeaveCriticalSection(&a->lock);
+  return S_OK;
+}
+
+static const MfVideoSampleAllocatorExVtbl VSA_VTBL = {
+    vsa_query,
+    vsa_add_ref,
+    vsa_release,
+    vsa_set_dx_manager,
+    vsa_uninit,
+    vsa_init,
+    vsa_allocate,
+    vsa_init_ex,
+};
+
+static const MfVideoSampleAllocatorCbVtbl VSA_CB_VTBL = {
+    vsa_cb_query,
+    vsa_cb_add_ref,
+    vsa_cb_release,
+    vsa_cb_set,
+    vsa_cb_free_count,
+};
+
+HRESULT WINAPI MFCreateVideoSampleAllocatorEx(REFIID iid, void **allocator)
+{
+  if (!allocator)
+    return E_POINTER;
+  *allocator = nullptr;
+  if (!iid)
+    return E_POINTER;
+  VideoSampleAllocator *a = MfAllocZero(sizeof(*a));
+  if (!a)
+    return E_OUTOFMEMORY;
+  a->iface.lpVtbl = &VSA_VTBL;
+  a->cb_iface.lpVtbl = &VSA_CB_VTBL;
+  a->refs = 1;
+  InitializeCriticalSection(&a->lock);
+  HRESULT hr = vsa_query(&a->iface, iid, allocator);
+  vsa_release(&a->iface);
+  return hr;
 }

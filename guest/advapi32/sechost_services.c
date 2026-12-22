@@ -248,7 +248,8 @@ ADVAPI DWORD WINAPI I_QueryTagInformation(PVOID machine, DWORD level, PVOID para
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
-ADVAPI DWORD WINAPI I_ScQueryServiceConfig(PVOID handle, DWORD level, PVOID *config)
+ADVAPI DWORD WINAPI I_ScQueryServiceConfig(
+  PVOID handle, DWORD level, PVOID *config)
 {
     return ScmQueryServiceConfig(handle, level, config);
 }
@@ -309,58 +310,283 @@ ADVAPI DWORD WINAPI ScSendSynchronousPowerMessage(ULONGLONG a1, DWORD event, PVO
     return ERROR_SUCCESS;
 }
 
-/* directories and registry keys of services, and their process tokens, are the manager's to hand out. */
-ADVAPI DWORD WINAPI GetServiceDirectory(PVOID service, DWORD type, PVOID buffer, DWORD size, PVOID needed)
+static void ensure_dir_tree(const WCHAR *path)
 {
-    (void)buffer;
-    (void)size;
-    return service && type == 0 && needed ? ERROR_CALL_NOT_IMPLEMENTED : ERROR_INVALID_PARAMETER;
+  WCHAR copy[MAX_PATH];
+  SIZE_T len = wcslen(path);
+  if (len >= MAX_PATH)
+    return;
+  memcpy(copy, path, (len + 1) * sizeof(WCHAR));
+  for (SIZE_T i = 3; i < len; i++) {
+    if (copy[i] == L'\\') {
+      copy[i] = 0;
+      CreateDirectoryW(copy, nullptr);
+      copy[i] = L'\\';
+    }
+  }
+  CreateDirectoryW(copy, nullptr);
 }
 
-ADVAPI DWORD WINAPI GetSharedServiceDirectory(PVOID service, DWORD type, PVOID buffer, DWORD size, PVOID needed)
+extern DWORD AdvScServiceHandleName(
+  SC_HANDLE handle, WCHAR *name, DWORD name_chars);
+
+static DWORD service_dir_common(
+  PVOID service, BOOL shared, PCWSTR leaf, PVOID buffer, DWORD size,
+  PVOID needed)
 {
-    (void)buffer;
-    (void)size;
-    if (!service || !needed)
-        return ERROR_INVALID_PARAMETER;
-    return type ? ERROR_NOT_SUPPORTED : ERROR_CALL_NOT_IMPLEMENTED;
+  WCHAR name[256] = {};
+  DWORD err = shared
+    ? AdvScServiceHandleName((SC_HANDLE)service, name, RTL_NUMBER_OF(name))
+    : AdvScStatusHandleInfo(service, name, RTL_NUMBER_OF(name), nullptr);
+  if (err)
+    return err;
+
+  WCHAR path[MAX_PATH];
+  int n = _snwprintf(path, RTL_NUMBER_OF(path),
+                     L"C:\\Windows\\ServiceState\\%ls\\%ls", name, leaf);
+  if (n <= 0 || n >= (int)RTL_NUMBER_OF(path))
+    return ERROR_FILENAME_EXCED_RANGE;
+
+  DWORD chars = (DWORD)n + 1;
+  *(DWORD *)needed = chars;
+  if (!buffer || size < chars)
+    return ERROR_INSUFFICIENT_BUFFER;
+
+  ensure_dir_tree(path);
+  memcpy(buffer, path, chars * sizeof(WCHAR));
+  return ERROR_SUCCESS;
 }
 
-ADVAPI DWORD WINAPI GetServiceRegistryStateKey(PVOID service, DWORD type, DWORD access, PVOID key)
+ADVAPI DWORD WINAPI GetServiceDirectory(
+  PVOID service, DWORD type, PVOID buffer, DWORD size, PVOID needed)
 {
-    (void)access;
-    return service && type <= 1 && key ? ERROR_CALL_NOT_IMPLEMENTED : ERROR_INVALID_PARAMETER;
+  if (!service || type != 0 || !needed)
+    return ERROR_INVALID_PARAMETER;
+  return service_dir_common(service, FALSE, L"Data", buffer, size, needed);
 }
 
-ADVAPI DWORD WINAPI GetSharedServiceRegistryStateKey(PVOID service, DWORD type, DWORD access, PVOID key)
+ADVAPI DWORD WINAPI GetSharedServiceDirectory(
+  PVOID service, DWORD type, PVOID buffer, DWORD size, PVOID needed)
 {
-    (void)access;
-    if (!service || !key)
-        return ERROR_INVALID_PARAMETER;
-    return type ? ERROR_NOT_SUPPORTED : ERROR_CALL_NOT_IMPLEMENTED;
+  if (!service || !needed)
+    return ERROR_INVALID_PARAMETER;
+  if (type != 0)
+    return ERROR_NOT_SUPPORTED;
+  return service_dir_common(service, TRUE, L"SharedData", buffer, size, needed);
 }
 
-ADVAPI DWORD WINAPI GetServiceProcessToken(PVOID service, PVOID manager, PVOID token)
+static DWORD service_reg_key_common(
+  PVOID service, BOOL shared, PCWSTR leaf, DWORD access, PVOID key)
 {
-    return service && manager && token ? ERROR_CALL_NOT_IMPLEMENTED : ERROR_INVALID_PARAMETER;
+  WCHAR name[256] = {};
+  DWORD err = shared
+    ? AdvScServiceHandleName((SC_HANDLE)service, name, RTL_NUMBER_OF(name))
+    : AdvScStatusHandleInfo(service, name, RTL_NUMBER_OF(name), nullptr);
+  if (err)
+    return err;
+
+  WCHAR subkey[512];
+  int n = _snwprintf(subkey, RTL_NUMBER_OF(subkey),
+                     L"SYSTEM\\CurrentControlSet\\Services\\%ls\\%ls",
+                     name, leaf);
+  if (n <= 0 || n >= (int)RTL_NUMBER_OF(subkey))
+    return ERROR_INVALID_PARAMETER;
+
+  HKEY out = nullptr;
+  LSTATUS st = RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, nullptr, 0,
+                               access ? access : KEY_ALL_ACCESS, nullptr,
+                               &out, nullptr);
+  if (st == ERROR_SUCCESS)
+    *(HKEY *)key = out;
+  return (DWORD)st;
 }
 
-/* a subscription needs the change notification state of the service, which the manager here does not publish. */
-ADVAPI DWORD WINAPI SubscribeServiceChangeNotifications(PVOID service, DWORD type, PVOID callback, PVOID context,
-                                                        PVOID *subscription)
+ADVAPI DWORD WINAPI GetServiceRegistryStateKey(
+  PVOID service, DWORD type, DWORD access, PVOID key)
 {
-    (void)service;
-    (void)callback;
-    (void)context;
-    (void)subscription;
-    if (type > 2)
-        return ERROR_INVALID_PARAMETER;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+  if (!service || type > 1 || !key)
+    return ERROR_INVALID_PARAMETER;
+  return service_reg_key_common(
+    service, FALSE, type == 0 ? L"Parameters" : L"PersistentState",
+    access, key);
+}
+
+ADVAPI DWORD WINAPI GetSharedServiceRegistryStateKey(
+  PVOID service, DWORD type, DWORD access, PVOID key)
+{
+  if (!service || !key)
+    return ERROR_INVALID_PARAMETER;
+  if (type != 0)
+    return ERROR_NOT_SUPPORTED;
+  return service_reg_key_common(service, TRUE, L"SharedState", access, key);
+}
+
+ADVAPI DWORD WINAPI GetServiceProcessToken(
+  PVOID service, PVOID manager, PVOID token)
+{
+  if (!service || !manager || !token)
+    return ERROR_INVALID_PARAMETER;
+  DWORD err = AdvScServiceHandleName((SC_HANDLE)service, nullptr, 0);
+  if (err)
+    return err;
+
+  HANDLE proc = nullptr;
+  SERVICE_STATUS_PROCESS ssp = {};
+  DWORD needed = 0;
+  if (QueryServiceStatusEx((SC_HANDLE)service, SC_STATUS_PROCESS_INFO,
+                           (LPBYTE)&ssp, sizeof(ssp), &needed) &&
+      ssp.dwProcessId && ssp.dwProcessId != GetCurrentProcessId()) {
+    proc = OpenProcess(0x1000u, FALSE, ssp.dwProcessId);
+  }
+
+  HANDLE h = nullptr;
+  NTSTATUS st = NtOpenProcessToken(
+    proc ? proc : NtCurrentProcess(),
+    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, &h);
+  if (proc)
+    CloseHandle(proc);
+  if (!NT_SUCCESS(st))
+    return RtlNtStatusToDosError(st);
+  *(HANDLE *)token = h;
+  return ERROR_SUCCESS;
+}
+
+#define SC_SUB_MAGIC 0x53554253u
+
+typedef void(CALLBACK *SC_NOTIFY_CALLBACK_FN)(DWORD status, PVOID context);
+
+typedef struct SC_SUBSCRIPTION {
+  DWORD Magic;
+  volatile LONG Refs;
+  SC_HANDLE Service;
+  DWORD Type;
+  SC_NOTIFY_CALLBACK_FN Callback;
+  PVOID Context;
+  HANDLE StopEvent;
+  HANDLE Thread;
+  DWORD ThreadId;
+  DWORD LastState;
+} SC_SUBSCRIPTION;
+
+static void sub_release(SC_SUBSCRIPTION *sub)
+{
+  if (InterlockedDecrement(&sub->Refs) == 0) {
+    if (sub->Thread)
+      CloseHandle(sub->Thread);
+    if (sub->StopEvent)
+      CloseHandle(sub->StopEvent);
+    LocalFree(sub);
+  }
+}
+
+static DWORD state_to_notify_bit(DWORD state)
+{
+  switch (state) {
+    case SERVICE_STOPPED:
+      return SERVICE_NOTIFY_STOPPED;
+    case SERVICE_START_PENDING:
+      return SERVICE_NOTIFY_START_PENDING;
+    case SERVICE_STOP_PENDING:
+      return SERVICE_NOTIFY_STOP_PENDING;
+    case SERVICE_RUNNING:
+      return SERVICE_NOTIFY_RUNNING;
+    case SERVICE_CONTINUE_PENDING:
+      return SERVICE_NOTIFY_CONTINUE_PENDING;
+    case SERVICE_PAUSE_PENDING:
+      return SERVICE_NOTIFY_PAUSE_PENDING;
+    case SERVICE_PAUSED:
+      return SERVICE_NOTIFY_PAUSED;
+    default:
+      return 0;
+  }
+}
+
+static DWORD WINAPI sub_watch_thread(PVOID param)
+{
+  SC_SUBSCRIPTION *sub = (SC_SUBSCRIPTION *)param;
+  sub->ThreadId = GetCurrentThreadId();
+  while (WaitForSingleObject(sub->StopEvent, 100) == WAIT_TIMEOUT) {
+    SERVICE_STATUS_PROCESS ssp = {};
+    DWORD needed = 0;
+    if (!QueryServiceStatusEx(sub->Service, SC_STATUS_PROCESS_INFO,
+                              (LPBYTE)&ssp, sizeof(ssp), &needed)) {
+      break;
+    }
+    if (ssp.dwCurrentState != sub->LastState) {
+      sub->LastState = ssp.dwCurrentState;
+      DWORD bit = state_to_notify_bit(ssp.dwCurrentState);
+      if (bit && sub->Callback)
+        sub->Callback(bit, sub->Context);
+    }
+  }
+  sub_release(sub);
+  return 0;
+}
+
+ADVAPI DWORD WINAPI SubscribeServiceChangeNotifications(
+  PVOID service, DWORD type, PVOID callback, PVOID context, PVOID *subscription)
+{
+  if (!service || !callback || !subscription || type > 2)
+    return ERROR_INVALID_PARAMETER;
+  *subscription = nullptr;
+
+  DWORD initial_state = 0;
+  if (type != 0) {
+    SERVICE_STATUS_PROCESS ssp = {};
+    DWORD needed = 0;
+    if (!QueryServiceStatusEx((SC_HANDLE)service, SC_STATUS_PROCESS_INFO,
+                              (LPBYTE)&ssp, sizeof(ssp), &needed)) {
+      return GetLastError();
+    }
+    initial_state = ssp.dwCurrentState;
+  }
+
+  SC_SUBSCRIPTION *sub = (SC_SUBSCRIPTION *)LocalAlloc(LPTR, sizeof(*sub));
+  if (!sub)
+    return ERROR_NOT_ENOUGH_MEMORY;
+
+  sub->Magic = SC_SUB_MAGIC;
+  sub->Refs = (type == 2) ? 2 : 1;
+  sub->Service = (SC_HANDLE)service;
+  sub->Type = type;
+  sub->Callback = (SC_NOTIFY_CALLBACK_FN)callback;
+  sub->Context = context;
+  sub->LastState = initial_state;
+  sub->StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!sub->StopEvent) {
+    LocalFree(sub);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  if (type == 2) {
+    sub->Thread = CreateThread(nullptr, 0, sub_watch_thread, sub, 0,
+                               &sub->ThreadId);
+    if (!sub->Thread) {
+      CloseHandle(sub->StopEvent);
+      LocalFree(sub);
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+  }
+
+  *subscription = sub;
+  return ERROR_SUCCESS;
 }
 
 ADVAPI PVOID WINAPI UnsubscribeServiceChangeNotifications(PVOID subscription)
 {
-    return subscription ? LocalFree(subscription) : nullptr;
+  if (!subscription)
+    return nullptr;
+  SC_SUBSCRIPTION *sub = (SC_SUBSCRIPTION *)subscription;
+  if (sub->Magic != SC_SUB_MAGIC)
+    return LocalFree(subscription);
+
+  sub->Magic = 0;
+  if (sub->StopEvent)
+    SetEvent(sub->StopEvent);
+  if (sub->Thread && GetCurrentThreadId() != sub->ThreadId)
+    WaitForSingleObject(sub->Thread, INFINITE);
+  sub_release(sub);
+  return nullptr;
 }
 
 /* a device notification goes through the configuration manager to the handler of the service. */

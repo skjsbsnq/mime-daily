@@ -102,9 +102,10 @@ static BOOLEAN has_values(PCWSTR key)
     return count != 0;
 }
 
-static void run_and_wait(PCWSTR command, BOOLEAN elevated)
+static void run_and_wait(PCWSTR image_path, PCWSTR command, BOOLEAN elevated)
 {
-    UNICODE_STRING image = RTL_CONSTANT_STRING(L"C:\\Windows\\System32\\runonce.exe");
+    UNICODE_STRING image;
+    RtlInitUnicodeString(&image, image_path);
     UNICODE_STRING line;
     RtlInitUnicodeString(&line, command);
     PEPROCESS process;
@@ -123,9 +124,11 @@ static void NTAPI run_once_thread(PVOID context)
 {
     ULONG_PTR which = (ULONG_PTR)context;
     if (which & 1)
-        run_and_wait(L"runonce.exe /Machine", TRUE);
+        run_and_wait(L"C:\\Windows\\System32\\runonce.exe", L"runonce.exe /Machine", TRUE);
     if (which & 2)
-        run_and_wait(L"runonce.exe /User", FALSE);
+        run_and_wait(L"C:\\Windows\\System32\\runonce.exe", L"runonce.exe /User", FALSE);
+    if (which & 4)
+        run_and_wait(L"C:\\Windows\\explorer.exe", L"explorer.exe /startup", FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -140,6 +143,7 @@ void ExStartupRunOnce(void)
         which |= 1;
     if (has_values(user))
         which |= 2;
-    if (which)
-        PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, run_once_thread, (PVOID)which);
+    /* Run and the Startup folders of the session are handled by explorer's startup runner. */
+    which |= 4;
+    PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, run_once_thread, (PVOID)which);
 }

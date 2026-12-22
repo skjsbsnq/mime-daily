@@ -326,6 +326,8 @@ static DWORD WINAPI autostart_thread(LPVOID unused)
         }
         sort_services(normal, normal_count);
         complete = start_second_phase(normal, normal_count) && complete;
+        /* wininit starts lsass.exe at boot on windows. here it runs as the process of its one service. */
+        complete = start_by_name(L"KeyIso") && complete;
         unpin_all(normal, normal_count);
     }
     g_autostart_running = FALSE;
@@ -339,6 +341,7 @@ static DWORD WINAPI autostart_thread(LPVOID unused)
         SvcLog("automatic startup did not complete");
     }
     SvcFree(normal);
+    NlaWaitRegistered(5000);
     if (g_autostart_event)
         SetEvent(g_autostart_event);
     if (delayed && delayed_count) {

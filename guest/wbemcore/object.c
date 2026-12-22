@@ -41,18 +41,25 @@ WQual *wq_find(const WQuals *quals, const WCHAR *name)
     return nullptr;
 }
 
-void wq_set(WQuals *quals, const WCHAR *name, const VARIANT *value, LONG flavor)
+void wq_set_owned(WQuals *quals, WCHAR *name, const VARIANT *value, LONG flavor)
 {
     WQual *q = wq_find(quals, name);
     if (!q) {
         WB_GROW(quals->items, quals->count, quals->capacity);
         q = &quals->items[quals->count++];
-        q->name = wb_wcsdup(name);
+        q->name = name;
         wv_init(&q->value);
+    } else {
+        wb_free(name);
     }
     VariantClear(&q->value);
     wv_copy(&q->value, value);
     q->flavor = flavor;
+}
+
+void wq_set(WQuals *quals, const WCHAR *name, const VARIANT *value, LONG flavor)
+{
+    wq_set_owned(quals, wb_wcsdup(name), value, flavor);
 }
 
 BOOL wq_remove(WQuals *quals, const WCHAR *name)
@@ -191,14 +198,16 @@ WMeth *wo_meth(const WObj *o, const WCHAR *name)
     return nullptr;
 }
 
-WProp *wo_add_prop(WObj *o, const WCHAR *name, CIMTYPE type, const VARIANT *value, const WCHAR *origin)
+WProp *wo_add_prop_owned(WObj *o, WCHAR *name, CIMTYPE type, const VARIANT *value, const WCHAR *origin)
 {
     WProp *p = wo_prop(o, name);
     if (!p) {
         WB_GROW(o->props, o->prop_count, o->prop_capacity);
         p = &o->props[o->prop_count++];
-        p->name = wb_wcsdup(name);
+        p->name = name;
         wv_init(&p->value);
+    } else {
+        wb_free(name);
     }
     p->type = type;
     VariantClear(&p->value);
@@ -210,6 +219,11 @@ WProp *wo_add_prop(WObj *o, const WCHAR *name, CIMTYPE type, const VARIANT *valu
     p->origin = wb_wcsdup(origin ? origin : o->name);
     p->local = TRUE;
     return p;
+}
+
+WProp *wo_add_prop(WObj *o, const WCHAR *name, CIMTYPE type, const VARIANT *value, const WCHAR *origin)
+{
+    return wo_add_prop_owned(o, wb_wcsdup(name), type, value, origin);
 }
 
 WMeth *wo_add_meth(WObj *o, const WCHAR *name, WObj *in, WObj *out, const WCHAR *origin)
@@ -261,11 +275,22 @@ BOOL wo_remove_meth(WObj *o, const WCHAR *name)
 static void propagate(WQuals *dst, const WQuals *src, LONG bit)
 {
     wq_init(dst);
+    UINT count = 0;
+    for (UINT i = 0; i < src->count; i++)
+        if (src->items[i].flavor & bit)
+            count++;
+    if (!count)
+        return;
+    dst->items = wb_alloc(count * sizeof(WQual));
+    dst->capacity = count;
     for (UINT i = 0; i < src->count; i++) {
         const WQual *q = &src->items[i];
         if (!(q->flavor & bit))
             continue;
-        wq_set(dst, q->name, &q->value, (q->flavor & ~WBEM_FLAVOR_MASK_ORIGIN) | WBEM_FLAVOR_ORIGIN_PROPAGATED);
+        WQual *d = &dst->items[dst->count++];
+        d->name = wb_wcsdup(q->name);
+        wv_copy(&d->value, &q->value);
+        d->flavor = (q->flavor & ~WBEM_FLAVOR_MASK_ORIGIN) | WBEM_FLAVOR_ORIGIN_PROPAGATED;
     }
 }
 
@@ -282,11 +307,13 @@ WObj *wo_spawn(const WObj *c)
         o->derivation_count = c->derivation_count;
     }
     propagate(&o->quals, &c->quals, WBEM_FLAVOR_FLAG_PROPAGATE_TO_INSTANCE);
+    if (c->prop_count) {
+        o->props = wb_alloc(c->prop_count * sizeof(WProp));
+        o->prop_capacity = c->prop_count;
+    }
     for (UINT i = 0; i < c->prop_count; i++) {
         const WProp *p = &c->props[i];
-        WProp *d;
-        WB_GROW(o->props, o->prop_count, o->prop_capacity);
-        d = &o->props[o->prop_count++];
+        WProp *d = &o->props[o->prop_count++];
         d->name = wb_wcsdup(p->name);
         d->type = p->type;
         wv_copy(&d->value, &p->value);
@@ -308,11 +335,13 @@ WObj *wo_derive(const WObj *parent, const WCHAR *name)
         o->derivation[i + 1] = wb_wcsdup(parent->derivation[i]);
     o->derivation_count = parent->derivation_count + 1;
     propagate(&o->quals, &parent->quals, WBEM_FLAVOR_FLAG_PROPAGATE_TO_DERIVED_CLASS);
+    if (parent->prop_count) {
+        o->props = wb_alloc(parent->prop_count * sizeof(WProp));
+        o->prop_capacity = parent->prop_count;
+    }
     for (UINT i = 0; i < parent->prop_count; i++) {
         const WProp *p = &parent->props[i];
-        WProp *d;
-        WB_GROW(o->props, o->prop_count, o->prop_capacity);
-        d = &o->props[o->prop_count++];
+        WProp *d = &o->props[o->prop_count++];
         d->name = wb_wcsdup(p->name);
         d->type = p->type;
         wv_copy(&d->value, &p->value);
@@ -320,11 +349,13 @@ WObj *wo_derive(const WObj *parent, const WCHAR *name)
         d->origin = wb_wcsdup(p->origin);
         d->local = FALSE;
     }
+    if (parent->meth_count) {
+        o->meths = wb_alloc(parent->meth_count * sizeof(WMeth));
+        o->meth_capacity = parent->meth_count;
+    }
     for (UINT i = 0; i < parent->meth_count; i++) {
         const WMeth *m = &parent->meths[i];
-        WMeth *d;
-        WB_GROW(o->meths, o->meth_count, o->meth_capacity);
-        d = &o->meths[o->meth_count++];
+        WMeth *d = &o->meths[o->meth_count++];
         d->name = wb_wcsdup(m->name);
         d->in = wo_clone(m->in);
         d->out = wo_clone(m->out);

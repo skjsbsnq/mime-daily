@@ -41,6 +41,7 @@ typedef struct SC_OBJECT {
     DWORD Kind;
     UINT64 Id;
     struct SC_OBJECT *Manager; /* the manager a lock belongs to. */
+    WCHAR *Name;
 } SC_OBJECT;
 
 static SRWLOCK g_objects_lock = SRWLOCK_INIT;
@@ -101,7 +102,45 @@ static void object_free(SC_OBJECT *object)
     }
     ReleaseSRWLockExclusive(&g_objects_lock);
     object->Magic = 0;
+    if (object->Name)
+        AdvFree(object->Name);
     AdvFree(object);
+}
+
+static void object_set_name(SC_OBJECT *object, LPCWSTR name)
+{
+    if (!object || !name || !name[0])
+        return;
+    SIZE_T chars = wcslen(name);
+    WCHAR *copy = AdvAlloc((chars + 1) * sizeof(WCHAR));
+    if (!copy)
+        return;
+    memcpy(copy, name, (chars + 1) * sizeof(WCHAR));
+    object->Name = copy;
+}
+
+DWORD AdvScServiceHandleName(SC_HANDLE handle, WCHAR *name, DWORD name_chars)
+{
+    DWORD error = ERROR_INVALID_HANDLE;
+    AcquireSRWLockShared(&g_objects_lock);
+    for (SC_OBJECT *o = g_objects; o; o = o->Next) {
+        if (o != (SC_OBJECT *)handle)
+            continue;
+        if (o->Kind == SCK_SERVICE && o->Name && o->Name[0]) {
+            if (name && name_chars) {
+                DWORD n = 0;
+                while (n + 1 < name_chars && o->Name[n]) {
+                    name[n] = o->Name[n];
+                    n++;
+                }
+                name[n] = 0;
+            }
+            error = ERROR_SUCCESS;
+        }
+        break;
+    }
+    ReleaseSRWLockShared(&g_objects_lock);
+    return error;
 }
 
 /* ------------------------------------------------------------------ connection */
@@ -417,7 +456,9 @@ ADVAPI SC_HANDLE WINAPI OpenServiceW(SC_HANDLE manager, LPCWSTR name, DWORD acce
     if (!error) {
         UINT64 id = ScmGetU64(&reply.R);
         object = object_new(SCK_SERVICE, id);
-        if (!object) {
+        if (object) {
+            object_set_name(object, name);
+        } else {
             SCM_WRITER close;
             ScmWriterInit(&close, SCM_OP_CLOSE_HANDLE);
             ScmPutU64(&close, id);
@@ -482,6 +523,7 @@ ADVAPI SC_HANDLE WINAPI CreateServiceW(SC_HANDLE manager, LPCWSTR name, LPCWSTR 
         DWORD new_tag = ScmGetU32(&reply.R);
         object = object_new(SCK_SERVICE, id);
         if (object) {
+            object_set_name(object, name);
             if (tag)
                 *tag = new_tag;
         } else {
@@ -961,6 +1003,12 @@ DWORD ScmQueryServiceConfig(PVOID handle, DWORD level, PVOID *config)
     return ERROR_SUCCESS;
 }
 
+
+static DWORD scm_align_up(DWORD v, DWORD a)
+{
+  return (v + a - 1u) & ~(a - 1u);
+}
+
 ADVAPI BOOL WINAPI QueryServiceConfig2W(SC_HANDLE service, DWORD level, LPBYTE buffer, DWORD size, LPDWORD needed)
 {
     SC_OBJECT *s = object_find(service, SCK_SERVICE);
@@ -1059,15 +1107,122 @@ ADVAPI BOOL WINAPI QueryServiceConfig2W(SC_HANDLE service, DWORD level, LPBYTE b
         }
         break;
     }
-    case SERVICE_CONFIG_TRIGGER_INFO:
-        total = 16 + 2 * sizeof(PVOID);
-        if (!buffer || size < total) {
-            error = ERROR_INSUFFICIENT_BUFFER;
-            ok = FALSE;
-        } else {
-            memset(buffer, 0, total);
-        }
+    case SERVICE_CONFIG_TRIGGER_INFO: {
+      SCM_READER probe = *r;
+      DWORD count = ScmGetU32(&probe);
+      if (probe.Failed || count > 64) {
+        error = ERROR_INVALID_DATA;
+        ok = FALSE;
         break;
+      }
+      DWORD need = (DWORD)sizeof(SERVICE_TRIGGER_INFO);
+      if (count) {
+        need = scm_align_up(need, (DWORD)sizeof(void *));
+        need += count * (DWORD)sizeof(SERVICE_TRIGGER);
+        for (DWORD i = 0; i < count && !probe.Failed; i++) {
+          (void)ScmGetU32(&probe);
+          (void)ScmGetU32(&probe);
+          UINT32 glen = 0;
+          const void *g = ScmGetBytes(&probe, &glen);
+          if (!g || glen != sizeof(GUID)) {
+            probe.Failed = TRUE;
+            break;
+          }
+          need = scm_align_up(need, 8);
+          need += (DWORD)sizeof(GUID);
+          DWORD items = ScmGetU32(&probe);
+          if (items > 64) {
+            probe.Failed = TRUE;
+            break;
+          }
+          if (items) {
+            need = scm_align_up(need, (DWORD)sizeof(void *));
+            need += items * (DWORD)sizeof(SERVICE_TRIGGER_SPECIFIC_DATA_ITEM);
+            for (DWORD j = 0; j < items && !probe.Failed; j++) {
+              (void)ScmGetU32(&probe);
+              UINT32 dlen = 0;
+              (void)ScmGetBytes(&probe, &dlen);
+              if (dlen > 1024) {
+                probe.Failed = TRUE;
+                break;
+              }
+              if (dlen) {
+                need = scm_align_up(need, 8);
+                need += dlen;
+              }
+            }
+          }
+        }
+      }
+      if (probe.Failed) {
+        error = ERROR_INVALID_DATA;
+        ok = FALSE;
+        break;
+      }
+      total = need;
+      if (!buffer || size < total) {
+        error = ERROR_INSUFFICIENT_BUFFER;
+        ok = FALSE;
+        break;
+      }
+      memset(buffer, 0, total);
+      SERVICE_TRIGGER_INFO *ti = (SERVICE_TRIGGER_INFO *)buffer;
+      (void)ScmGetU32(r);
+      ti->cTriggers = count;
+      if (count) {
+        DWORD off = scm_align_up((DWORD)sizeof(SERVICE_TRIGGER_INFO),
+                                 (DWORD)sizeof(void *));
+        SERVICE_TRIGGER *trigs = (SERVICE_TRIGGER *)(buffer + off);
+        ti->pTriggers = trigs;
+        off += count * (DWORD)sizeof(SERVICE_TRIGGER);
+        for (DWORD i = 0; i < count; i++) {
+          trigs[i].dwTriggerType = ScmGetU32(r);
+          trigs[i].dwAction = ScmGetU32(r);
+          UINT32 glen = 0;
+          const void *g = ScmGetBytes(r, &glen);
+          off = scm_align_up(off, 8);
+          GUID *gp = (GUID *)(buffer + off);
+          memcpy(gp, g, sizeof(GUID));
+          trigs[i].pTriggerSubtype = gp;
+          off += (DWORD)sizeof(GUID);
+          DWORD items = ScmGetU32(r);
+          trigs[i].cDataItems = items;
+          if (items) {
+            off = scm_align_up(off, (DWORD)sizeof(void *));
+            SERVICE_TRIGGER_SPECIFIC_DATA_ITEM *arr =
+              (SERVICE_TRIGGER_SPECIFIC_DATA_ITEM *)(buffer + off);
+            trigs[i].pDataItems = arr;
+            off += items * (DWORD)sizeof(SERVICE_TRIGGER_SPECIFIC_DATA_ITEM);
+            for (DWORD j = 0; j < items; j++) {
+              arr[j].dwDataType = ScmGetU32(r);
+              UINT32 dlen = 0;
+              const void *d = ScmGetBytes(r, &dlen);
+              arr[j].cbData = dlen;
+              if (dlen) {
+                off = scm_align_up(off, 8);
+                memcpy(buffer + off, d, dlen);
+                arr[j].pData = buffer + off;
+                off += dlen;
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+    case SERVICE_CONFIG_PREFERRED_NODE: {
+      DWORD node = ScmGetU32(r);
+      total = 4;
+      if (!buffer || size < total) {
+        error = ERROR_INSUFFICIENT_BUFFER;
+        ok = FALSE;
+      }
+      else {
+        memset(buffer, 0, total);
+        *(USHORT *)buffer = (USHORT)node;
+      }
+      break;
+    }
     default:
         error = ERROR_INVALID_LEVEL;
         ok = FALSE;
@@ -1197,21 +1352,28 @@ ADVAPI BOOL WINAPI QueryServiceStatus(SC_HANDLE service, LPSERVICE_STATUS status
     return TRUE;
 }
 
-ADVAPI BOOL WINAPI QueryServiceStatusEx(SC_HANDLE service, SC_STATUS_TYPE level, LPBYTE buffer, DWORD size, LPDWORD needed)
+ADVAPI BOOL WINAPI QueryServiceStatusEx(
+  SC_HANDLE service, SC_STATUS_TYPE level, LPBYTE buffer, DWORD size,
+  LPDWORD needed)
 {
-    if (level != SC_STATUS_PROCESS_INFO)
-        return fail(ERROR_INVALID_LEVEL);
-    if (!needed)
-        return fail(ERROR_INVALID_ADDRESS);
-    if (size < sizeof(SERVICE_STATUS_PROCESS)) {
-        *needed = sizeof(SERVICE_STATUS_PROCESS);
-        return fail(ERROR_INSUFFICIENT_BUFFER);
-    }
-    SERVICE_STATUS_PROCESS p;
-    if (!query_status(service, &p))
-        return FALSE;
-    memcpy(buffer, &p, sizeof(p));
-    return TRUE;
+  if (!object_find(service, SCK_SERVICE))
+    return fail(ERROR_INVALID_HANDLE);
+  if (level != SC_STATUS_PROCESS_INFO)
+    return fail(ERROR_INVALID_LEVEL);
+  if (!needed)
+    return fail(ERROR_INVALID_ADDRESS);
+  if (size < sizeof(SERVICE_STATUS_PROCESS)) {
+    *needed = sizeof(SERVICE_STATUS_PROCESS);
+    return fail(ERROR_INSUFFICIENT_BUFFER);
+  }
+  if (!buffer)
+    return fail(ERROR_INVALID_ADDRESS);
+  SERVICE_STATUS_PROCESS p;
+  if (!query_status(service, &p))
+    return FALSE;
+  memcpy(buffer, &p, sizeof(p));
+  *needed = sizeof(p);
+  return TRUE;
 }
 
 /* ------------------------------------------------------------------ enumerations */
@@ -1334,6 +1496,32 @@ ADVAPI BOOL WINAPI EnumServicesStatusW(SC_HANDLE manager, DWORD type, DWORD stat
                                        DWORD size, LPDWORD needed, LPDWORD returned, LPDWORD resume)
 {
     return enum_services(manager, FALSE, type, state, (BYTE *)services, size, needed, returned, resume, nullptr);
+}
+
+ADVAPI BOOL WINAPI EnumServiceGroupW(
+  SC_HANDLE manager, DWORD type, DWORD state, LPBYTE services, DWORD size,
+  LPDWORD needed, LPDWORD returned, LPDWORD resume, LPCWSTR group)
+{
+  return enum_services(
+    manager, FALSE, type, state, services, size, needed, returned, resume,
+    group);
+}
+
+ADVAPI DWORD WINAPI I_ScGetCurrentGroupStateW(
+  SC_HANDLE manager, LPWSTR group_name, LPDWORD state)
+{
+  if (!state) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  SC_OBJECT *m = object_find(manager, SCK_MANAGER);
+  if (!m) {
+    return ERROR_INVALID_HANDLE;
+  }
+  if (!group_name || !*group_name) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *state = 1;
+  return ERROR_SUCCESS;
 }
 
 /* the A forms list the same services and convert what they put in the buffer. */
