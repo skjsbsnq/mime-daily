@@ -19,12 +19,26 @@ typedef struct POOL_FREE {
     struct POOL_FREE *Next;
 } POOL_FREE;
 
+typedef struct DECLSPEC_ALIGN(64) POOL_CLASS {
+    volatile LONG Lock;
+    POOL_FREE *Free;
+} POOL_CLASS;
+
 static constexpr ULONG g_class_size[] = {32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2064};
 #define POOL_CLASSES (sizeof(g_class_size) / sizeof(g_class_size[0]))
-static POOL_FREE *g_class_free[POOL_CLASSES];
-/* real locks, one a size class: a service without the kernel lock frees and allocates too. */
-static volatile LONG g_class_lock[POOL_CLASSES];
-static SIZE_T g_pool_bytes;
+/* real locks, one cache line per size class: a service without the kernel lock frees and allocates too. */
+static POOL_CLASS g_classes[POOL_CLASSES];
+static struct DECLSPEC_ALIGN(64) {
+    volatile LONG64 Bytes;
+} g_pool_cpu[MAXIMUM_PROCESSORS];
+
+static inline void pool_add_bytes(LONG64 delta)
+{
+    ULONG cpu = KeGetCurrentProcessorNumber();
+    if (cpu >= MAXIMUM_PROCESSORS)
+        cpu = 0;
+    __atomic_add_fetch(&g_pool_cpu[cpu].Bytes, delta, __ATOMIC_RELAXED);
+}
 
 static int class_for(SIZE_T total)
 {
@@ -54,10 +68,10 @@ static BOOLEAN refill(int cls)
         f->Next = first;
         first = f;
     }
-    ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
-    last->Next = g_class_free[cls];
-    g_class_free[cls] = first;
-    KiReleaseRawLock(&g_class_lock[cls], state);
+    ULONG64 state = KiAcquireRawLock(&g_classes[cls].Lock);
+    last->Next = g_classes[cls].Free;
+    g_classes[cls].Free = first;
+    KiReleaseRawLock(&g_classes[cls].Lock, state);
     return TRUE;
 }
 
@@ -105,22 +119,22 @@ static BOOLEAN refill(int cls)
         /* the pfn list entry holds the page count and the tag. */
         p->ListEntry.Flink = (PLIST_ENTRY)(ULONG_PTR)pages;
         p->ListEntry.Blink = (PLIST_ENTRY)(ULONG_PTR)tag;
-        __atomic_fetch_add(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
+        pool_add_bytes((LONG64)(pages * PAGE_SIZE));
         return HalPhysmap(pa);
     }
     POOL_FREE *f;
     for (;;) {
-        ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
-        f = g_class_free[cls];
+        ULONG64 state = KiAcquireRawLock(&g_classes[cls].Lock);
+        f = g_classes[cls].Free;
         if (f)
-            g_class_free[cls] = f->Next;
-        KiReleaseRawLock(&g_class_lock[cls], state);
+            g_classes[cls].Free = f->Next;
+        KiReleaseRawLock(&g_classes[cls].Lock, state);
         if (f)
             break;
         if (!refill(cls))
             return nullptr;
     }
-    __atomic_fetch_add(&g_pool_bytes, g_class_size[cls], __ATOMIC_RELAXED);
+    pool_add_bytes((LONG64)g_class_size[cls]);
     POOL_HEADER *h = (POOL_HEADER *)f;
     h->Tag = tag;
     h->Class = (USHORT)cls;
@@ -147,7 +161,7 @@ static BOOLEAN refill(int cls)
             bad_large_free(p, __builtin_return_address(0));
         SIZE_T pages = (SIZE_T)(ULONG_PTR)pfn->ListEntry.Flink;
         pfn->ShareCount = 0;
-        __atomic_fetch_sub(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
+        pool_add_bytes(-(LONG64)(pages * PAGE_SIZE));
         MmFreeContiguous(pa, pages);
         return;
     }
@@ -157,11 +171,11 @@ static BOOLEAN refill(int cls)
     int cls = h->Class;
     h->Magic = 0;
     POOL_FREE *f = (POOL_FREE *)h;
-    ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
-    f->Next = g_class_free[cls];
-    g_class_free[cls] = f;
-    KiReleaseRawLock(&g_class_lock[cls], state);
-    __atomic_fetch_sub(&g_pool_bytes, g_class_size[cls], __ATOMIC_RELAXED);
+    ULONG64 state = KiAcquireRawLock(&g_classes[cls].Lock);
+    f->Next = g_classes[cls].Free;
+    g_classes[cls].Free = f;
+    KiReleaseRawLock(&g_classes[cls].Lock, state);
+    pool_add_bytes(-(LONG64)g_class_size[cls]);
 }
 
 PVOID NTAPI ExAllocatePool2(POOL_FLAGS flags, SIZE_T size, ULONG tag)
@@ -199,7 +213,13 @@ void NTAPI ExFreePool(PVOID p)
 
 SIZE_T ExQueryPoolUsage(void)
 {
-    return g_pool_bytes;
+    LONG64 sum = 0;
+    ULONG n = KeNumberProcessors ? KeNumberProcessors : 1;
+    if (n > MAXIMUM_PROCESSORS)
+        n = MAXIMUM_PROCESSORS;
+    for (ULONG i = 0; i < n; i++)
+        sum += __atomic_load_n(&g_pool_cpu[i].Bytes, __ATOMIC_RELAXED);
+    return sum > 0 ? (SIZE_T)sum : 0;
 }
 
 /* The caller owns the allocation while reading its capacity. The pool

@@ -6,6 +6,7 @@
 #define MAX_DEVICES 256
 #define MARGIN_MIN (768ull << 20)
 #define WARN_INTERVAL_NS 1000000000ull
+#define BUDGET_CACHE_NS 50000000ull /* 50 ms conservative headroom cache */
 
 typedef struct BudgetDevice {
     VkDevice device;
@@ -23,6 +24,9 @@ typedef struct BudgetDevice {
     bool addresses; /* the device enables buffer device address. */
     bool universal_probed;
     uint32_t universal_bits; /* memory types every common image and buffer takes, lazily probed on first need. */
+    bool cached_valid;
+    uint64_t cached_ns;
+    VkDeviceSize cached_room[VK_MAX_MEMORY_HEAPS];
 } BudgetDevice;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -93,15 +97,32 @@ static bool imports(const VkMemoryAllocateInfo *info)
 }
 
 /* takes size bytes of heap if they fit, to be given back by release once the driver has them. */
-static bool reserve(const BudgetDevice *d, uint32_t heap, VkDeviceSize size)
+static bool reserve(BudgetDevice *d, uint32_t heap, VkDeviceSize size)
 {
-    VkDeviceSize room[VK_MAX_MEMORY_HEAPS];
     bool fits;
-    if (d->budgets && read_room(d->physical, &d->memory, room))
-        fits = g_pending[heap] <= room[heap] && size <= room[heap] - g_pending[heap];
-    else
-        fits = size <= d->memory.memoryHeaps[heap].size - MIME_MIN(margin_of(d->memory.memoryHeaps[heap].size),
-                                                                    d->memory.memoryHeaps[heap].size);
+    if (d->budgets) {
+        uint64_t now = mime_now_ns();
+        if (d->cached_valid && now - d->cached_ns < BUDGET_CACHE_NS && size <= d->cached_room[heap]) {
+            d->cached_room[heap] -= size;
+            g_pending[heap] += size;
+            return true;
+        }
+        VkDeviceSize room[VK_MAX_MEMORY_HEAPS];
+        if (read_room(d->physical, &d->memory, room)) {
+            for (uint32_t i = 0; i < d->memory.memoryHeapCount; i++)
+                d->cached_room[i] = room[i] > g_pending[i] ? room[i] - g_pending[i] : 0;
+            d->cached_ns = now;
+            d->cached_valid = true;
+            fits = size <= d->cached_room[heap];
+            if (fits) {
+                d->cached_room[heap] -= size;
+                g_pending[heap] += size;
+            }
+            return fits;
+        }
+    }
+    fits = size <= d->memory.memoryHeaps[heap].size - MIME_MIN(margin_of(d->memory.memoryHeaps[heap].size),
+                                                                d->memory.memoryHeaps[heap].size);
     if (fits)
         g_pending[heap] += size;
     return fits;

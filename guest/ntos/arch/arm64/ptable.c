@@ -175,6 +175,24 @@ void MiRewritePtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *valu
 /* old receives the previous entries once the translations are gone. */
 void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 *old)
 {
+    ULONG_PTR flush_start = 0, flush_end = 0;
+    MiClearPtesNoFlush(pte, va, count, old, &flush_start, &flush_end);
+    if (flush_end > flush_start)
+        MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, asid);
+}
+
+void MiRewritePtesNoFlush(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *values, USHORT asid,
+                          ULONG_PTR *flush_start, ULONG_PTR *flush_end)
+{
+    /* arm64 requires break-before-make per rewrite run. */
+    (void)flush_start;
+    (void)flush_end;
+    MiRewritePtes(pte, va, count, values, asid);
+}
+
+void MiClearPtesNoFlush(ULONG64 *pte, ULONG_PTR va, SIZE_T count, ULONG64 *old,
+                        ULONG_PTR *flush_start, ULONG_PTR *flush_end)
+{
     SIZE_T first = count, last = 0;
     for (SIZE_T i = 0; i < count; i++) {
         ULONG64 e = pte[i];
@@ -187,8 +205,14 @@ void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 
         }
         pte[i] = 0;
     }
-    if (first != count)
-        MiFlushTlbRange(va + (first << PAGE_SHIFT), last - first + 1, asid);
+    if (first != count) {
+        ULONG_PTR s = va + (first << PAGE_SHIFT);
+        ULONG_PTR e = va + ((last + 1) << PAGE_SHIFT);
+        if (*flush_end == 0 || s < *flush_start)
+            *flush_start = s;
+        if (e > *flush_end)
+            *flush_end = e;
+    }
 }
 
 ULONG64 MiProtectToPte(ULONG protect, BOOLEAN user)

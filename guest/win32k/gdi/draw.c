@@ -264,10 +264,17 @@ BOOLEAN BltSurface(SURFACE *dst, const REGION *clip, LONG dx, LONG dy, LONG widt
                 PULONG d = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                 PULONG s = (PULONG)(src->Bits + (LONG_PTR)syy * src->Stride) + sx + (r.left - dx);
                 SIZE_T n = (SIZE_T)(r.right - r.left);
-                memmove(d, s, n * 4);
-                if (dst->Flags & SURF_DEVICE)
-                    for (SIZE_T j = 0; j < n; j++)
-                        d[j] |= 0xFF000000u;
+                if (dst->Flags & SURF_DEVICE) {
+                    if (src == dst && s < d && s + n > d) {
+                        for (SIZE_T j = n; j-- > 0;)
+                            d[j] = s[j] | 0xFF000000u;
+                    } else {
+                        for (SIZE_T j = 0; j < n; j++)
+                            d[j] = s[j] | 0xFF000000u;
+                    }
+                } else {
+                    memmove(d, s, n * 4);
+                }
                 continue;
             }
             for (LONG x = r.left; x < r.right; x++) {

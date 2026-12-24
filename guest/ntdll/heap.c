@@ -89,6 +89,7 @@ typedef struct DECLSPEC_ALIGN(64) HEAP {
     BOOLEAN AllowArenas;
     HEAP_BLOCK *DeferRing[HEAP_DEFER_SLOTS];
     ULONG DeferHead;
+    ULONG EmptySeparateCount;
 } HEAP, *PHEAP;
 
 /* Enabled by default so multi-threaded processes avoid single-lock heap contention;
@@ -263,6 +264,8 @@ static void add_region(PHEAP heap, PVOID base, SIZE_T size, BOOLEAN separate)
     b->Size = (ULONG)((size - sizeof(HEAP_SEGMENT)) / HEAP_GRANULE);
     b->Flags = BLOCK_LAST;
     b->Magic = BLOCK_MAGIC;
+    if (separate)
+        heap->EmptySeparateCount++;
     insert_free(heap, b);
 }
 
@@ -351,10 +354,16 @@ static void flush_deferred(PHEAP heap)
     heap->DeferHead = 0;
 }
 
-static PVOID allocate_locked(PHEAP heap, SIZE_T size)
+static PVOID allocate_locked(PHEAP heap, SIZE_T size, BOOLEAN *already_zero)
 {
-    if (size >= HEAP_LARGE_THRESHOLD)
-        return allocate_large(heap, size);
+    if (already_zero)
+        *already_zero = FALSE;
+    if (size >= HEAP_LARGE_THRESHOLD) {
+        PVOID p = allocate_large(heap, size);
+        if (p && already_zero)
+            *already_zero = TRUE;
+        return p;
+    }
     SIZE_T bytes = size ? size : 1;
     ULONG granules = (ULONG)((bytes + sizeof(HEAP_BLOCK) + HEAP_GRANULE - 1) / HEAP_GRANULE);
     if (granules < 2)
@@ -375,6 +384,9 @@ static PVOID allocate_locked(PHEAP heap, SIZE_T size)
             return nullptr;
     }
     remove_free(heap, b);
+    if (b->PrevSize == 0 && (b->Flags & BLOCK_LAST) && ((HEAP_SEGMENT *)b - 1)->Separate &&
+        heap->EmptySeparateCount > 0)
+        heap->EmptySeparateCount--;
     if (b->Size >= granules + 2) {
         /* split: the tail stays free. */
         ULONG rest = b->Size - granules;
@@ -431,6 +443,24 @@ static void free_locked(PHEAP heap, HEAP_BLOCK *b)
         b->Magic = 0;
         set_size(p, p->Size + b->Size);
         b = p;
+    }
+    if (b->PrevSize == 0 && (b->Flags & BLOCK_LAST)) {
+        HEAP_SEGMENT *seg = (HEAP_SEGMENT *)b - 1;
+        if (seg->Separate) {
+            if (heap->EmptySeparateCount >= 1) {
+                PHEAP root = region_owner(heap);
+                lock_regions(root);
+                RemoveEntryList(&seg->Links);
+                if (root->TotalSegments >= seg->Size)
+                    root->TotalSegments -= seg->Size;
+                unlock_regions(root);
+                PVOID base = seg;
+                SIZE_T sz = 0;
+                NtFreeVirtualMemory(NtCurrentProcess(), &base, &sz, MEM_RELEASE);
+                return;
+            }
+            heap->EmptySeparateCount++;
+        }
     }
     insert_free(heap, b);
 }
@@ -552,14 +582,15 @@ NTDLL_EXPORT PVOID NTAPI RtlAllocateHeap(PVOID handle, ULONG flags, SIZE_T size)
         heap_failure(flags | heap->Flags, STATUS_NO_MEMORY);
         return nullptr;
     }
+    BOOLEAN already_zero = FALSE;
     heap = lock_allocation_arena(heap, flags);
-    PVOID p = allocate_locked(heap, size);
+    PVOID p = allocate_locked(heap, size, &already_zero);
     unlock_heap(heap, flags);
     if (!p) {
         heap_failure(flags | heap->Flags, STATUS_NO_MEMORY);
         return nullptr;
     }
-    if (flags & HEAP_ZERO_MEMORY)
+    if ((flags & HEAP_ZERO_MEMORY) && !already_zero)
         memset(p, 0, size);
     return p;
 }
@@ -672,8 +703,9 @@ NTDLL_EXPORT PVOID NTAPI RtlReAllocateHeap(PVOID handle, ULONG flags, PVOID p, S
             result = p;
         }
     }
+    BOOLEAN already_zero = FALSE;
     if (!result && !(flags & HEAP_REALLOC_IN_PLACE_ONLY)) {
-        result = allocate_locked(heap, size);
+        result = allocate_locked(heap, size, &already_zero);
         if (result) {
             memcpy(result, p, old < size ? old : size);
             free_locked(heap, b);
@@ -684,7 +716,7 @@ NTDLL_EXPORT PVOID NTAPI RtlReAllocateHeap(PVOID handle, ULONG flags, PVOID p, S
         heap_failure(flags | heap->Flags, STATUS_NO_MEMORY);
         return nullptr;
     }
-    if ((flags & HEAP_ZERO_MEMORY) && size > old)
+    if ((flags & HEAP_ZERO_MEMORY) && !already_zero && size > old)
         memset((PUCHAR)result + old, 0, size - old);
     return result;
 }

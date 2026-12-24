@@ -200,7 +200,9 @@ static uint64_t grantable(MimeVm *vm, bool allow_cached)
 uint64_t mime_memory_grant(MimeVm *vm, uint64_t want)
 {
     pthread_mutex_lock(&g_grant_lock);
-    uint64_t can = grantable(vm, false);
+    uint64_t can = grantable(vm, true);
+    if (can < want + (256ull << 20))
+        can = grantable(vm, false);
     uint64_t granted = MIME_MIN(want, can);
     __atomic_store_n(&vm->shared->memory_grantable, can - granted, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_grant_lock);
@@ -211,7 +213,9 @@ uint64_t mime_memory_grant(MimeVm *vm, uint64_t want)
 uint64_t mime_memory_room(void)
 {
     pthread_mutex_lock(&g_grant_lock);
-    uint64_t avail = available_bytes_locked(nullptr, nullptr, false);
+    uint64_t avail = available_bytes_locked(nullptr, nullptr, true);
+    if (avail <= g_floor + (512ull << 20))
+        avail = available_bytes_locked(nullptr, nullptr, false);
     avail = avail > g_floor ? avail - g_floor : 0;
     avail = MIME_MIN(avail, cgroup_room());
     pthread_mutex_unlock(&g_grant_lock);
@@ -221,7 +225,7 @@ uint64_t mime_memory_room(void)
 void mime_memory_publish(MimeVm *vm)
 {
     pthread_mutex_lock(&g_grant_lock);
-    __atomic_store_n(&vm->shared->memory_grantable, grantable(vm, false), __ATOMIC_RELEASE);
+    __atomic_store_n(&vm->shared->memory_grantable, grantable(vm, true), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_grant_lock);
 }
 

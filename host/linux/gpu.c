@@ -891,9 +891,10 @@ static bool block_is_empty(const Block *b)
     return b->free_count == 1 && b->free[0].offset == 0 && b->free[0].size == b->size;
 }
 
-static void sweep_empty_blocks_locked(bool keep_one_per_type)
+static Block *sweep_empty_blocks_locked(bool keep_one_per_type)
 {
     uint32_t kept_mask = 0;
+    Block *to_free = nullptr;
     for (Block **link = &g_blocks; *link;) {
         Block *b = *link;
         if (block_is_empty(b)) {
@@ -914,23 +915,37 @@ static void sweep_empty_blocks_locked(bool keep_one_per_type)
                 }
             }
             *link = b->next;
-            g_vk.fn.vkFreeMemory(g_vk.device, b->memory, nullptr);
-            free(b->free);
-            free(b);
+            b->next = to_free;
+            to_free = b;
         } else {
             link = &b->next;
         }
+    }
+    return to_free;
+}
+
+static void free_blocks_unlocked(Block *list)
+{
+    while (list) {
+        Block *next = list->next;
+        g_vk.fn.vkFreeMemory(g_vk.device, list->memory, nullptr);
+        free(list->free);
+        free(list);
+        list = next;
     }
 }
 
 static void release_alloc(Alloc *a)
 {
     if (a->block) {
+        Block *to_free = nullptr;
         pthread_mutex_lock(&g_blocks_lock);
         block_give(a->block, a->offset, a->size);
         if (block_is_empty(a->block))
-            sweep_empty_blocks_locked(true);
+            to_free = sweep_empty_blocks_locked(true);
         pthread_mutex_unlock(&g_blocks_lock);
+        if (to_free)
+            free_blocks_unlocked(to_free);
     } else if (a->memory) {
         g_vk.fn.vkFreeMemory(g_vk.device, a->memory, nullptr);
     }
@@ -7373,7 +7388,7 @@ static bool wait_for_work(Channel *c, uint64_t get)
     }
     __atomic_store_n(&c->hdr->host_idle, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&c->hdr->put, __ATOMIC_SEQ_CST) == get) {
-        while (!channel_stopping(c) && !channel_lost(c) && !mime_wake_wait(c->kick, 100) &&
+        while (!channel_stopping(c) && !channel_lost(c) && !mime_wake_wait(c->kick, 1000) &&
                __atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) == get)
             ;
     }
@@ -7852,6 +7867,8 @@ void mime_gpu_close(uint64_t channel)
         any_channel = g_channels[i] != nullptr;
     pthread_mutex_unlock(&g_lock);
     pthread_mutex_lock(&g_blocks_lock);
-    sweep_empty_blocks_locked(any_channel);
+    Block *to_free = sweep_empty_blocks_locked(any_channel);
     pthread_mutex_unlock(&g_blocks_lock);
+    if (to_free)
+        free_blocks_unlocked(to_free);
 }

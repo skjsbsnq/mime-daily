@@ -528,34 +528,40 @@ int mvk_dma_acquire(MvkDmaImages *set)
         }
       }
     }
-    if (mime_now_ns() - start >= 100000000)
+    uint64_t elapsed = mime_now_ns() - start;
+    if (elapsed >= 100000000)
       return -1;
+    int wait_ms = (int)((100000000 - elapsed + 999999) / 1000000);
+    if (wait_ms < 1)
+      wait_ms = 1;
 
-    if (!count) {
-      struct wl_display *d = set->display;
-      if (wl_display_prepare_read_queue(d, set->events) != 0) {
-        if (errno == EAGAIN)
-          continue;
+    /* Poll the Wayland display fd together with any unattached dma-buf fds so a
+     * compositor buffer release or an implicit fence completion wakes us immediately. */
+    struct wl_display *d = set->display;
+    if (wl_display_prepare_read_queue(d, set->events) != 0) {
+      if (errno == EAGAIN)
+        continue;
+      return -1;
+    }
+    struct pollfd wait_fds[MVK_DMA_IMAGES + 1];
+    wait_fds[0] = (struct pollfd){wl_display_get_fd(d), POLLIN, 0};
+    for (unsigned j = 0; j < count; j++)
+      wait_fds[1 + j] = fds[j];
+    if (wl_display_flush(d) < 0) {
+      if (errno != EAGAIN) {
+        wl_display_cancel_read(d);
         return -1;
       }
-      struct pollfd display = {wl_display_get_fd(d), POLLIN, 0};
-      if (wl_display_flush(d) < 0) {
-        if (errno != EAGAIN) {
-          wl_display_cancel_read(d);
-          return -1;
-        }
-        display.events |= POLLOUT;
-      }
-      if (poll(&display, 1, 1) > 0 && (display.revents & POLLIN)) {
-        if (wl_display_read_events(d) < 0)
-          return -1;
-      }
-      else {
-        wl_display_cancel_read(d);
-      }
+      wait_fds[0].events |= POLLOUT;
     }
-    else if (poll(fds, count, 1) < 0 && errno != EINTR) {
-      return -1;
+    int pr = poll(wait_fds, 1 + count, wait_ms);
+    if (pr > 0 && (wait_fds[0].revents & POLLIN)) {
+      if (wl_display_read_events(d) < 0)
+        return -1;
+    } else {
+      wl_display_cancel_read(d);
+      if (pr < 0 && errno != EINTR)
+        return -1;
     }
   }
 }

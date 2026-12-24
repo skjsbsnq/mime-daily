@@ -127,11 +127,19 @@ static void section_delete(PVOID object)
         MiUnmapSystemPages(s->SystemVa, s->PageCount, FALSE);
         MmFreeSystemVa(s->SystemVa, s->PageCount);
     }
+    ULONG64 free_batch[256];
+    ULONG free_n = 0;
     if (s->Pages) {
         /* rom and window pages are not ram and have no pfn. */
-        for (ULONG i = 0; i < s->InitialPageCount && !(s->Flags & MI_SECTION_PHYSICAL); i++)
-            if (s->Pages[i] && MiGetPfn(s->Pages[i]))
-                MmFreePage(s->Pages[i]);
+        for (ULONG i = 0; i < s->InitialPageCount && !(s->Flags & MI_SECTION_PHYSICAL); i++) {
+            if (s->Pages[i] && MiGetPfn(s->Pages[i])) {
+                free_batch[free_n++] = s->Pages[i];
+                if (free_n == RTL_NUMBER_OF(free_batch)) {
+                    MmFreePages(free_batch, free_n);
+                    free_n = 0;
+                }
+            }
+        }
         ExFreePool(s->Pages);
     }
     if (s->GrowPages) {
@@ -139,19 +147,33 @@ static void section_delete(PVOID object)
             ULONG64 *chunk = s->GrowPages[d];
             if (!chunk)
                 continue;
-            for (ULONG j = 0; j < MI_GROW_CHUNK_PAGES; j++)
-                if (chunk[j] && MiGetPfn(chunk[j]))
-                    MmFreePage(chunk[j]);
+            for (ULONG j = 0; j < MI_GROW_CHUNK_PAGES; j++) {
+                if (chunk[j] && MiGetPfn(chunk[j])) {
+                    free_batch[free_n++] = chunk[j];
+                    if (free_n == RTL_NUMBER_OF(free_batch)) {
+                        MmFreePages(free_batch, free_n);
+                        free_n = 0;
+                    }
+                }
+            }
             ExFreePool(chunk);
         }
         ExFreePool((PVOID)s->GrowPages);
     }
     if (s->RelocPages) {
-        for (ULONG i = 0; i < s->PageCount; i++)
-            if (s->RelocPages[i])
-                MmFreePage(s->RelocPages[i]);
+        for (ULONG i = 0; i < s->PageCount; i++) {
+            if (s->RelocPages[i]) {
+                free_batch[free_n++] = s->RelocPages[i];
+                if (free_n == RTL_NUMBER_OF(free_batch)) {
+                    MmFreePages(free_batch, free_n);
+                    free_n = 0;
+                }
+            }
+        }
         ExFreePool(s->RelocPages);
     }
+    if (free_n)
+        MmFreePages(free_batch, free_n);
     if (s->RelocIndex)
         ExFreePool(s->RelocIndex);
     if (s->PageProtect)

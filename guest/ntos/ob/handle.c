@@ -604,12 +604,16 @@ static void close_object_handle(PEPROCESS process, PVOID object)
     ObDereferenceObject(object);
 }
 
-static NTSTATUS close_in_table(PEPROCESS process, PHANDLE_TABLE table, ULONG_PTR index)
+static NTSTATUS close_in_table(PEPROCESS process, PHANDLE_TABLE table, ULONG_PTR index, BOOLEAN check_protect)
 {
     ULONG64 state = ObLockHandleTable(table);
     if (index >= table->Capacity || !table->Entries[index].Object) {
         ObUnlockHandleTable(table, state);
         return STATUS_INVALID_HANDLE;
+    }
+    if (check_protect && (table->Entries[index].Attributes & OBJ_PROTECT_CLOSE)) {
+        ObUnlockHandleTable(table, state);
+        return STATUS_HANDLE_NOT_CLOSABLE;
     }
     PVOID obj = table->Entries[index].Object;
     table->Entries[index].Object = nullptr;
@@ -630,13 +634,7 @@ NTSTATUS ObCloseHandle(HANDLE handle, KPROCESSOR_MODE mode)
     PHANDLE_TABLE table = table_for(handle, mode, &owner);
     ULONG_PTR index = HANDLE_TO_INDEX(handle);
     /* a protected handle stays open, though process exit still closes it. */
-    ULONG64 state = ObLockHandleTable(table);
-    BOOLEAN protected = index < table->Capacity && table->Entries[index].Object &&
-                        (table->Entries[index].Attributes & OBJ_PROTECT_CLOSE);
-    ObUnlockHandleTable(table, state);
-    if (protected)
-        return STATUS_HANDLE_NOT_CLOSABLE;
-    NTSTATUS status = close_in_table(owner, table, index);
+    NTSTATUS status = close_in_table(owner, table, index, TRUE);
     return status == STATUS_INVALID_HANDLE ? invalid_handle(handle, mode) : status;
 }
 
@@ -879,7 +877,7 @@ NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS ta
         ObDereferenceObject(object);
     }
     if (options & DUPLICATE_CLOSE_SOURCE)
-        close_in_table(source_process, &source_process->HandleTable, HANDLE_TO_INDEX(source));
+        close_in_table(source_process, &source_process->HandleTable, HANDLE_TO_INDEX(source), FALSE);
     return STATUS_SUCCESS;
 }
 

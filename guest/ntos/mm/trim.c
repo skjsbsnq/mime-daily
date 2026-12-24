@@ -138,10 +138,14 @@ static void worker(PVOID context)
         KiLogPrintf("mm: cannot make the memory condition events");
     update_conditions();
     for (;;) {
-        BOOLEAN poll = FsCacheHasBigIdle() || MmFreedSinceSweep() >= SWEEP_MIN_PAGES;
+        if (MmDiscardBatchDue())
+            MmDiscardBatchUnlocked();
+        BOOLEAN poll = FsCacheHasBigIdle() || MmFreedSinceSweep() >= SWEEP_MIN_PAGES || MmDiscardBatchDue();
         LARGE_INTEGER timeout;
         timeout.QuadPart = -(LONGLONG)TRIM_POLL_MS * 10000;
         KeWaitForSingleObject(&g_wake, Executive, KernelMode, FALSE, poll ? &timeout : nullptr);
+        if (MmDiscardBatchDue())
+            MmDiscardBatchUnlocked();
         ULONG level = __atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE);
         ULONG serial = __atomic_load_n(&HalSharedPage->memory_serial, __ATOMIC_ACQUIRE);
         g_level = level;

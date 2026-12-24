@@ -74,11 +74,28 @@ BOOLEAN MiProtectionIsValid(ULONG protect)
  * asks for more than the host can give.
  */
 static volatile LONG64 g_commit_pages, g_commit_peak;
-static volatile LONG64 g_resident_pages; /* private pages backed by memory, of every process. */
+/* per-CPU resident private page counters to avoid cache-line bouncing on concurrent fast faults. */
+static struct DECLSPEC_ALIGN(64) {
+    volatile LONG64 Count;
+} g_resident_cpu[MAXIMUM_PROCESSORS];
 
 void MiAddResident(LONG64 pages)
 {
-    __atomic_add_fetch(&g_resident_pages, pages, __ATOMIC_RELAXED);
+    ULONG cpu = KeGetCurrentProcessorNumber();
+    if (cpu >= MAXIMUM_PROCESSORS)
+        cpu = 0;
+    __atomic_add_fetch(&g_resident_cpu[cpu].Count, pages, __ATOMIC_RELAXED);
+}
+
+static LONG64 total_resident_pages(void)
+{
+    LONG64 sum = 0;
+    ULONG n = KeNumberProcessors ? KeNumberProcessors : 1;
+    if (n > MAXIMUM_PROCESSORS)
+        n = MAXIMUM_PROCESSORS;
+    for (ULONG i = 0; i < n; i++)
+        sum += __atomic_load_n(&g_resident_cpu[i].Count, __ATOMIC_RELAXED);
+    return sum > 0 ? sum : 0;
 }
 
 static LONG64 commit_limit(void)
@@ -89,7 +106,7 @@ static LONG64 commit_limit(void)
 /* what the machine has promised: the memory in use, the commit not touched yet, and what the host could not back. */
 static LONG64 committed(LONG64 charged)
 {
-    LONG64 resident = __atomic_load_n(&g_resident_pages, __ATOMIC_RELAXED);
+    LONG64 resident = total_resident_pages();
     LONG64 untouched = charged > resident ? charged - resident : 0;
     LONG64 in_use = (LONG64)(MmGetTotalPages() - MmGetFreePages());
     return untouched + in_use + (LONG64)MmGetUnbackablePages();
@@ -193,15 +210,28 @@ static ULONG vad_index(PMMADDRESS_SPACE as, PMMVAD vad)
     return vad_lower_bound(as, vad->StartVa);
 }
 
-PMMVAD MiFindVad(PMMADDRESS_SPACE as, ULONG_PTR va)
+static PMMVAD find_vad_readonly(PMMADDRESS_SPACE as, ULONG_PTR va)
 {
-    PMMVAD hint = as->Hint;
+    PMMVAD hint = __atomic_load_n(&as->Hint, __ATOMIC_RELAXED);
     if (hint && va >= hint->StartVa && va < hint->EndVa)
         return hint;
     ULONG i = vad_lower_bound(as, va);
     if (i >= as->VadCount || as->Spans[i].Start > va)
         return nullptr;
-    return as->Hint = as->Vads[i];
+    return as->Vads[i];
+}
+
+PMMVAD MiFindVad(PMMADDRESS_SPACE as, ULONG_PTR va)
+{
+    PMMVAD hint = __atomic_load_n(&as->Hint, __ATOMIC_RELAXED);
+    if (hint && va >= hint->StartVa && va < hint->EndVa)
+        return hint;
+    ULONG i = vad_lower_bound(as, va);
+    if (i >= as->VadCount || as->Spans[i].Start > va)
+        return nullptr;
+    PMMVAD vad = as->Vads[i];
+    __atomic_store_n(&as->Hint, vad, __ATOMIC_RELAXED);
+    return vad;
 }
 
 BOOLEAN MiRangeIsFree(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
@@ -428,22 +458,32 @@ static void code_log(PMMADDRESS_SPACE as, ULONG_PTR page)
     __atomic_store_n(&log->Written, n + 1, __ATOMIC_RELEASE);
 }
 
-/* works a table at a time so translations are flushed once per table. returns how many pages were committed. */
+/* batches PTE clears across tables so translations are flushed in larger runs. returns how many pages were committed. */
 static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    ULONG64 old[512];
+    ULONG64 old[512], freed[1024];
     PTE_CURSOR c = {as->Root, start, end};
     SIZE_T committed = 0, count;
-    ULONG_PTR va;
+    ULONG_PTR va, flush_start = 0, flush_end = 0;
+    ULONG n = 0;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
         BOOLEAN any = FALSE;
         for (SIZE_T i = 0; i < count; i++)
             any |= pte[i] != 0;
         if (!any)
             continue;
-        MiClearPtes(pte, va, count, as->Asid, old);
-        ULONG64 freed[512];
-        ULONG n = 0;
+        if (n + count > RTL_NUMBER_OF(freed)) {
+            if (flush_end > flush_start) {
+                MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
+                flush_start = flush_end = 0;
+            }
+            if (n) {
+                MmFreePages(freed, n);
+                n = 0;
+            }
+        }
+        MiClearPtesNoFlush(pte, va, count, old, &flush_start, &flush_end);
+        SIZE_T removed = 0;
         for (SIZE_T i = 0; i < count; i++) {
             ULONG64 e = old[i];
             committed += pte_committed(e);
@@ -453,13 +493,17 @@ static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
                 freed[n++] = e & MM_PTE_ADDR_MASK;
                 if (as->CommittedPages) {
                     as->CommittedPages--;
-                    MiAddResident(-1);
+                    removed++;
                 }
             }
         }
-        if (n)
-            MmFreePages(freed, n);
+        if (removed)
+            MiAddResident(-(LONG_PTR)removed);
     }
+    if (flush_end > flush_start)
+        MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
+    if (n)
+        MmFreePages(freed, n);
     return committed;
 }
 
@@ -513,12 +557,14 @@ static void apply_protection(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, U
     BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
     PTE_CURSOR c = {as->Root, start, end};
     SIZE_T count;
-    ULONG_PTR va;
+    ULONG_PTR va, flush_start = 0, flush_end = 0;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
         for (SIZE_T i = 0; i < count; i++)
             values[i] = reprotect_pte(vad, pte[i], protect, watch);
-        MiRewritePtes(pte, va, count, values, as->Asid);
+        MiRewritePtesNoFlush(pte, va, count, values, as->Asid, &flush_start, &flush_end);
     }
+    if (flush_end > flush_start)
+        MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
 }
 
 static NTSTATUS commit_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG protect)
@@ -545,10 +591,11 @@ static NTSTATUS commit_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, U
 /* the contents no longer matter, so the pages go back to demand zero. */
 static void reset_range(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    ULONG64 values[512], old[512];
+    ULONG64 values[512], old[512], freed[1024];
     PTE_CURSOR c = {as->Root, start, end};
     SIZE_T count;
-    ULONG_PTR va;
+    ULONG_PTR va, flush_start = 0, flush_end = 0;
+    ULONG n = 0;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
         BOOLEAN any = FALSE;
         for (SIZE_T i = 0; i < count; i++) {
@@ -562,21 +609,34 @@ static void reset_range(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
         }
         if (!any)
             continue;
-        MiRewritePtes(pte, va, count, values, as->Asid);
-        ULONG64 freed[512];
-        ULONG n = 0;
+        if (n + count > RTL_NUMBER_OF(freed)) {
+            if (flush_end > flush_start) {
+                MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
+                flush_start = flush_end = 0;
+            }
+            if (n) {
+                MmFreePages(freed, n);
+                n = 0;
+            }
+        }
+        MiRewritePtesNoFlush(pte, va, count, values, as->Asid, &flush_start, &flush_end);
+        SIZE_T removed = 0;
         for (SIZE_T i = 0; i < count; i++) {
             if ((old[i] & MM_PTE_VALID) && !(old[i] & MM_PTE_SW_SHARED)) {
                 freed[n++] = old[i] & MM_PTE_ADDR_MASK;
                 if (as->CommittedPages) {
                     as->CommittedPages--;
-                    MiAddResident(-1);
+                    removed++;
                 }
             }
         }
-        if (n)
-            MmFreePages(freed, n);
+        if (removed)
+            MiAddResident(-(LONG_PTR)removed);
     }
+    if (flush_end > flush_start)
+        MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
+    if (n)
+        MmFreePages(freed, n);
 }
 
 NTSTATUS MmCreateAddressSpace(PMMADDRESS_SPACE as)
@@ -1138,7 +1198,7 @@ NTSTATUS MiProtectVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG pr
 static BOOLEAN query_region(PMMADDRESS_SPACE as, ULONG_PTR va, PMEMORY_BASIC_INFORMATION info, SIZE_T budget)
 {
     memset(info, 0, sizeof(*info));
-    PMMVAD vad = MiFindVad(as, va);
+    PMMVAD vad = find_vad_readonly(as, va);
     if (!vad) {
         ULONG i = vad_lower_bound(as, va);
         ULONG_PTR next = i < as->VadCount ? as->Spans[i].Start : MM_HIGHEST_USER_ADDRESS + 1;
@@ -1393,7 +1453,7 @@ static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR pag
  */
 static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BOOLEAN execute)
 {
-    PMMVAD vad = MiFindVad(as, page);
+    PMMVAD vad = find_vad_readonly(as, page);
     if (!vad || (vad->Flags & MM_VAD_PLACEHOLDER))
         return FALSE;
     ULONG64 *pte = MiWalk(as->Root, page, FALSE, 3);

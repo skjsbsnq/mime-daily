@@ -95,6 +95,8 @@ static void fault_init(void)
 static bool fault_hits(const char *path)
 {
     pthread_once(&g_fault_once, fault_init);
+    if (!g_fault_count)
+        return false;
     size_t have = strlen(path);
     for (unsigned i = 0; i < g_fault_count; i++) {
         size_t want = strlen(g_fault[i].text);
@@ -171,18 +173,47 @@ static struct timespec filetime_to_ts(uint64_t filetime)
 /* names windows keeps both hidden and system, which no unix file mode says. */
 static bool system_name(const char *path, const char *name)
 {
-    static const char *const names[] = {"$Recycle.Bin", "System Volume Information", "Documents and Settings",
-                                        "pagefile.sys", "hiberfil.sys", "swapfile.sys", "DumpStack.log.tmp",
-                                        "Application Data", "Local Settings", "My Documents", "My Music",
-                                        "My Pictures", "My Videos", "NetHood", "PrintHood", "Recent", "SendTo",
-                                        "Templates", "Start Menu", "Cookies", "All Users", "Default User", "Default"};
-    static const char config[] = "Windows/System32/config";
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-        if (!strcasecmp(name, names[i]))
+    unsigned char c = (unsigned char)name[0];
+    if (c >= 'A' && c <= 'Z')
+        c = (unsigned char)(c + ('a' - 'A'));
+    switch (c) {
+    case '$':
+        return !strcasecmp(name, "$Recycle.Bin");
+    case 'a':
+        return !strcasecmp(name, "Application Data") || !strcasecmp(name, "All Users");
+    case 'c':
+        if (!strcasecmp(name, "Cookies"))
             return true;
-    /* the hive folder is hidden too, and only that one is called config. */
-    size_t length = strlen(path), tail = sizeof(config) - 1;
-    return length > tail && !strcasecmp(path + length - tail, config);
+        if (!strcasecmp(name, "config")) {
+            static const char config[] = "Windows/System32/config";
+            size_t length = strlen(path), tail = sizeof(config) - 1;
+            return length > tail && !strcasecmp(path + length - tail, config);
+        }
+        return false;
+    case 'd':
+        return !strcasecmp(name, "Documents and Settings") || !strcasecmp(name, "DumpStack.log.tmp") ||
+               !strcasecmp(name, "Default User") || !strcasecmp(name, "Default");
+    case 'h':
+        return !strcasecmp(name, "hiberfil.sys");
+    case 'l':
+        return !strcasecmp(name, "Local Settings");
+    case 'm':
+        return !strcasecmp(name, "My Documents") || !strcasecmp(name, "My Music") ||
+               !strcasecmp(name, "My Pictures") || !strcasecmp(name, "My Videos");
+    case 'n':
+        return !strcasecmp(name, "NetHood");
+    case 'p':
+        return !strcasecmp(name, "pagefile.sys") || !strcasecmp(name, "PrintHood");
+    case 'r':
+        return !strcasecmp(name, "Recent");
+    case 's':
+        return !strcasecmp(name, "System Volume Information") || !strcasecmp(name, "swapfile.sys") ||
+               !strcasecmp(name, "SendTo") || !strcasecmp(name, "Start Menu");
+    case 't':
+        return !strcasecmp(name, "Templates");
+    default:
+        return false;
+    }
 }
 
 static void fill_info(const MimeFsStat *s, const char *path, int fd, const char *name, MimeFsInfo *info)

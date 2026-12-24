@@ -342,6 +342,26 @@ static void discard_free(BOOLEAN idle)
 }
 
 static BOOLEAN g_sweep_woken;
+static volatile LONG g_batch_woken;
+
+static void wake_discard_batch(void)
+{
+    if (__atomic_load_n(&g_freed_since_discard, __ATOMIC_RELAXED) >= DISCARD_BATCH &&
+        __atomic_exchange_n(&g_batch_woken, 1, __ATOMIC_ACQ_REL) == 0)
+        MmTrimInterrupt();
+}
+
+BOOLEAN MmDiscardBatchDue(void)
+{
+    return __atomic_load_n(&g_freed_since_discard, __ATOMIC_RELAXED) >= DISCARD_BATCH;
+}
+
+void MmDiscardBatchUnlocked(void)
+{
+    __atomic_store_n(&g_batch_woken, 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_freed_since_discard, __ATOMIC_RELAXED) >= DISCARD_BATCH)
+        report_free(g_discard_min_order, DISCARD_PASS_BYTES, FALSE, TRUE);
+}
 
 BOOLEAN MmDiscardIdleDue(void)
 {
@@ -653,8 +673,7 @@ void MmFreeZeroedPagesQuiet(const ULONG64 *pages, ULONG count)
 void MmFreePages(const ULONG64 *pages, ULONG count)
 {
     free_pages(pages, count, FALSE);
-    if (g_freed_since_discard >= DISCARD_BATCH)
-        discard_free(FALSE);
+    wake_discard_batch();
 }
 
 void MmFreePage(ULONG64 pa)
@@ -755,8 +774,7 @@ void MmFreeContiguous(ULONG64 pa, SIZE_T pages)
     }
     __atomic_add_fetch(&g_freed_since_discard, freed, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_freed_since_sweep, freed, __ATOMIC_RELAXED);
-    if (g_freed_since_discard >= DISCARD_BATCH)
-        discard_free(FALSE);
+    wake_discard_batch();
 }
 
 SIZE_T MmGetFreePages(void)

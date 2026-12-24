@@ -163,19 +163,21 @@ NTSTATUS NTAPI NtGdiMimeVkFree(PVOID base)
 {
     UserEnter();
     W32VK *v = process_vk();
-    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    VK_BLOCK *found = nullptr;
     for (VK_BLOCK **link = v ? &v->Blocks : nullptr; link && *link; link = &(*link)->Next) {
         VK_BLOCK *b = *link;
         if (b->User == base) {
             *link = b->Next;
-            free_block(b, TRUE);
-            W32Free(b);
-            status = STATUS_SUCCESS;
+            found = b;
             break;
         }
     }
     UserLeave();
-    return status;
+    if (!found)
+        return STATUS_INVALID_PARAMETER;
+    free_block(found, TRUE);
+    W32Free(found);
+    return STATUS_SUCCESS;
 }
 
 /*

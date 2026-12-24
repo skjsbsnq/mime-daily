@@ -882,7 +882,8 @@ static bool handle_io(MimeVcpu *vcpu)
     struct kvm_regs *r = &run->s.regs.regs;
     uint64_t regs[8] = {r->rax, r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9, 0};
     vcpu->exits_hvc[regs[0] & 63]++;
-    uint64_t number = regs[0] & 255, started = __rdtsc();
+    uint64_t number = regs[0] & 255;
+    uint64_t started = g_profiling ? __rdtsc() : 0;
     uint64_t wait_rip = r->rip, wait_rsp = r->rsp;
     mime_hcall_dispatch(vcpu, regs);
     if (number == 0xa) {
@@ -890,7 +891,8 @@ static bool handle_io(MimeVcpu *vcpu)
         vcpu->wait_rsp = wait_rsp;
     }
     vcpu->hvc_calls[number]++;
-    vcpu->hvc_ticks[number] += __rdtsc() - started;
+    if (g_profiling)
+        vcpu->hvc_ticks[number] += __rdtsc() - started;
     r->rax = regs[0];
     r->rdx = regs[1];
     run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
@@ -945,16 +947,21 @@ static void *vcpu_main(void *arg)
     else
         set_entry_regs(vcpu, vcpu->start_pc, vcpu->start_x0, vcpu->start_sp);
 
-    struct kvm_regs previous = vcpu->run->s.regs.regs;
-    struct kvm_sregs previous_sregs = vcpu->run->s.regs.sregs;
+    uint64_t prev_rip = vcpu->run->s.regs.regs.rip;
+    uint64_t prev_rsp = vcpu->run->s.regs.regs.rsp;
+    uint64_t prev_cr2 = vcpu->run->s.regs.sregs.cr2;
+    uint64_t prev_cr3 = vcpu->run->s.regs.sregs.cr3;
     for (;;) {
         if (__atomic_load_n(&vcpu->stop_snapshot, __ATOMIC_ACQUIRE) == MIME_SNAPSHOT_REQUESTED)
             capture_stop_snapshot(vcpu);
         if (vm->stopping)
             break;
-        previous = vcpu->run->s.regs.regs;
-        if (!vm->triple_event)
-            previous_sregs = vcpu->run->s.regs.sregs;
+        prev_rip = vcpu->run->s.regs.regs.rip;
+        prev_rsp = vcpu->run->s.regs.regs.rsp;
+        if (!vm->triple_event) {
+            prev_cr2 = vcpu->run->s.regs.sregs.cr2;
+            prev_cr3 = vcpu->run->s.regs.sregs.cr3;
+        }
         int r = ioctl(vcpu->fd, KVM_RUN, 0);
         vcpu->exits_total++;
         if (r != 0) {
@@ -1014,13 +1021,18 @@ static void *vcpu_main(void *arg)
             break;
         case KVM_EXIT_TRIPLE_FAULT:
         case KVM_EXIT_SHUTDOWN: {
-            if (vm->triple_event)
-                ioctl(vcpu->fd, KVM_GET_SREGS, &previous_sregs);
+            if (vm->triple_event) {
+                struct kvm_sregs sregs = {};
+                if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) == 0) {
+                    prev_cr2 = sregs.cr2;
+                    prev_cr3 = sregs.cr3;
+                }
+            }
             uint8_t *xtrace = vm->ram + 0x2000 + (size_t)vcpu->index * 256;
             dump_state(vcpu, "guest triple fault");
             mime_error("  before the reset: rip %#llx rsp %#llx cr2 %#llx cr3 %#llx",
-                       (unsigned long long)previous.rip, (unsigned long long)previous.rsp,
-                       (unsigned long long)previous_sregs.cr2, (unsigned long long)previous_sregs.cr3);
+                       (unsigned long long)prev_rip, (unsigned long long)prev_rsp,
+                       (unsigned long long)prev_cr2, (unsigned long long)prev_cr3);
             mime_error("  last lock wait: rip %#llx rsp %#llx", (unsigned long long)vcpu->wait_rip,
                        (unsigned long long)vcpu->wait_rsp);
             for (int slot = 0; slot < 4; slot++) {

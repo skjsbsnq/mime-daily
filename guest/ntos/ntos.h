@@ -964,6 +964,8 @@ ULONG64 MmGetAllocationFailures(void);
 void MmReturnCredit(void);
 void MmDiscardIdle(void); /* idle loop, interrupts disabled: hands freed memory back to the host. */
 BOOLEAN MmDiscardIdleDue(void); /* whether MmDiscardIdle has work, asked without the kernel lock. */
+BOOLEAN MmDiscardBatchDue(void); /* whether background trim should hand back a batch of freed blocks. */
+void MmDiscardBatchUnlocked(void); /* called from trim worker without holding address-space or kernel locks. */
 ULONG64 MmReleaseFreeMemory(void); /* a trim: every free page to the host, returns the bytes it dropped. */
 SIZE_T MmFreedSinceSweep(void);    /* pages freed since every free page was last handed back. */
 ULONG64 MmGetReleasedBytes(void);  /* the total of what the host dropped since boot. */
@@ -978,6 +980,10 @@ void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global);
 void MiFlushTlbRange(ULONG_PTR va, SIZE_T pages, USHORT asid);
 void MiRewritePtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *values, USHORT asid);
 void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 *old);
+void MiRewritePtesNoFlush(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *values, USHORT asid,
+                          ULONG_PTR *flush_start, ULONG_PTR *flush_end);
+void MiClearPtesNoFlush(ULONG64 *pte, ULONG_PTR va, SIZE_T count, ULONG64 *old,
+                        ULONG_PTR *flush_start, ULONG_PTR *flush_end);
 void MiUnmapSystemPages(PVOID base, SIZE_T pages, BOOLEAN release);
 void MiUpgradePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid);
 void MiFlushTlbAsid(USHORT asid);
