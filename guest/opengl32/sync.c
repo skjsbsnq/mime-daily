@@ -105,9 +105,9 @@ GLAPI GLenum APIENTRY glClientWaitSync(GLsync handle, GLbitfield flags, GLuint64
         if (elapsed >= timeout)
             return GL_TIMEOUT_EXPIRED;
         GLuint64 remaining = timeout - elapsed;
-        ULONG milliseconds = remaining >= 1000000000ull ? 1000 : (ULONG)((remaining + 999999) / 1000000);
-        NTSTATUS status = NtGdiMimeGpuWait(fence, milliseconds);
-        if (status == STATUS_DEVICE_REMOVED || status == STATUS_INVALID_DEVICE_STATE)
+        ULONG ticks = remaining >= 1000000000ull ? 10000000 : (ULONG)((remaining + 99) / 100);
+        NTSTATUS status = NtGdiMimeGpuWait(fence, ticks);
+        if (!NT_SUCCESS(status) && status != STATUS_TIMEOUT)
             return GL_WAIT_FAILED;
     }
     return GL_CONDITION_SATISFIED;

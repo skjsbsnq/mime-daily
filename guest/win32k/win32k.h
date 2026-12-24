@@ -1355,6 +1355,7 @@ void VkFreeProcess(W32PROCESS *p);
 /* the kicks the kernel asks for before it takes any lock, see W32FastService. */
 BOOLEAN VkFastKick(ULONG64 *result);
 BOOLEAN GpuFastKick(ULONG64 *result);
+NTSTATUS GpuWaitEvent(PKEVENT event, PKEVENT interrupt, ULONG64 deadline, ULONG *sleeps);
 void AudioFreeProcess(W32PROCESS *p);
 void GfxShareFreeProcess(W32PROCESS *p);
 void HostSetCursor(ULONG cursor);

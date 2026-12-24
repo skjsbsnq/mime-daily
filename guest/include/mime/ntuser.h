@@ -755,7 +755,7 @@ typedef struct MIME_GPU_SURFACE {
 W32KAPI NTSTATUS NTAPI NtGdiMimeGpuOpen(PVOID *base, PULONG size);
 W32KAPI NTSTATUS NTAPI NtGdiMimeGpuAddBlock(ULONG size, PVOID *base, PULONG index);
 W32KAPI NTSTATUS NTAPI NtGdiMimeGpuKick(void);
-W32KAPI NTSTATUS NTAPI NtGdiMimeGpuWait(ULONG64 fence, ULONG timeout_ms);
+W32KAPI NTSTATUS NTAPI NtGdiMimeGpuWait(ULONG64 fence, ULONG timeout_100ns);
 W32KAPI BOOL NTAPI NtGdiMimeGpuGetSurface(HDC dc, MIME_GPU_SURFACE *surface);
 
 /* the process's audio output streams, see mime/audio.h. */
@@ -774,7 +774,7 @@ W32KAPI NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base);
 W32KAPI NTSTATUS NTAPI NtGdiMimeVkAlloc(SIZE_T size, PVOID *base, PULONG64 pa);
 W32KAPI NTSTATUS NTAPI NtGdiMimeVkFree(PVOID base);
 W32KAPI NTSTATUS NTAPI NtGdiMimeVkKick(void);
-W32KAPI NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms);
+W32KAPI NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_100ns);
 
 /* shared direct3d resources and fences, see mime/gfxshare.h. */
 W32KAPI NTSTATUS NTAPI NtGdiMimeGfxShare(ULONG op, PVOID arguments);

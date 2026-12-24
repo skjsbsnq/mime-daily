@@ -299,6 +299,7 @@ BOOLEAN BltSurface(SURFACE *dst, const REGION *clip, LONG dx, LONG dy, LONG widt
 BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, SURFACE *src, const RECT *src_rect,
                        DWORD rop, int mode)
 {
+    (void)mode;
     LONG dw = dst_rect->right - dst_rect->left, dh = dst_rect->bottom - dst_rect->top;
     LONG sw = src_rect->right - src_rect->left, sh = src_rect->bottom - src_rect->top;
     if (!dw || !dh || !sw || !sh)
@@ -306,44 +307,63 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
     UCHAR code = (UCHAR)(rop >> 16);
     RECT target = {W32Min(dst_rect->left, dst_rect->right), W32Min(dst_rect->top, dst_rect->bottom),
                    W32Max(dst_rect->left, dst_rect->right), W32Max(dst_rect->top, dst_rect->bottom)};
-    BOOLEAN fast32 = dst->Bpp == 32 && src->Bpp == 32 && code == 0xCC && SurfaceEnsureBits(dst) && SurfaceEnsureBits(src);
+    BOOLEAN fast32 = dst->Bpp == 32 && src->Bpp == 32 && code == 0xCC && dw > 0 && dh > 0 && sw > 0 && sh > 0 &&
+                     src_rect->left >= 0 && src_rect->top >= 0 && src_rect->right <= src->Width &&
+                     src_rect->bottom <= src->Height && SurfaceEnsureBits(dst) && SurfaceEnsureBits(src);
     ULONG force_alpha = (dst->Flags & SURF_DEVICE) ? 0xFF000000u : 0;
     for (ULONG i = 0; i < clip->Count; i++) {
         RECT r;
         if (!RectIntersect(&r, &clip->Rects[i], &target))
             continue;
         if (fast32) {
+            if (dw == sw && dh == sh) {
+                LONG dx_off = src_rect->left - dst_rect->left;
+                LONG dy_off = src_rect->top - dst_rect->top;
+                SIZE_T bytes = (SIZE_T)(r.right - r.left) * 4;
+                if (!force_alpha && src != dst) {
+                    for (LONG y = r.top; y < r.bottom; y++) {
+                        PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
+                        const ULONG *s_row =
+                            (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride) + (r.left + dx_off);
+                        memcpy(d_row, s_row, bytes);
+                    }
+                } else if (!force_alpha) {
+                    for (LONG y = r.top; y < r.bottom; y++) {
+                        PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
+                        const ULONG *s_row =
+                            (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride) + (r.left + dx_off);
+                        memmove(d_row, s_row, bytes);
+                    }
+                } else {
+                    for (LONG y = r.top; y < r.bottom; y++) {
+                        PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
+                        const ULONG *s_row =
+                            (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride) + (r.left + dx_off);
+                        for (LONG x = r.right - r.left - 1; x >= 0; x--)
+                            d_row[x] = s_row[x] | force_alpha;
+                    }
+                }
+                continue;
+            }
+            /* nearest sample at the destination pixel center with a fixed point source step. */
+            ULONG64 step_num = 2ull * (ULONG64)(ULONG)sw, den = 2ull * (ULONG64)(ULONG)dw;
+            ULONG64 inc_q = step_num / den, inc_r = step_num % den;
+            LONG64 start = (LONG64)r.left - dst_rect->left;
+            ULONG64 num = (ULONG64)(2 * start + 1) * (ULONG64)(ULONG)sw;
+            ULONG64 q = num / den, rem = num % den;
             for (LONG y = r.top; y < r.bottom; y++) {
                 LONG64 fy = ((LONG64)(2 * (y - dst_rect->top) + 1) * sh) / (2 * (LONG64)dh);
                 LONG syy = src_rect->top + (LONG)fy;
-                if (syy < 0 || syy >= src->Height)
-                    continue;
-                const ULONG *srow = (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride);
-                ULONG *drow = (ULONG *)(dst->Bits + (LONG_PTR)y * dst->Stride);
-                if (sw == dw && dw > 0) {
-                    LONG sx0 = src_rect->left + (r.left - dst_rect->left);
-                    LONG x0 = r.left, x1 = r.right;
-                    if (sx0 < 0) {
-                        x0 += -sx0;
-                        sx0 = 0;
-                    }
-                    if (sx0 + (x1 - x0) > src->Width)
-                        x1 = x0 + (src->Width - sx0);
-                    if (x1 > x0) {
-                        if (!force_alpha) {
-                            memcpy(drow + x0, srow + sx0, (SIZE_T)(x1 - x0) * 4);
-                        } else {
-                            for (LONG x = x0, sx = sx0; x < x1; x++, sx++)
-                                drow[x] = srow[sx] | 0xFF000000u;
-                        }
-                    }
-                } else {
-                    for (LONG x = r.left; x < r.right; x++) {
-                        LONG64 fx = ((LONG64)(2 * (x - dst_rect->left) + 1) * sw) / (2 * (LONG64)dw);
-                        LONG sxx = src_rect->left + (LONG)fx;
-                        if (sxx < 0 || sxx >= src->Width)
-                            continue;
-                        drow[x] = srow[sxx] | force_alpha;
+                PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+                const ULONG *s_row = (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride) + src_rect->left;
+                ULONG64 col_q = q, col_rem = rem;
+                for (LONG x = r.left; x < r.right; x++) {
+                    d_row[x] = s_row[col_q] | force_alpha;
+                    col_q += inc_q;
+                    col_rem += inc_r;
+                    if (col_rem >= den) {
+                        col_rem -= den;
+                        col_q++;
                     }
                 }
             }
@@ -374,6 +394,23 @@ static inline UCHAR div255(ULONG v)
     return (UCHAR)((v + 1 + (v >> 8)) >> 8);
 }
 
+/* source-over for one pixel; the destination share keeps the local div255 rounding. */
+static inline ULONG blend_pixel_over(ULONG d, ULONG sb, ULONG sg, ULONG sr, ULONG sa)
+{
+    ULONG inv = 255u - sa;
+    ULONG ob = sb + div255((d & 0xFFu) * inv);
+    ULONG og = sg + div255(((d >> 8) & 0xFFu) * inv);
+    ULONG orr = sr + div255(((d >> 16) & 0xFFu) * inv);
+    ULONG oa = sa + div255((d >> 24) * inv);
+    if (ob > 255u)
+        ob = 255u;
+    if (og > 255u)
+        og = 255u;
+    if (orr > 255u)
+        orr = 255u;
+    return (oa << 24) | (orr << 16) | (og << 8) | ob;
+}
+
 BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, SURFACE *src, const RECT *src_rect,
                           BLENDFUNCTION blend)
 {
@@ -383,6 +420,8 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
         return FALSE;
     BOOLEAN per_pixel = (blend.AlphaFormat & AC_SRC_ALPHA) && src->Bpp == 32;
     ULONG constant = blend.SourceConstantAlpha;
+    if (constant == 0 && per_pixel)
+        return TRUE;
     BOOLEAN fast32 = dst->Bpp == 32 && src->Bpp == 32 && SurfaceEnsureBits(dst) && SurfaceEnsureBits(src);
     ULONG force_alpha = (dst->Flags & SURF_DEVICE) ? 0xFF000000u : 0;
     for (ULONG i = 0; i < clip->Count; i++) {
@@ -391,16 +430,75 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
             continue;
         if (fast32 && src_rect->left >= 0 && src_rect->top >= 0 &&
             src_rect->right <= src->Width && src_rect->bottom <= src->Height) {
+            if (dw == sw && dh == sh) {
+                LONG dx_off = src_rect->left - dst_rect->left;
+                LONG dy_off = src_rect->top - dst_rect->top;
+                if (per_pixel && constant == 255) {
+                    for (LONG y = r.top; y < r.bottom; y++) {
+                        PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+                        const ULONG *s_row = (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride);
+                        for (LONG x = r.left; x < r.right; x++) {
+                            ULONG s = s_row[x + dx_off];
+                            ULONG sa = s >> 24;
+                            if (!sa)
+                                continue;
+                            if (sa == 255) {
+                                d_row[x] = s | force_alpha;
+                                continue;
+                            }
+                            d_row[x] = blend_pixel_over(d_row[x], s & 0xFFu, (s >> 8) & 0xFFu, (s >> 16) & 0xFFu, sa) |
+                                       force_alpha;
+                        }
+                    }
+                    continue;
+                }
+                if (!per_pixel && constant == 255) {
+                    for (LONG y = r.top; y < r.bottom; y++) {
+                        PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+                        const ULONG *s_row = (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride);
+                        for (LONG x = r.left; x < r.right; x++)
+                            d_row[x] = s_row[x + dx_off] | 0xFF000000u;
+                    }
+                    continue;
+                }
+                for (LONG y = r.top; y < r.bottom; y++) {
+                    PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+                    const ULONG *s_row = (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride);
+                    for (LONG x = r.left; x < r.right; x++) {
+                        ULONG s = s_row[x + dx_off];
+                        ULONG sb = div255((s & 0xFFu) * constant);
+                        ULONG sg = div255(((s >> 8) & 0xFFu) * constant);
+                        ULONG sr = div255(((s >> 16) & 0xFFu) * constant);
+                        ULONG sa = per_pixel ? div255((s >> 24) * constant) : div255(255 * constant);
+                        if (sa == 0 && per_pixel)
+                            continue;
+                        d_row[x] = blend_pixel_over(d_row[x], sb, sg, sr, sa) | force_alpha;
+                    }
+                }
+                continue;
+            }
+            /* nearest sample at the destination pixel center with a fixed point source step. */
+            ULONG64 den = 2ull * (ULONG64)(ULONG)dw, step = 2ull * (ULONG64)(ULONG)sw;
+            ULONG64 inc_q = step / den, inc_r = step % den;
+            LONG64 start = (LONG64)r.left - dst_rect->left;
+            ULONG64 num = (ULONG64)(2 * start + 1) * (ULONG64)(ULONG)sw;
+            ULONG64 col_q = num / den, col_rem = num % den;
             for (LONG y = r.top; y < r.bottom; y++) {
-                LONG syy = src_rect->top + (sh==dh ? y-dst_rect->top : sh==1 ? 0 :
-                    (LONG)(((LONG64)(2*(y-dst_rect->top)+1)*sh)/(2*(LONG64)dh)));
-                const ULONG *srow = (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride);
+                LONG syy = src_rect->top + (sh == dh ? y - dst_rect->top
+                                                     : sh == 1 ? 0
+                                                               : (LONG)(((LONG64)(2 * (y - dst_rect->top) + 1) * sh) /
+                                                                        (2 * (LONG64)dh)));
+                const ULONG *srow = (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride) + src_rect->left;
                 ULONG *drow = (ULONG *)(dst->Bits + (LONG_PTR)y * dst->Stride);
-                LONG sxx = src_rect->left + (r.left - dst_rect->left);
-                for (LONG x = r.left; x < r.right; x++, sxx++) {
-                    LONG sample=sw==dw?sxx:src_rect->left+(sw==1?0:
-                        (LONG)(((LONG64)(2*(x-dst_rect->left)+1)*sw)/(2*(LONG64)dw)));
-                    ULONG s = srow[sample];
+                ULONG64 q = col_q, rem = col_rem;
+                for (LONG x = r.left; x < r.right; x++) {
+                    ULONG s = srow[q];
+                    q += inc_q;
+                    rem += inc_r;
+                    if (rem >= den) {
+                        rem -= den;
+                        q++;
+                    }
                     ULONG sa = per_pixel ? s >> 24 : 255;
                     if (constant == 255 && sa == 255) {
                         drow[x] = s | 0xFF000000u;
@@ -463,10 +561,34 @@ void DrawCoverage(SURFACE *s, const REGION *clip, LONG x, LONG y, const UCHAR *c
 {
     RECT box = {x, y, x + width, y + height};
     ULONG cr = (pixel >> 16) & 0xFF, cg = (pixel >> 8) & 0xFF, cb = pixel & 0xFF;
+    BOOLEAN fast32 = s->Bpp == 32 && s->Bits != nullptr;
+    ULONG force_alpha = (s->Flags & SURF_DEVICE) ? 0xFF000000u : 0;
     for (ULONG i = 0; i < clip->Count; i++) {
         RECT r;
         if (!RectIntersect(&r, &clip->Rects[i], &box))
             continue;
+        if (fast32) {
+            for (LONG yy = r.top; yy < r.bottom; yy++) {
+                const UCHAR *cov = coverage + (yy - y) * stride;
+                PULONG d_row = (PULONG)(s->Bits + (LONG_PTR)yy * s->Stride);
+                for (LONG xx = r.left; xx < r.right; xx++) {
+                    ULONG a = cov[xx - x];
+                    if (!a)
+                        continue;
+                    if (a == 255) {
+                        d_row[xx] = pixel | force_alpha;
+                        continue;
+                    }
+                    ULONG d = d_row[xx];
+                    ULONG inv = 255 - a;
+                    ULONG nb = div255(cb * a + (d & 0xFF) * inv);
+                    ULONG ng = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                    ULONG nr = div255(cr * a + ((d >> 16) & 0xFF) * inv);
+                    d_row[xx] = (force_alpha ? force_alpha : (d & 0xFF000000u)) | (nr << 16) | (ng << 8) | nb;
+                }
+            }
+            continue;
+        }
         for (LONG yy = r.top; yy < r.bottom; yy++) {
             const UCHAR *cov = coverage + (yy - y) * stride;
             for (LONG xx = r.left; xx < r.right; xx++) {
@@ -525,10 +647,37 @@ static void draw_subpixel(SURFACE *s, const REGION *clip, LONG x, LONG y, const 
     /* the stripes run left to right, red first unless the panel is the other way round. */
     int stripe_r = orientation ? 0 : 2, stripe_b = orientation ? 2 : 0;
     RECT box = {x, y, x + width, y + height};
+    BOOLEAN fast32 = s->Bpp == 32 && s->Bits != nullptr;
+    ULONG force_alpha = (s->Flags & SURF_DEVICE) ? 0xFF000000u : 0;
     for (ULONG i = 0; i < clip->Count; i++) {
         RECT r;
         if (!RectIntersect(&r, &clip->Rects[i], &box))
             continue;
+        if (fast32) {
+            for (LONG yy = r.top; yy < r.bottom; yy++) {
+                const UCHAR *row = levels + (SIZE_T)(yy - y) * (SIZE_T)width * 3;
+                PULONG d_row = (PULONG)(s->Bits + (LONG_PTR)yy * s->Stride);
+                for (LONG xx = r.left; xx < r.right; xx++) {
+                    const UCHAR *k = row + (SIZE_T)(xx - x) * 3;
+                    if (!(k[0] | k[1] | k[2]))
+                        continue;
+                    ULONG d = d_row[xx];
+                    ULONG keep = force_alpha ? force_alpha : (d & 0xFF000000u);
+                    if (k[0] == 6 && k[1] == 6 && k[2] == 6) {
+                        d_row[xx] = keep | (pixel & 0xFFFFFF);
+                        continue;
+                    }
+                    LONG dr = g_ct_linear[(d >> 16) & 0xFF], dg = g_ct_linear[(d >> 8) & 0xFF],
+                         db = g_ct_linear[d & 0xFF];
+                    LONG nr = dr + (LONG)(((LONG64)weight[k[stripe_r]] * (fg[0] - dr) + 0x80000) >> 20);
+                    LONG ng = dg + (LONG)(((LONG64)weight[k[1]] * (fg[1] - dg) + 0x80000) >> 20);
+                    LONG nb = db + (LONG)(((LONG64)weight[k[stripe_b]] * (fg[2] - db) + 0x80000) >> 20);
+                    d_row[xx] = keep | ((ULONG)g_ct_encoded[nr] << 16) | ((ULONG)g_ct_encoded[ng] << 8) |
+                                g_ct_encoded[nb];
+                }
+            }
+            continue;
+        }
         for (LONG yy = r.top; yy < r.bottom; yy++) {
             const UCHAR *row = levels + (SIZE_T)(yy - y) * (SIZE_T)width * 3;
             for (LONG xx = r.left; xx < r.right; xx++) {

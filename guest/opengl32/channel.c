@@ -218,8 +218,8 @@ void gl_wait(uint64_t fence)
 #endif
     }
     while (!gl_fence_done(fence)) {
-        NTSTATUS s = NtGdiMimeGpuWait(fence, 1000);
-        if (s == STATUS_DEVICE_REMOVED || s == STATUS_INVALID_DEVICE_STATE)
+        NTSTATUS s = NtGdiMimeGpuWait(fence, 10000000);
+        if (!NT_SUCCESS(s) && s != STATUS_TIMEOUT)
             return;
     }
 }

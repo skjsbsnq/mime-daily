@@ -313,6 +313,7 @@ CASES = {
     "section-reserve-view": ["kernel32", "ntdll"],
     "reserve-object": ["kernel32"],
     "section-bulk-write": ["kernel32"],
+    "gdi-fast32-contract": ["kernel32", "gdi32"],
     "winhttp-autoproxy-cache": ["kernel32", "ws2_32", "winhttp"],
     "rbutton-contextmenu": ["kernel32", "user32"],
     "vfs-deferred-open": ["kernel32", "advapi32"],

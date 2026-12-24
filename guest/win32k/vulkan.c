@@ -62,7 +62,7 @@ static NTSTATUS alloc_block(VK_BLOCK *b, SIZE_T size)
 static W32VK *process_vk(void)
 {
     W32PROCESS *p = PsGetProcessWin32Process(PsGetCurrentProcess());
-    return p ? p->Vk : nullptr;
+    return p ? __atomic_load_n(&p->Vk, __ATOMIC_ACQUIRE) : nullptr;
 }
 
 static NTSTATUS copy_user_ptr(PVOID *dst, PVOID value)
@@ -204,11 +204,11 @@ NTSTATUS NTAPI NtGdiMimeVkKick(void)
 }
 
 /* wait for the host count of reached semaphore values to change. */
-static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms, PKEVENT interrupt)
+static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_100ns, PKEVENT interrupt)
 {
     PKEVENT event = HalMimeGetGpuEvent();
-    PVOID objects[] = {event, interrupt};
-    ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
+    ULONG64 deadline = timeout_100ns == 0xFFFFFFFF ? UINT64_MAX : KeQueryInterruptTime() + timeout_100ns;
+    ULONG sleeps = 0;
     for (;;) {
         if (__atomic_load_n(&h->events, __ATOMIC_ACQUIRE) != seen)
             return STATUS_SUCCESS;
@@ -217,17 +217,8 @@ static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms, PKEVEN
         KeClearEvent(event);
         if (__atomic_load_n(&h->events, __ATOMIC_SEQ_CST) != seen)
             return STATUS_SUCCESS;
-        ULONGLONG now = KeQueryInterruptTime();
-        if (timeout_ms != 0xFFFFFFFF && now >= deadline)
-            return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = timeout_ms == 0xFFFFFFFF || deadline - now > 100000
-                                      ? -100000 : -(LONGLONG)(deadline - now)};
-        NTSTATUS s = interrupt ? KeWaitForMultipleObjects(2, objects, WaitAny, UserRequest, UserMode, FALSE,
-                                                           &t, nullptr)
-                               : KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
-        if (interrupt && s == STATUS_WAIT_0 + 1)
-            return STATUS_ALERTED;
-        if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
+        NTSTATUS s = GpuWaitEvent(event, interrupt, deadline, &sleeps);
+        if (s != STATUS_SUCCESS)
             return s;
     }
 }
@@ -235,8 +226,9 @@ static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms, PKEVEN
 /*
  * wait for the host to execute serial. it interrupts when done passes wait_serial; a short timeout covers another
  * thread clearing the shared event. MVK_WAIT_EVENTS instead waits for the reached-semaphore count.
+ * timeout_100ns is in 100 ns units; 0xFFFFFFFF means no deadline.
  */
-NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms)
+NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_100ns)
 {
     W32VK *v = process_vk();
     if (!v)
@@ -256,34 +248,35 @@ NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms)
         status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)request.interrupt, SYNCHRONIZE, ExEventObjectType,
                                            UserMode, (PVOID *)&interrupt, nullptr);
         if (NT_SUCCESS(status)) {
-            status = wait_events(h, request.seen, timeout_ms, interrupt);
+            status = wait_events(h, request.seen, timeout_100ns, interrupt);
             ObDereferenceObject(interrupt);
         }
         return status;
     }
     if (serial & MVK_WAIT_EVENTS)
-        return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_ms, nullptr);
+        return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_100ns, nullptr);
     PKEVENT event = HalMimeGetGpuEvent();
-    ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
+    ULONG64 deadline = timeout_100ns == 0xFFFFFFFF ? UINT64_MAX : KeQueryInterruptTime() + timeout_100ns;
+    ULONG sleeps = 0;
+    NTSTATUS status = STATUS_SUCCESS;
     for (;;) {
         if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE) >= serial)
             break;
-        if (h->lost)
-            return STATUS_DEVICE_REMOVED;
+        if (h->lost) {
+            status = STATUS_DEVICE_REMOVED;
+            break;
+        }
         KeClearEvent(event);
         __atomic_store_n(&h->wait_serial, serial, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&h->done, __ATOMIC_SEQ_CST) >= serial)
             break;
-        if (timeout_ms != 0xFFFFFFFF && KeQueryInterruptTime() >= deadline)
-            return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = -100000}; /* 10 ms. */
-        NTSTATUS s = KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
-        if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
-            return s;
+        status = GpuWaitEvent(event, nullptr, deadline, &sleeps);
+        if (status != STATUS_SUCCESS)
+            break;
     }
     ULONG64 expected = serial;
     __atomic_compare_exchange_n(&h->wait_serial, &expected, 0, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    return STATUS_SUCCESS;
+    return status;
 }
 
 /* close returns only after the host stops using the memory. */

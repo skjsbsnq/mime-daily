@@ -109,7 +109,8 @@ static BOOLEAN load_file(FONT_FILE *f)
         } else {
             MimeUnmapReadOnlyFile(ref);
             ULONG64 size = file_size(h);
-            if (size && size < 64 * 1024 * 1024) {
+            ULONG64 limit = (f->FaceCount > 1 ? 128ull : 64ull) << 20;
+            if (size && size < limit) {
                 f->Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, FONT_TAG);
                 if (f->Data && read_at(h, 0, f->Data, (ULONG)size)) {
                     f->Size = size;
@@ -538,12 +539,12 @@ static void register_source(FONT_FILE *file, const FONT_SOURCE *src)
         register_raster(file,src);
     } else if (be32(header) == 0x74746366) { /* ttcf */
         ULONG count = be32(header + 8);
-        if (count > 32)
-            count = 32;
-        UCHAR offsets[32 * 4];
+        UCHAR offsets[64][4];
+        if (count > RTL_NUMBER_OF(offsets))
+            count = RTL_NUMBER_OF(offsets);
         if (source_read(src, 12, offsets, count * 4))
             for (ULONG i = 0; i < count; i++)
-                register_face(file, src, be32(offsets + i * 4), i);
+                register_face(file, src, be32(offsets[i]), i);
     } else {
         register_face(file, src, 0, 0);
     }

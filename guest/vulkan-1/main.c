@@ -11,7 +11,7 @@ NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base);
 NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkAlloc(SIZE_T size, PVOID *base, PULONG64 pa);
 NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkFree(PVOID base);
 NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkKick(void);
-NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms);
+NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_100ns);
 
 int _fltused = 0x9875;
 
@@ -322,11 +322,14 @@ NTSTATUS mvk_wait_events(uint64_t seen, ULONG timeout_ms, BOOL spin, HANDLE inte
             return STATUS_SUCCESS;
         YieldProcessor();
     }
+    ULONG ticks = timeout_ms == 0xFFFFFFFF ? 0xFFFFFFFF : timeout_ms > 0xFFFFFFFFu / 10000u
+                                                                  ? 0xFFFFFFFFu
+                                                                  : timeout_ms * 10000u;
     if (interrupt) {
         MvkEventWait request = {seen, (ULONG_PTR)interrupt};
-        return NtGdiMimeVkWait(MVK_WAIT_WITH_EVENT | (ULONG_PTR)&request, timeout_ms);
+        return NtGdiMimeVkWait(MVK_WAIT_WITH_EVENT | (ULONG_PTR)&request, ticks);
     }
-    return NtGdiMimeVkWait(MVK_WAIT_EVENTS | seen, timeout_ms);
+    return NtGdiMimeVkWait(MVK_WAIT_EVENTS | seen, ticks);
 }
 
 #define RESULT_SLOTS 8
