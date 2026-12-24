@@ -654,6 +654,7 @@ EXPORTS
     ObQueryNameString @513
     ObReferenceHandle @514
     ObReferenceObjectByHandle @515
+    ObReferenceObjectByHandleWithTag
     ObReferenceObjectByName @516
     ObReferenceObjectByPointer @517
     ObReferenceSecurity @518

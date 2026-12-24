@@ -571,13 +571,25 @@ void mime_vm_discard(MimeVm *vm, uint64_t pa, uint64_t len)
         mime_error("cannot discard guest memory at 0x%llx", (unsigned long long)pa);
 }
 
+bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size);
+
 /* sparse metadata stays in small pages: one touch would otherwise commit a whole huge page. */
 void mime_vm_advise(MimeVm *vm, uint64_t pa, uint64_t len, uint32_t advice)
 {
     uint64_t start = MIME_ALIGN_DOWN(pa, (uint64_t)MIME_HOST_PAGE);
     uint64_t end = MIME_ALIGN_UP(pa + len, (uint64_t)MIME_HOST_PAGE);
+    uint8_t *host = vm->ram + (start - MIME_RAM_BASE);
     if (advice == MIME_MEM_SPARSE)
-        madvise(vm->ram + (start - MIME_RAM_BASE), end - start, MADV_NOHUGEPAGE);
+        madvise(host, end - start, MADV_NOHUGEPAGE);
+#ifdef MADV_POPULATE_WRITE
+    else if (advice == MIME_MEM_BULK_WRITE && start == pa && end == pa + len &&
+             len && len <= (512u << 10)) {
+        /* Populate writable pages first. A read fault can install a shared zero
+         * page that faults again when the guest writes the upload. */
+        if (madvise(host, len, MADV_POPULATE_WRITE) == 0)
+            mime_kvm_prefault(vm, pa, len);
+    }
+#endif
 }
 
 void mime_vm_raise_irq(MimeVm *vm, uint32_t bits)

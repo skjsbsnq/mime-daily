@@ -217,10 +217,41 @@ static void user_exception(PKTRAP_FRAME frame)
 static void kernel_exception(PKTRAP_FRAME frame)
 {
     PKTHREAD thread = KiCurrentThread();
-    /* a user data breakpoint on memory the kernel copied: windows lets the kernel go on, the program never sees it. */
     if (frame->Vector == 1) {
+        ULONG64 dr[6];
+        __asm__ volatile("mov %%dr0, %0" : "=r"(dr[0]));
+        __asm__ volatile("mov %%dr1, %0" : "=r"(dr[1]));
+        __asm__ volatile("mov %%dr2, %0" : "=r"(dr[2]));
+        __asm__ volatile("mov %%dr3, %0" : "=r"(dr[3]));
+        __asm__ volatile("mov %%dr6, %0" : "=r"(dr[4]));
+        __asm__ volatile("mov %%dr7, %0" : "=r"(dr[5]));
         __asm__ volatile("mov %0, %%dr6" ::"r"(0xFFFF0FF0ull));
-        return;
+        ULONG64 dr6 = dr[4];
+        BOOLEAN single_step = (frame->Rflags & 0x100ull) != 0 || (dr6 & 0x4000ull) != 0;
+        frame->Rflags &= ~0x100ull;
+        if (!single_step && (dr6 & 0xFull) != 0 && thread && thread->UserDr7) {
+            /* a user data breakpoint on memory the kernel copied: windows lets the kernel go on. */
+            BOOLEAN user_bp = TRUE;
+            for (ULONG i = 0; i < 4; i++) {
+                if ((dr6 & (1ull << i)) != 0 && dr[i] > MIME_USER_ADDRESS_LIMIT) {
+                    user_bp = FALSE;
+                    break;
+                }
+            }
+            if (user_bp) {
+                frame->Rflags |= 0x10000ull;
+                return;
+            }
+        }
+        if (KiDispatchKernelDebugTrap(frame, dr))
+            return;
+        if (!single_step) {
+            if ((dr6 & 0xFull) != 0)
+                frame->Rflags |= 0x10000ull;
+            return;
+        }
+        KiDumpTrapFrame("kernel debug trap", frame);
+        KeBugCheckEx(0x0000001E, 0x80000004, frame->Rip, dr6, 0);
     }
     if (frame->Vector == 0x20)
         return;

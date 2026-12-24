@@ -28,6 +28,7 @@ EXPORTS
     SymLoadModule@24
     SymLoadModuleExW@36
     SymSetOptions@4
+    SymSetSearchPath@8
     SymSetSearchPathW@8
     SymSrvGetFileIndexInfo@12
     SymSrvGetFileIndexInfoW@12

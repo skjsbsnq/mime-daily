@@ -203,6 +203,9 @@ typedef struct _KTHREAD {
     /* x64: the hardware breakpoints a context set, loaded while the thread runs, see KiSetThreadDebug. */
     ULONG64 UserDr[4];
     ULONG64 UserDr6, UserDr7;
+    /* which process the apc state belongs to; a normal kernel apc runs with this cleared. */
+    CCHAR ApcStateIndex;
+    BOOLEAN KernelApcInProgress;
 } KTHREAD;
 
 typedef struct _KPROCESS {
@@ -595,6 +598,16 @@ void KiDumpTrapFrame(const char *what, const KTRAP_FRAME *frame);
 void KiFlushInstructionCache(void);
 void KiInitializeProcessorArch(void);
 void KiDeliverApcs(KPROCESSOR_MODE mode, PKTRAP_FRAME frame);
+static inline BOOLEAN KiHasDeliverableKernelApc(PKTHREAD thread)
+{
+    if (!thread->KernelApcPending || thread->SpecialApcDisable ||
+        IsListEmpty(&thread->ApcListHead[KernelMode]))
+        return FALSE;
+    PKAPC apc = CONTAINING_RECORD(thread->ApcListHead[KernelMode].Flink, KAPC, ApcListEntry);
+    if (!apc->NormalRoutine)
+        return TRUE;
+    return !thread->KernelApcDisable && !thread->KernelApcInProgress;
+}
 void PspCheckForSuspendApc(PKTHREAD thread);
 NTSTATUS PspWaitForSuspension(PETHREAD thread);
 /* every thread of the process but the caller stopped before user mode, or let go again. */
@@ -870,6 +883,12 @@ typedef struct _SECTION {
     BOOLEAN WriteBackRetired;
     ULONG64 *PageHash;     /* MI_SECTION_WRITE_BACK: a hash of each page as the file has it. */
     LIST_ENTRY WriteBackLinks; /* MI_SECTION_WRITE_BACK: among the sections reads and writes of their file look at. */
+    /*
+     * SEC_RESERVE pagefile sections: one byte per page, set when VirtualAlloc(MEM_COMMIT) commits the page
+     * in a view. The pages belong to the section and stay committed when that view goes away, as on windows.
+     */
+    UCHAR *ReserveCommit;
+    UCHAR *volatile *GrowReserveCommit;
     ULONG FileVolume;      /* a data section of a host file: what names the file, see IoFileIdentity. */
     ULONG64 FileId;
     /*
@@ -903,6 +922,11 @@ BOOLEAN MiSectionFaultPage(PMMVAD vad, ULONG_PTR page, ULONG protect, ULONG64 *p
 /* the page a view would map without building or copying anything, or 0. */
 ULONG64 MiSectionReadyPage(PMMVAD vad, ULONG64 index, ULONG protect);
 ULONG64 MiSectionSwPte(ULONG protect);
+/* the prototype page slot of a section, for prefaulting pages ahead of a writer. */
+ULONG64 *MiSectionPageSlot(PSECTION s, ULONG index);
+/* SEC_RESERVE pagefile sections: pages a view committed stay committed in every later view. */
+BOOLEAN MiSectionPageCommitted(PSECTION s, ULONG index);
+void MiSectionCommitPages(PSECTION s, ULONG first, ULONG count);
 
 /* winlost.c: file window pages the host took away. */
 #define MmWindowPageLost(s, pa) ((pa) >= __atomic_load_n(&(s)->LostBegin, __ATOMIC_ACQUIRE) && (pa) < __atomic_load_n(&(s)->LostEnd, __ATOMIC_ACQUIRE))
@@ -925,7 +949,7 @@ void MmFreePages(const ULONG64 *pages, ULONG count);
 void MmFreePagesQuiet(const ULONG64 *pages, ULONG count);
 void MmFreeZeroedPagesQuiet(const ULONG64 *pages, ULONG count);
 #define MM_BATCH_PAGES 16
-ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages); /* up to MM_BATCH_PAGES, returns how many. */
+ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write); /* up to MM_BATCH_PAGES, returns how many. */
 ULONG64 MmAllocateContiguous(SIZE_T pages); /* zeroed run. */
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages);
 PMMPFN MiGetPfn(ULONG64 pa);
@@ -1127,6 +1151,7 @@ void IopInitializeWmi(void);
 void FsRtlpFreeFileObjectExtension(PFILE_OBJECT file);
 void IopDrainWmiDriver(PDRIVER_OBJECT driver);
 BOOLEAN KiDispatchKernelTrap(struct _KTRAP_FRAME *frame);
+BOOLEAN KiDispatchKernelDebugTrap(struct _KTRAP_FRAME *frame, const ULONG64 dr[6]);
 NTSTATUS NTAPI IopInvalidDeviceRequest(PDEVICE_OBJECT device, PIRP irp);
 
 void MmUnloadSystemImage(PKLDR_DATA_TABLE_ENTRY module);

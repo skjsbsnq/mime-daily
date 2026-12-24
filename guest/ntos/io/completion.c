@@ -5,13 +5,24 @@
 #include "../ntos.h"
 
 POBJECT_TYPE IoCompletionObjectType;
+static POBJECT_TYPE UserApcReserveObjectType;
+static POBJECT_TYPE IoCompletionReserveObjectType;
 
 typedef struct IO_COMPLETION_PACKET {
     LIST_ENTRY Links;
     PVOID KeyContext;
     PVOID ApcContext;
     IO_STATUS_BLOCK IoStatus;
+    /* a mini packet of a driver: kept by the driver and handed back to this callback once taken. */
+    void(NTAPI *MiniCallback)(PVOID packet, PVOID context);
+    PVOID MiniContext;
 } IO_COMPLETION_PACKET;
+
+typedef struct MEMORY_RESERVE_OBJECT {
+    ULONG Type;
+    volatile LONG InUse;
+    IO_COMPLETION_PACKET Packet;
+} MEMORY_RESERVE_OBJECT;
 
 /* the semaphore counts the queued packets. the lock guards the list, a real one: packets come and go without the kernel lock. */
 typedef struct IO_COMPLETION {
@@ -38,11 +49,19 @@ typedef struct FILE_IO_COMPLETION_INFORMATION {
 #define IO_COMPLETION_MODIFY_STATE 0x0002
 #define IO_COMPLETION_ALL_ACCESS (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x3)
 
+static void packet_release(IO_COMPLETION_PACKET *p)
+{
+    if (p->MiniCallback)
+        p->MiniCallback(p, p->MiniContext);
+    else
+        ExFreePool(p);
+}
+
 static void completion_delete(PVOID object)
 {
     IO_COMPLETION *port = object;
     while (!IsListEmpty(&port->Queue))
-        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&port->Queue), IO_COMPLETION_PACKET, Links));
+        packet_release(CONTAINING_RECORD(RemoveHeadList(&port->Queue), IO_COMPLETION_PACKET, Links));
 }
 
 void IopInitializeCompletion(void)
@@ -52,17 +71,16 @@ void IopInitializeCompletion(void)
     init.DeleteProcedure = completion_delete;
     ObSetGenericMapping(&init, 0x20001, 0x20002, 0x120000, 0x1F0003);
     IoCompletionObjectType = ObCreateObjectType(L"IoCompletion", &init);
+
+    OBJECT_TYPE_INITIALIZER res_init = {};
+    res_init.ValidAccessMask = IO_COMPLETION_ALL_ACCESS;
+    ObSetGenericMapping(&res_init, 0x20001, 0x20002, 0x120000, 0x1F0003);
+    UserApcReserveObjectType = ObCreateObjectType(L"UserApcReserve", &res_init);
+    IoCompletionReserveObjectType = ObCreateObjectType(L"IoCompletionReserve", &res_init);
 }
 
-static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
+static void insert_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p)
 {
-    IO_COMPLETION_PACKET *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), KI_TAG('I', 'o', 'C', 'p'));
-    if (!p)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    p->KeyContext = key;
-    p->ApcContext = apc_context;
-    p->IoStatus.Status = status;
-    p->IoStatus.Information = information;
     ULONG64 state = KiAcquireRawLock(&port->Lock);
     InsertTailList(&port->Queue, &p->Links);
     port->Count++;
@@ -74,8 +92,24 @@ static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, 
     if (KiTimelineOn) {
         char text[24];
         mime_format(text, sizeof(text), "port%llx", (ULONG64)(ULONG_PTR)port & 0xFFFFFFFFFFFull);
-        KiTimelineNote(3, text, (ULONG64)(ULONG_PTR)apc_context);
+        KiTimelineNote(3, text, (ULONG64)(ULONG_PTR)p->ApcContext);
     }
+}
+
+static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
+{
+    IO_COMPLETION_PACKET *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), KI_TAG('I', 'o', 'C', 'p'));
+    if (!p)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    p->Links.Flink = nullptr;
+    p->Links.Blink = nullptr;
+    p->KeyContext = key;
+    p->ApcContext = apc_context;
+    p->IoStatus.Status = status;
+    p->IoStatus.Information = information;
+    p->MiniCallback = nullptr;
+    p->MiniContext = nullptr;
+    insert_packet(port, p);
     return STATUS_SUCCESS;
 }
 
@@ -187,10 +221,71 @@ NTSTATUS NTAPI NtSetIoCompletion(HANDLE handle, PVOID key, PVOID apc_context, NT
     return status;
 }
 
+static void NTAPI reserve_packet_free(PVOID packet, PVOID context)
+{
+    (void)packet;
+    MEMORY_RESERVE_OBJECT *res = context;
+    __atomic_store_n(&res->InUse, 0, __ATOMIC_RELEASE);
+    ObDereferenceObject(res);
+}
+
+NTSTATUS NTAPI NtAllocateReserveObject(PHANDLE handle, POBJECT_ATTRIBUTES attributes, ULONG type)
+{
+    if (!handle || type > 1)
+        return STATUS_INVALID_PARAMETER;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+    NTSTATUS status = ObCaptureObjectAttributes(attributes, &oa, &name);
+    if (!NT_SUCCESS(status))
+        return status;
+    POBJECT_TYPE obj_type = type == 0 ? UserApcReserveObjectType : IoCompletionReserveObjectType;
+    MEMORY_RESERVE_OBJECT *res;
+    status = ObCreateObject(obj_type, attributes ? &oa : nullptr, KeGetPreviousMode(), sizeof(*res), (PVOID *)&res);
+    if (NT_SUCCESS(status)) {
+        memset(res, 0, sizeof(*res));
+        res->Type = type;
+        HANDLE h;
+        status = ObInsertObjectNamed(res, attributes ? &oa : nullptr, IO_COMPLETION_ALL_ACCESS, KeGetPreviousMode(), &h);
+        if (NT_SUCCESS(status))
+            status = ObStoreHandle(handle, h);
+    }
+    KiFreeCapturedString(&name);
+    return status;
+}
+
 NTSTATUS NTAPI NtSetIoCompletionEx(HANDLE handle, HANDLE reserve, PVOID key, PVOID apc_context, NTSTATUS io_status,
                                    ULONG_PTR information)
 {
-    return NtSetIoCompletion(handle, key, apc_context, io_status, information);
+    KPROCESSOR_MODE mode = KeGetPreviousMode();
+    IO_COMPLETION *port;
+    NTSTATUS status = ObReferenceHandleFor(handle, IO_COMPLETION_MODIFY_STATE, IoCompletionObjectType, mode, &port);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (reserve) {
+        MEMORY_RESERVE_OBJECT *res;
+        status = ObReferenceHandle(reserve, IoCompletionReserveObjectType, mode, (PVOID *)&res, nullptr);
+        if (!NT_SUCCESS(status)) {
+            ObDereferenceObject(port);
+            return status;
+        }
+        if (__atomic_exchange_n(&res->InUse, 1, __ATOMIC_ACQ_REL) == 0) {
+            IO_COMPLETION_PACKET *p = &res->Packet;
+            memset(p, 0, sizeof(*p));
+            p->KeyContext = key;
+            p->ApcContext = apc_context;
+            p->IoStatus.Status = io_status;
+            p->IoStatus.Information = information;
+            p->MiniCallback = reserve_packet_free;
+            p->MiniContext = res;
+            insert_packet(port, p);
+            ObDereferenceObject(port);
+            return STATUS_SUCCESS;
+        }
+        ObDereferenceObject(res);
+    }
+    status = queue_packet(port, key, apc_context, io_status, information);
+    ObDereferenceObject(port);
+    return status;
 }
 
 /* the oldest packet of a port, whose semaphore the caller has waited for. */
@@ -210,7 +305,7 @@ BOOLEAN IopRemoveCompletionPacket(PVOID object, ULONG64 values[4])
     values[1] = (ULONG64)(ULONG_PTR)p->ApcContext;
     values[2] = (ULONG64)(ULONG_PTR)p->IoStatus.Pointer;
     values[3] = p->IoStatus.Information;
-    ExFreePool(p);
+    packet_release(p);
     return TRUE;
 }
 

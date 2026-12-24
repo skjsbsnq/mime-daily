@@ -73,6 +73,7 @@ EXPORTS
     NtAlertThread=_NtAlertThread@4 @65
     NtAlertThreadByThreadId=_NtAlertThreadByThreadId@4 @66
     NtAllocateLocallyUniqueId=_NtAllocateLocallyUniqueId@4 @67
+    NtAllocateReserveObject=_NtAllocateReserveObject@12
     NtCompareTokens=_NtCompareTokens@12 @103
     NtQuerySemaphore=_NtQuerySemaphore@20 @212
     NtQueryEvent=_NtQueryEvent@20 @192

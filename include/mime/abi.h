@@ -847,6 +847,7 @@ enum {
 
 enum {
     MIME_MEM_SPARSE = 1, /* touched here and there, such as the pfn database: back it in small pages. */
+    MIME_MEM_BULK_WRITE = 2,
 };
 
 enum {

@@ -521,10 +521,77 @@ NTSTATUS ObReferenceHandle(HANDLE handle, POBJECT_TYPE type, KPROCESSOR_MODE mod
     return STATUS_SUCCESS;
 }
 
+typedef struct _OBJECT_HANDLE_INFORMATION {
+    ULONG HandleAttributes;
+    ACCESS_MASK GrantedAccess;
+} OBJECT_HANDLE_INFORMATION, *POBJECT_HANDLE_INFORMATION;
+
+/* references the object of a handle and tells the rights and attributes the handle carries. */
+static NTSTATUS reference_handle_with_info(HANDLE handle, ACCESS_MASK desired, POBJECT_TYPE type,
+                                           KPROCESSOR_MODE mode, PVOID *object, POBJECT_HANDLE_INFORMATION info,
+                                           PCSTR service)
+{
+    if (handle == NtCurrentProcess() || handle == NtCurrentThread()) {
+        BOOLEAN process = handle == NtCurrentProcess();
+        if (type && type != (process ? PsProcessTypeObject : PsThreadTypeObject))
+            return STATUS_OBJECT_TYPE_MISMATCH;
+        ACCESS_MASK granted = process ? PROCESS_ALL_ACCESS : THREAD_ALL_ACCESS;
+        PVOID p = process ? (PVOID)PsCurrentProcess() : (PVOID)PsCurrentThread();
+        if (info) {
+            info->HandleAttributes = 0;
+            info->GrantedAccess = granted;
+        }
+        if (!ObHandleAllows(p, granted, desired, mode, service)) {
+            *object = nullptr;
+            return STATUS_ACCESS_DENIED;
+        }
+        ObReferenceObject(p);
+        *object = p;
+        return STATUS_SUCCESS;
+    }
+    PEPROCESS owner;
+    PHANDLE_TABLE table = table_for(handle, mode, &owner);
+    ULONG_PTR index = HANDLE_TO_INDEX(handle);
+    ULONG64 state = ObLockHandleTable(table);
+    if (!handle || index >= table->Capacity || !table->Entries[index].Object) {
+        ObUnlockHandleTable(table, state);
+        return invalid_handle(handle, mode);
+    }
+    PVOID obj = table->Entries[index].Object;
+    ACCESS_MASK access = table->Entries[index].GrantedAccess;
+    ULONG attrs = table->Entries[index].Attributes;
+    if (type && OBJECT_TO_HEADER(obj)->Type != type) {
+        ObUnlockHandleTable(table, state);
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    if (info) {
+        info->HandleAttributes = attrs;
+        info->GrantedAccess = access;
+    }
+    if (!ObHandleAllows(obj, access, desired, mode, service)) {
+        ObUnlockHandleTable(table, state);
+        *object = nullptr;
+        return STATUS_ACCESS_DENIED;
+    }
+    ObReferenceObject(obj);
+    ObUnlockHandleTable(table, state);
+    *object = obj;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type, KPROCESSOR_MODE mode,
                                          PVOID *object, PVOID info)
 {
-    return ObReferenceHandleAccess(handle, access, type, mode, object, "ObReferenceObjectByHandle");
+    return reference_handle_with_info(handle, access, type, mode, object, (POBJECT_HANDLE_INFORMATION)info,
+                                      "ObReferenceObjectByHandle");
+}
+
+NTSTATUS NTAPI ObReferenceObjectByHandleWithTag(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type,
+                                                KPROCESSOR_MODE mode, ULONG tag, PVOID *object, PVOID info)
+{
+    (void)tag;
+    return reference_handle_with_info(handle, access, type, mode, object, (POBJECT_HANDLE_INFORMATION)info,
+                                      "ObReferenceObjectByHandleWithTag");
 }
 
 static void close_object_handle(PEPROCESS process, PVOID object)

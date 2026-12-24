@@ -422,7 +422,9 @@ static PACL copy_acl(const ACL *acl, const GENERIC_MAPPING *mapping)
 
 /*
  * one acl of a new object. without auto inheritance the creator's aces are all there is, otherwise its explicit aces
- * come first, then what the parent hands down. returns false when there is nothing, so the caller uses a default.
+ * come first, then what the parent hands down. a protected list keeps its inherited aces too: the caller froze what
+ * the object had, and there is no parent to hand them down again. returns false when there is nothing, so the caller
+ * uses a default.
  */
 static NTSTATUS build_list(INHERIT *in, const ACL *creator_acl, BOOLEAN creator_present, BOOLEAN creator_default,
                            BOOLEAN protect, const ACL *parent_acl, PACL *out, BOOLEAN *present)
@@ -436,7 +438,7 @@ static NTSTATUS build_list(INHERIT *in, const ACL *creator_acl, BOOLEAN creator_
     *present = FALSE;
 
     if (explicit_present && creator_acl) {
-        status = keep_aces(&aces, creator_acl, in->auto_inherit, &count, &revision);
+        status = keep_aces(&aces, creator_acl, in->auto_inherit && !protect, &count, &revision);
         if (NT_SUCCESS(status) && in->mapping) {
             UCHAR *ace = aces.data;
             for (USHORT i = 0; i < count; i++, ace += *(USHORT *)(ace + 2))

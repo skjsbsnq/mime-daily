@@ -787,7 +787,7 @@ static void drivers(void)
         L"\\Driver\\ACPI", L"\\Driver\\pci", L"\\Driver\\msisadrv", L"\\Driver\\disk", L"\\Driver\\partmgr",
         L"\\Driver\\volmgr", L"\\Driver\\volsnap", L"\\Driver\\mountmgr", L"\\Driver\\stornvme",
         L"\\Driver\\CmBatt", L"\\Driver\\netwtw", L"\\Driver\\nvlddmkm", L"\\Driver\\amdkmdag", L"\\Driver\\igdkmd64",
-        L"\\Driver\\IntcAudioBus", L"\\Driver\\i8042prt", L"\\FileSystem\\FltMgr",
+        L"\\Driver\\IntcAudioBus", L"\\Driver\\i8042prt", L"\\Driver\\NDIS", L"\\FileSystem\\FltMgr",
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++)
         IoCreateDriver(names[i], empty_driver, nullptr);

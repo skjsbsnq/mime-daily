@@ -534,6 +534,11 @@ static NTSTATUS commit_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, U
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     apply_protection(as, vad, start, end, protect);
+    if (vad->Type == MiVadMapped && vad->Section && !vad->Section->File &&
+        (vad->Section->Flags & SEC_RESERVE) && !(vad->Section->Flags & SEC_IMAGE))
+        MiSectionCommitPages(vad->Section,
+                             (ULONG)((vad->SectionOffset + (start - vad->StartVa)) >> PAGE_SHIFT),
+                             (ULONG)((end - start) >> PAGE_SHIFT));
     return STATUS_SUCCESS;
 }
 
@@ -1282,10 +1287,55 @@ static BOOLEAN demand_zero(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULON
  * 16-page window whose prototype already exists are mapped along with it. a writable image page is
  * private from the start and gets its copy here, alone.
  */
-#define SECTION_FAULT_WINDOW (16 * PAGE_SIZE)
+#define SECTION_FAULT_PAGES 16
+#define SECTION_FAULT_WINDOW (SECTION_FAULT_PAGES * PAGE_SIZE)
+
+/* Keep short, sparse writes on demand. A run of committed anonymous pages
+ * usually means a producer is filling a shared buffer. */
+static void prepare_section_write(PMMVAD vad, ULONG_PTR page, ULONG64 *pte, ULONG_PTR end)
+{
+    const ULONG history = 8;
+    PSECTION s = vad->Section;
+    if (vad->Type != MiVadMapped || s->Flags != SEC_COMMIT || s->File || s->SourcePa || !s->Pages ||
+        page - vad->StartVa < history * PAGE_SIZE || __atomic_load_n(&s->Redirect, __ATOMIC_ACQUIRE))
+        return;
+    ULONG64 index = (vad->SectionOffset + page - vad->StartVa) >> PAGE_SHIFT;
+    if (index < history)
+        return;
+    for (ULONG i = 1; i <= history; i++) {
+        ULONG64 *slot = MiSectionPageSlot(s, (ULONG)(index - i));
+        if (!slot || !__atomic_load_n(slot, __ATOMIC_ACQUIRE))
+            return;
+    }
+    ULONG64 vacant = MiSectionSwPte(PAGE_READWRITE);
+    ULONG count = 0;
+    for (ULONG i = 1; i < (end - page) >> PAGE_SHIFT; i++) {
+        ULONG64 *slot = MiSectionPageSlot(s, (ULONG)(index + i));
+        if (index + i >= __atomic_load_n(&s->PageCount, __ATOMIC_ACQUIRE) || !slot ||
+            __atomic_load_n(pte + i, __ATOMIC_RELAXED) != vacant ||
+            __atomic_load_n(slot, __ATOMIC_ACQUIRE))
+            break;
+        count++;
+    }
+    if (!count || MmGetAvailablePages() <= MmGetTotalPages() / 16 ||
+        __atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE) != MIME_MEMORY_NORMAL)
+        return;
+    ULONG64 pages[SECTION_FAULT_PAGES];
+    ULONG got = MmAllocateZeroedPages(count, pages, TRUE);
+    ULONG unused = 0;
+    /* Other views can fault the same pages while we zero the batch. */
+    for (ULONG i = 0; i < got; i++) {
+        ULONG64 *slot = MiSectionPageSlot(s, (ULONG)(index + 1 + i));
+        ULONG64 empty = 0;
+        if (!slot || !__atomic_compare_exchange_n(slot, &empty, pages[i], FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            pages[unused++] = pages[i];
+    }
+    if (unused)
+        MmFreeZeroedPagesQuiet(pages, unused);
+}
 
 static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULONG64 *pte, ULONG64 v,
-                                  ULONG protect)
+                                  ULONG protect, BOOLEAN write)
 {
     PSECTION section = vad->Section;
     ULONG64 pa;
@@ -1314,6 +1364,8 @@ static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR pag
         start = vad->StartVa;
     if (end > vad->EndVa)
         end = vad->EndVa;
+    if (write && protect == PAGE_READWRITE)
+        prepare_section_write(vad, page, pte, end);
     ULONG64 *first = pte - ((page - start) >> PAGE_SHIFT);
     for (ULONG_PTR va = start; va < end; va += PAGE_SIZE) {
         ULONG64 *p = first + ((va - start) >> PAGE_SHIFT), w = __atomic_load_n(p, __ATOMIC_RELAXED);
@@ -1356,7 +1408,8 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
     if (!(v & MM_SWPTE_COMMITTED) || (protect & 0xFF) == PAGE_NOACCESS || (protect & PAGE_GUARD))
         return FALSE;
     if (v & MM_SWPTE_SECTION)
-        return vad->Section && !(KiOptions & KI_OPT_NO_SECTION_FAULT) && fast_section_fault(as, vad, page, pte, v, protect);
+        return vad->Section && !(KiOptions & KI_OPT_NO_SECTION_FAULT) &&
+               fast_section_fault(as, vad, page, pte, v, protect, write);
 
     BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
     ULONG stream = (ULONG)-1;
@@ -1389,7 +1442,9 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
         count++;
     }
     ULONG64 pages[MM_BATCH_PAGES];
-    ULONG got = MmAllocateZeroedPages(count, pages);
+    /* A private batch is at most 16 pages (64 KiB). Host prefaulting every such run adds an ioctl and
+     * inflated first-touch p95/p99; bulk-write reservation is kept for the shared-view producer path. */
+    ULONG got = MmAllocateZeroedPages(count, pages, FALSE);
     if (!got)
         return FALSE;
 

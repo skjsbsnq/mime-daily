@@ -230,6 +230,16 @@ DBGHELP BOOL WINAPI SymSetSearchPathW(HANDLE process, PCWSTR search)
     return s != nullptr;
 }
 
+DBGHELP BOOL WINAPI SymSetSearchPath(HANDLE process, PCSTR search)
+{
+    WCHAR wide[MAX_PATH];
+    if (search)
+        MultiByteToWideChar(CP_ACP, 0, search, -1, wide, MAX_PATH);
+    else
+        wide[0] = 0;
+    return SymSetSearchPathW(process, wide);
+}
+
 DBGHELP BOOL WINAPI SymGetSearchPathW(HANDLE process, PWSTR search, DWORD size)
 {
     AcquireSRWLockShared(&g_lock);

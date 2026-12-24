@@ -541,12 +541,41 @@ ULONG64 MmAllocatePage(void)
     return pa;
 }
 
-ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages)
+#ifdef __x86_64__
+/* The per-CPU cache hands out runs in reverse order. Only untouched pages
+ * need host backing. The zeroing loop touches the others itself. */
+static void prepare_writes(const ULONG64 *pages, const BOOLEAN *zero, ULONG n)
+{
+    const ULONG minimum = 16;
+    if (n < minimum ||
+        __atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE) != MIME_MEMORY_NORMAL)
+        return;
+    for (ULONG i = 0; i < n;) {
+        ULONG start = i++;
+        if (!zero[start])
+            continue;
+        while (i < n && zero[i] && pages[i] + PAGE_SIZE == pages[i - 1])
+            i++;
+        if (i - start >= minimum) {
+            HalHypercall(MIME_HC_MEM_ADVISE, pages[i - 1], (i - start) * PAGE_SIZE,
+                         MIME_MEM_BULK_WRITE, 0, 0, 0, nullptr);
+        }
+    }
+}
+#endif
+
+ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write)
 {
     BOOLEAN zero[MM_BATCH_PAGES];
     if (count > MM_BATCH_PAGES)
         count = MM_BATCH_PAGES;
     ULONG got = allocate_pages(count, pages, zero);
+#ifdef __x86_64__
+    if (write)
+        prepare_writes(pages, zero, got);
+#else
+    (void)write;
+#endif
     for (ULONG i = 0; i < got; i++)
         if (!zero[i])
             zero_page(HalPhysmap(pages[i]));

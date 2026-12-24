@@ -72,6 +72,7 @@ EXPORTS
     NtAlertThread@4
     NtAlertThreadByThreadId@4
     NtAllocateLocallyUniqueId@4
+    NtAllocateReserveObject@12
     NtCompareTokens@12
     NtQuerySemaphore@20
     NtQueryEvent@20

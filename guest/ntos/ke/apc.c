@@ -21,6 +21,7 @@ void KeInitializeApc(PKAPC apc, PKTHREAD thread, KAPC_ENVIRONMENT env, PKKERNEL_
     apc->RundownRoutine = rundown;
     apc->NormalRoutine = normal;
     apc->NormalContext = context;
+    apc->ApcStateIndex = env == CurrentApcEnvironment ? (CCHAR)thread->ApcStateIndex : (CCHAR)env;
     apc->ApcMode = normal ? mode : KernelMode;
 }
 
@@ -32,19 +33,33 @@ BOOLEAN KeInsertQueueApc(PKAPC apc, PVOID arg1, PVOID arg2, KPRIORITY increment)
         KiReleaseDispatcherLock(s);
         return FALSE;
     }
+    if (apc->ApcStateIndex == InsertApcEnvironment)
+        apc->ApcStateIndex = (CCHAR)thread->ApcStateIndex;
     apc->SystemArgument1 = arg1;
     apc->SystemArgument2 = arg2;
     apc->Inserted = TRUE;
+    BOOLEAN deliver_now = FALSE;
     if (apc->ApcMode == KernelMode) {
         if (!apc->NormalRoutine)
             InsertHeadList(&thread->ApcListHead[KernelMode], &apc->ApcListEntry);
         else
             InsertTailList(&thread->ApcListHead[KernelMode], &apc->ApcListEntry);
         thread->KernelApcPending = TRUE;
-        if (thread->State == Waiting && !thread->KernelApcDisable && !thread->SpecialApcDisable)
+        BOOLEAN special = !apc->NormalRoutine;
+        BOOLEAN deliverable =
+            !thread->SpecialApcDisable && (special || (!thread->KernelApcDisable && !thread->KernelApcInProgress));
+        if (thread->State == Waiting && deliverable) {
             KiUnwaitThread(thread, STATUS_KERNEL_APC);
-        else
-            KiInterruptThread(thread);
+        } else if (deliverable) {
+            BOOLEAN can_deliver_now = thread == KiCurrentThread() && KiCurrentIrql() == PASSIVE_LEVEL;
+#ifdef __x86_64__
+            can_deliver_now = can_deliver_now && KeGetCurrentPrcb()->DispatcherDepth == 1;
+#endif
+            if (can_deliver_now)
+                deliver_now = TRUE;
+            else
+                KiInterruptThread(thread);
+        }
     } else {
         InsertTailList(&thread->ApcListHead[UserMode], &apc->ApcListEntry);
         if (thread->State == Waiting && thread->WaitMode == UserMode && thread->Alertable) {
@@ -53,16 +68,23 @@ BOOLEAN KeInsertQueueApc(PKAPC apc, PVOID arg1, PVOID arg2, KPRIORITY increment)
         }
     }
     KiReleaseDispatcherLock(s);
+    if (deliver_now && KiInterruptsEnabled() && KiCurrentIrql() == PASSIVE_LEVEL)
+        KiDeliverApcs(KernelMode, nullptr);
     return TRUE;
 }
 
 void KiDeliverApcs(KPROCESSOR_MODE mode, PKTRAP_FRAME frame)
 {
     PKTHREAD thread = KiCurrentThread();
+    KIRQL entry_irql = KiCurrentIrql();
+    if (entry_irql < APC_LEVEL)
+        KfRaiseIrql(APC_LEVEL);
     for (;;) {
         ULONG64 s = KiAcquireDispatcherLock();
-        if (thread->KernelApcDisable || thread->SpecialApcDisable) {
+        if (thread->SpecialApcDisable) {
             KiReleaseDispatcherLock(s);
+            if (entry_irql < APC_LEVEL)
+                KeLowerIrql(entry_irql);
             return;
         }
         if (IsListEmpty(&thread->ApcListHead[KernelMode])) {
@@ -70,21 +92,44 @@ void KiDeliverApcs(KPROCESSOR_MODE mode, PKTRAP_FRAME frame)
             KiReleaseDispatcherLock(s);
             break;
         }
-        PKAPC apc = CONTAINING_RECORD(RemoveHeadList(&thread->ApcListHead[KernelMode]), KAPC, ApcListEntry);
+        PKAPC apc = CONTAINING_RECORD(thread->ApcListHead[KernelMode].Flink, KAPC, ApcListEntry);
+        BOOLEAN is_normal = apc->NormalRoutine != nullptr;
+        if (is_normal && (thread->KernelApcDisable || thread->KernelApcInProgress || entry_irql >= APC_LEVEL)) {
+            KiReleaseDispatcherLock(s);
+            break;
+        }
+        RemoveEntryList(&apc->ApcListEntry);
         apc->Inserted = FALSE;
+        if (IsListEmpty(&thread->ApcListHead[KernelMode]))
+            thread->KernelApcPending = FALSE;
+        if (is_normal)
+            thread->KernelApcInProgress = TRUE;
         KiReleaseDispatcherLock(s);
         PKNORMAL_ROUTINE normal = apc->NormalRoutine;
         PVOID ctx = apc->NormalContext, a1 = apc->SystemArgument1, a2 = apc->SystemArgument2;
         apc->KernelRoutine(apc, &normal, &ctx, &a1, &a2);
-        if (normal)
+        if (normal) {
+            KeLowerIrql(PASSIVE_LEVEL);
             normal(ctx, a1, a2);
+            KfRaiseIrql(APC_LEVEL);
+        }
+        if (is_normal) {
+            ULONG64 cs = KiAcquireDispatcherLock();
+            thread->KernelApcInProgress = FALSE;
+            KiReleaseDispatcherLock(cs);
+        }
     }
-    if (mode != UserMode || !frame)
+    if (mode != UserMode || !frame || thread->SpecialApcDisable || thread->KernelApcDisable) {
+        if (entry_irql < APC_LEVEL)
+            KeLowerIrql(entry_irql);
         return;
+    }
     ULONG64 s = KiAcquireDispatcherLock();
     thread->UserApcPending = FALSE;
     if (IsListEmpty(&thread->ApcListHead[UserMode])) {
         KiReleaseDispatcherLock(s);
+        if (entry_irql < APC_LEVEL)
+            KeLowerIrql(entry_irql);
         return;
     }
     PKAPC apc = CONTAINING_RECORD(RemoveHeadList(&thread->ApcListHead[UserMode]), KAPC, ApcListEntry);
@@ -93,6 +138,8 @@ void KiDeliverApcs(KPROCESSOR_MODE mode, PKTRAP_FRAME frame)
     PKNORMAL_ROUTINE normal = apc->NormalRoutine;
     PVOID ctx = apc->NormalContext, a1 = apc->SystemArgument1, a2 = apc->SystemArgument2;
     apc->KernelRoutine(apc, &normal, &ctx, &a1, &a2);
+    if (entry_irql < APC_LEVEL)
+        KeLowerIrql(entry_irql);
     if (normal && current_system_dll() && current_system_dll()->KiUserApcDispatcher &&
         !KiSetupUserApc(frame, current_system_dll()->KiUserApcDispatcher, normal, ctx, a1, a2))
         PspTerminateProcess(PsCurrentProcess(), STATUS_ACCESS_VIOLATION);

@@ -262,9 +262,10 @@ void KiTraceUserFrames(PKTRAP_FRAME frame)
 void KiExitToUserMode(PKTRAP_FRAME frame)
 {
     PKTHREAD thread = KiCurrentThread();
+    BOOLEAN user_apc_delivered = FALSE;
     for (;;) {
         KiDisableInterrupts();
-        if (thread->KernelApcPending && !thread->KernelApcDisable && !thread->SpecialApcDisable) {
+        if (KiHasDeliverableKernelApc(thread)) {
             KiEnableInterrupts();
             KiDeliverApcs(KernelMode, frame);
             continue;
@@ -273,7 +274,8 @@ void KiExitToUserMode(PKTRAP_FRAME frame)
             KiEnableInterrupts();
             PspExitThread(((PETHREAD)thread)->ExitStatus);
         }
-        if (thread->UserApcPending) {
+        if (thread->UserApcPending && !user_apc_delivered) {
+            user_apc_delivered = TRUE;
             KiEnableInterrupts();
             KiDeliverApcs(UserMode, frame);
             continue;

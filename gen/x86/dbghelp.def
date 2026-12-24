@@ -33,6 +33,7 @@ EXPORTS
     SymLoadModule=_SymLoadModule@24
     SymLoadModuleExW=_SymLoadModuleExW@36
     SymSetOptions=_SymSetOptions@4
+    SymSetSearchPath=_SymSetSearchPath@8
     SymSetSearchPathW=_SymSetSearchPathW@8
     SymSrvGetFileIndexInfo=_SymSrvGetFileIndexInfo@12
     SymSrvGetFileIndexInfoW=_SymSrvGetFileIndexInfoW@12

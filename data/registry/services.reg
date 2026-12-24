@@ -292,6 +292,11 @@
 "Start"=dword:00000000
 "ErrorControl"=dword:00000003
 "Group"="Extended Base"
+[HKLM\SYSTEM\CurrentControlSet\Services\NDIS]
+"Type"=dword:00000001
+"Start"=dword:00000000
+"ErrorControl"=dword:00000001
+"Group"="NDIS Wrapper"
 [HKLM\SYSTEM\CurrentControlSet\Services\netwtw]
 "Type"=dword:00000001
 "Start"=dword:00000002

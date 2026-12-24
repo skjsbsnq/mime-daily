@@ -70,6 +70,13 @@ _NtAllocateVirtualMemory@24:
     calll *%edx
     retl $24
     .p2align 4, 0x90
+    .globl _NtAllocateReserveObject@12
+_NtAllocateReserveObject@12:
+    movl $0x74, %eax
+    movl $_Wow64SystemServiceCall, %edx
+    calll *%edx
+    retl $12
+    .p2align 4, 0x90
     .globl _NtApphelpCacheControl@8
 _NtApphelpCacheControl@8:
     movl $0x4c, %eax

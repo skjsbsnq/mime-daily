@@ -285,9 +285,13 @@ void KiUnwaitThread(PKTHREAD thread, LONG_PTR status)
         if (b->BlockState) {
             RemoveEntryList(&b->WaitListEntry);
             b->BlockState = 0;
+            b->WaitListEntry.Flink = nullptr;
+            b->WaitListEntry.Blink = nullptr;
+            b->Object = nullptr;
         }
     }
     cancel_thread_timer(thread);
+    thread->Alertable = FALSE;
     PETHREAD worker = (PETHREAD)thread;
     if (worker->ResumeQueueSlot) {
         worker->ResumeQueueSlot = FALSE;
@@ -416,8 +420,7 @@ FORCEINLINE NTSTATUS wait_objects(ULONG count, PVOID objects[], WAIT_TYPE type, 
             return STATUS_SUCCESS;
         }
 
-        if (thread->KernelApcPending && !thread->KernelApcDisable && !thread->SpecialApcDisable &&
-            KeGetPcr()->Irql == PASSIVE_LEVEL) {
+        if (KiHasDeliverableKernelApc(thread) && KeGetPcr()->Irql == PASSIVE_LEVEL) {
             KiReleaseDispatcherLock(s);
 #ifdef __x86_64__
             /* a service that came without the kernel lock takes it for the apc, and waits on as any other. */

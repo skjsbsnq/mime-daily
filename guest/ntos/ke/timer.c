@@ -267,15 +267,15 @@ static void update_shared_time(ULONG64 counter)
     SharedUserData->QpcSystemTimeIncrement = SharedUserData->QpcInterruptTimeIncrement = increment;
     SharedUserData->QpcSystemTimeIncrementShift = SharedUserData->QpcInterruptTimeIncrementShift = 0;
     /* writers update High2 first and High1 last so readers detect torn reads. */
-    SharedUserData->InterruptTime.High2Time = (LONG)(now >> 32);
-    SharedUserData->InterruptTime.LowPart = (ULONG)now;
-    SharedUserData->InterruptTime.High1Time = (LONG)(now >> 32);
-    SharedUserData->SystemTime.High2Time = (LONG)(system >> 32);
-    SharedUserData->SystemTime.LowPart = (ULONG)system;
-    SharedUserData->SystemTime.High1Time = (LONG)(system >> 32);
-    SharedUserData->TickCount.High2Time = (LONG)(ticks >> 32);
-    SharedUserData->TickCount.LowPart = (ULONG)ticks;
-    SharedUserData->TickCount.High1Time = (LONG)(ticks >> 32);
+    __atomic_store_n(&SharedUserData->InterruptTime.High2Time, (LONG)(now >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->InterruptTime.LowPart, (ULONG)now, __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->InterruptTime.High1Time, (LONG)(now >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->SystemTime.High2Time, (LONG)(system >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->SystemTime.LowPart, (ULONG)system, __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->SystemTime.High1Time, (LONG)(system >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->TickCount.High2Time, (LONG)(ticks >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->TickCount.LowPart, (ULONG)ticks, __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->TickCount.High1Time, (LONG)(ticks >> 32), __ATOMIC_RELEASE);
     SharedUserData->TickCountLowDeprecated = (ULONG)ticks;
     __atomic_add_fetch(&SharedUserData->TimeUpdateLock, 1, __ATOMIC_RELEASE);
 }

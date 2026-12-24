@@ -39,6 +39,7 @@ NTSYSCALLAPI NTSTATUS NTAPI NtSetIoCompletion(HANDLE handle, PVOID key, PVOID ap
 NTSYSCALLAPI NTSTATUS NTAPI NtRemoveIoCompletion(HANDLE handle, PVOID *key, PVOID *apc_context, PIO_STATUS_BLOCK iosb, PLARGE_INTEGER timeout);
 NTSYSCALLAPI NTSTATUS NTAPI NtRemoveIoCompletionEx(HANDLE handle, PVOID entries, ULONG count, PULONG removed, PLARGE_INTEGER timeout, BOOLEAN alertable);
 NTSYSCALLAPI NTSTATUS NTAPI NtOpenIoCompletion(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes);
+NTSYSCALLAPI NTSTATUS NTAPI NtAllocateReserveObject(PHANDLE handle, POBJECT_ATTRIBUTES attributes, ULONG type);
 NTSYSCALLAPI NTSTATUS NTAPI NtSetIoCompletionEx(HANDLE handle, HANDLE reserve, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information);
 NTSYSCALLAPI NTSTATUS NTAPI NtCreateWaitCompletionPacket(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes);
 NTSYSCALLAPI NTSTATUS NTAPI NtAssociateWaitCompletionPacket(HANDLE packet, HANDLE port, HANDLE target, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information, PBOOLEAN already_signaled);

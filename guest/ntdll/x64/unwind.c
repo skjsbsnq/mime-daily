@@ -167,13 +167,27 @@ NTDLL_EXPORT void NTAPI RtlDeleteGrowableFunctionTable(PVOID handle)
     RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, t);
 }
 
-static BOOLEAN frame_in_stack(ULONG64 frame)
+static BOOLEAN stack_bounds_for(ULONG64 sp, PULONG64 low, PULONG64 high)
 {
     PNT_TIB tib = &NtCurrentTeb()->NtTib;
-    return frame >= (ULONG64)tib->StackLimit - 0x100000 && frame < (ULONG64)tib->StackBase && !(frame & 7);
+    ULONG64 limit = (ULONG64)tib->StackLimit - 0x100000, top = (ULONG64)tib->StackBase;
+    if (limit && top > limit && sp >= limit && sp < top) {
+        *low = limit;
+        *high = top;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN frame_in_stack_bounds(ULONG64 frame, ULONG64 low, ULONG64 high)
+{
+    return !(frame & 7) && low < high && frame >= low && frame <= high - 8;
 }
 
 NTDLL_EXPORT void NTAPI RtlRestoreContext(PCONTEXT context, PEXCEPTION_RECORD record);
+
+EXCEPTION_DISPOSITION NTAPI RtlpExecuteHandlerForException(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context,
+                                                           PDISPATCHER_CONTEXT dispatcher, PEXCEPTION_ROUTINE handler);
 
 #define SEH_EXPORT NTDLL_EXPORT
 #include <seh/x64unwind.inc>

@@ -1123,6 +1123,8 @@ extern NTKERNELAPI POBJECT_TYPE *MmSectionObjectType;
 
 NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type,
                                                      KPROCESSOR_MODE mode, PVOID *object, PVOID info);
+NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByHandleWithTag(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type,
+                                                           KPROCESSOR_MODE mode, ULONG tag, PVOID *object, PVOID info);
 NTKERNELAPI BOOLEAN NTAPI ObReferenceObjectSafe(PVOID object);
 NTKERNELAPI NTSTATUS NTAPI ObReferenceObjectByPointer(PVOID object, ACCESS_MASK access, POBJECT_TYPE type,
                                                       KPROCESSOR_MODE mode);

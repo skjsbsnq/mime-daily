@@ -58,6 +58,35 @@ static ULONG64 *section_hash_slot(PSECTION s, ULONG index)
     return chunk ? &chunk[extra & (MI_GROW_CHUNK_PAGES - 1)] : nullptr;
 }
 
+static UCHAR *section_commit_slot(PSECTION s, ULONG index)
+{
+    if (index < s->InitialPageCount)
+        return s->ReserveCommit ? &s->ReserveCommit[index] : nullptr;
+    ULONG extra = index - s->InitialPageCount;
+    ULONG dir = extra >> MI_GROW_CHUNK_SHIFT;
+    UCHAR *volatile *chunks = __atomic_load_n(&s->GrowReserveCommit, __ATOMIC_ACQUIRE);
+    if (!chunks || dir >= MI_GROW_DIR_SLOTS)
+        return nullptr;
+    UCHAR *chunk = __atomic_load_n(&chunks[dir], __ATOMIC_ACQUIRE);
+    return chunk ? &chunk[extra & (MI_GROW_CHUNK_PAGES - 1)] : nullptr;
+}
+
+BOOLEAN MiSectionPageCommitted(PSECTION s, ULONG index)
+{
+    UCHAR *slot = section_commit_slot(s, index);
+    return slot && __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+}
+
+/* a view committed these pages; the section keeps them committed when the view goes away. */
+void MiSectionCommitPages(PSECTION s, ULONG first, ULONG count)
+{
+    for (ULONG i = 0; i < count; i++) {
+        UCHAR *slot = section_commit_slot(s, first + i);
+        if (slot)
+            __atomic_store_n(slot, 1, __ATOMIC_RELEASE);
+    }
+}
+
 static ULONG64 section_page_read(PSECTION s, ULONG index)
 {
     ULONG64 *slot = section_page_slot(s, index);
@@ -80,6 +109,14 @@ static void section_delete(PVOID object)
         write_back_detach(s);
     if (s->PageHash)
         ExFreePool(s->PageHash);
+    if (s->ReserveCommit)
+        ExFreePool(s->ReserveCommit);
+    if (s->GrowReserveCommit) {
+        for (ULONG d = 0; d < MI_GROW_DIR_SLOTS; d++)
+            if (s->GrowReserveCommit[d])
+                ExFreePool(s->GrowReserveCommit[d]);
+        ExFreePool((PVOID)s->GrowReserveCommit);
+    }
     if (s->GrowHashes) {
         for (ULONG d = 0; d < MI_GROW_DIR_SLOTS; d++)
             if (s->GrowHashes[d])
@@ -274,6 +311,14 @@ ULONG64 MiSectionPage(PSECTION s, ULONG index)
         pa = expected;
     }
     return pa;
+}
+
+/* the slot holding a prototype page of the section, see MiSectionPage. */
+ULONG64 *MiSectionPageSlot(PSECTION s, ULONG index)
+{
+    if (__atomic_load_n(&s->Redirect, __ATOMIC_ACQUIRE))
+        return nullptr;
+    return section_page_slot(s, index);
 }
 
 /* a view page left for the first touch, see MmAccessFault. */
@@ -1538,6 +1583,13 @@ static NTSTATUS create_data_section(PFILE_OBJECT file, ULONG64 size, ULONG prote
         return status;
     s->Flags = flags ? flags : SEC_COMMIT;
     s->Protect = protect;
+    if (!file && (s->Flags & SEC_RESERVE) && !(s->Flags & SEC_IMAGE)) {
+        s->ReserveCommit = ExAllocatePool2(POOL_FLAG_NON_PAGED, s->InitialPageCount, KI_TAG('M', 'm', 'S', 'c'));
+        if (!s->ReserveCommit) {
+            ObDereferenceObject(s);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
     if (file) {
         ULONG64 pa, file_size;
         BOOLEAN writable = (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
@@ -1638,8 +1690,18 @@ NTSTATUS MiExtendSectionForView(PSECTION s, ULONG64 needed_size)
     }
     ULONG new_pages = (ULONG)new_pages64;
     BOOLEAN has_hash = (s->Flags & MI_SECTION_WRITE_BACK) != 0;
+    BOOLEAN has_commit = s->ReserveCommit != nullptr;
     ULONG need_chunks = (new_pages - s->InitialPageCount + MI_GROW_CHUNK_PAGES - 1) >> MI_GROW_CHUNK_SHIFT;
 
+    if (has_commit && need_chunks && !s->GrowReserveCommit) {
+        UCHAR *volatile *dir =
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, MI_GROW_DIR_SLOTS * sizeof(UCHAR *), KI_TAG('M', 'm', 'S', 'd'));
+        if (!dir) {
+            ExReleaseFastMutex(&g_section_grow_lock);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        __atomic_store_n(&s->GrowReserveCommit, dir, __ATOMIC_RELEASE);
+    }
     if (need_chunks && !s->GrowPages) {
         ULONG64 *volatile *dir =
             ExAllocatePool2(POOL_FLAG_NON_PAGED, MI_GROW_DIR_SLOTS * sizeof(ULONG64 *), KI_TAG('M', 'm', 'G', 'd'));
@@ -1676,6 +1738,14 @@ NTSTATUS MiExtendSectionForView(PSECTION s, ULONG64 needed_size)
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             __atomic_store_n(&s->GrowHashes[d], hchunk, __ATOMIC_RELEASE);
+        }
+        if (has_commit && !s->GrowReserveCommit[d]) {
+            UCHAR *cchunk = ExAllocatePool2(POOL_FLAG_NON_PAGED, MI_GROW_CHUNK_PAGES, KI_TAG('M', 'm', 'S', 'k'));
+            if (!cchunk) {
+                ExReleaseFastMutex(&g_section_grow_lock);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            __atomic_store_n(&s->GrowReserveCommit[d], cchunk, __ATOMIC_RELEASE);
         }
     }
 
@@ -2002,6 +2072,8 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
             ULONG64 *pte = MiWalk(as->Root, pva, TRUE, 3);
             if (!pte)
                 status = STATUS_INSUFFICIENT_RESOURCES;
+            else if (section_reserved && MiSectionPageCommitted(s, (ULONG)(first_page + i)))
+                *pte = MiSectionSwPte(prot);
             else
                 *pte = MM_SWPTE_SECTION | ((ULONG64)(prot & 0x7FF) << MM_SWPTE_PROT_SHIFT);
             continue;

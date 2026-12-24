@@ -50,6 +50,11 @@ void NTAPI KeLowerIrql(KIRQL irql)
     if (irql < DISPATCH_LEVEL && (pcr->CurrentPrcb->DpcPending || pcr->CurrentPrcb->DispatchPending) &&
         KiInterruptsEnabled())
         KiDispatchPendingWork();
+    if (irql == PASSIVE_LEVEL && KiInterruptsEnabled() && !KeGetCurrentPrcb()->DispatcherDepth) {
+        PKTHREAD thread = KiCurrentThread();
+        if (thread && KiHasDeliverableKernelApc(thread))
+            KiDeliverApcs(KernelMode, nullptr);
+    }
 }
 
 /* spin locks: the kernel lock already excludes other processors, raising irql covers this one. */

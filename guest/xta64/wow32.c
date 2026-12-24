@@ -1644,6 +1644,12 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         return NtCompareTokens(handle32(a[0]), handle32(a[1]), pointer32(a[2]));
     case MIME_SVC_NtAllocateLocallyUniqueId:
         return NtAllocateLocallyUniqueId(pointer32(a[0]));
+    case MIME_SVC_NtAllocateReserveObject:
+        if (!a[0])
+            return NtAllocateReserveObject(nullptr, nullptr, a[2]);
+        oa = attributes32(a[1], &name);
+        status = NtAllocateReserveObject(&handle, a[1] ? &oa : nullptr, a[2]);
+        return handle_out(status, a[0], handle);
     case MIME_SVC_NtImpersonateAnonymousToken:
         return NtImpersonateAnonymousToken(handle32(a[0]));
     case MIME_SVC_NtAdjustPrivilegesToken:

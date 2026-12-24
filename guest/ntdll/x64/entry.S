@@ -70,6 +70,22 @@ KiUserExceptionDispatcher:
     ret
     .seh_endproc
 
+/* EXCEPTION_DISPOSITION RtlpExecuteHandlerForException(record, frame, context, dispatcher, handler) */
+    .globl  RtlpExecuteHandlerForException
+    .p2align 4
+    .seh_proc RtlpExecuteHandlerForException
+RtlpExecuteHandlerForException:
+    subq    $0x28, %rsp
+    .seh_stackalloc 0x28
+    .seh_handler RtlpExceptionHandler, @except
+    .seh_endprologue
+    movq    %r9, 0x20(%rsp)
+    call    *0x50(%rsp)
+    nop
+    addq    $0x28, %rsp
+    ret
+    .seh_endproc
+
 /*
  * EXCEPTION_DISPOSITION RtlpExecuteHandlerForUnwind(record, frame, context, dispatcher, handler)
  *

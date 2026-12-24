@@ -458,6 +458,28 @@ static BOOL lookup_name(PCWSTR account, SID *sid, PWSTR domain, DWORD domain_siz
         *use = a->Use;
         return copy_name(domain, domain_size, a->Domain);
     }
+    /* the two letter sddl aliases (BU, AU, BA, SY, ...) resolve by name, as windows' lsa does. */
+    if (wcslen(name) == 2) {
+        BYTE machine[SECURITY_MAX_SID_SIZE], parsed[SECURITY_MAX_SID_SIZE];
+        SDDL_CONTEXT context = {};
+        BOOL have_machine = AdvMachineSid(machine);
+        if (have_machine) {
+            context.Domain = (const SID *)machine;
+            context.Root = (const SID *)machine;
+        }
+        if (AdvParseSidString(name, have_machine ? &context : nullptr, parsed, nullptr) == ERROR_SUCCESS) {
+            WCHAR resolved_name[256], resolved_domain[256];
+            SID_NAME_USE resolved_use;
+            if (AdvLookupSid((const SID *)parsed, resolved_name, RTL_NUMBER_OF(resolved_name), resolved_domain,
+                             RTL_NUMBER_OF(resolved_domain), &resolved_use)) {
+                if (slash && _wcsicmp(wanted_domain, resolved_domain))
+                    return FALSE;
+                memcpy(sid, parsed, AdvSidLength((SID *)parsed));
+                *use = resolved_use;
+                return copy_name(domain, domain_size, resolved_domain);
+            }
+        }
+    }
     if ((!slash || !_wcsicmp(wanted_domain, WINDOW_MANAGER)) &&
         !_wcsnicmp(name, L"DWM-", 4) && name[4] >= L'0' && name[4] <= L'9') {
         DWORD id = 0;

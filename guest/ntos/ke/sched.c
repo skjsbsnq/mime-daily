@@ -800,6 +800,8 @@ BOOLEAN NTAPI KeRemoveQueueDpc(PRKDPC dpc)
             if (*link == &dpc->DpcListEntry) {
                 *link = dpc->DpcListEntry.Next;
                 dpc->Inserted = 0;
+                if (!prcb->DpcHead.Next)
+                    prcb->DpcPending = FALSE;
                 removed = TRUE;
                 break;
             }
@@ -809,22 +811,30 @@ BOOLEAN NTAPI KeRemoveQueueDpc(PRKDPC dpc)
     return removed;
 }
 
-/* dispatcher lock held, irql DISPATCH_LEVEL. */
+/* irql DISPATCH_LEVEL. each dpc runs without the dispatcher lock, as a driver's routine may wait or queue more. */
 void KiDeliverDpcs(void)
 {
     PKPRCB prcb = KeGetCurrentPrcb();
     ULONG64 start = HalReadCounter();
-    while (prcb->DpcHead.Next) {
+    prcb->InDpc = TRUE;
+    for (;;) {
+        ULONG64 s = KiAcquireDispatcherLock();
         PSINGLE_LIST_ENTRY e = prcb->DpcHead.Next;
+        if (!e) {
+            prcb->DpcPending = FALSE;
+            KiReleaseDispatcherLock(s);
+            break;
+        }
         prcb->DpcHead.Next = e->Next;
         PKDPC dpc = CONTAINING_RECORD(e, KDPC, DpcListEntry);
         dpc->Inserted = 0;
         prcb->DpcCount++;
         PKDEFERRED_ROUTINE routine = dpc->DeferredRoutine;
         PVOID ctx = dpc->DeferredContext, a1 = dpc->SystemArgument1, a2 = dpc->SystemArgument2;
+        KiReleaseDispatcherLock(s);
         routine(dpc, ctx, a1, a2);
     }
-    prcb->DpcPending = FALSE;
+    prcb->InDpc = FALSE;
     KiChargeServiceTime(prcb, start, TRUE);
 }
 
