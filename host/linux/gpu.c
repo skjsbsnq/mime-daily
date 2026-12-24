@@ -7388,7 +7388,7 @@ static bool wait_for_work(Channel *c, uint64_t get)
     }
     __atomic_store_n(&c->hdr->host_idle, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&c->hdr->put, __ATOMIC_SEQ_CST) == get) {
-        while (!channel_stopping(c) && !channel_lost(c) && !mime_wake_wait(c->kick, 1000) &&
+        while (!channel_stopping(c) && !channel_lost(c) && !mime_wake_wait(c->kick, 100) &&
                __atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) == get)
             ;
     }

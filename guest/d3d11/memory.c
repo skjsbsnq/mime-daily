@@ -582,11 +582,11 @@ HRESULT D3dMemoryInit(D3dDevice *device)
 static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
 {
     UINT64 completed = D3dCompleted(device);
-    trim_ring(device, completed, 32ull << 20);
-    VkDeviceSize want = D3D_MAX(RING_CHUNK_SIZE, size);
+    if (device->map_streaming)
+        trim_ring(device, completed, 32ull << 20);
     for (D3dRingChunk **link = &device->ring_chunks; *link; link = &(*link)->next) {
         D3dRingChunk *chunk = *link;
-        if (chunk->serial <= completed && chunk->alloc.size >= size && chunk->alloc.size <= want * 4) {
+        if (chunk->serial <= completed && chunk->alloc.size >= size) {
             *link = chunk->next;
             chunk->next = nullptr;
             chunk->head = 0;

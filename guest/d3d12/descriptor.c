@@ -1197,9 +1197,31 @@ static BOOL record_copies(
     return FALSE;
 
   D12Vk *vk = &queue->child.device->vk;
-  /* Copy directly from the host-visible shadow buffer rather than inlining up to
-   * 4 KiB per run through the guest-to-host command ring via vkCmdUpdateBuffer. */
-  vk->vkCmdCopyBuffer(*cmd, heap->shadow, heap->buffer, *count, copies);
+  VkBufferCopy large[64];
+  UINT large_count = 0;
+
+  /* Inline small descriptor updates into the command stream via vkCmdUpdateBuffer
+   * because heap->shadow is shared (not double-buffered) and later CPU writes can
+   * race with an in-flight GPU vkCmdCopyBuffer from heap->shadow. */
+  for (UINT i = 0; i < *count; i++) {
+    const VkBufferCopy *c = &copies[i];
+    if (c->size <= 4096 && !(c->dstOffset & 3) && !(c->size & 3)) {
+      vk->vkCmdUpdateBuffer(
+        *cmd,
+        heap->buffer,
+        c->dstOffset,
+        c->size,
+        heap->base + (SIZE_T)c->srcOffset
+      );
+    } else {
+      large[large_count++] = *c;
+    }
+  }
+  if (large_count) {
+    vk->vkCmdCopyBuffer(
+      *cmd, heap->shadow, heap->buffer, large_count, large
+    );
+  }
   heap->upload_serials[queue->stage_slot] = serial;
   *count = 0;
   return TRUE;

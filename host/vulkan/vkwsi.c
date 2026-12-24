@@ -201,7 +201,7 @@ struct Presenter {
     FifoPresent *active_present; /* joined under lock, never takes a UI or presenter lock */
     VkQueue retirement_present_queue;
     uint32_t min_images, prefetched_target;
-    VkSemaphore prefetched, prefetch_spare;
+    VkSemaphore prefetched;
     VkFence prefetch_fence;
     uint32_t window;
     uint32_t source; /* the window of the guest it presents for, 0 when a window has one presenter. */
@@ -924,21 +924,15 @@ static void finish_fifo_present(MvkConnection *c, Presenter *p)
  * The separate WSI fence covers the signal operation even with no copy submit. */
 static void discard_prefetch(MvkConnection *c, Presenter *p)
 {
-    if (p->prefetched) {
-        VkResult r = c->fn.vkWaitForFences(c->device, 1, &p->prefetch_fence, VK_TRUE, UINT64_MAX);
-        if (r != VK_SUCCESS)
-            early_acquire_failed(c, c->wsi->early_acquire, r, "prefetch retirement");
-        c->fn.vkDestroySemaphore(c->device, p->prefetched, nullptr);
-        p->prefetched = VK_NULL_HANDLE;
-    }
-    if (p->prefetch_spare) {
-        c->fn.vkDestroySemaphore(c->device, p->prefetch_spare, nullptr);
-        p->prefetch_spare = VK_NULL_HANDLE;
-    }
-    if (p->prefetch_fence) {
-        c->fn.vkDestroyFence(c->device, p->prefetch_fence, nullptr);
-        p->prefetch_fence = VK_NULL_HANDLE;
-    }
+    if (!p->prefetched)
+        return;
+    VkResult r = c->fn.vkWaitForFences(c->device, 1, &p->prefetch_fence, VK_TRUE, UINT64_MAX);
+    if (r != VK_SUCCESS)
+        early_acquire_failed(c, c->wsi->early_acquire, r, "prefetch retirement");
+    c->fn.vkDestroySemaphore(c->device, p->prefetched, nullptr);
+    c->fn.vkDestroyFence(c->device, p->prefetch_fence, nullptr);
+    p->prefetched = VK_NULL_HANDLE;
+    p->prefetch_fence = VK_NULL_HANDLE;
 }
 
 /* the host swapchain goes once no present waits for its semaphores. */
@@ -3019,23 +3013,22 @@ static void report_direct_present_failure(MvkConnection *c, VkResult result)
  * A zero-timeout miss falls back immediately, without holding the queue lock. */
 static bool prefetch_fifo(MvkConnection *c, Presenter *p)
 {
-    if (!p->prefetch_fence) {
-        VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (c->fn.vkCreateFence(c->device, &info, nullptr, &p->prefetch_fence) != VK_SUCCESS)
-            return false;
-    }
-    if (!p->prefetch_spare)
-        p->prefetch_spare = new_semaphore(c);
-    VkSemaphore sem = p->prefetch_spare;
-    VkResult r = sem ? c->wsi->AcquireNextImage(c->device, p->swapchain, 0, sem, p->prefetch_fence,
-                                                &p->prefetched_target)
+    VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    if (c->fn.vkCreateFence(c->device, &info, nullptr, &fence) != VK_SUCCESS)
+        return false;
+    VkSemaphore sem = new_semaphore(c);
+    VkResult r = sem ? c->wsi->AcquireNextImage(c->device, p->swapchain, 0, sem, fence, &p->prefetched_target)
                      : VK_ERROR_OUT_OF_HOST_MEMORY;
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
         p->prefetched = sem;
-        p->prefetch_spare = VK_NULL_HANDLE;
+        p->prefetch_fence = fence;
         p->stale |= r == VK_SUBOPTIMAL_KHR;
         return true;
     }
+    if (sem)
+        c->fn.vkDestroySemaphore(c->device, sem, nullptr);
+    c->fn.vkDestroyFence(c->device, fence, nullptr);
     p->stale |= r == VK_ERROR_OUT_OF_DATE_KHR;
     if (r != VK_NOT_READY && r != VK_TIMEOUT && r != VK_ERROR_OUT_OF_DATE_KHR &&
         r != VK_ERROR_OUT_OF_HOST_MEMORY && r != VK_ERROR_OUT_OF_DEVICE_MEMORY)
@@ -3258,10 +3251,9 @@ static bool show_ex_body(MvkConnection *c, Presenter *p, VkQueue render, uint32_
                 early_acquire_failed(c, w->early_acquire, r, "FIFO prefetch fence");
                 return false;
             }
-            c->fn.vkResetFences(c->device, 1, &p->prefetch_fence);
-            if (p->prefetch_spare)
-                c->fn.vkDestroySemaphore(c->device, p->prefetch_spare, nullptr);
-            p->prefetch_spare = f->acquired;
+            c->fn.vkDestroyFence(c->device, p->prefetch_fence, nullptr);
+            p->prefetch_fence = VK_NULL_HANDLE;
+            c->fn.vkDestroySemaphore(c->device, f->acquired, nullptr);
             f->acquired = p->prefetched;
             p->prefetched = VK_NULL_HANDLE;
         } else {

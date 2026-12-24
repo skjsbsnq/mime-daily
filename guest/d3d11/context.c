@@ -382,7 +382,7 @@ fresh:
     c->shaders_dirty = TRUE;
     c->bound_gs = c->bound_ps = c->bound_cs = VK_NULL_HANDLE;
     c->ia_dirty = c->vertex_input_dirty = TRUE;
-    c->rs_dirty = c->om_dirty = c->viewports_dirty = TRUE;
+    c->rs_dirty = c->om_dirty = c->viewports_dirty = c->scissors_dirty = TRUE;
     c->heap_bound[0] = c->heap_bound[1] = FALSE;
     c->tables_bound[0] = c->tables_bound[1] = FALSE;
     memset(c->pushed_cb, 0, sizeof(c->pushed_cb));
@@ -2647,8 +2647,8 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
             c->rendering && c->cmd && c->draw_hazards_clean && !indirect &&
             !c->targets_dirty && !c->shaders_dirty && !c->compute_bound &&
             !c->state_dirty && !c->rs_dirty && !c->om_dirty &&
-            !c->viewports_dirty && !c->vertex_input_dirty && !c->query_count &&
-            !c->xfb_active && !streams_out(c),
+            !c->viewports_dirty && !c->scissors_dirty && !c->vertex_input_dirty && !c->query_count &&
+            !c->pending_clear_count && !c->xfb_active && !streams_out(c),
             1)) {
         VkCommandBuffer cmd = c->cmd->buffer;
         if (!emit_tables(c, cmd, FALSE, sample))
@@ -3429,7 +3429,7 @@ static void clear_state(D3dContext *c)
     set_predication(&c->iface, nullptr, FALSE);
     c->outputs_dirty = TRUE;
     c->targets_dirty = c->shaders_dirty = c->ia_dirty = c->vertex_input_dirty = TRUE;
-    c->rs_dirty = c->om_dirty = c->viewports_dirty = TRUE;
+    c->rs_dirty = c->om_dirty = c->viewports_dirty = c->scissors_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
 }
 

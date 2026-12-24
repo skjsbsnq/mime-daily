@@ -265,7 +265,7 @@ BOOLEAN BltSurface(SURFACE *dst, const REGION *clip, LONG dx, LONG dy, LONG widt
                 PULONG s = (PULONG)(src->Bits + (LONG_PTR)syy * src->Stride) + sx + (r.left - dx);
                 SIZE_T n = (SIZE_T)(r.right - r.left);
                 if (dst->Flags & SURF_DEVICE) {
-                    if (src == dst && s < d && s + n > d) {
+                    if (src->Bits == dst->Bits && s < d && s + n > d) {
                         for (SIZE_T j = n; j-- > 0;)
                             d[j] = s[j] | 0xFF000000u;
                     } else {

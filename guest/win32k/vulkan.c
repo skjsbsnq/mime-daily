@@ -190,7 +190,7 @@ BOOLEAN VkFastKick(ULONG64 *result)
     W32VK *v = p ? __atomic_load_n(&p->Vk, __ATOMIC_ACQUIRE) : nullptr;
     if (!v)
         return FALSE;
-    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_SEQ_CST))
         HalMimeHypercall(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
     *result = STATUS_SUCCESS;
     return TRUE;
@@ -202,7 +202,7 @@ NTSTATUS NTAPI NtGdiMimeVkKick(void)
     if (!v)
         return STATUS_INVALID_DEVICE_STATE;
     /* the host only wakes its thread for the connection, which needs nothing the kernel lock guards. */
-    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_SEQ_CST))
         HalMimeHypercallUnlocked(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
     return STATUS_SUCCESS;
 }
