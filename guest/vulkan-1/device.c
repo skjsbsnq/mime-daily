@@ -436,7 +436,7 @@ static Chunk *chunk_alloc(void)
 }
 
 typedef struct Stream {
-    Chunk *first, *cur, *last;
+    Chunk *first, *cur;
     uint64_t read_serial; /* the call the host reads the stream in, 0 while recording. */
 } Stream;
 
@@ -463,7 +463,7 @@ static void stream_release(Stream *s)
         }
     }
     ReleaseSRWLockExclusive(&g_chunk_lock);
-    s->first = s->cur = s->last = nullptr;
+    s->first = s->cur = nullptr;
     s->read_serial = 0;
 }
 
@@ -507,7 +507,7 @@ static Chunk *stream_advance(VkCommandBuffer buffer, Stream *s)
     } else {
         s->first = next;
     }
-    s->cur = s->last = next;
+    s->cur = next;
     buffer->cur_chunk = next->memory;
     return next;
 }
@@ -560,7 +560,7 @@ static inline void record_direct_draw(VkCommandBuffer buffer, const uint32_t *re
 {
     if (!buffer || !buffer->recording || !buffer->stream)
         return;
-    Chunk *chunk = buffer->stream->last;
+    Chunk *chunk = buffer->stream->cur;
     if (chunk && size <= MVK_STREAM_CHUNK - sizeof(MvkStreamChunk) - chunk->memory->used) {
         uint8_t *dst = (uint8_t *)(chunk->memory + 1) + chunk->memory->used;
         MVK_COPY(dst, record, size);
