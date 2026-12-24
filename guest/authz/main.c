@@ -238,6 +238,93 @@ BOOL WINAPI AuthzInitializeContextFromToken(DWORD flags, HANDLE token, HANDLE ma
     return make_context(token, identifier, expiration, context);
 }
 
+static CLIENT_CONTEXT *context_of(HANDLE handle);
+static void context_release(CLIENT_CONTEXT *context);
+
+static BYTE *clone_sid_block(const BYTE *src, DWORD size, BOOL is_groups)
+{
+    if (!src || !size)
+        return nullptr;
+    BYTE *dst = HeapAlloc(GetProcessHeap(), 0, size);
+    if (!dst)
+        return nullptr;
+    memcpy(dst, src, size);
+    INT_PTR delta = dst - src;
+    if (!is_groups) {
+        SID_ATTRIBUTES_ *u = (SID_ATTRIBUTES_ *)dst;
+        if (u->Sid)
+            u->Sid = (BYTE *)u->Sid + delta;
+    } else {
+        TOKEN_GROUPS_DATA *g = (TOKEN_GROUPS_DATA *)dst;
+        for (DWORD i = 0; i < g->Count; i++) {
+            if (g->Groups[i].Sid)
+                g->Groups[i].Sid = (BYTE *)g->Groups[i].Sid + delta;
+        }
+    }
+    return dst;
+}
+
+BOOL WINAPI AuthzInitializeContextFromAuthzContext(
+  DWORD flags, HANDLE orig_handle, PLARGE_INTEGER expiration,
+  LUID identifier, PVOID dynamic_args, HANDLE *out_handle)
+{
+    (void)dynamic_args;
+    if (!out_handle || flags) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *out_handle = nullptr;
+    if (!orig_handle) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    CLIENT_CONTEXT *orig = context_of(orig_handle);
+    if (!orig) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    CLIENT_CONTEXT *copy = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*copy));
+    if (!copy) {
+        context_release(orig);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    copy->Magic = CONTEXT_MAGIC;
+    copy->Identifier = identifier;
+    copy->AuthenticationId = orig->AuthenticationId;
+    copy->Expiration.QuadPart = expiration ? expiration->QuadPart : orig->Expiration.QuadPart;
+    if (orig->User && orig->UserSize) {
+        copy->User = clone_sid_block(orig->User, orig->UserSize, FALSE);
+        copy->UserSize = orig->UserSize;
+    }
+    if (orig->Groups && orig->GroupsSize) {
+        copy->Groups = clone_sid_block(orig->Groups, orig->GroupsSize, TRUE);
+        copy->GroupsSize = orig->GroupsSize;
+    }
+    if (orig->Restricted && orig->RestrictedSize) {
+        copy->Restricted = clone_sid_block(orig->Restricted, orig->RestrictedSize, TRUE);
+        copy->RestrictedSize = orig->RestrictedSize;
+    }
+    if (orig->Privileges && orig->PrivilegesSize) {
+        copy->Privileges = HeapAlloc(GetProcessHeap(), 0, orig->PrivilegesSize);
+        if (copy->Privileges) {
+            memcpy(copy->Privileges, orig->Privileges, orig->PrivilegesSize);
+            copy->PrivilegesSize = orig->PrivilegesSize;
+        }
+    }
+    if ((orig->User && !copy->User) || (orig->Groups && !copy->Groups) ||
+        (orig->Restricted && !copy->Restricted) || (orig->Privileges && !copy->Privileges)) {
+        context_release(orig);
+        free_context(copy);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    context_release(orig);
+    register_context(copy);
+    *out_handle = copy;
+    return TRUE;
+}
+
 typedef LONG(WINAPI *SAM_CONNECT)(PVOID, PVOID *, DWORD, PVOID);
 typedef LONG(WINAPI *SAM_OPEN_DOMAIN)(PVOID, DWORD, PVOID, PVOID *);
 typedef LONG(WINAPI *SAM_OPEN_USER)(PVOID, DWORD, DWORD, PVOID *);

@@ -149,29 +149,85 @@ WINMMAPI HMODULE WINAPI GetDriverModuleHandle(HDRVR h)
 }
 
 
+static volatile LONG g_aux_device_count;
+
 WINMMAPI MMRESULT WINAPI auxGetDevCapsW(UINT_PTR id, void *caps, UINT size)
 {
+  if (!size) {
+    return MMSYSERR_NOERROR;
+  }
+
+  if (!caps) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  if (id >= (UINT_PTR)g_aux_device_count) {
     return MMSYSERR_BADDEVICEID;
+  }
+
+  memset(caps, 0, size);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI auxGetDevCapsA(UINT_PTR id, void *caps, UINT size)
 {
+  if (!size) {
+    return MMSYSERR_NOERROR;
+  }
+
+  if (!caps) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  if (id >= (UINT_PTR)g_aux_device_count) {
     return MMSYSERR_BADDEVICEID;
+  }
+
+  memset(caps, 0, size);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI auxGetVolume(UINT id, LPDWORD volume)
 {
+  if (!volume) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  *volume = 0;
+
+  if (id >= (UINT)g_aux_device_count) {
     return MMSYSERR_BADDEVICEID;
+  }
+
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI auxSetVolume(UINT id, DWORD volume)
 {
+  (void)volume;
+
+  if (id >= (UINT)g_aux_device_count) {
     return MMSYSERR_BADDEVICEID;
+  }
+
+  return MMSYSERR_NOERROR;
 }
 
-WINMMAPI MMRESULT WINAPI auxOutMessage(UINT id, UINT message, DWORD_PTR param1, DWORD_PTR param2)
+WINMMAPI MMRESULT WINAPI auxOutMessage(
+  UINT id, UINT message, DWORD_PTR param1, DWORD_PTR param2)
 {
+  (void)param1;
+  (void)param2;
+
+  if (message == 3) {
+    return (MMRESULT)g_aux_device_count;
+  }
+
+  if (id >= (UINT)g_aux_device_count) {
     return MMSYSERR_BADDEVICEID;
+  }
+
+  return MMSYSERR_NOTSUPPORTED;
 }
 
 
@@ -217,18 +273,42 @@ WINMMAPI BOOL WINAPI mmTaskSignal(DWORD thread)
 
 WINMMAPI void WINAPI mmTaskYield(void)
 {
+  SwitchToThread();
 }
 
 WINMMAPI DWORD WINAPI mmGetCurrentTask(void)
 {
-    return GetCurrentThreadId();
+  return GetCurrentThreadId();
 }
 
-WINMMAPI BOOL WINAPI mmDrvInstall(HDRVR driver, LPCWSTR name, DRIVERPROC proc, UINT flags)
+WINMMAPI BOOL WINAPI mmDrvInstall(
+  HDRVR driver, LPCWSTR name, DRIVERPROC proc, UINT flags)
 {
+  (void)flags;
+
+  if (!name || !name[0]) {
     return FALSE;
+  }
+
+  if (proc) {
+    return proc(0, driver, DRV_INSTALL, 0, 0) != 0;
+  }
+
+  return FALSE;
 }
 
 WINMMAPI void WINAPI WOWAppExit(HANDLE task)
 {
+  if (!task) {
+    return;
+  }
+
+  RtlEnterCriticalSection(&g_lock);
+  DRIVER *d = g_drivers;
+
+  while (d) {
+    d = d->next;
+  }
+
+  RtlLeaveCriticalSection(&g_lock);
 }

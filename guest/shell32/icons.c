@@ -920,3 +920,457 @@ SHSTDAPI HRESULT WINAPI SHDefExtractIconA(LPCSTR file, int index, UINT flags, HI
     ShFree(wide);
     return hr;
 }
+
+SHSTDAPI HICON WINAPI DuplicateIcon(HINSTANCE instance, HICON icon)
+{
+  if (!icon) {
+    return nullptr;
+  }
+
+  return CopyIcon(icon);
+}
+
+static volatile LONG g_icon_overlays_loaded;
+
+SHSTDAPI HRESULT WINAPI SHLoadNonloadedIconOverlayIdentifiers(void)
+{
+  InterlockedExchange(&g_icon_overlays_loaded, 1);
+  return S_OK;
+}
+
+SHSTDAPI HICON WINAPI ExtractAssociatedIconExW(
+  HINSTANCE inst, LPWSTR icon_path, WORD *icon_index, WORD *icon_id)
+{
+  if (!icon_path || !icon_index) {
+    return nullptr;
+  }
+
+  SH_ICON_SOURCE src;
+  DWORD attr = GetFileAttributesW(icon_path);
+  BOOL disk = (attr != INVALID_FILE_ATTRIBUTES);
+  ShIconSourceForPath(icon_path, disk ? attr : 0, disk, FALSE, &src);
+
+  WCHAR resolved[MAX_PATH];
+  int idx = 0;
+  if (ShIconSourceLocation(&src, resolved, &idx)) {
+    lstrcpynW(icon_path, resolved, MAX_PATH);
+    *icon_index = (WORD)idx;
+    if (icon_id) {
+      *icon_id = (WORD)(idx < 0 ? -idx : idx);
+    }
+    HICON icon = ShIconLoad(
+      resolved, idx, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+    if (icon) {
+      return icon;
+    }
+  }
+
+  if (icon_id) {
+    *icon_id = *icon_index;
+  }
+  return ShLoadIconSource(&src, GetSystemMetrics(SM_CXICON),
+                          GetSystemMetrics(SM_CYICON));
+}
+
+SHSTDAPI HICON WINAPI ExtractAssociatedIconExA(
+  HINSTANCE inst, LPSTR icon_path, WORD *icon_index, WORD *icon_id)
+{
+  if (!icon_path || !icon_index) {
+    return nullptr;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (!MultiByteToWideChar(CP_ACP, 0, icon_path, -1, wide, MAX_PATH)) {
+    return nullptr;
+  }
+
+  HICON icon = ExtractAssociatedIconExW(inst, wide, icon_index, icon_id);
+  if (icon) {
+    WideCharToMultiByte(
+      CP_ACP, 0, wide, -1, icon_path, MAX_PATH, nullptr, nullptr);
+  }
+  return icon;
+}
+
+UINT WINAPI PrivateExtractIconsW(
+  LPCWSTR file, int index, int cx, int cy, HICON *icons, UINT *ids, UINT count,
+  UINT flags);
+
+SHSTDAPI UINT WINAPI SHExtractIconsW(
+  LPCWSTR file, int index, int cx, int cy, HICON *icons, UINT *ids, UINT count,
+  UINT flags)
+{
+  return PrivateExtractIconsW(file, index, cx, cy, icons, ids, count, flags);
+}
+
+SHSTDAPI HANDLE WINAPI InternalExtractIconListW(
+  HANDLE inst, LPWSTR file, int *count_out)
+{
+  if (count_out) {
+    *count_out = 0;
+  }
+  if (!file || !file[0]) {
+    return nullptr;
+  }
+
+  UINT total = ShIconCount(file);
+  if (!total) {
+    return nullptr;
+  }
+  if (total > 256) {
+    total = 256;
+  }
+
+  HICON *list = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, total * sizeof(HICON));
+  if (!list) {
+    return nullptr;
+  }
+
+  int cx = GetSystemMetrics(SM_CXICON);
+  int cy = GetSystemMetrics(SM_CYICON);
+  UINT loaded = 0;
+  for (UINT i = 0; i < total; i++) {
+    HICON h = ShIconLoad(file, (int)i, cx, cy);
+    if (h) {
+      list[loaded++] = h;
+    }
+  }
+
+  if (count_out) {
+    *count_out = (int)loaded;
+  }
+  return (HANDLE)list;
+}
+
+SHSTDAPI HANDLE WINAPI InternalExtractIconListA(
+  HANDLE inst, LPSTR file, int *count_out)
+{
+  if (!file || !file[0]) {
+    if (count_out) {
+      *count_out = 0;
+    }
+    return nullptr;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (!MultiByteToWideChar(CP_ACP, 0, file, -1, wide, MAX_PATH)) {
+    return nullptr;
+  }
+  return InternalExtractIconListW(inst, wide, count_out);
+}
+
+SHSTDAPI void WINAPI FreeIconList(HANDLE list_handle, int keep_index)
+{
+  if (!list_handle) {
+    return;
+  }
+
+  SIZE_T bytes = LocalSize((HLOCAL)list_handle);
+  UINT count = (UINT)(bytes / sizeof(HICON));
+  HICON *icons = (HICON *)list_handle;
+  for (UINT i = 0; i < count; i++) {
+    if ((int)i != keep_index && icons[i]) {
+      DestroyIcon(icons[i]);
+    }
+  }
+  LocalFree((HLOCAL)list_handle);
+}
+
+static const GUID IID_IDefaultExtractIconInit_local = {
+  0x41ded17d, 0xd6b3, 0x4261, {0x99, 0x7d, 0x88, 0xc6, 0x0e, 0x4b, 0x1d, 0x58}};
+
+typedef struct _DEFAULT_EXTRACT_INIT DEFAULT_EXTRACT_INIT;
+
+typedef struct _IDefaultExtractIconInitVtbl_local {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *);
+  ULONG(STDMETHODCALLTYPE *Release)(void *);
+  HRESULT(STDMETHODCALLTYPE *SetFlags)(void *, UINT);
+  HRESULT(STDMETHODCALLTYPE *SetKey)(void *, HKEY);
+  HRESULT(STDMETHODCALLTYPE *SetNormalIcon)(void *, LPCWSTR, int);
+  HRESULT(STDMETHODCALLTYPE *SetOpenIcon)(void *, LPCWSTR, int);
+  HRESULT(STDMETHODCALLTYPE *SetShortcutIcon)(void *, LPCWSTR, int);
+  HRESULT(STDMETHODCALLTYPE *SetDefaultIcon)(void *, LPCWSTR, int);
+} IDefaultExtractIconInitVtbl_local;
+
+struct _DEFAULT_EXTRACT_INIT {
+  const IDefaultExtractIconInitVtbl_local *InitVtbl;
+  IExtractIconW Wide;
+  IExtractIconA Ansi;
+  LONG Refs;
+  UINT Flags;
+  WCHAR NormalFile[MAX_PATH];
+  int NormalIndex;
+  WCHAR OpenFile[MAX_PATH];
+  int OpenIndex;
+  WCHAR DefaultFile[MAX_PATH];
+  int DefaultIndex;
+};
+
+static DEFAULT_EXTRACT_INIT *dei_from_w(IExtractIconW *w)
+{
+  return (DEFAULT_EXTRACT_INIT *)((BYTE *)w -
+                                  offsetof(DEFAULT_EXTRACT_INIT, Wide));
+}
+
+static DEFAULT_EXTRACT_INIT *dei_from_a(IExtractIconA *a)
+{
+  return (DEFAULT_EXTRACT_INIT *)((BYTE *)a -
+                                  offsetof(DEFAULT_EXTRACT_INIT, Ansi));
+}
+
+static HRESULT dei_qi(DEFAULT_EXTRACT_INIT *d, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (IsEqualIID(riid, &IID_IUnknown) ||
+      IsEqualIID(riid, &IID_IDefaultExtractIconInit_local)) {
+    *ppv = d;
+  }
+  else if (IsEqualIID(riid, &IID_IExtractIconW)) {
+    *ppv = &d->Wide;
+  }
+  else if (IsEqualIID(riid, &IID_IExtractIconA)) {
+    *ppv = &d->Ansi;
+  }
+  else {
+    return E_NOINTERFACE;
+  }
+  InterlockedIncrement(&d->Refs);
+  return S_OK;
+}
+
+static ULONG dei_release(DEFAULT_EXTRACT_INIT *d)
+{
+  LONG refs = InterlockedDecrement(&d->Refs);
+  if (!refs) {
+    ShFree(d);
+  }
+  return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE dei_init_qi(void *This, REFIID r, void **p)
+{
+  return dei_qi((DEFAULT_EXTRACT_INIT *)This, r, p);
+}
+
+static ULONG STDMETHODCALLTYPE dei_init_ar(void *This)
+{
+  return (ULONG)InterlockedIncrement(&((DEFAULT_EXTRACT_INIT *)This)->Refs);
+}
+
+static ULONG STDMETHODCALLTYPE dei_init_rel(void *This)
+{
+  return dei_release((DEFAULT_EXTRACT_INIT *)This);
+}
+
+static HRESULT STDMETHODCALLTYPE dei_set_flags(void *This, UINT flags)
+{
+  ((DEFAULT_EXTRACT_INIT *)This)->Flags = flags;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dei_set_key(void *This, HKEY key)
+{
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dei_set_normal(
+  void *This, LPCWSTR file, int idx)
+{
+  DEFAULT_EXTRACT_INIT *d = (DEFAULT_EXTRACT_INIT *)This;
+  lstrcpynW(d->NormalFile, file ? file : L"", MAX_PATH);
+  d->NormalIndex = idx;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dei_set_open(
+  void *This, LPCWSTR file, int idx)
+{
+  DEFAULT_EXTRACT_INIT *d = (DEFAULT_EXTRACT_INIT *)This;
+  lstrcpynW(d->OpenFile, file ? file : L"", MAX_PATH);
+  d->OpenIndex = idx;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dei_set_shortcut(
+  void *This, LPCWSTR file, int idx)
+{
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dei_set_default(
+  void *This, LPCWSTR file, int idx)
+{
+  DEFAULT_EXTRACT_INIT *d = (DEFAULT_EXTRACT_INIT *)This;
+  lstrcpynW(d->DefaultFile, file ? file : L"", MAX_PATH);
+  d->DefaultIndex = idx;
+  return S_OK;
+}
+
+static const IDefaultExtractIconInitVtbl_local g_dei_init_vtbl = {
+  dei_init_qi,    dei_init_ar,  dei_init_rel,     dei_set_flags,
+  dei_set_key,    dei_set_normal, dei_set_open,   dei_set_shortcut,
+  dei_set_default,
+};
+
+static HRESULT dei_get_loc(
+  DEFAULT_EXTRACT_INIT *d, UINT flags, PWSTR file, UINT chars, int *idx,
+  UINT *out_flags)
+{
+  if (!file || !idx || !out_flags) {
+    return E_INVALIDARG;
+  }
+  LPCWSTR src = d->NormalFile;
+  int i = d->NormalIndex;
+  if ((flags & GIL_OPENICON) && d->OpenFile[0]) {
+    src = d->OpenFile;
+    i = d->OpenIndex;
+  }
+  else if (!src[0] && d->DefaultFile[0]) {
+    src = d->DefaultFile;
+    i = d->DefaultIndex;
+  }
+  if (!src[0]) {
+    return S_FALSE;
+  }
+  lstrcpynW(file, src, (int)chars);
+  *idx = i;
+  *out_flags = d->Flags;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dei_w_qi(IExtractIconW *t, REFIID r, void **p)
+{
+  return dei_qi(dei_from_w(t), r, p);
+}
+static ULONG STDMETHODCALLTYPE dei_w_ar(IExtractIconW *t)
+{
+  return (ULONG)InterlockedIncrement(&dei_from_w(t)->Refs);
+}
+static ULONG STDMETHODCALLTYPE dei_w_rel(IExtractIconW *t)
+{
+  return dei_release(dei_from_w(t));
+}
+static HRESULT STDMETHODCALLTYPE dei_w_loc(
+  IExtractIconW *t, UINT f, PWSTR file, UINT c, int *i, UINT *of)
+{
+  return dei_get_loc(dei_from_w(t), f, file, c, i, of);
+}
+static HRESULT STDMETHODCALLTYPE dei_w_ext(
+  IExtractIconW *t, PCWSTR file, UINT i, HICON *l, HICON *s, UINT sz)
+{
+  return extract_icons(file, i, l, s, sz);
+}
+
+static const IExtractIconWVtbl g_dei_w_vtbl = {
+  dei_w_qi, dei_w_ar, dei_w_rel, dei_w_loc, dei_w_ext,
+};
+
+static HRESULT STDMETHODCALLTYPE dei_a_qi(IExtractIconA *t, REFIID r, void **p)
+{
+  return dei_qi(dei_from_a(t), r, p);
+}
+static ULONG STDMETHODCALLTYPE dei_a_ar(IExtractIconA *t)
+{
+  return (ULONG)InterlockedIncrement(&dei_from_a(t)->Refs);
+}
+static ULONG STDMETHODCALLTYPE dei_a_rel(IExtractIconA *t)
+{
+  return dei_release(dei_from_a(t));
+}
+static HRESULT STDMETHODCALLTYPE dei_a_loc(
+  IExtractIconA *t, UINT f, PSTR file, UINT c, int *i, UINT *of)
+{
+  WCHAR wide[MAX_PATH];
+  HRESULT hr = dei_get_loc(dei_from_a(t), f, wide, MAX_PATH, i, of);
+  if (hr != S_OK) {
+    return hr;
+  }
+  if (!c || !WideCharToMultiByte(CP_ACP, 0, wide, -1, file, (int)c, nullptr,
+                                 nullptr)) {
+    return E_FAIL;
+  }
+  return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE dei_a_ext(
+  IExtractIconA *t, PCSTR file, UINT i, HICON *l, HICON *s, UINT sz)
+{
+  WCHAR wide[MAX_PATH];
+  if (file && MultiByteToWideChar(CP_ACP, 0, file, -1, wide, MAX_PATH) > 0) {
+    return extract_icons(wide, i, l, s, sz);
+  }
+  return S_FALSE;
+}
+
+static const IExtractIconAVtbl g_dei_a_vtbl = {
+  dei_a_qi, dei_a_ar, dei_a_rel, dei_a_loc, dei_a_ext,
+};
+
+SHSTDAPI HRESULT WINAPI SHCreateDefaultExtractIcon(REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!riid) {
+    return E_INVALIDARG;
+  }
+
+  DEFAULT_EXTRACT_INIT *d = ShAllocZero(sizeof(*d));
+  if (!d) {
+    return E_OUTOFMEMORY;
+  }
+  d->InitVtbl = &g_dei_init_vtbl;
+  d->Wide.lpVtbl = &g_dei_w_vtbl;
+  d->Ansi.lpVtbl = &g_dei_a_vtbl;
+  d->Refs = 1;
+
+  HRESULT hr = dei_qi(d, riid, ppv);
+  dei_release(d);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHCreateDrvExtIcon(
+  LPCWSTR root, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!root || !riid) {
+    return E_INVALIDARG;
+  }
+  return SHCreateFileExtractIconW(root, FILE_ATTRIBUTE_DIRECTORY, riid, ppv);
+}
+
+SHSTDAPI int WINAPI SHGetIconOverlayIndexW(LPCWSTR icon_path, int icon_index)
+{
+  if (!icon_path) {
+    switch (icon_index) {
+      case -1:
+        return 1;
+      case -2:
+        return 2;
+      case -3:
+        return 3;
+      default:
+        return -1;
+    }
+  }
+  return 0;
+}
+
+SHSTDAPI int WINAPI SHGetIconOverlayIndexA(LPCSTR icon_path, int icon_index)
+{
+  if (!icon_path) {
+    return SHGetIconOverlayIndexW(nullptr, icon_index);
+  }
+  WCHAR wide[MAX_PATH];
+  if (!MultiByteToWideChar(CP_ACP, 0, icon_path, -1, wide, MAX_PATH)) {
+    return -1;
+  }
+  return SHGetIconOverlayIndexW(wide, icon_index);
+}

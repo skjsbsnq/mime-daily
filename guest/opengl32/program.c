@@ -64,6 +64,7 @@ static void release_shader(GlContext *ctx, GlShader *s)
     gl_name_set(&ctx->shared->shaders, s->name, nullptr);
     gl_name_set(&ctx->shared->programs, s->name, nullptr);
     gl_free(s->source);
+    gl_free(s->log);
     gl_free(s);
 }
 
@@ -105,6 +106,7 @@ GLAPI void APIENTRY glShaderSource(GLuint name, GLsizei count, const GLchar *con
     }
     gl_free(s->source);
     s->source = text;
+    s->compiled = FALSE;
 }
 
 GLAPI void APIENTRY glGetShaderSource(GLuint name, GLsizei size, GLsizei *length, GLchar *source)
@@ -123,47 +125,101 @@ GLAPI void APIENTRY glGetShaderSource(GLuint name, GLsizei size, GLsizei *length
         *length = (GLsizei)n;
 }
 
-/* compiling waits for the link, where the host sees both stages. */
 GLAPI void APIENTRY glCompileShader(GLuint name)
 {
+  GL_CONTEXT_OR_RETURN();
+  GlShader *s = shader(ctx, name);
+  if (!s) {
+    gl_error(ctx, gl_program(ctx, name) ? GL_INVALID_OPERATION :
+                  GL_INVALID_VALUE);
+    return;
+  }
+
+  ctx->shader_compiler_active = TRUE;
+  gl_free(s->log);
+  s->log = nullptr;
+  s->compiled = TRUE;
+
+  if (!s->source || !s->source[0]) {
+    s->compile_status = FALSE;
+    s->log = gl_strdup("empty shader source\n");
+    return;
+  }
+
+  if (ctx->profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB &&
+      gl_cg_core_violation(s->source)) {
+    s->compile_status = FALSE;
+    s->log = gl_strdup(
+      "compatibility built-in used in core profile context\n"
+    );
+    return;
+  }
+
+  s->compile_status = TRUE;
 }
 
 GLAPI void APIENTRY glGetShaderiv(GLuint name, GLenum pname, GLint *params)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlShader *s = shader(ctx, name);
-    if (!s) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return;
-    }
-    switch (pname) {
+  GL_CONTEXT_OR_RETURN();
+  GlShader *s = shader(ctx, name);
+  if (!s) {
+    gl_error(ctx, gl_program(ctx, name) ? GL_INVALID_OPERATION :
+                  GL_INVALID_VALUE);
+    return;
+  }
+
+  switch (pname) {
     case GL_SHADER_TYPE:
-        *params = (GLint)s->type;
-        break;
+      *params = (GLint)s->type;
+      break;
     case GL_DELETE_STATUS:
-        *params = s->deleted;
-        break;
+      *params = s->deleted ? GL_TRUE : GL_FALSE;
+      break;
     case GL_COMPILE_STATUS:
-        *params = GL_TRUE;
-        break;
+      *params = s->compile_status ? GL_TRUE : GL_FALSE;
+      break;
     case GL_INFO_LOG_LENGTH:
-        *params = 0;
-        break;
+      *params = s->log ? (GLint)strlen(s->log) + 1 : 0;
+      break;
     case GL_SHADER_SOURCE_LENGTH:
-        *params = s->source ? (GLint)strlen(s->source) + 1 : 0;
-        break;
+      *params = s->source ? (GLint)strlen(s->source) + 1 : 0;
+      break;
     default:
-        gl_error(ctx, GL_INVALID_ENUM);
-        break;
-    }
+      gl_error(ctx, GL_INVALID_ENUM);
+      break;
+  }
 }
 
-GLAPI void APIENTRY glGetShaderInfoLog(GLuint name, GLsizei size, GLsizei *length, GLchar *log)
+GLAPI void APIENTRY glGetShaderInfoLog(GLuint name, GLsizei size,
+                                       GLsizei *length, GLchar *log)
 {
-    if (length)
-        *length = 0;
-    if (size > 0)
-        log[0] = 0;
+  GL_CONTEXT_OR_RETURN();
+  GlShader *s = shader(ctx, name);
+  if (!s) {
+    gl_error(ctx, gl_program(ctx, name) ? GL_INVALID_OPERATION :
+                  GL_INVALID_VALUE);
+    return;
+  }
+
+  if (size < 0) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+
+  SIZE_T n = s->log ? strlen(s->log) : 0;
+  if (size > 0 && log) {
+    if (n >= (SIZE_T)size)
+      n = (SIZE_T)size - 1;
+    if (n)
+      memcpy(log, s->log, n);
+    log[n] = 0;
+  }
+  else {
+    n = 0;
+  }
+
+  if (length)
+    *length = (GLsizei)n;
 }
 
 GLAPI void APIENTRY glGetShaderPrecisionFormat(GLenum shader_type, GLenum precision, GLint *range, GLint *prec)
@@ -174,6 +230,15 @@ GLAPI void APIENTRY glGetShaderPrecisionFormat(GLenum shader_type, GLenum precis
 
 GLAPI void APIENTRY glReleaseShaderCompiler(void)
 {
+  GL_CONTEXT_OR_RETURN();
+  ctx->shader_compiler_active = FALSE;
+
+  if (GlDev.open) {
+    gl_device_lock();
+    if (GlDev.put != GlDev.published)
+      gl_publish();
+    gl_device_unlock();
+  }
 }
 
 /* ---------------------------------------------------------------- programs */
@@ -492,6 +557,7 @@ static BOOL link_program(GlProgram *p, const char *vs, const char *fs, BOOL comp
     gl_program_ready(p);
     free_reflection(p);
     p->linked = p->link_status = FALSE;
+    p->validated = p->validate_status = FALSE;
     gl_device_lock();
     p->serial = ++link_serial;
     gl_device_unlock();
@@ -571,12 +637,25 @@ BOOL gl_program_link_sources(GlProgram *p, const char *vs, const char *fs)
 
 GLAPI void APIENTRY glLinkProgram(GLuint name)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlProgram *p = gl_program(ctx, name);
-    if (!p) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return;
+  GL_CONTEXT_OR_RETURN();
+  GlProgram *p = gl_program(ctx, name);
+  if (!p) {
+    gl_error(ctx, shader(ctx, name) ? GL_INVALID_OPERATION :
+                  GL_INVALID_VALUE);
+    return;
+  }
+
+  p->validated = p->validate_status = FALSE;
+  for (uint32_t i = 0; i < p->shader_count; i++) {
+    if (!p->shaders[i]->compile_status) {
+      gl_program_ready(p);
+      free_reflection(p);
+      p->linked = TRUE;
+      p->link_status = FALSE;
+      p->log = gl_strdup("attached shader was not compiled\n");
+      return;
     }
+  }
     /* the stages in the order of GlProgram::subroutines. */
     const char *source[5] = {};
     for (uint32_t i = 0; i < p->shader_count; i++) {
@@ -823,6 +902,49 @@ GLAPI void APIENTRY glUseProgram(GLuint name)
 
 GLAPI void APIENTRY glValidateProgram(GLuint name)
 {
+  GL_CONTEXT_OR_RETURN();
+  GlProgram *p = gl_program(ctx, name);
+  if (!p) {
+    gl_error(ctx, shader(ctx, name) ? GL_INVALID_OPERATION :
+                  GL_INVALID_VALUE);
+    return;
+  }
+
+  BOOL ready = gl_program_ready(p);
+  const char *reason = nullptr;
+  BOOL ok = TRUE;
+
+  if (!ready) {
+    ok = FALSE;
+    reason = "program is not linked\n";
+  }
+
+  if (ok) {
+    GLenum unit_types[32] = {};
+    for (GlUniform *u = p->samplers; u && ok; u = u->next) {
+      if (!u->units)
+        continue;
+      for (GLint e = 0; e < u->size; e++) {
+        GLint unit = u->units[e];
+        if (unit < 0 || unit >= 32) {
+          ok = FALSE;
+          reason = "sampler references out-of-range texture unit\n";
+          break;
+        }
+        if (unit_types[unit] && unit_types[unit] != u->type) {
+          ok = FALSE;
+          reason = "samplers of different types share a texture unit\n";
+          break;
+        }
+        unit_types[unit] = u->type;
+      }
+    }
+  }
+
+  p->validated = TRUE;
+  p->validate_status = ok;
+  gl_free(p->log);
+  p->log = reason ? gl_strdup(reason) : nullptr;
 }
 
 static SIZE_T binary_size(const GlProgram *p);
@@ -832,7 +954,9 @@ GLAPI void APIENTRY glGetProgramiv(GLuint name, GLenum pname, GLint *params)
     GL_CONTEXT_OR_RETURN();
     GlProgram *p = gl_program(ctx, name);
     if (!p) {
-        gl_error(ctx, GL_INVALID_VALUE);
+        gl_error(
+          ctx, shader(ctx, name) ? GL_INVALID_OPERATION : GL_INVALID_VALUE
+        );
         return;
     }
     gl_program_ready(p);
@@ -841,7 +965,7 @@ GLAPI void APIENTRY glGetProgramiv(GLuint name, GLenum pname, GLint *params)
         *params = p->link_status;
         break;
     case GL_VALIDATE_STATUS:
-        *params = p->link_status;
+        *params = p->validate_status ? GL_TRUE : GL_FALSE;
         break;
     case GL_DELETE_STATUS:
         *params = p->deleted;
@@ -2240,6 +2364,8 @@ GLAPI void APIENTRY glProgramBinary(GLuint name, GLenum format, const void *bina
         s->type = head[0];
         s->refs = 1;
         s->deleted = TRUE;
+        s->compiled = TRUE;
+        s->compile_status = TRUE;
         s->source = gl_alloc(head[1] + 1);
         if (s->source)
             memcpy(s->source, at, head[1]);

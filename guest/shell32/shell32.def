@@ -35,7 +35,7 @@ EXPORTS
     DllGetClassObject @280
     DllCanUnloadNow @278
     SHDoDragDrop @88
-    SHCreateDataObject
+    SHCreateDataObject @335
     SHCreateStdEnumFmtEtc @74
     PathResolve @51
     SHGetImageList @727
@@ -48,5 +48,436 @@ EXPORTS
     ShellAboutA @569
     PathMakeUniqueName @47
     PathCleanupSpec @171
-    SHGetDiskFreeSpaceExA
-    SHGetDiskFreeSpaceExW
+    SHGetDiskFreeSpaceExA @495
+    SHGetDiskFreeSpaceExW @496
+    AppCompat_RunDLLW @255
+    AssocCreateForClasses @263
+    AssocElemCreateForKey @267
+    AssocGetDetailsOfPropKey @268
+    CDefFolderMenu_Create2 @701
+    CIDLData_CreateFromIDArray @83
+    CStorageItem_GetValidatedStorageItemObject=windows.storage.CStorageItem_GetValidatedStorageItemObject @937
+    CallFileCopyHook @269
+    CheckEscapesW @272
+    CommandLineToArgvW @273
+    Control_RunDLL=Control_RunDLLA @274
+    Control_RunDLLA @275
+    Control_RunDLLAsUserW @276
+    Control_RunDLLW @277
+    CreateStorageItemFromPath_FullTrustCaller=windows.storage.CreateStorageItemFromPath_FullTrustCaller @935
+    CreateStorageItemFromPath_FullTrustCaller_ForPackage=windows.storage.CreateStorageItemFromPath_FullTrustCaller_ForPackage @936
+    CreateStorageItemFromPath_PartialTrustCaller=windows.storage.CreateStorageItemFromPath_PartialTrustCaller @920
+    CreateStorageItemFromShellItem_FullTrustCaller=windows.storage.CreateStorageItemFromShellItem_FullTrustCaller @921
+    CreateStorageItemFromShellItem_FullTrustCaller_ForPackage=windows.storage.CreateStorageItemFromShellItem_FullTrustCaller_ForPackage @925
+    CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle=windows.storage.CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle @929
+    CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage=windows.storage.CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage @931
+    DAD_AutoScroll @129
+    DAD_DragEnterEx @131
+    DAD_DragEnterEx2 @22
+    DAD_DragLeave @132
+    DAD_DragMove @134
+    DAD_SetDragImage @136
+    DAD_ShowDragImage @137
+    DllGetActivationFactory @279
+    DllGetVersion @281
+    DllInstall @282
+    DllRegisterServer @283
+    DllUnregisterServer @284
+    DoEnvironmentSubstA @285
+    DoEnvironmentSubstW @286
+    DragAcceptFiles @287
+    DragFinish @288
+    DragQueryFile=DragQueryFileA @289
+    DragQueryFileA @290
+    DragQueryFileAorW @291
+    DragQueryFileW @292
+    DragQueryPoint @293
+    DriveType @64
+    DuplicateIcon @294
+    ExtractAssociatedIconA @295
+    ExtractAssociatedIconExA @296
+    ExtractAssociatedIconExW @297
+    ExtractAssociatedIconW @298
+    ExtractIconA @299
+    ExtractIconEx=ExtractIconExA @300
+    ExtractIconExA @301
+    ExtractIconExW @302
+    ExtractIconW @303
+    FileIconInit @660
+    FindExecutableA @304
+    FindExecutableW @305
+    FreeIconList @306
+    GetCurrentProcessExplicitAppUserModelID @307
+    GetFileNameFromBrowse @63
+    GetSystemPersistedStorageItemList=windows.storage.GetSystemPersistedStorageItemList @919
+    InitNetworkAddressControl @308
+    InternalExtractIconListA @309
+    InternalExtractIconListW @310
+    IsDesktopExplorerProcess @942
+    IsLFNDrive=IsLFNDriveW @119
+    IsLFNDriveA @41
+    IsLFNDriveW @42
+    IsNetDrive @66
+    IsProcessAnExplorer @941
+    LaunchMSHelp_RunDLLW @311
+    OpenAs_RunDLL=OpenAs_RunDLLA @81
+    OpenAs_RunDLLA @125
+    OpenAs_RunDLLW @133
+    OpenRegStream=shcore.SHOpenRegStreamW @85
+    Options_RunDLL=Options_RunDLLA @312
+    Options_RunDLLA @313
+    Options_RunDLLW @314
+    PathGetShortPath @92
+    PathIsExe @43
+    PathIsSlowA @240
+    PathIsSlowW @239
+    PathQualify @49
+    PathYetAnotherMakeUniqueName @75
+    PickIconDlg @62
+    PifMgr_CloseProperties @13
+    PifMgr_GetProperties @10
+    PifMgr_OpenProperties @9
+    PifMgr_SetProperties @11
+    PrepareDiscForBurnRunDllW @135
+    PrintersGetCommand_RunDLL=PrintersGetCommand_RunDLLA @138
+    PrintersGetCommand_RunDLLA @139
+    PrintersGetCommand_RunDLLW @150
+    ReadCabinetState @654
+    RealDriveType @524
+    RealShellExecuteA @199
+    RealShellExecuteExA @207
+    RealShellExecuteExW @208
+    RealShellExecuteW @226
+    RegenerateUserEnvironment @315
+    RestartDialog @59
+    RestartDialogEx @730
+    RunAsNewUser_RunDLLW @316
+    SHAddDefaultPropertiesByExt @317
+    SHAddToRecentDocs @318
+    SHAlloc @196
+    SHAppBarMessage @319
+    SHAssocEnumHandlers @320
+    SHAssocEnumHandlersForProtocolByApplication @321
+    SHBindToFolderIDListParent @322
+    SHBindToFolderIDListParentEx @323
+    SHBindToObject @324
+    SHBindToParent @325
+    SHBrowseForFolder=SHBrowseForFolderA @326
+    SHBrowseForFolderA @327
+    SHBrowseForFolderW @328
+    SHCLSIDFromString @147
+    SHChangeNotify @329
+    SHChangeNotifyRegisterThread @330
+    SHChangeNotifySuspendResume @331
+    SHCloneSpecialIDList @89
+    SHCoCreateInstance @102
+    SHCoCreateInstanceWorker=windows.storage.SHCoCreateInstanceWorker @332
+    SHCreateAssociationRegistration @333
+    SHCreateCategoryEnum @334
+    SHCreateDefaultContextMenu @336
+    SHCreateDefaultExtractIcon @337
+    SHCreateDefaultPropertiesOp @338
+    SHCreateDirectoryExA @339
+    SHCreateDirectoryExW @340
+    SHCreateDrvExtIcon @341
+    SHCreateFileExtractIconA
+    SHCreateFileExtractIconW @743
+    SHCreateItemFromIDList @342
+    SHCreateItemFromParsingName @343
+    SHCreateItemFromRelativeName @344
+    SHCreateItemInKnownFolder @345
+    SHCreateProcessAsUserW @348
+    SHCreateQueryCancelAutoPlayMoniker @349
+    SHCreateShellFolderView @256
+    SHCreateShellFolderViewEx @174
+    SHCreateShellItemArrayFromDataObject @352
+    SHDefExtractIconA @3
+    SHELL32_AddToBackIconTable @355
+    SHELL32_AddToFrontIconTable @356
+    SHELL32_CDefFolderMenu_Create2 @372
+    SHELL32_CDefFolderMenu_Create2Ex @373
+    SHELL32_CDefFolderMenu_MergeMenu @374
+    SHELL32_CallFileCopyHooks @396
+    SHELL32_CreateLinkInfoW @405
+    SHELL32_DestroyLinkInfo @409
+    SHELL32_GetDPIAdjustedLogicalSize @417
+    SHELL32_GetFileNameFromBrowse @419
+    SHELL32_GetLinkInfoData @421
+    SHELL32_GetRatingBucket @422
+    SHELL32_IconCacheCreate @427
+    SHELL32_IconCacheDestroy @428
+    SHELL32_IconCacheHandleAssociationChanged @429
+    SHELL32_IconCacheRestore @430
+    SHELL32_IsGetKeyboardLayoutPresent @436
+    SHELL32_IsSystemUpgradeInProgress @437
+    SHELL32_IsValidLinkInfo @438
+    SHELL32_LookupBackIconIndex @441
+    SHELL32_LookupFrontIconIndex @442
+    SHELL32_NormalizeRating @443
+    SHELL32_PifMgr_CloseProperties @445
+    SHELL32_PifMgr_GetProperties @446
+    SHELL32_PifMgr_OpenProperties @447
+    SHELL32_PifMgr_SetProperties @448
+    SHELL32_PurgeSystemIcon @451
+    SHELL32_RefreshOverlayImages @452
+    SHELL32_RegenerateUserEnvironment @453
+    SHELL32_ResolveLinkInfoW @454
+    SHELL32_SHAddSparseIcon @455
+    SHELL32_SHCreateDefaultContextMenu @457
+    SHELL32_SHCreateLocalServer @458
+    SHELL32_SHCreateShellFolderView @459
+    SHELL32_SHGetUserNameW=windows.storage.SHGetUserNameW @464
+    SHELL32_SHIsVirtualDevice @465
+    SHELL32_SHLogILFromFSIL @467
+    SHELL32_SHOpenWithDialog @468
+    SHELL32_SHStartNetConnectionDialogW @469
+    SHELL32_VerifySaferTrust=windows.storage.VerifySaferTrust @478
+    SHEmptyRecycleBinA @479
+    SHEmptyRecycleBinW @480
+    SHEnableServiceObject @481
+    SHEnumerateUnreadMailAccountsW @482
+    SHEvaluateSystemCommandTemplate @483
+    SHExecuteErrorMessageBox @484
+    SHExtractIconsW @485
+    SHFileOperation=SHFileOperationA @486
+    SHFileOperationA @487
+    SHFileOperationW @488
+    SHFindFiles @90
+    SHFind_InitMenuPopup @149
+    SHFlushSFCache @526
+    SHFormatDrive @489
+    SHFree @195
+    SHFreeNameMappings @490
+    SHGetAttributesFromDataObject @750
+    SHGetDesktopFolder @493
+    SHGetDiskFreeSpaceA @494
+    SHGetDriveMedia @497
+    SHGetFileInfo=SHGetFileInfoA @498
+    SHGetFileInfoA @499
+    SHGetFileInfoW @500
+    SHGetFolderLocation @501
+    SHGetFolderPathA @502
+    SHGetFolderPathAndSubDirA @503
+    SHGetFolderPathAndSubDirW @504
+    SHGetFolderPathEx @505
+    SHGetFolderPathW @506
+    SHGetIconOverlayIndexA @508
+    SHGetIconOverlayIndexW @509
+    SHGetInstanceExplorer @510
+    SHGetItemFromDataObject @511
+    SHGetKnownFolderIDList @513
+    SHGetKnownFolderPath @515
+    SHGetLocalizedName @516
+    SHGetMalloc @517
+    SHGetNameFromIDList @518
+    SHGetNewLinkInfo=SHGetNewLinkInfoA @519
+    SHGetNewLinkInfoA @179
+    SHGetNewLinkInfoW @180
+    SHGetPathFromIDList=SHGetPathFromIDListA @527
+    SHGetPathFromIDListA @528
+    SHGetPathFromIDListEx @529
+    SHGetPathFromIDListW @530
+    SHGetPropertyStoreForWindow @531
+    SHGetPropertyStoreFromIDList @532
+    SHGetPropertyStoreFromParsingName @533
+    SHGetRealIDL @98
+    SHGetSetFolderCustomSettings @709
+    SHGetSpecialFolderLocation @535
+    SHGetSpecialFolderPathA @536
+    SHGetSpecialFolderPathW @537
+    SHGetStockIconInfo @538
+    SHGetTemporaryPropertyForItem @539
+    SHGetUnreadMailCountW @540
+    SHHandleUpdateImage @193
+    SHHelpShortcuts_RunDLL=SHHelpShortcuts_RunDLLA @228
+    SHHelpShortcuts_RunDLLA @229
+    SHHelpShortcuts_RunDLLW @238
+    SHILCreateFromPath @28
+    SHInvokePrinterCommandA @541
+    SHInvokePrinterCommandW @542
+    SHIsFileAvailableOffline @543
+    SHLimitInputEdit @747
+    SHLoadInProc @544
+    SHLoadNonloadedIconOverlayIdentifiers @545
+    SHMapPIDLToSystemImageListIndex @77
+    SHMultiFileProperties @716
+    SHObjectProperties @178
+    SHOpenFolderAndSelectItems @546
+    SHOpenOrGetFolderView @547
+    SHOpenPropSheetW @80
+    SHOpenWithDialog @548
+    SHParseDisplayName @549
+    SHPathPrepareForWriteA @550
+    SHPathPrepareForWriteW @551
+    SHPropStgCreate @685
+    SHPropStgReadMultiple @688
+    SHPropStgWriteMultiple @689
+    SHQueryRecycleBinA @552
+    SHQueryRecycleBinW @553
+    SHQueryUserNotificationState @554
+    SHRemoveLocalizedName @555
+    SHResolveLibrary @556
+    SHRestricted @100
+    SHSetDefaultProperties @557
+    SHSetFolderPathA @231
+    SHSetFolderPathW @232
+    SHSetInstanceExplorer @176
+    SHSetKnownFolderPath @558
+    SHSetLocalizedName @559
+    SHSetTemporaryPropertyForItem @560
+    SHSetUnreadMailCountW @561
+    SHShellFolderView_Message @73
+    SHShowManageLibraryUI @562
+    SHStartNetConnectionDialogW @14
+    SHTestTokenMembership @245
+    SHUpdateImageA @191
+    SHUpdateImageW @192
+    SHUpdateRecycleBinIcon @563
+    SHValidateUNC @173
+    SetCurrentProcessExplicitAppUserModelID @564
+    SheChangeDirA @565
+    SheChangeDirExW @566
+    SheGetDirA @567
+    SheSetCurDrive @568
+    ShellExec_RunDLL=ShellExec_RunDLLA @571
+    ShellExec_RunDLLA @572
+    ShellExec_RunDLLW @573
+    ShellExecuteA @574
+    ShellExecuteEx=ShellExecuteExA @575
+    ShellExecuteExA @576
+    ShellExecuteExW @577
+    ShellExecuteW @578
+    ShellHookProc @579
+    ShellMessageBoxA=shlwapi.ShellMessageBoxA @183
+    ShellMessageBoxW=shlwapi.ShellMessageBoxW @182
+    Shell_GetCachedImageIndex @72
+    Shell_GetCachedImageIndexA @580
+    Shell_GetCachedImageIndexW @581
+    Shell_GetImageLists @71
+    Shell_MergeMenus @67
+    Shell_NotifyIcon=Shell_NotifyIconA @582
+    Shell_NotifyIconA @583
+    Shell_NotifyIconGetRect @584
+    Shell_NotifyIconW @585
+    SignalFileOpen @103
+    StateRepoNewMenuCache_EnsureCacheAsync @586
+    StateRepoNewMenuCache_RebuildCacheAsync @587
+    StgMakeUniqueName @682
+    StrChrA=shlwapi.StrChrA @588
+    StrChrIA=shlwapi.StrChrIA @589
+    StrChrIW=shlwapi.StrChrIW @590
+    StrChrW=shlwapi.StrChrW @591
+    StrCmpNA=shlwapi.StrCmpNA @592
+    StrCmpNIA=shlwapi.StrCmpNIA @593
+    StrCmpNIW=shlwapi.StrCmpNIW @594
+    StrCmpNW=shlwapi.StrCmpNW @595
+    StrNCmpA=shlwapi.StrCmpNA @596
+    StrNCmpIA=shlwapi.StrCmpNIA @597
+    StrNCmpIW=shlwapi.StrCmpNIW @598
+    StrNCmpW=shlwapi.StrCmpNW @599
+    StrRChrA=shlwapi.StrRChrA @600
+    StrRChrIA=shlwapi.StrRChrIA @601
+    StrRChrIW=shlwapi.StrRChrIW @602
+    StrRChrW=shlwapi.StrRChrW @603
+    StrRStrA @604
+    StrRStrIA=shlwapi.StrRStrIA @605
+    StrRStrIW=shlwapi.StrRStrIW @606
+    StrRStrW @607
+    StrStrA=shlwapi.StrStrA @608
+    StrStrIA=shlwapi.StrStrIA @609
+    StrStrIW=shlwapi.StrStrIW @610
+    StrStrW=shlwapi.StrStrW @611
+    UsersLibrariesFolderUI_CreateInstance @612
+    WOWShellExecute @613
+    WaitForExplorerRestartW @614
+    Win32DeleteFile @164
+    WriteCabinetState @652
+    Ord_15_ILGetDisplayName=windows.storage.ILGetDisplayName @15 NONAME
+    Ord_20_ILGlobalClone=ILClone @20 NONAME
+    Ord_29_PathIsRoot=shlwapi.PathIsRootW @29 NONAME
+    Ord_30_PathBuildRootW=shlwapi.PathBuildRootW @30 NONAME
+    Ord_31_PathFindExtensionW=shlwapi.PathFindExtensionW @31 NONAME
+    Ord_32_PathAddBackslashW=shlwapi.PathAddBackslashW @32 NONAME
+    Ord_33_PathRemoveBlanksW=shlwapi.PathRemoveBlanksW @33 NONAME
+    Ord_34_PathFindFileNameW=shlwapi.PathFindFileNameW @34 NONAME
+    Ord_35_PathRemoveFileSpec=shlwapi.PathRemoveFileSpecW @35 NONAME
+    Ord_36_PathAppend=shlwapi.PathAppendW @36 NONAME
+    Ord_37_PathCombineW=shlwapi.PathCombineW @37 NONAME
+    Ord_38_PathStripPathW=shlwapi.PathStripPathW @38 NONAME
+    Ord_39_PathIsUNCW=shlwapi.PathIsUNCW @39 NONAME
+    Ord_40_PathIsRelativeW=shlwapi.PathIsRelativeW @40 NONAME
+    Ord_45_PathFileExists=shlwapi.PathFileExistsW @45 NONAME
+    Ord_46_PathMatchSpecW=shlwapi.PathMatchSpecW @46 NONAME
+    Ord_48_PathSetDlgItemPathW=shlwapi.PathSetDlgItemPathW @48 NONAME
+    Ord_50_PathStripToRootW=shlwapi.PathStripToRootW @50 NONAME
+    Ord_52_PathGetArgsW=shlwapi.PathGetArgsW @52 NONAME
+    Ord_55_PathQuoteSpacesW=shlwapi.PathQuoteSpacesW @55 NONAME
+    Ord_56_PathUnquoteSpacesW=shlwapi.PathUnquoteSpacesW @56 NONAME
+    Ord_57_PathGetDriveNumberW=shlwapi.PathGetDriveNumberW @57 NONAME
+    Ord_58_ParseField=windows.storage.ParseField @58 NONAME
+    Ord_65_InvalidateDriveType=windows.storage.InvalidateDriveType @65 NONAME
+    Ord_91_SHFindComputer=windows.storage.SHFindComputer @91 NONAME
+    Ord_93_Win32CreateDirectory=Win32CreateDirectory @93 NONAME
+    Ord_94_Win32RemoveDirectory=windows.storage.Win32RemoveDirectory @94 NONAME
+    Ord_99_SetAppStartingCursor=windows.storage.SetAppStartingCursor @99 NONAME
+    Ord_145_PathFindOnPathW=shlwapi.PathFindOnPathW @145 NONAME
+    Ord_156_ILGlobalFree=ILFree @156 NONAME
+    Ord_159_PathIsDirectoryW=shlwapi.PathIsDirectoryW @159 NONAME
+    Ord_160_SHNetConnectionDialog=windows.storage.SHNetConnectionDialog @160 NONAME
+    Ord_184_ArrangeWindows=windows.storage.ArrangeWindows @184 NONAME
+    Ord_186_ILGetDisplayNameEx=windows.storage.ILGetDisplayNameEx @186 NONAME
+    Ord_203_AddCommasExportW=windows.storage.AddCommasExportW @203 NONAME
+    Ord_204_ShortSizeFormatExportW=windows.storage.ShortSizeFormatExportW @204 NONAME
+    Ord_209_Int64ToString=windows.storage.Int64ToString @209 NONAME
+    Ord_210_LargeIntegerToString=windows.storage.LargeIntegerToString @210 NONAME
+    Ord_236_SHTestTokenPrivilegeW=windows.storage.SHTestTokenPrivilegeW @236 NONAME
+    Ord_237_SHShouldShowWizards=windows.storage.SHShouldShowWizards @237 NONAME
+    Ord_241_SHGetUserDisplayName=windows.storage.SHGetUserDisplayName @241 NONAME
+    Ord_244_SHSettingsChanged=windows.storage.SHSettingsChanged @244 NONAME
+    Ord_249_PathParseIconLocationW=shlwapi.PathParseIconLocationW @249 NONAME
+    Ord_250_PathRemoveExtensionW=shlwapi.PathRemoveExtensionW @250 NONAME
+    Ord_251_PathRemoveArgsW=shlwapi.PathRemoveArgsW @251 NONAME
+    Ord_252_PathIsURLW=shlwapi.PathIsURLW @252 NONAME
+    Ord_260_CreateInfoTipFromItem=windows.storage.CreateInfoTipFromItem @260 NONAME
+    Ord_265_ShellExecCmdLine=windows.storage.ShellExecCmdLine @265 NONAME
+    Ord_266_ShellExecPidl=windows.storage.ShellExecPidl @266 NONAME
+    Ord_650_PathIsSameRootW=shlwapi.PathIsSameRootW @650 NONAME
+    Ord_651_OldReadCabinetState=windows.storage.OldReadCabinetState @651 NONAME
+    Ord_703_GUIDFromStringA=shlwapi.#269 @703 NONAME
+    Ord_704_GUIDFromStringW=shlwapi.GUIDFromStringW @704 NONAME
+    Ord_711_CheckWinIniForAssocs=windows.storage.CheckWinIniForAssocs @711 NONAME
+    Ord_713_PathIsTemporaryA=windows.storage.PathIsTemporaryA @713 NONAME
+    Ord_714_PathIsTemporaryW=windows.storage.PathIsTemporaryW @714 NONAME
+    Ord_723_SHCreateSessionKey=windows.storage.SHCreateSessionKey @723 NONAME
+    Ord_751_SHSimulateDropOnClsid=windows.storage.SHSimulateDropOnClsid @751 NONAME
+    Ord_752_SHGetComputerDisplayName=windows.storage.SHGetComputerDisplayName @752 NONAME
+    Ord_755_PathIsEqualOrSubFolder=windows.storage.PathIsEqualOrSubFolder @755 NONAME
+    Ord_765_SHCreateAssocHandler=windows.storage.SHCreateAssocHandler @765 NONAME
+    Ord_767_AssocCreateListForClasses=windows.storage.AssocCreateListForClasses @767 NONAME
+    Ord_777_SHGetAssocKeys=windows.storage.SHGetAssocKeys @777 NONAME
+    Ord_778_AssocGetPropListForExt=windows.storage.AssocGetPropListForExt @778 NONAME
+    Ord_779_IsBlockedFromOpenWithBrowse=windows.storage.IsBlockedFromOpenWithBrowse @779 NONAME
+    Ord_787_SHMapIDListToSystemImageListIndexAsync=windows.storage.SHMapIDListToSystemImageListIndexAsync @787 NONAME
+    Ord_790_SHMapIDListToSystemImageListIndex=windows.storage.SHMapIDListToSystemImageListIndex @790 NONAME
+    Ord_792_SHMapIDListToSystemImageListIndexAsync2=windows.storage.SHMapIDListToSystemImageListIndexAsync2 @792 NONAME
+    Ord_840_PathGetPathDisplayName=windows.storage.PathGetPathDisplayName @840 NONAME
+    Ord_848_SHGetNoAssocIconIndex=windows.storage.SHGetNoAssocIconIndex @848 NONAME
+    Ord_853_SHGetPathFromIDListAlloc=windows.storage.SHGetPathFromIDListAlloc @853 NONAME
+    Ord_860_SHGetCorrectOwnerSid=windows.storage.SHGetCorrectOwnerSid @860 NONAME
+    Ord_865_IsElevationRequired=windows.storage.IsElevationRequired @865 NONAME
+    Ord_886_SHLaunchSearch=windows.storage.SHLaunchSearch @886 NONAME
+    Ord_899_SetExplorerServerMode=windows.storage.SetExplorerServerMode @899 NONAME
+    Ord_903_STORAGE_AddItemToRecentDocs=windows.storage.STORAGE_AddItemToRecentDocs @903 NONAME
+    Ord_906_FreeThreadIconCache=windows.storage.FreeThreadIconCache @906 NONAME
+    Ord_922_SHQueryShellFolderValue=windows.storage.SHQueryShellFolderValue @922 NONAME
+    Ord_930_PathFileExistsForUniqueName=windows.storage.PathFileExistsForUniqueName @930 NONAME
+    Ord_940_STORAGE_SHAddToRecentDocsEx=windows.storage.STORAGE_SHAddToRecentDocsEx @940 NONAME
+    Ord_946_SHGetLocalizedNameAlloc=windows.storage.SHGetLocalizedNameAlloc @946 NONAME
+    Ord_970_PathSeperateArgs=windows.storage.PathSeperateArgs @970 NONAME
+    Ord_971_BuildUniqueLinkName=windows.storage.BuildUniqueLinkName @971 NONAME
+    Ord_972_CreateLinkFromItem=windows.storage.CreateLinkFromItem @972 NONAME
+    SHAddFromPropSheetExtArray @167
+    SHCreatePropSheetExtArray @168
+    SHDestroyPropSheetExtArray @169
+    SHGetItemFromObject @512
+    SHReplaceFromPropSheetExtArray @170

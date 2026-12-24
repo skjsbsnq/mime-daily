@@ -215,53 +215,6 @@ static const IDataObjectVtbl g_data_vtbl = {
     data_canonical,       data_set_data, data_enum_format, data_advise,   data_unadvise,      data_enum_advise,
 };
 
-SHSTDAPI HRESULT WINAPI SHCreateDataObject(PCIDLIST_ABSOLUTE folder, UINT count, const PCUITEMID_CHILD *items,
-                                           IDataObject *inner, REFIID riid, void **object)
-{
-    (void)inner;
-    if (!object)
-        return E_POINTER;
-    *object = nullptr;
-    if (count && !items)
-        return E_INVALIDARG;
-    ITEMS_DATA *d = ShAlloc(sizeof(*d));
-    if (!d)
-        return E_OUTOFMEMORY;
-    d->Data.lpVtbl = &g_data_vtbl;
-    d->Refs = 1;
-    if (folder) {
-        d->Folder = ILClone(folder);
-    } else {
-        d->Folder = CoTaskMemAlloc(sizeof(USHORT));
-        if (d->Folder)
-            d->Folder->mkid.cb = 0;
-    }
-    if (!d->Folder) {
-        ShFree(d);
-        return E_OUTOFMEMORY;
-    }
-    if (count) {
-        d->Items = ShAlloc(count * sizeof(*d->Items));
-        if (!d->Items) {
-            ILFree(d->Folder);
-            ShFree(d);
-            return E_OUTOFMEMORY;
-        }
-        for (UINT i = 0; i < count; i++) {
-            d->Items[i] = ILCloneFirst(items[i]);
-            if (!d->Items[i]) {
-                d->Count = i;
-                data_release(&d->Data);
-                return E_OUTOFMEMORY;
-            }
-        }
-        d->Count = count;
-    }
-    HRESULT hr = data_query_interface(&d->Data, riid, object);
-    data_release(&d->Data);
-    return hr;
-}
-
 /* ------------------------------------------------------------------ the list */
 
 static PCUITEMID_CHILD row_item(const VIEW *v, int row)
@@ -1016,4 +969,454 @@ HRESULT ShCreateView(IShellFolder *folder, REFIID riid, void **object)
     HRESULT hr = view_query_interface(&v->View, riid, object);
     view_release(&v->View);
     return hr;
+}
+
+SHSTDAPI UINT WINAPI Shell_MergeMenus(
+  HMENU dst, HMENU src, UINT insert_pos, UINT id_adjust, UINT id_adjust_max,
+  ULONG flags)
+{
+  if (!dst || !src) {
+    return id_adjust;
+  }
+
+  int count = GetMenuItemCount(src);
+  if (count <= 0) {
+    return id_adjust;
+  }
+
+  UINT max_id = id_adjust;
+  UINT pos = insert_pos;
+  if (flags & 0x00000001u) {
+    InsertMenuW(dst, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+  }
+
+  for (int i = 0; i < count; i++) {
+    WCHAR text[256] = {0};
+    MENUITEMINFOW mii;
+    memset(&mii, 0, sizeof(mii));
+    mii.cbSize = sizeof(mii);
+    mii.fMask = MIIM_ID | MIIM_STATE | MIIM_TYPE | MIIM_SUBMENU | MIIM_DATA;
+    mii.dwTypeData = text;
+    mii.cch = RTL_NUMBER_OF(text);
+    if (!GetMenuItemInfoW(src, (UINT)i, TRUE, &mii)) {
+      continue;
+    }
+
+    if (mii.hSubMenu) {
+      HMENU sub = CreatePopupMenu();
+      if (sub) {
+        UINT sub_max = Shell_MergeMenus(
+          sub, mii.hSubMenu, 0, id_adjust, id_adjust_max,
+          flags & ~0x00000001u);
+        if (sub_max > max_id) {
+          max_id = sub_max;
+        }
+        mii.hSubMenu = sub;
+      }
+      if (flags & 0x00000002u) {
+        mii.wID += id_adjust;
+        if (mii.wID >= max_id) {
+          max_id = mii.wID + 1;
+        }
+      }
+    }
+    else if (!(mii.fType & MFT_SEPARATOR)) {
+      UINT new_id = mii.wID + id_adjust;
+      if (new_id >= id_adjust_max) {
+        continue;
+      }
+      mii.wID = new_id;
+      if (new_id + 1 > max_id) {
+        max_id = new_id + 1;
+      }
+    }
+
+    InsertMenuItemW(dst, pos++, TRUE, &mii);
+  }
+
+  return max_id;
+}
+
+typedef HRESULT(CALLBACK *SH_DFM_CALLBACK)(
+  IShellFolder *, HWND, struct IDataObject *, UINT, WPARAM, LPARAM);
+
+typedef struct _SH_CMINVOKECOMMANDINFO {
+  DWORD cbSize;
+  DWORD fMask;
+  HWND hwnd;
+  LPCSTR lpVerb;
+  LPCSTR lpParameters;
+  LPCSTR lpDirectory;
+  int nShow;
+  DWORD dwHotKey;
+  HANDLE hIcon;
+} SH_CMINVOKECOMMANDINFO;
+
+typedef struct _SH_ICONTEXTMENU SH_ICONTEXTMENU;
+
+typedef struct _SH_ICONTEXTMENU_VTBL {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(
+    SH_ICONTEXTMENU *, REFIID, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(SH_ICONTEXTMENU *);
+  ULONG(STDMETHODCALLTYPE *Release)(SH_ICONTEXTMENU *);
+  HRESULT(STDMETHODCALLTYPE *QueryContextMenu)(
+    SH_ICONTEXTMENU *, HMENU, UINT, UINT, UINT, UINT);
+  HRESULT(STDMETHODCALLTYPE *InvokeCommand)(
+    SH_ICONTEXTMENU *, SH_CMINVOKECOMMANDINFO *);
+  HRESULT(STDMETHODCALLTYPE *GetCommandString)(
+    SH_ICONTEXTMENU *, UINT_PTR, UINT, UINT *, CHAR *, UINT);
+} SH_ICONTEXTMENU_VTBL;
+
+struct _SH_ICONTEXTMENU {
+  const SH_ICONTEXTMENU_VTBL *lpVtbl;
+};
+
+static const GUID IID_IContextMenu_local = {
+  0x000214e4, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+typedef struct _DEF_CTX_MENU {
+  SH_ICONTEXTMENU Interface;
+  LONG Refs;
+  HWND Owner;
+  IShellFolder *Folder;
+  PIDLIST_ABSOLUTE FolderPidl;
+  UINT Count;
+  PITEMID_CHILD *Items;
+  SH_DFM_CALLBACK Callback;
+} DEF_CTX_MENU;
+
+static HRESULT STDMETHODCALLTYPE dcm_qi(
+  SH_ICONTEXTMENU *This, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!IsEqualIID(riid, &IID_IUnknown) &&
+      !IsEqualIID(riid, &IID_IContextMenu_local)) {
+    return E_NOINTERFACE;
+  }
+  *ppv = This;
+  InterlockedIncrement(&((DEF_CTX_MENU *)This)->Refs);
+  return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE dcm_addref(SH_ICONTEXTMENU *This)
+{
+  return (ULONG)InterlockedIncrement(&((DEF_CTX_MENU *)This)->Refs);
+}
+
+static ULONG STDMETHODCALLTYPE dcm_release(SH_ICONTEXTMENU *This)
+{
+  DEF_CTX_MENU *m = (DEF_CTX_MENU *)This;
+  LONG refs = InterlockedDecrement(&m->Refs);
+  if (!refs) {
+    if (m->Folder) {
+      m->Folder->lpVtbl->Release(m->Folder);
+    }
+    ILFree(m->FolderPidl);
+    for (UINT i = 0; i < m->Count; i++) {
+      ILFree(m->Items[i]);
+    }
+    ShFree(m->Items);
+    ShFree(m);
+  }
+  return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE dcm_query_menu(
+  SH_ICONTEXTMENU *This, HMENU menu, UINT index, UINT id_first, UINT id_last,
+  UINT flags)
+{
+  if (!menu || id_first >= id_last) {
+    return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
+  }
+
+  UINT added = 0;
+  InsertMenuW(menu, index + added, MF_BYPOSITION | MF_STRING, id_first + added,
+              L"&Open");
+  added++;
+  if (id_first + added < id_last) {
+    InsertMenuW(menu, index + added, MF_BYPOSITION | MF_STRING,
+                id_first + added, L"&Properties");
+    added++;
+  }
+  return MAKE_HRESULT(SEVERITY_SUCCESS, 0, added);
+}
+
+static HRESULT STDMETHODCALLTYPE dcm_invoke(
+  SH_ICONTEXTMENU *This, SH_CMINVOKECOMMANDINFO *ici)
+{
+  DEF_CTX_MENU *m = (DEF_CTX_MENU *)This;
+  if (!ici) {
+    return E_INVALIDARG;
+  }
+
+  BOOL is_open = FALSE;
+  if (IS_INTRESOURCE(ici->lpVerb)) {
+    is_open = (LOWORD((ULONG_PTR)ici->lpVerb) == 0);
+  }
+  else if (_stricmp(ici->lpVerb, "open") == 0) {
+    is_open = TRUE;
+  }
+
+  if (is_open && m->Count > 0 && m->FolderPidl) {
+    PIDLIST_ABSOLUTE full = ILCombine(m->FolderPidl, m->Items[0]);
+    if (full) {
+      WCHAR path[MAX_PATH];
+      if (ShPathFromIdList(full, path, MAX_PATH)) {
+        ShellExecuteW(
+          ici->hwnd ? ici->hwnd : m->Owner, L"open", path, nullptr, nullptr,
+          ici->nShow ? ici->nShow : SW_SHOWNORMAL);
+      }
+      ILFree(full);
+    }
+  }
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dcm_get_string(
+  SH_ICONTEXTMENU *This, UINT_PTR id_cmd, UINT type, UINT *reserved, CHAR *name,
+  UINT max_chars)
+{
+  if (!name || !max_chars) {
+    return E_INVALIDARG;
+  }
+
+  LPCWSTR verb = (id_cmd == 0) ? L"open" : L"properties";
+  if (type & 0x0004u) {
+    lstrcpynW((LPWSTR)name, verb, (int)max_chars);
+  }
+  else {
+    WideCharToMultiByte(
+      CP_ACP, 0, verb, -1, name, (int)max_chars, nullptr, nullptr);
+  }
+  return S_OK;
+}
+
+static const SH_ICONTEXTMENU_VTBL g_dcm_vtbl = {
+  dcm_qi, dcm_addref, dcm_release, dcm_query_menu, dcm_invoke, dcm_get_string,
+};
+
+SHSTDAPI HRESULT WINAPI CDefFolderMenu_Create2(
+  PCIDLIST_ABSOLUTE pidl_folder, HWND hwnd, UINT cidl, PCUITEMID_CHILD *apidl,
+  IShellFolder *psf, SH_DFM_CALLBACK lpfn, UINT n_keys, const HKEY *ahkeys,
+  SH_ICONTEXTMENU **ppcm)
+{
+  if (!ppcm) {
+    return E_POINTER;
+  }
+  *ppcm = nullptr;
+
+  DEF_CTX_MENU *m = ShAllocZero(sizeof(*m));
+  if (!m) {
+    return E_OUTOFMEMORY;
+  }
+  m->Interface.lpVtbl = &g_dcm_vtbl;
+  m->Refs = 1;
+  m->Owner = hwnd;
+  m->Callback = lpfn;
+  if (psf) {
+    m->Folder = psf;
+    psf->lpVtbl->AddRef(psf);
+  }
+  if (pidl_folder) {
+    m->FolderPidl = ILClone(pidl_folder);
+  }
+  if (cidl && apidl) {
+    m->Items = ShAllocZero(cidl * sizeof(PITEMID_CHILD));
+    if (!m->Items) {
+      dcm_release(&m->Interface);
+      return E_OUTOFMEMORY;
+    }
+    m->Count = cidl;
+    for (UINT i = 0; i < cidl; i++) {
+      m->Items[i] = ILCloneFirst(apidl[i]);
+    }
+  }
+
+  *ppcm = &m->Interface;
+  return S_OK;
+}
+
+SHSTDAPI HRESULT WINAPI SHELL32_CDefFolderMenu_Create2(
+  PCIDLIST_ABSOLUTE pidl_folder, HWND hwnd, UINT cidl, PCUITEMID_CHILD *apidl,
+  IShellFolder *psf, SH_DFM_CALLBACK lpfn, UINT n_keys, const HKEY *ahkeys,
+  SH_ICONTEXTMENU **ppcm)
+{
+  return CDefFolderMenu_Create2(
+    pidl_folder, hwnd, cidl, apidl, psf, lpfn, n_keys, ahkeys, ppcm);
+}
+
+SHSTDAPI HRESULT WINAPI SHELL32_CDefFolderMenu_Create2Ex(
+  PCIDLIST_ABSOLUTE pidl_folder, HWND hwnd, UINT cidl, PCUITEMID_CHILD *apidl,
+  IShellFolder *psf, IUnknown *pcmcb, UINT n_keys, const HKEY *ahkeys,
+  SH_ICONTEXTMENU **ppcm)
+{
+  return CDefFolderMenu_Create2(
+    pidl_folder, hwnd, cidl, apidl, psf, nullptr, n_keys, ahkeys, ppcm);
+}
+
+SHSTDAPI UINT WINAPI SHELL32_CDefFolderMenu_MergeMenu(
+  HINSTANCE hinst, UINT id_menu, UINT id_popup, void *pqcm)
+{
+  if (!hinst || !pqcm) {
+    return 0;
+  }
+
+  typedef struct _SH_QCMINFO {
+    HMENU hmenu;
+    UINT indexMenu;
+    UINT idCmdFirst;
+    UINT idCmdLast;
+    const void *pIdMap;
+  } SH_QCMINFO;
+
+  SH_QCMINFO *info = (SH_QCMINFO *)pqcm;
+  HMENU loaded = LoadMenuW(hinst, MAKEINTRESOURCEW(id_menu));
+  if (!loaded) {
+    return 0;
+  }
+
+  HMENU src = id_popup ? GetSubMenu(loaded, (int)id_popup) : loaded;
+  UINT next_id = info->idCmdFirst;
+  if (src && info->hmenu) {
+    next_id = Shell_MergeMenus(
+      info->hmenu, src, info->indexMenu, info->idCmdFirst, info->idCmdLast, 0);
+  }
+  DestroyMenu(loaded);
+  return next_id;
+}
+
+typedef struct _SH_DEFCONTEXTMENU {
+  HWND hwnd;
+  IUnknown *pcmcb;
+  PCIDLIST_ABSOLUTE pidlFolder;
+  IShellFolder *psf;
+  UINT cidl;
+  PCUITEMID_CHILD *apidl;
+  IUnknown *punkAssociationInfo;
+  UINT cKeys;
+  const HKEY *aKeys;
+} SH_DEFCONTEXTMENU;
+
+SHSTDAPI HRESULT WINAPI SHCreateDefaultContextMenu(
+  const SH_DEFCONTEXTMENU *pdcm, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!pdcm || !riid) {
+    return E_INVALIDARG;
+  }
+
+  SH_ICONTEXTMENU *cm = nullptr;
+  HRESULT hr = CDefFolderMenu_Create2(
+    pdcm->pidlFolder, pdcm->hwnd, pdcm->cidl, pdcm->apidl, pdcm->psf, nullptr,
+    pdcm->cKeys, pdcm->aKeys, &cm);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  hr = cm->lpVtbl->QueryInterface(cm, riid, ppv);
+  cm->lpVtbl->Release(cm);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHELL32_SHCreateDefaultContextMenu(
+  const SH_DEFCONTEXTMENU *pdcm, REFIID riid, void **ppv)
+{
+  return SHCreateDefaultContextMenu(pdcm, riid, ppv);
+}
+
+typedef struct _SH_SFV_CREATE {
+  UINT cbSize;
+  IShellFolder *pshf;
+  IShellView *psvOuter;
+  IUnknown *psfvcb;
+} SH_SFV_CREATE;
+
+SHSTDAPI HRESULT WINAPI SHCreateShellFolderView(
+  const SH_SFV_CREATE *pcsfv, IShellView **ppsv)
+{
+  if (!ppsv) {
+    return E_POINTER;
+  }
+  *ppsv = nullptr;
+  if (!pcsfv || pcsfv->cbSize < sizeof(*pcsfv) || !pcsfv->pshf) {
+    return E_INVALIDARG;
+  }
+  return ShCreateView(pcsfv->pshf, &IID_IShellView, (void **)ppsv);
+}
+
+SHSTDAPI HRESULT WINAPI SHELL32_SHCreateShellFolderView(
+  const SH_SFV_CREATE *pcsfv, IShellView **ppsv)
+{
+  return SHCreateShellFolderView(pcsfv, ppsv);
+}
+
+typedef struct _SH_CSFV {
+  UINT cbSize;
+  IShellFolder *pshf;
+  IShellView *psvOuter;
+  PCIDLIST_ABSOLUTE pidl;
+  LONG lEvents;
+  void *pfnCallback;
+  UINT fvm;
+} SH_CSFV;
+
+SHSTDAPI HRESULT WINAPI SHCreateShellFolderViewEx(
+  SH_CSFV *pcsfv, IShellView **ppsv)
+{
+  if (!ppsv) {
+    return E_POINTER;
+  }
+  *ppsv = nullptr;
+  if (!pcsfv || !pcsfv->pshf) {
+    return E_INVALIDARG;
+  }
+  return ShCreateView(pcsfv->pshf, &IID_IShellView, (void **)ppsv);
+}
+
+SHSTDAPI LRESULT WINAPI SHShellFolderView_Message(
+  HWND hwnd_main, UINT msg, LPARAM lparam)
+{
+  if (!hwnd_main) {
+    return 0;
+  }
+  return SendMessageW(hwnd_main, WM_USER + msg, 0, lparam);
+}
+
+SHSTDAPI HRESULT WINAPI SHOpenOrGetFolderView(
+  HWND hwnd, PCIDLIST_ABSOLUTE pidl, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!pidl || !riid) {
+    return E_INVALIDARG;
+  }
+
+  IShellFolder *folder = nullptr;
+  HRESULT hr = ShBindAbsolute(pidl, &IID_IShellFolder, (void **)&folder);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  hr = ShCreateView(folder, riid, ppv);
+  folder->lpVtbl->Release(folder);
+  return hr;
+}
+
+SHSTDAPI SH_ICONTEXTMENU *WINAPI SHFind_InitMenuPopup(
+  HMENU menu, HWND hwnd, UINT id_cmd_first, UINT id_cmd_last)
+{
+  SH_ICONTEXTMENU *cm = nullptr;
+  if (FAILED(CDefFolderMenu_Create2(
+        nullptr, hwnd, 0, nullptr, nullptr, nullptr, 0, nullptr, &cm))) {
+    return nullptr;
+  }
+  cm->lpVtbl->QueryContextMenu(cm, menu, 0, id_cmd_first, id_cmd_last, 0);
+  return cm;
 }

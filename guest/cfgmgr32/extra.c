@@ -13,6 +13,55 @@
 #include <mime/win32/cfgmgr32.h>
 #include "cfgmgr32_private.h"
 
+#define CR_INVALID_RESOURCEID 0x00000008
+
+#define CR_NO_MORE_RES_DES 0x0000000F
+
+#define CR_INVALID_RANGE_LIST 0x00000011
+
+#define CR_INVALID_RANGE 0x00000012
+
+#define CR_INVALID_PRIORITY 0x00000018
+
+#define CR_NO_RANGE_CONFLICT 0x0000001B
+
+#define CR_RANGE_NOT_FOUND 0x0000001C
+
+#define CR_INVALID_CONFLICT_LIST 0x00000039
+
+#define CR_INVALID_INDEX 0x0000003A
+
+#define CR_NO_ARBITRATOR 0x0000002B
+
+#define ResType_All 0x00000000u
+
+#define ResType_None 0x00000000u
+
+#define ResType_Mem 0x00000001u
+
+#define ResType_IO 0x00000002u
+
+#define ResType_DMA 0x00000003u
+
+#define ResType_IRQ 0x00000004u
+
+#define ResType_MemLarge 0x00000007u
+
+#define CM_ADD_RANGE_DONOTADDIFCONFLICT 0x00000001u
+
+#define CM_ADD_RANGE_BITS 0x00000001u
+
+#define LOG_CONF_SIG 0x4643474Cu
+
+#define RES_DES_SIG 0x44534552u
+
+#define RANGE_LIST_SIG 0x4C474E52u
+
+#define RANGE_NODE_SIG 0x4E474E52u
+
+#define CONFLICT_LIST_SIG 0x4C464E43u
+
+
 #ifndef CR_INVALID_MACHINENAME
 #define CR_INVALID_MACHINENAME 0x0000002F
 #endif
@@ -20,6 +69,192 @@
 #define ENUM_PATH L"SYSTEM\\CurrentControlSet\\Enum\\"
 #define CLASS_PATH L"SYSTEM\\CurrentControlSet\\Control\\Class"
 #define INTERFACE_CLASS_PATH L"SYSTEM\\CurrentControlSet\\Control\\DeviceClasses"
+
+
+typedef DWORD_PTR RANGE_LIST, *PRANGE_LIST;
+
+typedef DWORD_PTR RANGE_ELEMENT, *PRANGE_ELEMENT;
+
+typedef DWORD_PTR CONFLICT_LIST, *PCONFLICT_LIST;
+
+typedef struct _CONFLICT_DETAILS_A {
+  ULONG CD_ulSize;
+  ULONG CD_ulMask;
+  DEVINST CD_dnDevInst;
+  RES_DES CD_rdResDes;
+  ULONG CD_ulFlags;
+  CHAR CD_szDescription[MAX_PATH];
+}
+
+CONFLICT_DETAILS_A, *PCONFLICT_DETAILS_A;
+
+typedef struct _CONFLICT_DETAILS_W {
+  ULONG CD_ulSize;
+  ULONG CD_ulMask;
+  DEVINST CD_dnDevInst;
+  RES_DES CD_rdResDes;
+  ULONG CD_ulFlags;
+  WCHAR CD_szDescription[MAX_PATH];
+}
+
+CONFLICT_DETAILS_W, *PCONFLICT_DETAILS_W;
+
+typedef struct LOG_CONF_OBJ {
+  struct LOG_CONF_OBJ *Next;
+  ULONG Signature;
+  DEVINST Device;
+  ULONG Flags;
+  ULONG Priority;
+  BOOL Active;
+}
+
+LOG_CONF_OBJ;
+
+typedef struct RES_DES_OBJ {
+  struct RES_DES_OBJ *Next;
+  ULONG Signature;
+  LOG_CONF_OBJ *Owner;
+  RESOURCEID Kind;
+  ULONG Size;
+  BYTE *Data;
+}
+
+RES_DES_OBJ;
+
+static RTL_CRITICAL_SECTION g_res_lock = RTL_CRITICAL_SECTION_INIT;
+
+static LOG_CONF_OBJ *g_log_confs;
+
+static RES_DES_OBJ *g_res_des_list;
+
+typedef struct RANGE_NODE {
+  struct RANGE_NODE *Next;
+  ULONG Signature;
+  ULONGLONG Start;
+  ULONGLONG End;
+}
+
+RANGE_NODE;
+
+typedef struct RANGE_LIST_OBJ {
+  struct RANGE_LIST_OBJ *Next;
+  ULONG Signature;
+  RANGE_NODE *Head;
+}
+
+RANGE_LIST_OBJ;
+
+static RTL_CRITICAL_SECTION g_range_lock = RTL_CRITICAL_SECTION_INIT;
+
+static RANGE_LIST_OBJ *g_range_lists;
+
+typedef struct CONFLICT_ENTRY {
+  DEVINST Device;
+  RES_DES ResDes;
+  ULONG Flags;
+  WCHAR Description[MAX_PATH];
+}
+
+CONFLICT_ENTRY;
+
+typedef struct CONFLICT_LIST_OBJ {
+  struct CONFLICT_LIST_OBJ *Next;
+  ULONG Signature;
+  ULONG Count;
+  CONFLICT_ENTRY *Items;
+}
+
+CONFLICT_LIST_OBJ;
+
+static CONFLICT_LIST_OBJ *g_conflict_lists;
+
+BOOL interface_owner(PCWSTR link, WCHAR *device, GUID *klass, BOOL *enabled);
+
+static BOOL WINAPI start_watcher(PINIT_ONCE once, PVOID param, PVOID *context);
+
+static LOG_CONF_OBJ *find_log_conf_locked(LOG_CONF conf);
+
+static RES_DES_OBJ *find_res_des_locked(RES_DES des);
+
+CMAPI CONFIGRET WINAPI CM_Add_Empty_Log_Conf( PLOG_CONF out, DEVINST devinst, ULONG priority, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Add_Empty_Log_Conf_Ex( PLOG_CONF out, DEVINST devinst, ULONG priority, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Free_Log_Conf(LOG_CONF conf, ULONG flags);
+
+CMAPI CONFIGRET WINAPI CM_Free_Log_Conf_Ex( LOG_CONF conf, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Get_Log_Conf_Priority( LOG_CONF conf, PULONG priority, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Get_Log_Conf_Priority_Ex( LOG_CONF conf, PULONG priority, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Add_Res_Des( PRES_DES out, LOG_CONF conf, RESOURCEID kind, PVOID data, ULONG length, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Add_Res_Des_Ex( PRES_DES out, LOG_CONF conf, RESOURCEID kind, PVOID data, ULONG length, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Modify_Res_Des( PRES_DES out, RES_DES cur, RESOURCEID kind, PVOID data, ULONG length, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Modify_Res_Des_Ex( PRES_DES out, RES_DES cur, RESOURCEID kind, PVOID data, ULONG length, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Free_Res_Des( PRES_DES out, RES_DES cur, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Free_Res_Des_Ex( PRES_DES out, RES_DES cur, ULONG flags, void *machine );
+
+static RANGE_LIST_OBJ *find_range_list_locked(RANGE_LIST list);
+
+static void range_list_clear_nodes(RANGE_LIST_OBJ *obj);
+
+static CONFIGRET range_list_insert_locked( RANGE_LIST_OBJ *obj, ULONGLONG start, ULONGLONG end, BOOL reject_conflict );
+
+CMAPI CONFIGRET WINAPI CM_Create_Range_List(PRANGE_LIST out, ULONG flags);
+
+CMAPI CONFIGRET WINAPI CM_Free_Range_List(RANGE_LIST list, ULONG flags);
+
+CMAPI CONFIGRET WINAPI CM_Add_Range( ULONGLONG start, ULONGLONG end, RANGE_LIST list, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Delete_Range( ULONGLONG start, ULONGLONG end, RANGE_LIST list, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Test_Range_Available( ULONGLONG start, ULONGLONG end, RANGE_LIST list, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Find_Range( PULONGLONG start_out, ULONGLONG min_val, ULONG length, ULONGLONG alignment, ULONGLONG max_val, RANGE_LIST list, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_First_Range( RANGE_LIST list, PULONGLONG start, PULONGLONG end, PRANGE_ELEMENT elem, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Next_Range( PRANGE_ELEMENT elem, PULONGLONG start, PULONGLONG end, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Dup_Range_List( RANGE_LIST old_list, RANGE_LIST new_list, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Merge_Range_List( RANGE_LIST old1, RANGE_LIST old2, RANGE_LIST out, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Intersect_Range_List( RANGE_LIST old1, RANGE_LIST old2, RANGE_LIST out, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Invert_Range_List( RANGE_LIST old_list, RANGE_LIST new_list, ULONGLONG max_val, ULONG flags );
+
+static CONFLICT_LIST_OBJ *find_conflict_list_locked(CONFLICT_LIST list);
+
+CMAPI CONFIGRET WINAPI CM_Query_Resource_Conflict_List( PCONFLICT_LIST out, DEVINST devinst, RESOURCEID kind, const void *data, ULONG length, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Get_Resource_Conflict_Count( CONFLICT_LIST list, PULONG count );
+
+CMAPI CONFIGRET WINAPI CM_Get_Resource_Conflict_DetailsW( CONFLICT_LIST list, ULONG index, PCONFLICT_DETAILS_W details );
+
+CMAPI CONFIGRET WINAPI CM_Get_Resource_Conflict_DetailsA( CONFLICT_LIST list, ULONG index, PCONFLICT_DETAILS_A details );
+
+CMAPI CONFIGRET WINAPI CM_Free_Resource_Conflict_Handle(CONFLICT_LIST list);
+
+CMAPI CONFIGRET WINAPI CM_Detect_Resource_Conflict( DEVINST devinst, RESOURCEID kind, const void *data, ULONG length, PBOOL detected, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Detect_Resource_Conflict_Ex( DEVINST devinst, RESOURCEID kind, const void *data, ULONG length, PBOOL detected, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Size( PULONG size, DEVINST devinst, RESOURCEID kind, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Size_Ex( PULONG size, DEVINST devinst, RESOURCEID kind, ULONG flags, void *machine );
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Data( PVOID buffer, ULONG length, DEVINST devinst, RESOURCEID kind, ULONG flags );
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Data_Ex( PVOID buffer, ULONG length, DEVINST devinst, RESOURCEID kind, ULONG flags, void *machine );
+
+CMAPI DWORD WINAPI CMP_WaitNoPendingInstallEvents(DWORD timeout);
 
 static WCHAR *put_hex(WCHAR *out, ULONG value, int digits)
 {
@@ -900,7 +1135,7 @@ typedef struct NOTIFICATION {
 
 static NOTIFICATION *g_notifications;
 static RTL_CRITICAL_SECTION g_notify_lock = RTL_CRITICAL_SECTION_INIT;
-static BOOL g_watching;
+static INIT_ONCE g_watching = INIT_ONCE_STATIC_INIT;
 
 #define WATCH_MAX 256
 
@@ -1113,6 +1348,8 @@ CMAPI CONFIGRET WINAPI CMP_Register_Notification(PCM_NOTIFY_FILTER filter, PVOID
         if (!filter->u.DeviceInstance.InstanceId[0])
             return CR_INVALID_DATA;
     }
+    if (!InitOnceExecuteOnce(&g_watching, start_watcher, nullptr, nullptr))
+      return CR_OUT_OF_MEMORY;
     NOTIFICATION *n = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*n));
     if (!n)
         return CR_OUT_OF_MEMORY;
@@ -1122,14 +1359,7 @@ CMAPI CONFIGRET WINAPI CMP_Register_Notification(PCM_NOTIFY_FILTER filter, PVOID
     RtlEnterCriticalSection(&g_notify_lock);
     n->Next = g_notifications;
     g_notifications = n;
-    BOOL start = !g_watching;
-    g_watching = TRUE;
     RtlLeaveCriticalSection(&g_notify_lock);
-    if (start) {
-        HANDLE thread = CreateThread(nullptr, 0, watch_tree, nullptr, 0, nullptr);
-        if (thread)
-            CloseHandle(thread);
-    }
     *notify = (HCMNOTIFICATION)n;
     return CR_SUCCESS;
 }
@@ -1170,87 +1400,1751 @@ CMAPI CONFIGRET WINAPI CM_Unregister_Notification(HCMNOTIFICATION notify)
  * no device of this machine holds a hardware resource: none has an interrupt line, a port or a memory range of its
  * own. so a device has no configuration of any kind, and no configuration or resource handle is ever handed out.
  */
-CMAPI CONFIGRET WINAPI CM_Get_First_Log_Conf(PLOG_CONF out, DEVINST devinst, ULONG flags)
-{
-    if (flags & ~LOG_CONF_BITS)
-        return CR_INVALID_FLAG;
-    PCWSTR id = id_of(devinst);
-    if (!id)
-        return CR_INVALID_DEVNODE;
-    if (!is_root(id) && !present(id))
-        return CR_NO_SUCH_DEVNODE;
+CMAPI CONFIGRET WINAPI CM_Get_First_Log_Conf(
+  PLOG_CONF out,
+  DEVINST devinst,
+  ULONG flags
+) {
+  if (flags & ~LOG_CONF_BITS) {
+    return CR_INVALID_FLAG;
+  }
+
+  PCWSTR id = id_of(devinst);
+  if (!id) {
+    return CR_INVALID_DEVNODE;
+  }
+
+  if (!is_root(id) && !present(id)) {
+    return CR_NO_SUCH_DEVNODE;
+  }
+
+  LOG_CONF_OBJ *found = nullptr;
+  RtlEnterCriticalSection(&g_res_lock);
+  for (LOG_CONF_OBJ *cur = g_log_confs; cur; cur = cur->Next) {
+    if (cur->Active && cur->Device == devinst &&
+        (cur->Flags & LOG_CONF_BITS) == (flags & LOG_CONF_BITS)) {
+      found = cur;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (!found) {
     return CR_NO_MORE_LOG_CONF;
+  }
+
+  if (out) {
+    *out = (LOG_CONF)(ULONG_PTR)found;
+  }
+
+  return CR_SUCCESS;
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_First_Log_Conf_Ex(PLOG_CONF out, DEVINST devinst, ULONG flags, void *machine)
-{
-    if (machine)
-        return CR_INVALID_MACHINENAME;
-    return CM_Get_First_Log_Conf(out, devinst, flags);
+CMAPI CONFIGRET WINAPI CM_Get_First_Log_Conf_Ex(
+  PLOG_CONF out,
+  DEVINST devinst,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Get_First_Log_Conf(out, devinst, flags);
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Next_Log_Conf(PLOG_CONF out, LOG_CONF conf, ULONG flags)
-{
-    return flags ? CR_INVALID_FLAG : CR_INVALID_LOG_CONF;
+CMAPI CONFIGRET WINAPI CM_Get_Next_Log_Conf(
+  PLOG_CONF out,
+  LOG_CONF conf,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  LOG_CONF_OBJ *cur = find_log_conf_locked(conf);
+  if (!cur) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_LOG_CONF;
+  }
+
+  LOG_CONF_OBJ *next = nullptr;
+  for (LOG_CONF_OBJ *it = cur->Next; it; it = it->Next) {
+    if (it->Active && it->Device == cur->Device &&
+        (it->Flags & LOG_CONF_BITS) == (cur->Flags & LOG_CONF_BITS)) {
+      next = it;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (!next) {
+    return CR_NO_MORE_LOG_CONF;
+  }
+
+  if (out) {
+    *out = (LOG_CONF)(ULONG_PTR)next;
+  }
+
+  return CR_SUCCESS;
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Next_Log_Conf_Ex(PLOG_CONF out, LOG_CONF conf, ULONG flags, void *machine)
-{
-    if (machine)
-        return CR_INVALID_MACHINENAME;
-    return CM_Get_Next_Log_Conf(out, conf, flags);
+CMAPI CONFIGRET WINAPI CM_Get_Next_Log_Conf_Ex(
+  PLOG_CONF out,
+  LOG_CONF conf,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Get_Next_Log_Conf(out, conf, flags);
 }
 
 CMAPI CONFIGRET WINAPI CM_Free_Log_Conf_Handle(LOG_CONF conf)
 {
+  if (!conf) {
     return CR_INVALID_LOG_CONF;
+  }
+
+  LOG_CONF_OBJ *target = (LOG_CONF_OBJ *)(ULONG_PTR)conf;
+  BOOL found = FALSE;
+
+  RtlEnterCriticalSection(&g_res_lock);
+  for (LOG_CONF_OBJ **pp = &g_log_confs; *pp; pp = &(*pp)->Next) {
+    if (*pp == target && target->Signature == LOG_CONF_SIG) {
+      *pp = target->Next;
+      target->Signature = 0;
+      found = TRUE;
+      break;
+    }
+  }
+
+  if (found) {
+    RES_DES_OBJ **rp = &g_res_des_list;
+    while (*rp) {
+      if ((*rp)->Owner == target) {
+        RES_DES_OBJ *dead = *rp;
+        *rp = dead->Next;
+        dead->Signature = 0;
+        if (dead->Data) {
+          HeapFree(GetProcessHeap(), 0, dead->Data);
+        }
+
+        HeapFree(GetProcessHeap(), 0, dead);
+      }
+      else {
+        rp = &(*rp)->Next;
+      }
+    }
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (!found) {
+    return CR_INVALID_LOG_CONF;
+  }
+
+  HeapFree(GetProcessHeap(), 0, target);
+  return CR_SUCCESS;
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Next_Res_Des(PRES_DES out, RES_DES from, RESOURCEID wanted, PRESOURCEID found, ULONG flags)
-{
-    if (!out)
-        return CR_INVALID_POINTER;
-    return flags ? CR_INVALID_FLAG : CR_INVALID_RES_DES;
+CMAPI CONFIGRET WINAPI CM_Get_Next_Res_Des(
+  PRES_DES out,
+  RES_DES from,
+  RESOURCEID wanted,
+  PRESOURCEID found,
+  ULONG flags
+) {
+  if (!out) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  LOG_CONF_OBJ *lc = find_log_conf_locked((LOG_CONF)from);
+  RES_DES_OBJ *start = nullptr;
+  LOG_CONF_OBJ *owner = nullptr;
+
+  if (lc) {
+    owner = lc;
+    start = g_res_des_list;
+  }
+  else {
+    RES_DES_OBJ *cur = find_res_des_locked(from);
+    if (!cur) {
+      RtlLeaveCriticalSection(&g_res_lock);
+      return CR_INVALID_RES_DES;
+    }
+
+    owner = cur->Owner;
+    start = cur->Next;
+  }
+
+  RES_DES_OBJ *match = nullptr;
+  for (RES_DES_OBJ *it = start; it; it = it->Next) {
+    if (it->Owner == owner &&
+        (wanted == ResType_All || it->Kind == wanted)) {
+      match = it;
+      break;
+    }
+  }
+
+  if (match) {
+    *out = (RES_DES)(ULONG_PTR)match;
+    if (found) {
+      *found = match->Kind;
+    }
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  return match ? CR_SUCCESS : CR_NO_MORE_RES_DES;
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Next_Res_Des_Ex(PRES_DES out, RES_DES from, RESOURCEID wanted, PRESOURCEID found,
-                                              ULONG flags, void *machine)
-{
-    if (machine)
-        return CR_INVALID_MACHINENAME;
-    return CM_Get_Next_Res_Des(out, from, wanted, found, flags);
+CMAPI CONFIGRET WINAPI CM_Get_Next_Res_Des_Ex(
+  PRES_DES out,
+  RES_DES from,
+  RESOURCEID wanted,
+  PRESOURCEID found,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Get_Next_Res_Des(out, from, wanted, found, flags);
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data_Size(PULONG size, RES_DES des, ULONG flags)
-{
-    if (!size)
-        return CR_INVALID_POINTER;
-    *size = 0;
-    return flags ? CR_INVALID_FLAG : CR_INVALID_RES_DES;
+CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data_Size(
+  PULONG size,
+  RES_DES des,
+  ULONG flags
+) {
+  if (!size) {
+    return CR_INVALID_POINTER;
+  }
+
+  *size = 0;
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  RES_DES_OBJ *rd = find_res_des_locked(des);
+  if (!rd) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_RES_DES;
+  }
+
+  *size = rd->Size;
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  return CR_SUCCESS;
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data_Size_Ex(PULONG size, RES_DES des, ULONG flags, void *machine)
-{
-    if (machine)
-        return CR_INVALID_MACHINENAME;
-    return CM_Get_Res_Des_Data_Size(size, des, flags);
+CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data_Size_Ex(
+  PULONG size,
+  RES_DES des,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Get_Res_Des_Data_Size(size, des, flags);
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data(RES_DES des, PVOID buffer, ULONG length, ULONG flags)
-{
-    if (!buffer)
-        return CR_INVALID_POINTER;
-    return flags ? CR_INVALID_FLAG : CR_INVALID_RES_DES;
+CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data(
+  RES_DES des,
+  PVOID buffer,
+  ULONG length,
+  ULONG flags
+) {
+  if (!buffer) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  RES_DES_OBJ *rd = find_res_des_locked(des);
+  if (!rd) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_RES_DES;
+  }
+
+  if (length < rd->Size) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_BUFFER_SMALL;
+  }
+
+  if (rd->Size && rd->Data) {
+    memcpy(buffer, rd->Data, rd->Size);
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  return CR_SUCCESS;
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data_Ex(RES_DES des, PVOID buffer, ULONG length, ULONG flags, void *machine)
-{
-    if (machine)
-        return CR_INVALID_MACHINENAME;
-    return CM_Get_Res_Des_Data(des, buffer, length, flags);
+CMAPI CONFIGRET WINAPI CM_Get_Res_Des_Data_Ex(
+  RES_DES des,
+  PVOID buffer,
+  ULONG length,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Get_Res_Des_Data(des, buffer, length, flags);
 }
 
 CMAPI CONFIGRET WINAPI CM_Free_Res_Des_Handle(RES_DES des)
 {
+  if (!des) {
     return CR_INVALID_RES_DES;
+  }
+
+  RES_DES_OBJ *target = (RES_DES_OBJ *)(ULONG_PTR)des;
+  BOOL found = FALSE;
+
+  RtlEnterCriticalSection(&g_res_lock);
+  for (RES_DES_OBJ **pp = &g_res_des_list; *pp; pp = &(*pp)->Next) {
+    if (*pp == target && target->Signature == RES_DES_SIG) {
+      *pp = target->Next;
+      target->Signature = 0;
+      found = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (!found) {
+    return CR_INVALID_RES_DES;
+  }
+
+  if (target->Data) {
+    HeapFree(GetProcessHeap(), 0, target->Data);
+  }
+
+  HeapFree(GetProcessHeap(), 0, target);
+  return CR_SUCCESS;
 }
+
+/* ---- B8 upstream additions ---- */
+
+BOOL interface_owner(PCWSTR link, WCHAR *device, GUID *klass, BOOL *enabled)
+{
+    MIME_PNP_REQUEST *r;
+    if (NT_SUCCESS(request(MIME_PNP_INTERFACE_DEVICE, 0, nullptr, link, &r))) {
+        if (device)
+            lstrcpynW(device, r->Out, MAX_DEVICE_ID_LEN);
+        if (klass)
+            *klass = r->Class;
+        if (enabled)
+            *enabled = TRUE;
+        HeapFree(GetProcessHeap(), 0, r);
+        return TRUE;
+    }
+    WCHAR path[MAX_PATH + 256], instance[MAX_DEVICE_ID_LEN];
+    if (!interface_path(link, path, RTL_NUMBER_OF(path)))
+        return FALSE;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &key))
+        return FALSE;
+    RegCloseKey(key);
+    /* the device's key is the one above. */
+    WCHAR *cut = path + lstrlenW(path);
+    while (*cut != L'\\')
+        cut--;
+    *cut = 0;
+    DWORD bytes = sizeof(instance);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, path, L"DeviceInstance", RRF_RT_REG_SZ, nullptr, instance, &bytes))
+        return FALSE;
+    PCWSTR brace = nullptr;
+    for (PCWSTR p = link; *p; p++)
+        if (*p == L'{')
+            brace = p;
+    if (device)
+        lstrcpyW(device, instance);
+    if (klass)
+        parse_guid(brace, klass);
+    if (enabled)
+        *enabled = FALSE;
+    return TRUE;
+}
+
+static BOOL WINAPI start_watcher(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+  HANDLE thread = start_device_worker(watch_tree, nullptr, nullptr);
+  if (!thread)
+    return FALSE;
+  CloseHandle(thread);
+  return TRUE;
+}
+
+static LOG_CONF_OBJ *find_log_conf_locked(LOG_CONF conf)
+{
+  if (!conf) {
+    return nullptr;
+  }
+
+  LOG_CONF_OBJ *target = (LOG_CONF_OBJ *)(ULONG_PTR)conf;
+  for (LOG_CONF_OBJ *cur = g_log_confs; cur; cur = cur->Next) {
+    if (cur == target && cur->Signature == LOG_CONF_SIG) {
+      return cur;
+    }
+  }
+
+  return nullptr;
+}
+
+static RES_DES_OBJ *find_res_des_locked(RES_DES des)
+{
+  if (!des) {
+    return nullptr;
+  }
+
+  RES_DES_OBJ *target = (RES_DES_OBJ *)(ULONG_PTR)des;
+  for (RES_DES_OBJ *cur = g_res_des_list; cur; cur = cur->Next) {
+    if (cur == target && cur->Signature == RES_DES_SIG) {
+      return cur;
+    }
+  }
+
+  return nullptr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Add_Empty_Log_Conf(
+  PLOG_CONF out,
+  DEVINST devinst,
+  ULONG priority,
+  ULONG flags
+) {
+  if (!out) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags & ~0x0000001Fu) {
+    return CR_INVALID_FLAG;
+  }
+
+  PCWSTR id = id_of(devinst);
+  if (!id) {
+    return CR_INVALID_DEVNODE;
+  }
+
+  if (priority > 0x0000FFFFu) {
+    return CR_INVALID_PRIORITY;
+  }
+
+  LOG_CONF_OBJ *obj = HeapAlloc(
+      GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*obj));
+  if (!obj) {
+    return CR_OUT_OF_MEMORY;
+  }
+
+  obj->Signature = LOG_CONF_SIG;
+  obj->Device = devinst;
+  obj->Flags = flags;
+  obj->Priority = priority;
+  obj->Active = TRUE;
+
+  RtlEnterCriticalSection(&g_res_lock);
+  obj->Next = g_log_confs;
+  g_log_confs = obj;
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  *out = (LOG_CONF)(ULONG_PTR)obj;
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Add_Empty_Log_Conf_Ex(
+  PLOG_CONF out,
+  DEVINST devinst,
+  ULONG priority,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Add_Empty_Log_Conf(out, devinst, priority, flags);
+}
+
+CMAPI CONFIGRET WINAPI CM_Free_Log_Conf(LOG_CONF conf, ULONG flags)
+{
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  LOG_CONF_OBJ *target = find_log_conf_locked(conf);
+  if (!target) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_LOG_CONF;
+  }
+
+  target->Active = FALSE;
+
+  RES_DES_OBJ **pp = &g_res_des_list;
+  while (*pp) {
+    if ((*pp)->Owner == target) {
+      RES_DES_OBJ *dead = *pp;
+      *pp = dead->Next;
+      dead->Signature = 0;
+      if (dead->Data) {
+        HeapFree(GetProcessHeap(), 0, dead->Data);
+      }
+
+      HeapFree(GetProcessHeap(), 0, dead);
+    }
+    else {
+      pp = &(*pp)->Next;
+    }
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Free_Log_Conf_Ex(
+  LOG_CONF conf,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Free_Log_Conf(conf, flags);
+}
+
+CMAPI CONFIGRET WINAPI CM_Get_Log_Conf_Priority(
+  LOG_CONF conf,
+  PULONG priority,
+  ULONG flags
+) {
+  if (!priority) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  LOG_CONF_OBJ *target = find_log_conf_locked(conf);
+  if (!target) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_LOG_CONF;
+  }
+
+  *priority = target->Priority;
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Get_Log_Conf_Priority_Ex(
+  LOG_CONF conf,
+  PULONG priority,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Get_Log_Conf_Priority(conf, priority, flags);
+}
+
+CMAPI CONFIGRET WINAPI CM_Add_Res_Des(
+  PRES_DES out,
+  LOG_CONF conf,
+  RESOURCEID kind,
+  PVOID data,
+  ULONG length,
+  ULONG flags
+) {
+  if (!data || !length) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (!kind) {
+    return CR_INVALID_RESOURCEID;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  LOG_CONF_OBJ *owner = find_log_conf_locked(conf);
+  if (!owner || !owner->Active) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_LOG_CONF;
+  }
+
+  RES_DES_OBJ *rd = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*rd));
+  BYTE *copy = HeapAlloc(GetProcessHeap(), 0, length);
+  if (!rd || !copy) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    if (rd) {
+      HeapFree(GetProcessHeap(), 0, rd);
+    }
+
+    if (copy) {
+      HeapFree(GetProcessHeap(), 0, copy);
+    }
+
+    return CR_OUT_OF_MEMORY;
+  }
+
+  memcpy(copy, data, length);
+  rd->Signature = RES_DES_SIG;
+  rd->Owner = owner;
+  rd->Kind = kind;
+  rd->Size = length;
+  rd->Data = copy;
+
+  RES_DES_OBJ **tail = &g_res_des_list;
+  while (*tail) {
+    tail = &(*tail)->Next;
+  }
+
+  *tail = rd;
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (out) {
+    *out = (RES_DES)(ULONG_PTR)rd;
+  }
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Add_Res_Des_Ex(
+  PRES_DES out,
+  LOG_CONF conf,
+  RESOURCEID kind,
+  PVOID data,
+  ULONG length,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Add_Res_Des(out, conf, kind, data, length, flags);
+}
+
+CMAPI CONFIGRET WINAPI CM_Modify_Res_Des(
+  PRES_DES out,
+  RES_DES cur,
+  RESOURCEID kind,
+  PVOID data,
+  ULONG length,
+  ULONG flags
+) {
+  if (!data || !length) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (!kind) {
+    return CR_INVALID_RESOURCEID;
+  }
+
+  BYTE *copy = HeapAlloc(GetProcessHeap(), 0, length);
+  if (!copy) {
+    return CR_OUT_OF_MEMORY;
+  }
+
+  memcpy(copy, data, length);
+
+  RtlEnterCriticalSection(&g_res_lock);
+  RES_DES_OBJ *rd = find_res_des_locked(cur);
+  if (!rd) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    HeapFree(GetProcessHeap(), 0, copy);
+    return CR_INVALID_RES_DES;
+  }
+
+  BYTE *old = rd->Data;
+  rd->Kind = kind;
+  rd->Size = length;
+  rd->Data = copy;
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (old) {
+    HeapFree(GetProcessHeap(), 0, old);
+  }
+
+  if (out) {
+    *out = (RES_DES)(ULONG_PTR)rd;
+  }
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Modify_Res_Des_Ex(
+  PRES_DES out,
+  RES_DES cur,
+  RESOURCEID kind,
+  PVOID data,
+  ULONG length,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Modify_Res_Des(out, cur, kind, data, length, flags);
+}
+
+CMAPI CONFIGRET WINAPI CM_Free_Res_Des(
+  PRES_DES out,
+  RES_DES cur,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RES_DES_OBJ *prev = nullptr;
+  RES_DES_OBJ *dead = nullptr;
+  LOG_CONF_OBJ *owner = nullptr;
+
+  RtlEnterCriticalSection(&g_res_lock);
+  for (RES_DES_OBJ **pp = &g_res_des_list; *pp; pp = &(*pp)->Next) {
+    if ((RES_DES)(ULONG_PTR)(*pp) == cur && (*pp)->Signature == RES_DES_SIG) {
+      dead = *pp;
+      owner = dead->Owner;
+      *pp = dead->Next;
+      dead->Signature = 0;
+      break;
+    }
+
+    if ((*pp)->Owner) {
+      prev = *pp;
+    }
+  }
+
+  if (dead && out) {
+    RES_DES_OBJ *found_prev = nullptr;
+    for (RES_DES_OBJ *it = g_res_des_list; it; it = it->Next) {
+      if (it->Owner == owner) {
+        found_prev = it;
+        if (it == prev) {
+          break;
+        }
+      }
+    }
+
+    *out = found_prev ? (RES_DES)(ULONG_PTR)found_prev
+                      : (RES_DES)(ULONG_PTR)owner;
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (!dead) {
+    return CR_INVALID_RES_DES;
+  }
+
+  if (dead->Data) {
+    HeapFree(GetProcessHeap(), 0, dead->Data);
+  }
+
+  HeapFree(GetProcessHeap(), 0, dead);
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Free_Res_Des_Ex(
+  PRES_DES out,
+  RES_DES cur,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Free_Res_Des(out, cur, flags);
+}
+
+static RANGE_LIST_OBJ *find_range_list_locked(RANGE_LIST list)
+{
+  if (!list) {
+    return nullptr;
+  }
+
+  RANGE_LIST_OBJ *target = (RANGE_LIST_OBJ *)(ULONG_PTR)list;
+  for (RANGE_LIST_OBJ *cur = g_range_lists; cur; cur = cur->Next) {
+    if (cur == target && cur->Signature == RANGE_LIST_SIG) {
+      return cur;
+    }
+  }
+
+  return nullptr;
+}
+
+static void range_list_clear_nodes(RANGE_LIST_OBJ *obj)
+{
+  RANGE_NODE *cur = obj->Head;
+  while (cur) {
+    RANGE_NODE *next = cur->Next;
+    cur->Signature = 0;
+    HeapFree(GetProcessHeap(), 0, cur);
+    cur = next;
+  }
+
+  obj->Head = nullptr;
+}
+
+static CONFIGRET range_list_insert_locked(
+  RANGE_LIST_OBJ *obj,
+  ULONGLONG start,
+  ULONGLONG end,
+  BOOL reject_conflict
+) {
+  if (start > end) {
+    return CR_INVALID_RANGE;
+  }
+
+  if (reject_conflict) {
+    for (RANGE_NODE *cur = obj->Head; cur; cur = cur->Next) {
+      if (cur->Start <= end && start <= cur->End) {
+        return CR_FAILURE;
+      }
+    }
+  }
+
+  RANGE_NODE *node = HeapAlloc(GetProcessHeap(), 0, sizeof(*node));
+  if (!node) {
+    return CR_OUT_OF_MEMORY;
+  }
+
+  node->Signature = RANGE_NODE_SIG;
+  node->Start = start;
+  node->End = end;
+  node->Next = nullptr;
+
+  RANGE_NODE **pp = &obj->Head;
+  while (*pp && (*pp)->Start < start) {
+    pp = &(*pp)->Next;
+  }
+
+  node->Next = *pp;
+  *pp = node;
+
+  RANGE_NODE *cur = obj->Head;
+  while (cur && cur->Next) {
+    RANGE_NODE *next = cur->Next;
+    if (cur->End == ~0ull || cur->End + 1 >= next->Start) {
+      if (next->End > cur->End) {
+        cur->End = next->End;
+      }
+
+      cur->Next = next->Next;
+      next->Signature = 0;
+      HeapFree(GetProcessHeap(), 0, next);
+    }
+    else {
+      cur = cur->Next;
+    }
+  }
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Create_Range_List(PRANGE_LIST out, ULONG flags)
+{
+  if (!out) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RANGE_LIST_OBJ *obj = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*obj)
+  );
+  if (!obj) {
+    return CR_OUT_OF_MEMORY;
+  }
+
+  obj->Signature = RANGE_LIST_SIG;
+
+  RtlEnterCriticalSection(&g_range_lock);
+  obj->Next = g_range_lists;
+  g_range_lists = obj;
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  *out = (RANGE_LIST)(ULONG_PTR)obj;
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Free_Range_List(RANGE_LIST list, ULONG flags)
+{
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RANGE_LIST_OBJ *dead = nullptr;
+  RtlEnterCriticalSection(&g_range_lock);
+  for (RANGE_LIST_OBJ **pp = &g_range_lists; *pp; pp = &(*pp)->Next) {
+    if ((RANGE_LIST)(ULONG_PTR)(*pp) == list &&
+        (*pp)->Signature == RANGE_LIST_SIG) {
+      dead = *pp;
+      *pp = dead->Next;
+      dead->Signature = 0;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  if (!dead) {
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  range_list_clear_nodes(dead);
+  HeapFree(GetProcessHeap(), 0, dead);
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Add_Range(
+  ULONGLONG start,
+  ULONGLONG end,
+  RANGE_LIST list,
+  ULONG flags
+) {
+  if (flags & ~CM_ADD_RANGE_BITS) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *obj = find_range_list_locked(list);
+  CONFIGRET cr = obj
+    ? range_list_insert_locked(
+        obj, start, end, (flags & CM_ADD_RANGE_DONOTADDIFCONFLICT) != 0
+      )
+    : CR_INVALID_RANGE_LIST;
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return cr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Delete_Range(
+  ULONGLONG start,
+  ULONGLONG end,
+  RANGE_LIST list,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (start > end) {
+    return CR_INVALID_RANGE;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *obj = find_range_list_locked(list);
+  if (!obj) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  CONFIGRET cr = CR_SUCCESS;
+  RANGE_NODE **pp = &obj->Head;
+  while (*pp) {
+    RANGE_NODE *cur = *pp;
+    if (cur->End < start || cur->Start > end) {
+      pp = &cur->Next;
+    }
+    else if (cur->Start >= start && cur->End <= end) {
+      *pp = cur->Next;
+      cur->Signature = 0;
+      HeapFree(GetProcessHeap(), 0, cur);
+    }
+    else if (cur->Start < start && cur->End > end) {
+      RANGE_NODE *right = HeapAlloc(GetProcessHeap(), 0, sizeof(*right));
+      if (!right) {
+        cr = CR_OUT_OF_MEMORY;
+        break;
+      }
+
+      right->Signature = RANGE_NODE_SIG;
+      right->Start = end + 1;
+      right->End = cur->End;
+      right->Next = cur->Next;
+      cur->End = start - 1;
+      cur->Next = right;
+      pp = &right->Next;
+    }
+    else if (cur->Start < start) {
+      cur->End = start - 1;
+      pp = &cur->Next;
+    }
+    else {
+      cur->Start = end + 1;
+      pp = &cur->Next;
+    }
+  }
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return cr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Test_Range_Available(
+  ULONGLONG start,
+  ULONGLONG end,
+  RANGE_LIST list,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (start > end) {
+    return CR_INVALID_RANGE;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *obj = find_range_list_locked(list);
+  if (!obj) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  CONFIGRET cr = CR_SUCCESS;
+  for (RANGE_NODE *cur = obj->Head; cur; cur = cur->Next) {
+    if (cur->Start <= end && start <= cur->End) {
+      cr = CR_FAILURE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return cr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Find_Range(
+  PULONGLONG start_out,
+  ULONGLONG min_val,
+  ULONG length,
+  ULONGLONG alignment,
+  ULONGLONG max_val,
+  RANGE_LIST list,
+  ULONG flags
+) {
+  if (!start_out) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (!length || min_val > max_val) {
+    return CR_INVALID_RANGE;
+  }
+
+  ULONGLONG align = alignment ? alignment : 1;
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *obj = find_range_list_locked(list);
+  if (!obj) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  ULONGLONG cand = min_val;
+  if (align > 1 && (cand % align) != 0) {
+    ULONGLONG rem = align - (cand % align);
+    if (cand > max_val - rem) {
+      RtlLeaveCriticalSection(&g_range_lock);
+      return CR_FAILURE;
+    }
+
+    cand += rem;
+  }
+
+  for (RANGE_NODE *cur = obj->Head; cur; cur = cur->Next) {
+    if (cur->End < cand) {
+      continue;
+    }
+
+    if (cand <= max_val && max_val - cand >= (ULONGLONG)(length - 1) &&
+        cand + (ULONGLONG)(length - 1) < cur->Start) {
+      *start_out = cand;
+      RtlLeaveCriticalSection(&g_range_lock);
+      return CR_SUCCESS;
+    }
+
+    if (cur->End == ~0ull) {
+      RtlLeaveCriticalSection(&g_range_lock);
+      return CR_FAILURE;
+    }
+
+    cand = cur->End + 1;
+    if (align > 1 && (cand % align) != 0) {
+      ULONGLONG rem = align - (cand % align);
+      if (cand > max_val - rem) {
+        RtlLeaveCriticalSection(&g_range_lock);
+        return CR_FAILURE;
+      }
+
+      cand += rem;
+    }
+  }
+
+  if (cand <= max_val && max_val - cand >= (ULONGLONG)(length - 1)) {
+    *start_out = cand;
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_SUCCESS;
+  }
+
+  RtlLeaveCriticalSection(&g_range_lock);
+  return CR_FAILURE;
+}
+
+CMAPI CONFIGRET WINAPI CM_First_Range(
+  RANGE_LIST list,
+  PULONGLONG start,
+  PULONGLONG end,
+  PRANGE_ELEMENT elem,
+  ULONG flags
+) {
+  if (!start || !end || !elem) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *obj = find_range_list_locked(list);
+  if (!obj) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  if (!obj->Head) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_FAILURE;
+  }
+
+  *start = obj->Head->Start;
+  *end = obj->Head->End;
+  *elem = (RANGE_ELEMENT)(ULONG_PTR)obj->Head->Next;
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Next_Range(
+  PRANGE_ELEMENT elem,
+  PULONGLONG start,
+  PULONGLONG end,
+  ULONG flags
+) {
+  if (!elem || !start || !end) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RANGE_NODE *cur = (RANGE_NODE *)(ULONG_PTR)(*elem);
+  if (!cur) {
+    return CR_FAILURE;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  if (cur->Signature != RANGE_NODE_SIG) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_FAILURE;
+  }
+
+  *start = cur->Start;
+  *end = cur->End;
+  *elem = (RANGE_ELEMENT)(ULONG_PTR)cur->Next;
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Dup_Range_List(
+  RANGE_LIST old_list,
+  RANGE_LIST new_list,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *src = find_range_list_locked(old_list);
+  RANGE_LIST_OBJ *dst = find_range_list_locked(new_list);
+  if (!src || !dst) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  if (src == dst) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_SUCCESS;
+  }
+
+  range_list_clear_nodes(dst);
+  CONFIGRET cr = CR_SUCCESS;
+  for (RANGE_NODE *cur = src->Head; cur && !cr; cur = cur->Next) {
+    cr = range_list_insert_locked(dst, cur->Start, cur->End, FALSE);
+  }
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return cr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Merge_Range_List(
+  RANGE_LIST old1,
+  RANGE_LIST old2,
+  RANGE_LIST out,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *a = find_range_list_locked(old1);
+  RANGE_LIST_OBJ *b = find_range_list_locked(old2);
+  RANGE_LIST_OBJ *dst = find_range_list_locked(out);
+  if (!a || !b || !dst) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  RANGE_LIST_OBJ tmp = {0};
+  CONFIGRET cr = CR_SUCCESS;
+  for (RANGE_NODE *cur = a->Head; cur && !cr; cur = cur->Next) {
+    cr = range_list_insert_locked(&tmp, cur->Start, cur->End, FALSE);
+  }
+
+  for (RANGE_NODE *cur = b->Head; cur && !cr; cur = cur->Next) {
+    cr = range_list_insert_locked(&tmp, cur->Start, cur->End, FALSE);
+  }
+
+  if (!cr) {
+    range_list_clear_nodes(dst);
+    dst->Head = tmp.Head;
+  }
+  else {
+    range_list_clear_nodes(&tmp);
+  }
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return cr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Intersect_Range_List(
+  RANGE_LIST old1,
+  RANGE_LIST old2,
+  RANGE_LIST out,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *a = find_range_list_locked(old1);
+  RANGE_LIST_OBJ *b = find_range_list_locked(old2);
+  RANGE_LIST_OBJ *dst = find_range_list_locked(out);
+  if (!a || !b || !dst) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  RANGE_LIST_OBJ tmp = {0};
+  CONFIGRET cr = CR_SUCCESS;
+  for (RANGE_NODE *na = a->Head; na && !cr; na = na->Next) {
+    for (RANGE_NODE *nb = b->Head; nb && !cr; nb = nb->Next) {
+      ULONGLONG lo = na->Start > nb->Start ? na->Start : nb->Start;
+      ULONGLONG hi = na->End < nb->End ? na->End : nb->End;
+      if (lo <= hi) {
+        cr = range_list_insert_locked(&tmp, lo, hi, FALSE);
+      }
+    }
+  }
+
+  if (!cr) {
+    range_list_clear_nodes(dst);
+    dst->Head = tmp.Head;
+  }
+  else {
+    range_list_clear_nodes(&tmp);
+  }
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return cr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Invert_Range_List(
+  RANGE_LIST old_list,
+  RANGE_LIST new_list,
+  ULONGLONG max_val,
+  ULONG flags
+) {
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  RtlEnterCriticalSection(&g_range_lock);
+  RANGE_LIST_OBJ *src = find_range_list_locked(old_list);
+  RANGE_LIST_OBJ *dst = find_range_list_locked(new_list);
+  if (!src || !dst) {
+    RtlLeaveCriticalSection(&g_range_lock);
+    return CR_INVALID_RANGE_LIST;
+  }
+
+  RANGE_LIST_OBJ tmp = {0};
+  CONFIGRET cr = CR_SUCCESS;
+  ULONGLONG cursor = 0;
+
+  for (RANGE_NODE *cur = src->Head; cur && !cr; cur = cur->Next) {
+    if (cur->Start > max_val) {
+      break;
+    }
+
+    if (cur->Start > cursor) {
+      cr = range_list_insert_locked(&tmp, cursor, cur->Start - 1, FALSE);
+    }
+
+    if (cur->End >= max_val) {
+      cursor = max_val;
+      if (max_val < ~0ull) {
+        cursor = max_val + 1;
+      }
+      else {
+        break;
+      }
+    }
+    else {
+      cursor = cur->End + 1;
+    }
+  }
+
+  if (!cr && (!src->Head || (cursor <= max_val &&
+      (!src->Head || src->Head->End < max_val || cursor <= max_val)))) {
+    BOOL covered_end = FALSE;
+    for (RANGE_NODE *cur = src->Head; cur; cur = cur->Next) {
+      if (cur->End >= max_val && cur->Start <= max_val) {
+        covered_end = TRUE;
+        break;
+      }
+    }
+
+    if (!covered_end && cursor <= max_val) {
+      cr = range_list_insert_locked(&tmp, cursor, max_val, FALSE);
+    }
+  }
+
+  if (!cr) {
+    range_list_clear_nodes(dst);
+    dst->Head = tmp.Head;
+  }
+  else {
+    range_list_clear_nodes(&tmp);
+  }
+  RtlLeaveCriticalSection(&g_range_lock);
+
+  return cr;
+}
+
+static CONFLICT_LIST_OBJ *find_conflict_list_locked(CONFLICT_LIST list)
+{
+  if (!list) {
+    return nullptr;
+  }
+
+  CONFLICT_LIST_OBJ *target = (CONFLICT_LIST_OBJ *)(ULONG_PTR)list;
+  for (CONFLICT_LIST_OBJ *cur = g_conflict_lists; cur; cur = cur->Next) {
+    if (cur == target && cur->Signature == CONFLICT_LIST_SIG) {
+      return cur;
+    }
+  }
+
+  return nullptr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Query_Resource_Conflict_List(
+  PCONFLICT_LIST out,
+  DEVINST devinst,
+  RESOURCEID kind,
+  const void *data,
+  ULONG length,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  if (!out || !data || !length) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (!id_of(devinst)) {
+    return CR_INVALID_DEVNODE;
+  }
+
+  if (!kind) {
+    return CR_INVALID_RESOURCEID;
+  }
+
+  CONFLICT_LIST_OBJ *cl = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*cl)
+  );
+  if (!cl) {
+    return CR_OUT_OF_MEMORY;
+  }
+
+  cl->Signature = CONFLICT_LIST_SIG;
+
+  RtlEnterCriticalSection(&g_res_lock);
+  ULONG matches = 0;
+  for (RES_DES_OBJ *rd = g_res_des_list; rd; rd = rd->Next) {
+    if (rd->Owner && rd->Owner->Active && rd->Owner->Device != devinst &&
+        rd->Kind == kind && rd->Size == length &&
+        rd->Data && memcmp(rd->Data, data, length) == 0) {
+      matches++;
+    }
+  }
+
+  if (matches) {
+    cl->Items = HeapAlloc(
+      GetProcessHeap(), HEAP_ZERO_MEMORY, matches * sizeof(CONFLICT_ENTRY)
+    );
+    if (!cl->Items) {
+      RtlLeaveCriticalSection(&g_res_lock);
+      HeapFree(GetProcessHeap(), 0, cl);
+      return CR_OUT_OF_MEMORY;
+    }
+
+    ULONG idx = 0;
+    for (RES_DES_OBJ *rd = g_res_des_list; rd && idx < matches; rd = rd->Next) {
+      if (rd->Owner && rd->Owner->Active && rd->Owner->Device != devinst &&
+          rd->Kind == kind && rd->Size == length &&
+          rd->Data && memcmp(rd->Data, data, length) == 0) {
+        cl->Items[idx].Device = rd->Owner->Device;
+        cl->Items[idx].ResDes = (RES_DES)(ULONG_PTR)rd;
+        cl->Items[idx].Flags = 0;
+        PCWSTR did = id_of(rd->Owner->Device);
+        if (did) {
+          lstrcpynW(cl->Items[idx].Description, did, MAX_PATH);
+        }
+
+        idx++;
+      }
+    }
+
+    cl->Count = idx;
+  }
+
+  cl->Next = g_conflict_lists;
+  g_conflict_lists = cl;
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  *out = (CONFLICT_LIST)(ULONG_PTR)cl;
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Get_Resource_Conflict_Count(
+  CONFLICT_LIST list,
+  PULONG count
+) {
+  if (!count) {
+    return CR_INVALID_POINTER;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  CONFLICT_LIST_OBJ *cl = find_conflict_list_locked(list);
+  if (!cl) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_CONFLICT_LIST;
+  }
+
+  *count = cl->Count;
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Get_Resource_Conflict_DetailsW(
+  CONFLICT_LIST list,
+  ULONG index,
+  PCONFLICT_DETAILS_W details
+) {
+  if (!details) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (details->CD_ulSize != sizeof(*details)) {
+    return CR_INVALID_STRUCTURE_SIZE;
+  }
+
+  RtlEnterCriticalSection(&g_res_lock);
+  CONFLICT_LIST_OBJ *cl = find_conflict_list_locked(list);
+  if (!cl) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_CONFLICT_LIST;
+  }
+
+  if (index >= cl->Count) {
+    RtlLeaveCriticalSection(&g_res_lock);
+    return CR_INVALID_INDEX;
+  }
+
+  CONFLICT_ENTRY *e = &cl->Items[index];
+  details->CD_dnDevInst = e->Device;
+  details->CD_rdResDes = e->ResDes;
+  details->CD_ulFlags = e->Flags;
+  lstrcpynW(details->CD_szDescription, e->Description, MAX_PATH);
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Get_Resource_Conflict_DetailsA(
+  CONFLICT_LIST list,
+  ULONG index,
+  PCONFLICT_DETAILS_A details
+) {
+  if (!details) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (details->CD_ulSize != sizeof(*details)) {
+    return CR_INVALID_STRUCTURE_SIZE;
+  }
+
+  CONFLICT_DETAILS_W wide = {0};
+  wide.CD_ulSize = sizeof(wide);
+  wide.CD_ulMask = details->CD_ulMask;
+
+  CONFIGRET cr = CM_Get_Resource_Conflict_DetailsW(list, index, &wide);
+  if (cr) {
+    return cr;
+  }
+
+  details->CD_dnDevInst = wide.CD_dnDevInst;
+  details->CD_rdResDes = wide.CD_rdResDes;
+  details->CD_ulFlags = wide.CD_ulFlags;
+  WideCharToMultiByte(
+    CP_ACP, 0, wide.CD_szDescription, -1,
+    details->CD_szDescription, MAX_PATH, nullptr, nullptr
+  );
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Free_Resource_Conflict_Handle(CONFLICT_LIST list)
+{
+  CONFLICT_LIST_OBJ *dead = nullptr;
+
+  RtlEnterCriticalSection(&g_res_lock);
+  for (CONFLICT_LIST_OBJ **pp = &g_conflict_lists; *pp; pp = &(*pp)->Next) {
+    if ((CONFLICT_LIST)(ULONG_PTR)(*pp) == list &&
+        (*pp)->Signature == CONFLICT_LIST_SIG) {
+      dead = *pp;
+      *pp = dead->Next;
+      dead->Signature = 0;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_res_lock);
+
+  if (!dead) {
+    return CR_INVALID_CONFLICT_LIST;
+  }
+
+  if (dead->Items) {
+    HeapFree(GetProcessHeap(), 0, dead->Items);
+  }
+
+  HeapFree(GetProcessHeap(), 0, dead);
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Detect_Resource_Conflict(
+  DEVINST devinst,
+  RESOURCEID kind,
+  const void *data,
+  ULONG length,
+  PBOOL detected,
+  ULONG flags
+) {
+  if (!detected || !data || !length) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  CONFLICT_LIST list = 0;
+  CONFIGRET cr = CM_Query_Resource_Conflict_List(
+    &list, devinst, kind, data, length, 0, nullptr
+  );
+  if (cr) {
+    return cr;
+  }
+
+  ULONG count = 0;
+  CM_Get_Resource_Conflict_Count(list, &count);
+  CM_Free_Resource_Conflict_Handle(list);
+  *detected = count != 0;
+  return CR_SUCCESS;
+}
+
+CMAPI CONFIGRET WINAPI CM_Detect_Resource_Conflict_Ex(
+  DEVINST devinst,
+  RESOURCEID kind,
+  const void *data,
+  ULONG length,
+  PBOOL detected,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Detect_Resource_Conflict(
+    devinst, kind, data, length, detected, flags
+  );
+}
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Size(
+  PULONG size,
+  DEVINST devinst,
+  RESOURCEID kind,
+  ULONG flags
+) {
+  if (!size) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (!id_of(devinst)) {
+    return CR_INVALID_DEVNODE;
+  }
+
+  if (!kind) {
+    return CR_INVALID_RESOURCEID;
+  }
+
+  *size = 0;
+  return CR_NO_ARBITRATOR;
+}
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Size_Ex(
+  PULONG size,
+  DEVINST devinst,
+  RESOURCEID kind,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Query_Arbitrator_Free_Size(size, devinst, kind, flags);
+}
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Data(
+  PVOID buffer,
+  ULONG length,
+  DEVINST devinst,
+  RESOURCEID kind,
+  ULONG flags
+) {
+  if (!buffer) {
+    return CR_INVALID_POINTER;
+  }
+
+  if (flags) {
+    return CR_INVALID_FLAG;
+  }
+
+  if (!id_of(devinst)) {
+    return CR_INVALID_DEVNODE;
+  }
+
+  if (!kind) {
+    return CR_INVALID_RESOURCEID;
+  }
+
+  (void)length;
+  return CR_NO_ARBITRATOR;
+}
+
+CMAPI CONFIGRET WINAPI CM_Query_Arbitrator_Free_Data_Ex(
+  PVOID buffer,
+  ULONG length,
+  DEVINST devinst,
+  RESOURCEID kind,
+  ULONG flags,
+  void *machine
+) {
+  if (!machine_local(machine)) {
+    return CR_INVALID_MACHINENAME;
+  }
+
+  return CM_Query_Arbitrator_Free_Data(buffer, length, devinst, kind, flags);
+}
+
+CMAPI DWORD WINAPI CMP_WaitNoPendingInstallEvents(DWORD timeout)
+{
+  HANDLE ev = OpenEventW(
+    SYNCHRONIZE, FALSE, L"Global\\PnP_No_Pending_Install_Events"
+  );
+  if (!ev) {
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND) {
+      return WAIT_OBJECT_0;
+    }
+
+    return WAIT_FAILED;
+  }
+
+  DWORD res = WaitForSingleObject(ev, timeout);
+  CloseHandle(ev);
+  return res;
+}
+

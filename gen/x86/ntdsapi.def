@@ -26,3 +26,17 @@ EXPORTS
     DsUnBindW=_DsUnBindW@4 @117
     DsWriteAccountSpnA=_DsWriteAccountSpnA@20 @121
     DsWriteAccountSpnW=_DsWriteAccountSpnW@20 @122
+    DsBindWithSpnExWWorker=_DsBindWithSpnExWWorker@24 @15
+    DsCrackNamesWWorker=_DsCrackNamesWWorker@28 @22
+    DsFreeDomainControllerInfoWWorker=_DsFreeDomainControllerInfoWWorker@12 @35
+    DsFreeNameResultWWorker=_DsFreeNameResultWWorker@4 @38
+    DsFreeNgcKeyWorker=_DsFreeNgcKeyWorker@4 @40
+    DsFreePasswordCredentials=_DsFreePasswordCredentials@4 @41
+    DsFreePasswordCredentialsWorker=_DsFreePasswordCredentialsWorker@4 @42
+    DsGetDomainControllerInfoWWorker=_DsGetDomainControllerInfoWWorker@20 @52
+    DsMakePasswordCredentialsW=_DsMakePasswordCredentialsW@16 @77
+    DsMakePasswordCredentialsWWorker=_DsMakePasswordCredentialsWWorker@16 @78
+    DsReadNgcKeyWWorker=_DsReadNgcKeyWWorker@16 @90
+    DsUnBindWWorker=_DsUnBindWWorker@4 @118
+    DsWriteNgcKeyW=_DsWriteNgcKeyW@16 @124
+    DsWriteNgcKeyWWorker=_DsWriteNgcKeyWWorker@16 @125

@@ -25,3 +25,65 @@ EXPORTS
     IeConfigDword @793 NONAME
     IeGetBrowserProfileDataFilePath @820 NONAME
     IeGetBrowserElevationBroker @855 NONAME
+    CreateStringHashN @22
+    GetIDNSettingsForIE @23
+    IEGetFrameUtilExports @27
+    IEGetProcessModule @31
+    IeIsProtectedModeProcess @32 NONAME
+    IEGetTabWindowExports @47
+    IUriBuilderInternalCreateDomain @103
+    IsDriveAndNotIPv6 @104
+    OutOfProcessExceptionEventCallback @105
+    OutOfProcessExceptionEventDebuggerLaunchCallback @106
+    OutOfProcessExceptionEventSignatureCallback @107
+    ResetIDNLanguageData @108
+    ResetIEExtensibility @109
+    ResetIERegistrySettings @113
+    UriFromHostAndScheme @114
+    CreateIUriBuilder @115
+    CreateUri @116
+    CreateUriFromMultiByteString @117
+    CreateUriPriv @118
+    CreateUriWithFragment @119
+    FastMimeGetIsMimeFilterEnabled @133
+    FastMimeLookupKnownType @136
+    FastMimeSetIsMimeFilterEnabled @145
+    IeRegGetDw @166 NONAME
+    IeIsPolicyKeyPresentW @172 NONAME
+    IeRegGetPolicyNotificationState @174 NONAME
+    IeRegNotifyPolicyChange @175 NONAME
+    GetIUriPriv2 @179
+    GetIUriPriv @180
+    GetPortFromUrlScheme @181
+    GetPropertyFromName @182
+    GetPropertyName @183
+    ImpersonateUser @184
+    IntlPercentEncodeNormalize @185
+    IsDWORDProperty @186
+    IsStringProperty @187
+    PrivateCoInternetCanonicalizeIUri @188
+    PrivateCoInternetCombineIUri @189
+    PrivateCoInternetParseIUri @190
+    RevertImpersonate @191
+    IeGetThreadInstance @230 NONAME
+    IeSetThreadInstance @231 NONAME
+    IeSetThreadInstanceTlsIndex @232 NONAME
+    IeIsInPrivateProcess @398 NONAME
+    IeIsProcessUsingPrivateComponents @594 NONAME
+    IeIsAppContainerProcess @597 NONAME
+    IeGetValueInHive @652 NONAME
+    IeGetExtValueInHive @653 NONAME
+    IeDeleteExtValue @657 NONAME
+    IeIsPolicyValueSet @658 NONAME
+    IeIsValueSetInHive @670 NONAME
+    IeGetTimestamp @672 NONAME
+    IeSetTimestamp @675 NONAME
+    IeInternetIsPublicSuffix @708 NONAME
+    IeConfigInitialize @790 NONAME
+    IeConfigSetBool @792 NONAME
+    IeConfigSetDword @794 NONAME
+    IeConfigGetString @795 NONAME
+    IeConfigGetClsid @796 NONAME
+    IeConfigSetString @799 NONAME
+    RetiredOrdinal @900
+    IeIsEdgeMode @916 NONAME

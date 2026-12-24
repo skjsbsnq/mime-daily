@@ -2,54 +2,54 @@ LIBRARY atl.dll
 EXPORTS
     AtlAdvise@16 @10
     AtlAxAttachControl@12 @41
-    AtlAxCreateControl@20 @39
-    AtlAxCreateControlEx@20 @40
+    AtlAxCreateControl@16 @39
+    AtlAxCreateControlEx@28 @40
     AtlAxCreateDialogA@20 @38
     AtlAxCreateDialogW@20 @37
     AtlAxDialogBoxA@20 @36
     AtlAxDialogBoxW@20 @35
-    AtlAxGetControl@12 @47
-    AtlAxGetHost@12 @48
+    AtlAxGetControl@8 @47
+    AtlAxGetHost@8 @48
     AtlAxWinInit@0 @42
     AtlComPtrAssign@8 @30
     AtlComQIPtrAssign@12 @31
-    AtlCreateTargetDC@20 @26
-    AtlDevModeW2A@12 @29
-    AtlFreeMarshalStream@8 @12
-    AtlGetObjectSourceInterface@12 @54
+    AtlCreateTargetDC@8 @26
+    AtlDevModeW2A@8 @29
+    AtlFreeMarshalStream@4 @12
+    AtlGetObjectSourceInterface@20 @54
     AtlGetVersion@4 @34
-    AtlHiMetricToPixel@12 @27
+    AtlHiMetricToPixel@8 @27
     AtlIPersistPropertyBag_Load@20 @52
-    AtlIPersistPropertyBag_Save@20 @53
-    AtlIPersistStreamInit_GetSizeMax@20 @60
-    AtlIPersistStreamInit_Load@20 @50
+    AtlIPersistPropertyBag_Save@24 @53
+    AtlIPersistStreamInit_GetSizeMax@16 @60
+    AtlIPersistStreamInit_Load@16 @50
     AtlIPersistStreamInit_Save@20 @51
     AtlInternalQueryInterface@16 @32
-    AtlMarshalPtrInProc@16 @13
+    AtlMarshalPtrInProc@12 @13
     AtlModuleAddCreateWndData@12 @43
-    AtlModuleAddTermFunc@16 @58
-    AtlModuleExtractCreateWndData@8 @44
-    AtlModuleGetClassObject@20 @15
+    AtlModuleAddTermFunc@12 @58
+    AtlModuleExtractCreateWndData@4 @44
+    AtlModuleGetClassObject@16 @15
     AtlModuleInit@12 @16
-    AtlModuleLoadTypeLib@20 @56
-    AtlModuleRegisterClassObjects@16 @17
-    AtlModuleRegisterServer@16 @18
-    AtlModuleRegisterTypeLib@16 @19
+    AtlModuleLoadTypeLib@16 @56
+    AtlModuleRegisterClassObjects@12 @17
+    AtlModuleRegisterServer@12 @18
+    AtlModuleRegisterTypeLib@8 @19
     AtlModuleRegisterWndClassInfoA@12 @46
     AtlModuleRegisterWndClassInfoW@12 @45
-    AtlModuleRevokeClassObjects@8 @20
-    AtlModuleTerm@8 @21
-    AtlModuleUnRegisterTypeLib@16 @55
-    AtlModuleUnregisterServer@16 @22
-    AtlModuleUnregisterServerEx@20 @57
+    AtlModuleRevokeClassObjects@4 @20
+    AtlModuleTerm@4 @21
+    AtlModuleUnRegisterTypeLib@8 @55
+    AtlModuleUnregisterServer@8 @22
+    AtlModuleUnregisterServerEx@12 @57
     AtlModuleUpdateRegistryFromResourceD@20 @23
-    AtlPixelToHiMetric@12 @28
-    AtlRegisterClassCategoriesHelper@20 @49
-    AtlSetErrorInfo@20 @25
-    AtlSetErrorInfo2@20 @59
-    AtlUnadvise@8 @11
-    AtlUnmarshalPtr@16 @14
-    AtlWaitWithMessageLoop@20 @24
+    AtlPixelToHiMetric@8 @28
+    AtlRegisterClassCategoriesHelper@12 @49
+    AtlSetErrorInfo@28 @25
+    AtlSetErrorInfo2@32 @59
+    AtlUnadvise@12 @11
+    AtlUnmarshalPtr@12 @14
+    AtlWaitWithMessageLoop@4 @24
     DllCanUnloadNow@0 @33
     DllGetClassObject@12 @61
     DllRegisterServer@0 @62

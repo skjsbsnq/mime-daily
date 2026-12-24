@@ -17,6 +17,7 @@ typedef enum MIME_PNP_CLASS {
      * change.
      */
     MIME_PNP_WAIT_CHANGE = 101,
+    MIME_PNP_CREATE_PHANTOM = 102,
 } MIME_PNP_CLASS;
 
 enum {

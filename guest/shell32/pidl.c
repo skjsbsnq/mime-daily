@@ -800,3 +800,72 @@ SHSTDAPI PIDLIST_ABSOLUTE WINAPI SHSimpleIDListFromPath(PCWSTR path)
         return nullptr;
     return ShIdListFromPath(full);
 }
+
+SHSTDAPI HRESULT WINAPI SHILCreateFromPath(
+  PCWSTR path, PIDLIST_ABSOLUTE *ppidl, DWORD *rgf_in_out)
+{
+  if (!ppidl) {
+    return E_INVALIDARG;
+  }
+  *ppidl = nullptr;
+  if (!path || !path[0]) {
+    return E_INVALIDARG;
+  }
+
+  SFGAOF in_attr = rgf_in_out ? *rgf_in_out : 0;
+  return SHParseDisplayName(path, nullptr, ppidl, in_attr, rgf_in_out);
+}
+
+SHSTDAPI PIDLIST_ABSOLUTE WINAPI SHCloneSpecialIDList(
+  HWND hwnd, int csidl, BOOL create)
+{
+  PIDLIST_ABSOLUTE pidl = nullptr;
+  int flags = create ? (csidl | CSIDL_FLAG_CREATE) : csidl;
+  if (FAILED(SHGetSpecialFolderLocation(hwnd, flags, &pidl))) {
+    return nullptr;
+  }
+  return pidl;
+}
+
+SHSTDAPI HRESULT WINAPI SHGetRealIDL(
+  IShellFolder *psf, PCUITEMID_CHILD pidl_simple, PITEMID_CHILD *ppidl_real)
+{
+  if (!ppidl_real) {
+    return E_INVALIDARG;
+  }
+  *ppidl_real = nullptr;
+  if (!psf || !pidl_simple) {
+    return E_INVALIDARG;
+  }
+
+  LPWSTR name = nullptr;
+  if (SUCCEEDED(ShDisplayText(psf, pidl_simple, SHGDN_FORPARSING, &name)) &&
+      name) {
+    PIDLIST_RELATIVE parsed = nullptr;
+    HRESULT hr = psf->lpVtbl->ParseDisplayName(
+      psf, nullptr, nullptr, name, nullptr, &parsed, nullptr);
+    CoTaskMemFree(name);
+    if (SUCCEEDED(hr) && parsed) {
+      *ppidl_real = ILCloneFirst(parsed);
+      ILFree(parsed);
+      return *ppidl_real ? S_OK : E_OUTOFMEMORY;
+    }
+  }
+
+  *ppidl_real = ILCloneFirst(pidl_simple);
+  return *ppidl_real ? S_OK : E_OUTOFMEMORY;
+}
+
+SHSTDAPI HRESULT WINAPI SHELL32_SHLogILFromFSIL(
+  PCIDLIST_ABSOLUTE fs_pidl, PIDLIST_ABSOLUTE *log_pidl)
+{
+  if (!log_pidl) {
+    return E_POINTER;
+  }
+  *log_pidl = nullptr;
+  if (!fs_pidl) {
+    return E_INVALIDARG;
+  }
+  *log_pidl = ILClone(fs_pidl);
+  return *log_pidl ? S_OK : E_OUTOFMEMORY;
+}

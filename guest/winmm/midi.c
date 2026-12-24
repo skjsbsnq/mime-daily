@@ -990,57 +990,226 @@ WINMMAPI MMRESULT WINAPI midiInOpen(LPHMIDIIN out, UINT id, DWORD_PTR callback, 
     return MMSYSERR_BADDEVICEID;
 }
 
+#define MIDIIN_MAGIC 0x4E49444Du
+
+typedef struct MIDI_IN_STATE {
+  DWORD magic;
+  UINT device_id;
+  BOOL running;
+  DWORD queued_buffers;
+  HMIDIOUT connected_out;
+} MIDI_IN_STATE;
+
+static SRWLOCK g_midi_in_lock = SRWLOCK_INIT;
+
+static MIDI_IN_STATE *midi_in_of(HMIDIIN h)
+{
+  MIDI_IN_STATE *m = (MIDI_IN_STATE *)h;
+
+  if (!m || m->magic != MIDIIN_MAGIC) {
+    return nullptr;
+  }
+
+  return m;
+}
+
 WINMMAPI MMRESULT WINAPI midiInClose(HMIDIIN h)
 {
+  MIDI_IN_STATE *m = midi_in_of(h);
+
+  if (!m) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  AcquireSRWLockExclusive(&g_midi_in_lock);
+
+  if (m->queued_buffers) {
+    ReleaseSRWLockExclusive(&g_midi_in_lock);
+    return MIDIERR_STILLPLAYING;
+  }
+
+  m->magic = 0;
+  ReleaseSRWLockExclusive(&g_midi_in_lock);
+  HeapFree(GetProcessHeap(), 0, m);
+  return MMSYSERR_NOERROR;
 }
 
-WINMMAPI MMRESULT WINAPI midiInPrepareHeader(HMIDIIN h, LPMIDIHDR header, UINT size)
+WINMMAPI MMRESULT WINAPI midiInPrepareHeader(
+  HMIDIIN h, LPMIDIHDR header, UINT size)
 {
+  if (!midi_in_of(h)) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  if (!header || size < sizeof(MIDIHDR)) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  header->dwFlags |= MHDR_PREPARED;
+  header->dwFlags &= ~MHDR_DONE;
+  return MMSYSERR_NOERROR;
 }
 
-WINMMAPI MMRESULT WINAPI midiInUnprepareHeader(HMIDIIN h, LPMIDIHDR header, UINT size)
+WINMMAPI MMRESULT WINAPI midiInUnprepareHeader(
+  HMIDIIN h, LPMIDIHDR header, UINT size)
 {
+  if (!midi_in_of(h)) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  if (!header || size < sizeof(MIDIHDR)) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  if (header->dwFlags & MHDR_INQUEUE) {
+    return MIDIERR_STILLPLAYING;
+  }
+
+  header->dwFlags &= ~MHDR_PREPARED;
+  return MMSYSERR_NOERROR;
 }
 
-WINMMAPI MMRESULT WINAPI midiInAddBuffer(HMIDIIN h, LPMIDIHDR header, UINT size)
+WINMMAPI MMRESULT WINAPI midiInAddBuffer(
+  HMIDIIN h, LPMIDIHDR header, UINT size)
 {
+  MIDI_IN_STATE *m = midi_in_of(h);
+
+  if (!m) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  if (!header || size < sizeof(MIDIHDR)) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  if (!(header->dwFlags & MHDR_PREPARED)) {
+    return MIDIERR_UNPREPARED;
+  }
+
+  if (header->dwFlags & MHDR_INQUEUE) {
+    return MIDIERR_STILLPLAYING;
+  }
+
+  AcquireSRWLockExclusive(&g_midi_in_lock);
+  header->dwBytesRecorded = 0;
+  header->dwFlags = (header->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
+  m->queued_buffers++;
+  ReleaseSRWLockExclusive(&g_midi_in_lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI midiInStart(HMIDIIN h)
 {
+  MIDI_IN_STATE *m = midi_in_of(h);
+
+  if (!m) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  AcquireSRWLockExclusive(&g_midi_in_lock);
+  m->running = TRUE;
+  ReleaseSRWLockExclusive(&g_midi_in_lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI midiInStop(HMIDIIN h)
 {
+  MIDI_IN_STATE *m = midi_in_of(h);
+
+  if (!m) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  AcquireSRWLockExclusive(&g_midi_in_lock);
+  m->running = FALSE;
+  ReleaseSRWLockExclusive(&g_midi_in_lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI midiInReset(HMIDIIN h)
 {
+  MIDI_IN_STATE *m = midi_in_of(h);
+
+  if (!m) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  AcquireSRWLockExclusive(&g_midi_in_lock);
+  m->running = FALSE;
+  m->queued_buffers = 0;
+  ReleaseSRWLockExclusive(&g_midi_in_lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI midiInGetID(HMIDIIN h, LPUINT id)
 {
-    return id ? MMSYSERR_INVALHANDLE : MMSYSERR_INVALPARAM;
+  if (!id) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  MIDI_IN_STATE *m = midi_in_of(h);
+
+  if (!m) {
+    return MMSYSERR_INVALHANDLE;
+  }
+
+  *id = m->device_id;
+  return MMSYSERR_NOERROR;
 }
 
-WINMMAPI MMRESULT WINAPI midiInMessage(HMIDIIN h, UINT message, DWORD_PTR param1, DWORD_PTR param2)
+WINMMAPI MMRESULT WINAPI midiInMessage(
+  HMIDIIN h, UINT message, DWORD_PTR param1, DWORD_PTR param2)
 {
+  (void)param1;
+  (void)param2;
+
+  if (message == 1) {
+    return 0;
+  }
+
+  if (!midi_in_of(h)) {
     return MMSYSERR_BADDEVICEID;
+  }
+
+  return MMSYSERR_NOTSUPPORTED;
 }
 
 WINMMAPI MMRESULT WINAPI midiConnect(HMIDI h, HMIDIOUT out, LPVOID reserved)
 {
+  if (reserved) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  MIDI_IN_STATE *m = midi_in_of((HMIDIIN)h);
+
+  if (!m || !out) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  AcquireSRWLockExclusive(&g_midi_in_lock);
+  m->connected_out = out;
+  ReleaseSRWLockExclusive(&g_midi_in_lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI midiDisconnect(HMIDI h, HMIDIOUT out, LPVOID reserved)
 {
+  if (reserved) {
+    return MMSYSERR_INVALPARAM;
+  }
+
+  MIDI_IN_STATE *m = midi_in_of((HMIDIIN)h);
+
+  if (!m || !out) {
     return MMSYSERR_INVALHANDLE;
+  }
+
+  AcquireSRWLockExclusive(&g_midi_in_lock);
+
+  if (m->connected_out == out) {
+    m->connected_out = nullptr;
+  }
+
+  ReleaseSRWLockExclusive(&g_midi_in_lock);
+  return MMSYSERR_NOERROR;
 }

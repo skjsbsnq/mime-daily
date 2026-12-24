@@ -1,3 +1,32 @@
 LIBRARY dwmapi.dll
 EXPORTS
     DwmEnableComposition @102
+    DwmpDxGetWindowSharedSurface @100
+    DwmpDxUpdateWindowSharedSurface @101
+    DwmpIsCompositionCapable @106 NONAME
+    DllCanUnloadNow @111
+    DllGetClassObject @115
+    DwmAttachMilContent @116
+    DwmDetachMilContent @118
+    DwmGetGraphicsStreamClient @126
+    DwmpGetColorizationParameters @127
+    DwmpDxgiIsThreadDesktopComposited @128
+    DwmGetGraphicsStreamTransformHint @129
+    DwmGetTransportAttributes @130
+    DwmpSetColorizationParameters @131
+    DwmGetUnmetTabRequirements @133
+    DwmpRenderFlick @135
+    DwmpAllocateSecurityDescriptor @136
+    DwmpFreeSecurityDescriptor @137
+    DwmpEnableDDASupport @143
+    DwmTetherTextContact @156
+    DwmpResetColorizationParameters @168 NONAME
+    DwmpUpdateProxyWindowForCapture @183
+    DwmpSetBlurredWallpaperSurface @186 NONAME
+    DwmModifyPreviousDxFrameDuration @205
+    DwmRenderGesture @208
+    DwmSetDxFrameDuration @209
+    DwmSetPresentParameters @212
+    DwmShowContact @214
+    DwmTetherContact @215
+    DwmTransitionOwnedWindow @216

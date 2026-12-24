@@ -324,3 +324,103 @@ USERENV BOOL WINAPI UnloadUserProfile(HANDLE token, HANDLE profile)
     }
     return TRUE;
 }
+
+typedef struct PROFILE_EXTENDER_ENTRY {
+  WCHAR sid[128];
+  LONG refs;
+} PROFILE_EXTENDER_ENTRY;
+
+static SRWLOCK g_extender_lock = SRWLOCK_INIT;
+static PROFILE_EXTENDER_ENTRY g_extenders[32];
+
+static HRESULT extender_sid_for_token(HANDLE token, WCHAR *buf, DWORD chars)
+{
+  HANDLE use = token;
+  HANDLE opened = nullptr;
+
+  if (!use) {
+    NTSTATUS st = NtOpenThreadToken(
+      NtCurrentThread(), TOKEN_QUERY, TRUE, &opened);
+
+    if (!NT_SUCCESS(st)) {
+      st = NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &opened);
+
+      if (!NT_SUCCESS(st)) {
+        return HRESULT_FROM_WIN32(RtlNtStatusToDosError(st));
+      }
+    }
+
+    use = opened;
+  }
+  else if (use == INVALID_HANDLE_VALUE) {
+    return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+  }
+
+  BOOL ok = token_sid_string(use, buf, chars);
+
+  if (opened) {
+    NtClose(opened);
+  }
+
+  return ok ? S_OK : HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+}
+
+USERENV HRESULT WINAPI LoadProfileExtender(HANDLE token)
+{
+  WCHAR sid[128];
+  HRESULT hr = extender_sid_for_token(token, sid, RTL_NUMBER_OF(sid));
+
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  AcquireSRWLockExclusive(&g_extender_lock);
+  SIZE_T free_idx = RTL_NUMBER_OF(g_extenders);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_extenders); i++) {
+    if (g_extenders[i].refs > 0 && !_wcsicmp(g_extenders[i].sid, sid)) {
+      g_extenders[i].refs++;
+      ReleaseSRWLockExclusive(&g_extender_lock);
+      return S_OK;
+    }
+
+    if (g_extenders[i].refs == 0 && free_idx == RTL_NUMBER_OF(g_extenders)) {
+      free_idx = i;
+    }
+  }
+
+  if (free_idx < RTL_NUMBER_OF(g_extenders)) {
+    wcscpy(g_extenders[free_idx].sid, sid);
+    g_extenders[free_idx].refs = 1;
+  }
+
+  ReleaseSRWLockExclusive(&g_extender_lock);
+  return S_OK;
+}
+
+USERENV HRESULT WINAPI UnloadProfileExtender(HANDLE token)
+{
+  WCHAR sid[128];
+  HRESULT hr = extender_sid_for_token(token, sid, RTL_NUMBER_OF(sid));
+
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  AcquireSRWLockExclusive(&g_extender_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_extenders); i++) {
+    if (g_extenders[i].refs > 0 && !_wcsicmp(g_extenders[i].sid, sid)) {
+      g_extenders[i].refs--;
+
+      if (g_extenders[i].refs == 0) {
+        g_extenders[i].sid[0] = 0;
+      }
+
+      break;
+    }
+  }
+
+  ReleaseSRWLockExclusive(&g_extender_lock);
+  return S_OK;
+}

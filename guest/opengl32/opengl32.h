@@ -260,7 +260,8 @@ typedef struct GlShader {
     GLuint name;
     GLenum type;
     char *source;
-    BOOL deleted;
+    char *log;
+    BOOL deleted, compiled, compile_status;
     LONG refs;
 } GlShader;
 
@@ -328,6 +329,7 @@ typedef struct GlProgram {
     uint32_t frag_bindings_len;
     GlMem info;            /* MimeGpuProgramInfo written by the host. */
     BOOL linking, linked, link_status, deleted;
+    BOOL validated, validate_status;
     char *log;
     GlUniform *uniforms, *samplers, *images;
     uint32_t uniform_count;
@@ -594,6 +596,10 @@ typedef struct GlFixed {
     GLdouble clip_plane[FF_CLIP_PLANES][4];
     GLenum logic_op;
     GLubyte polygon_stipple[128];
+
+    GLfloat current_index, clear_index;
+    GLuint index_mask;
+    struct GlEvalState *eval;
 } GlFixed;
 
 typedef enum GlIndexOrder {
@@ -809,6 +815,9 @@ typedef struct GlContext {
     /* glPushAttrib and glPushClientAttrib, see attrib.c. */
     void *attrib_stack, *client_attrib_stack;
     int attrib_depth, client_attrib_depth;
+
+    struct GlDebugState *debug;
+    BOOL shader_compiler_active;
 } GlContext;
 
 static inline GlContext *gl_current(void)
@@ -833,6 +842,7 @@ GLuint gl_extension_count(void);
 const char *gl_extension_at(GLuint index);
 GLfloat gl_point_size(const GlContext *ctx);
 void gl_context_init(GlContext *ctx);
+void gl_debug_destroy(GlContext *ctx);
 void gl_queries_destroy(GlContext *ctx);
 GLuint64 gl_timestamp(void);
 GLuint64 gl_device_time(GlContext *ctx);
@@ -856,6 +866,8 @@ GlBuffer *gl_client_array(uint32_t slot, const uint8_t *src, uint64_t size);
 void gl_buffer_wait(GlBuffer *b);
 void gl_buffer_resolve(GlBuffer *b, BOOL discard);
 void gl_buffer_read_ready(GlBuffer *b);
+void gl_buffer_flush_range(GlContext *ctx, GlBuffer *b, GLintptr offset,
+                           GLsizeiptr length);
 
 /* textures, texture.c. */
 typedef struct GlTextureExtent {
@@ -969,6 +981,8 @@ void gl_draw_immediate(GlContext *ctx);
 /* the fixed function pipeline, fixed.c, immediate.c and fixedshader.c. */
 void gl_ff_init(GlContext *ctx);
 void gl_ff_destroy(GlContext *ctx);
+void gl_eval_destroy(GlContext *ctx);
+int gl_eval_get(GlContext *ctx, GLenum pname, GLdouble *v);
 BOOL gl_ff_capability(GlContext *ctx, GLenum cap, BOOL on);
 BOOL gl_ff_is_enabled(GlContext *ctx, GLenum cap, BOOL *known);
 int gl_ff_get(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors);

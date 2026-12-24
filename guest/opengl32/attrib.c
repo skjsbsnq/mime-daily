@@ -11,6 +11,7 @@ typedef struct AttribEntry {
     struct {
         GLfloat color[4], normal[4], texcoord[4];
         GLfloat extra[FF_UNITS][4];
+        GLfloat index;
         GLboolean edge_flag;
     } current;
     GLfloat point_size;
@@ -78,6 +79,8 @@ typedef struct AttribEntry {
         GLfloat blend_color[4];
         GLboolean mask[4], mask_n[MIME_GPU_MAX_COLORS][4];
         GLfloat clear[4];
+        GLfloat clear_index;
+        GLuint index_mask;
         GLenum draw_buffer;
     } color_buffer;
     struct {
@@ -110,6 +113,7 @@ static void save(GlContext *ctx, AttribEntry *e, GLbitfield mask)
         memcpy(e->current.normal, f->current[1], 16);
         memcpy(e->current.texcoord, f->current[2], 16);
         memcpy(e->current.extra, f->texcoord, sizeof(f->texcoord));
+        e->current.index = f->current_index;
         e->current.edge_flag = f->edge_flag;
     }
     e->point_size = ctx->point_size;
@@ -201,6 +205,8 @@ static void save(GlContext *ctx, AttribEntry *e, GLbitfield mask)
     memcpy(e->color_buffer.blend_color, ctx->blend_color, 16);
     memcpy(e->color_buffer.mask, ctx->color_mask, sizeof(ctx->color_mask));
     memcpy(e->color_buffer.clear, ctx->clear_color, 16);
+    e->color_buffer.clear_index = f->clear_index;
+    e->color_buffer.index_mask = f->index_mask;
     e->color_buffer.draw_buffer = ctx->draw_buffer;
     for (int u = 0; u < FF_UNITS; u++) {
         memcpy(e->texture.units[u], ctx->units[u], sizeof(e->texture.units[u]));
@@ -225,6 +231,7 @@ static void restore(GlContext *ctx, const AttribEntry *e)
         memcpy(f->current[1], e->current.normal, 16);
         memcpy(f->current[2], e->current.texcoord, 16);
         memcpy(f->texcoord, e->current.extra, sizeof(f->texcoord));
+        f->current_index = e->current.index;
         f->edge_flag = e->current.edge_flag;
     }
     if (mask & GL_POINT_BIT)
@@ -345,6 +352,8 @@ static void restore(GlContext *ctx, const AttribEntry *e)
         memcpy(ctx->blend_color, e->color_buffer.blend_color, 16);
         memcpy(ctx->color_mask, e->color_buffer.mask, sizeof(ctx->color_mask));
         memcpy(ctx->clear_color, e->color_buffer.clear, 16);
+        f->clear_index = e->color_buffer.clear_index;
+        f->index_mask = e->color_buffer.index_mask;
         ctx->draw_buffer = e->color_buffer.draw_buffer;
     }
     if (mask & GL_TEXTURE_BIT) {

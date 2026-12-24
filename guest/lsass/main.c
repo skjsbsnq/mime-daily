@@ -1,5 +1,102 @@
+#include <mime/ntapi.h>
 #include <mime/win32/winbase.h>
 #include <mime/win32/winsvc.h>
+
+typedef struct LSA_IFACE_ENTRY {
+  ULONG id;
+  PVOID iface;
+} LSA_IFACE_ENTRY;
+
+static SRWLOCK g_lsa_iface_lock = SRWLOCK_INIT;
+static LSA_IFACE_ENTRY g_lsa_ifaces[64];
+static PVOID g_lsa_exts[8];
+
+DECLSPEC_EXPORT NTSTATUS WINAPI LsaRegisterExtension(
+  ULONG extension_type, PVOID extension)
+{
+  if (extension_type >= RTL_NUMBER_OF(g_lsa_exts)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AcquireSRWLockExclusive(&g_lsa_iface_lock);
+  g_lsa_exts[extension_type] = extension;
+  ReleaseSRWLockExclusive(&g_lsa_iface_lock);
+  return STATUS_SUCCESS;
+}
+
+DECLSPEC_EXPORT NTSTATUS WINAPI LsaRegisterInterface(
+  ULONG interface_id, PVOID iface)
+{
+  if (!interface_id || !iface) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AcquireSRWLockExclusive(&g_lsa_iface_lock);
+  SIZE_T free_idx = RTL_NUMBER_OF(g_lsa_ifaces);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_lsa_ifaces); i++) {
+    if (g_lsa_ifaces[i].id == interface_id) {
+      g_lsa_ifaces[i].iface = iface;
+      ReleaseSRWLockExclusive(&g_lsa_iface_lock);
+      return STATUS_SUCCESS;
+    }
+
+    if (!g_lsa_ifaces[i].id && free_idx == RTL_NUMBER_OF(g_lsa_ifaces)) {
+      free_idx = i;
+    }
+  }
+
+  if (free_idx >= RTL_NUMBER_OF(g_lsa_ifaces)) {
+    ReleaseSRWLockExclusive(&g_lsa_iface_lock);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  g_lsa_ifaces[free_idx].id = interface_id;
+  g_lsa_ifaces[free_idx].iface = iface;
+  ReleaseSRWLockExclusive(&g_lsa_iface_lock);
+  return STATUS_SUCCESS;
+}
+
+DECLSPEC_EXPORT NTSTATUS WINAPI LsaGetInterface(
+  ULONG interface_id, PVOID *out_iface)
+{
+  if (!out_iface) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  *out_iface = nullptr;
+  NTSTATUS st = STATUS_NOT_FOUND;
+
+  AcquireSRWLockShared(&g_lsa_iface_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_lsa_ifaces); i++) {
+    if (g_lsa_ifaces[i].id == interface_id && g_lsa_ifaces[i].iface) {
+      *out_iface = g_lsa_ifaces[i].iface;
+      st = STATUS_SUCCESS;
+      break;
+    }
+  }
+
+  ReleaseSRWLockShared(&g_lsa_iface_lock);
+  return st;
+}
+
+DECLSPEC_EXPORT NTSTATUS WINAPI LsaImpersonateKsecCaller(HANDLE *out_token)
+{
+  if (!out_token) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  *out_token = nullptr;
+  NTSTATUS st = NtOpenThreadToken(
+    NtCurrentThread(), 0x000Cu, TRUE, out_token);
+
+  if (st == STATUS_NO_TOKEN) {
+    return (NTSTATUS)0xC000005CL;
+  }
+
+  return st;
+}
 
 /*
  * The services of the security authority's process are not started with the two arguments of a service main. The

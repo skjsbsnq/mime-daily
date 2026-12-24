@@ -326,3 +326,519 @@ DECLSPEC_EXPORT HRESULT WINAPI FindMimeFromData(LPBC context, LPCWSTR url, LPVOI
         return Return(extension_type, mime);
     return E_FAIL;
 }
+
+#define MAX_MEDIA_ENTRIES 128
+
+typedef struct {
+  char Name[128];
+  CLIPFORMAT Format;
+  BOOL HasClsid;
+  CLSID Clsid;
+} MEDIA_ENTRY;
+
+static SRWLOCK g_media_lock = SRWLOCK_INIT;
+static MEDIA_ENTRY g_media_table[MAX_MEDIA_ENTRIES];
+static DWORD g_media_count;
+
+static CLIPFORMAT lookup_or_add_media(
+  LPCSTR name, const CLSID *clsid, BOOL add)
+{
+  if (!name || !*name) {
+    return 0;
+  }
+
+  AcquireSRWLockShared(&g_media_lock);
+  for (DWORD i = 0; i < g_media_count; i++) {
+    if (!_stricmp(g_media_table[i].Name, name)) {
+      CLIPFORMAT cf = g_media_table[i].Format;
+      BOOL need_clsid = clsid && !g_media_table[i].HasClsid;
+      ReleaseSRWLockShared(&g_media_lock);
+      if (!need_clsid) {
+        return cf;
+      }
+      break;
+    }
+  }
+  ReleaseSRWLockShared(&g_media_lock);
+
+  CLIPFORMAT cf = (CLIPFORMAT)RegisterClipboardFormatA(name);
+  if (!add && !cf) {
+    return 0;
+  }
+
+  AcquireSRWLockExclusive(&g_media_lock);
+  for (DWORD i = 0; i < g_media_count; i++) {
+    if (!_stricmp(g_media_table[i].Name, name)) {
+      if (cf) {
+        g_media_table[i].Format = cf;
+      }
+      if (clsid) {
+        g_media_table[i].Clsid = *clsid;
+        g_media_table[i].HasClsid = TRUE;
+      }
+      CLIPFORMAT out = g_media_table[i].Format;
+      ReleaseSRWLockExclusive(&g_media_lock);
+      return out;
+    }
+  }
+
+  if (g_media_count < MAX_MEDIA_ENTRIES) {
+    MEDIA_ENTRY *e = &g_media_table[g_media_count++];
+    lstrcpynA(e->Name, name, ARRAYSIZE(e->Name));
+    e->Format = cf;
+    if (clsid) {
+      e->Clsid = *clsid;
+      e->HasClsid = TRUE;
+    }
+    else {
+      e->HasClsid = FALSE;
+    }
+  }
+
+  ReleaseSRWLockExclusive(&g_media_lock);
+  return cf;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI RegisterMediaTypes(
+  UINT count, const LPCSTR *types, CLIPFORMAT *formats)
+{
+  if (!count || !types || !formats) {
+    return E_INVALIDARG;
+  }
+
+  for (UINT i = 0; i < count; i++) {
+    if (!types[i]) {
+      return E_INVALIDARG;
+    }
+
+    CLIPFORMAT cf = lookup_or_add_media(types[i], nullptr, TRUE);
+    if (!cf) {
+      return E_FAIL;
+    }
+
+    formats[i] = cf;
+  }
+
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI FindMediaType(
+  LPCSTR type, CLIPFORMAT *format)
+{
+  if (!type || !format) {
+    return E_INVALIDARG;
+  }
+
+  *format = 0;
+  CLIPFORMAT cf = lookup_or_add_media(type, nullptr, FALSE);
+  if (!cf) {
+    return E_FAIL;
+  }
+
+  *format = cf;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI RegisterMediaTypeClass(
+  LPBC context, UINT count, const LPCSTR *types, const CLSID *clsids,
+  DWORD reserved)
+{
+  (void)context;
+  if (!count || !types || !clsids || reserved) {
+    return E_INVALIDARG;
+  }
+
+  for (UINT i = 0; i < count; i++) {
+    if (!types[i]) {
+      return E_INVALIDARG;
+    }
+
+    lookup_or_add_media(types[i], &clsids[i], TRUE);
+  }
+
+  return S_OK;
+}
+
+static BOOL lookup_mime_clsid_reg(LPCWSTR mime, CLSID *clsid)
+{
+  WCHAR key[260];
+  if (lstrlenW(mime) > 180) {
+    return FALSE;
+  }
+
+  wsprintfW(key, L"MIME\\Database\\Content Type\\%s", mime);
+  WCHAR text[64];
+  DWORD bytes = sizeof(text);
+  if (RegGetValueW(
+        HKEY_CLASSES_ROOT, key, L"CLSID", RRF_RT_REG_SZ,
+        nullptr, text, &bytes)) {
+    return FALSE;
+  }
+
+  return SUCCEEDED(CLSIDFromString(text, clsid));
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI FindMediaTypeClass(
+  LPBC context, LPCSTR type, CLSID *clsid, DWORD reserved)
+{
+  (void)context;
+  if (!clsid || !type || reserved) {
+    return E_INVALIDARG;
+  }
+
+  *clsid = GUID_NULL;
+
+  AcquireSRWLockShared(&g_media_lock);
+  for (DWORD i = 0; i < g_media_count; i++) {
+    if (!_stricmp(g_media_table[i].Name, type) && g_media_table[i].HasClsid) {
+      *clsid = g_media_table[i].Clsid;
+      ReleaseSRWLockShared(&g_media_lock);
+      return S_OK;
+    }
+  }
+  ReleaseSRWLockShared(&g_media_lock);
+
+  WCHAR stack[260];
+  LPWSTR wide = url_widen_stack(type, stack, ARRAYSIZE(stack));
+  if (!wide) {
+    return E_OUTOFMEMORY;
+  }
+
+  BOOL ok = lookup_mime_clsid_reg(wide, clsid);
+  url_widen_free(wide, stack);
+  return ok ? S_OK : REGDB_E_CLASSNOTREG;
+}
+
+static BOOL lookup_ext_clsid(LPCWSTR path, CLSID *clsid)
+{
+  LPCWSTR end = path;
+  while (*end && *end != L'?' && *end != L'#') {
+    end++;
+  }
+
+  LPCWSTR dot = end;
+  while (dot > path && dot[-1] != L'.' && dot[-1] != L'/' && dot[-1] != L'\\') {
+    dot--;
+  }
+
+  if (dot == path || dot[-1] != L'.' || end - dot > 20) {
+    return FALSE;
+  }
+
+  WCHAR ext[24];
+  lstrcpynW(ext, dot - 1, (int)(end - dot + 2));
+  WCHAR progid[128];
+  DWORD bytes = sizeof(progid);
+  if (RegGetValueW(
+        HKEY_CLASSES_ROOT, ext, nullptr, RRF_RT_REG_SZ,
+        nullptr, progid, &bytes) || !progid[0]) {
+    return FALSE;
+  }
+
+  WCHAR key[160];
+  wsprintfW(key, L"%s\\CLSID", progid);
+  WCHAR text[64];
+  bytes = sizeof(text);
+  if (RegGetValueW(
+        HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ,
+        nullptr, text, &bytes)) {
+    return FALSE;
+  }
+
+  return SUCCEEDED(CLSIDFromString(text, clsid));
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetClassFileOrMime(
+  LPBC context, LPCWSTR filename, LPVOID buffer, DWORD size, LPCWSTR mime,
+  DWORD reserved, CLSID *clsid)
+{
+  (void)reserved;
+  if (!clsid) {
+    return E_INVALIDARG;
+  }
+
+  *clsid = GUID_NULL;
+  if (!filename && !buffer && !mime) {
+    return E_INVALIDARG;
+  }
+
+  LPWSTR detected = nullptr;
+  LPCWSTR effective = mime;
+  if (SUCCEEDED(FindMimeFromData(
+        context, filename, buffer, size, mime, FMFD_URLASFILENAME,
+        &detected, 0)) && detected) {
+    effective = detected;
+  }
+
+  HRESULT hr = REGDB_E_CLASSNOTREG;
+  if (effective && *effective) {
+    char ansi[260];
+    if (WideCharToMultiByte(
+          CP_ACP, 0, effective, -1, ansi, sizeof(ansi), nullptr, nullptr) > 0) {
+      hr = FindMediaTypeClass(context, ansi, clsid, 0);
+    }
+    if (FAILED(hr) && lookup_mime_clsid_reg(effective, clsid)) {
+      hr = S_OK;
+    }
+  }
+
+  if (FAILED(hr) && filename && *filename) {
+    if (lookup_ext_clsid(filename, clsid)) {
+      hr = S_OK;
+    }
+  }
+
+  CoTaskMemFree(detected);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetClassURL(LPCWSTR url, CLSID *clsid)
+{
+  if (!url || !clsid) {
+    return E_INVALIDARG;
+  }
+
+  return GetClassFileOrMime(nullptr, url, nullptr, 0, nullptr, 0, clsid);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI QueryClsidAssociation(
+  DWORD flags, LPCWSTR mime_or_ext, CLSID *clsid)
+{
+  (void)flags;
+  if (!mime_or_ext || !clsid) {
+    return E_INVALIDARG;
+  }
+
+  *clsid = GUID_NULL;
+  if (mime_or_ext[0] == L'.') {
+    return lookup_ext_clsid(mime_or_ext, clsid) ? S_OK : REGDB_E_CLASSNOTREG;
+  }
+
+  return GetClassFileOrMime(
+    nullptr, nullptr, nullptr, 0, mime_or_ext, 0, clsid);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI QueryAssociations(
+  DWORD flags, LPCWSTR key, DWORD query_type, LPWSTR *result)
+{
+  (void)flags;
+  if (!result) {
+    return E_INVALIDARG;
+  }
+
+  *result = nullptr;
+  if (!key || !*key) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR value[260] = L"";
+  DWORD bytes = sizeof(value);
+  LPCWSTR val_name = query_type == 1 ? L"Content Type" : nullptr;
+  if (RegGetValueW(
+        HKEY_CLASSES_ROOT, key, val_name, RRF_RT_REG_SZ,
+        nullptr, value, &bytes) || !value[0]) {
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+  }
+
+  return Return(value, result);
+}
+
+#define FORMAT_ENUM_HOLDER L"_EnumFORMATETC_"
+
+typedef struct {
+  IEnumFORMATETC Interface;
+  LONG volatile Refs;
+  ULONG Count;
+  ULONG Index;
+  FORMATETC *Items;
+} FORMAT_ENUM;
+
+static FORMAT_ENUM *fe_of(IEnumFORMATETC *iface)
+{
+  return (FORMAT_ENUM *)iface;
+}
+
+static HRESULT STDMETHODCALLTYPE fe_QueryInterface(
+  IEnumFORMATETC *iface, REFIID riid, void **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+
+  if (IsEqualIID(riid, &IID_IUnknown) ||
+      IsEqualIID(riid, &IID_IEnumFORMATETC)) {
+    *out = iface;
+    iface->lpVtbl->AddRef(iface);
+    return S_OK;
+  }
+
+  *out = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE fe_AddRef(IEnumFORMATETC *iface)
+{
+  return (ULONG)InterlockedIncrement(&fe_of(iface)->Refs);
+}
+
+static ULONG STDMETHODCALLTYPE fe_Release(IEnumFORMATETC *iface)
+{
+  FORMAT_ENUM *fe = fe_of(iface);
+  LONG refs = InterlockedDecrement(&fe->Refs);
+  if (!refs) {
+    UrlFree(fe->Items);
+    UrlFree(fe);
+  }
+
+  return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE fe_Next(
+  IEnumFORMATETC *iface, ULONG count, FORMATETC *items, ULONG *fetched)
+{
+  if (fetched) {
+    *fetched = 0;
+  }
+
+  if (!items && count) {
+    return E_INVALIDARG;
+  }
+
+  FORMAT_ENUM *fe = fe_of(iface);
+  ULONG copied = 0;
+  while (copied < count && fe->Index < fe->Count) {
+    items[copied] = fe->Items[fe->Index];
+    items[copied].ptd = nullptr;
+    fe->Index++;
+    copied++;
+  }
+
+  if (fetched) {
+    *fetched = copied;
+  }
+
+  return copied == count ? S_OK : S_FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE fe_Skip(IEnumFORMATETC *iface, ULONG count)
+{
+  FORMAT_ENUM *fe = fe_of(iface);
+  if (fe->Index + count > fe->Count) {
+    fe->Index = fe->Count;
+    return S_FALSE;
+  }
+
+  fe->Index += count;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE fe_Reset(IEnumFORMATETC *iface)
+{
+  fe_of(iface)->Index = 0;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE fe_Clone(
+  IEnumFORMATETC *iface, IEnumFORMATETC **clone);
+
+static const IEnumFORMATETCVtbl g_format_enum_vtbl = {
+  fe_QueryInterface,
+  fe_AddRef,
+  fe_Release,
+  fe_Next,
+  fe_Skip,
+  fe_Reset,
+  fe_Clone,
+};
+
+static HRESULT create_format_enum_at(
+  UINT count, const FORMATETC *formats, ULONG index, IEnumFORMATETC **out)
+{
+  if (!out) {
+    return E_INVALIDARG;
+  }
+
+  *out = nullptr;
+  if (count && !formats) {
+    return E_INVALIDARG;
+  }
+
+  FORMAT_ENUM *fe = UrlAllocZero(sizeof(*fe));
+  if (!fe) {
+    return E_OUTOFMEMORY;
+  }
+
+  if (count) {
+    fe->Items = UrlAlloc((SIZE_T)count * sizeof(FORMATETC));
+    if (!fe->Items) {
+      UrlFree(fe);
+      return E_OUTOFMEMORY;
+    }
+
+    memcpy(fe->Items, formats, (SIZE_T)count * sizeof(FORMATETC));
+    for (UINT i = 0; i < count; i++) {
+      fe->Items[i].ptd = nullptr;
+    }
+  }
+
+  fe->Interface.lpVtbl = &g_format_enum_vtbl;
+  fe->Refs = 1;
+  fe->Count = count;
+  fe->Index = index;
+  *out = &fe->Interface;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE fe_Clone(
+  IEnumFORMATETC *iface, IEnumFORMATETC **clone)
+{
+  FORMAT_ENUM *fe = fe_of(iface);
+  return create_format_enum_at(fe->Count, fe->Items, fe->Index, clone);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateFormatEnumerator(
+  UINT count, FORMATETC *formats, IEnumFORMATETC **out)
+{
+  return create_format_enum_at(count, formats, 0, out);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI RegisterFormatEnumerator(
+  LPBC context, IEnumFORMATETC *enumerator, DWORD reserved)
+{
+  if (!context || !enumerator || reserved) {
+    return E_INVALIDARG;
+  }
+
+  return context->lpVtbl->RegisterObjectParam(
+    context, (LPOLESTR)FORMAT_ENUM_HOLDER, (IUnknown *)enumerator);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI RevokeFormatEnumerator(
+  LPBC context, IEnumFORMATETC *enumerator)
+{
+  (void)enumerator;
+  if (!context) {
+    return E_INVALIDARG;
+  }
+
+  return context->lpVtbl->RevokeObjectParam(
+    context, (LPOLESTR)FORMAT_ENUM_HOLDER);
+}
+
+IEnumFORMATETC *UrlBoundFormatEnumerator(IBindCtx *context)
+{
+  if (!context) {
+    return nullptr;
+  }
+
+  IUnknown *holder = nullptr;
+  IEnumFORMATETC *out = nullptr;
+  if (SUCCEEDED(context->lpVtbl->GetObjectParam(
+        context, (LPOLESTR)FORMAT_ENUM_HOLDER, &holder)) && holder) {
+    holder->lpVtbl->QueryInterface(
+      holder, &IID_IEnumFORMATETC, (void **)&out);
+    holder->lpVtbl->Release(holder);
+  }
+
+  return out;
+}

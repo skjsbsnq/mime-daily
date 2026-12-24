@@ -75,3 +75,4 @@ EXPORTS
     MFInitMediaTypeFromVideoInfoHeader2=_MFInitMediaTypeFromVideoInfoHeader2@16
     MFInitVideoFormat=_MFInitVideoFormat@8
     MFInitVideoFormat_RGB=_MFInitVideoFormat_RGB@16
+    MFGetCallStackTracingWeakReference=_MFGetCallStackTracingWeakReference@0

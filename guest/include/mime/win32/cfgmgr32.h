@@ -139,6 +139,10 @@ MIME_DEVPROPKEY(DEVPKEY_Device_BusReportedDeviceDesc, 0x540B947E, 0x8B40, 0x45BC
 MIME_DEVPROPKEY(DEVPKEY_Device_ContainerId, 0x8C7ED206, 0x3F8A, 0x4827, 0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C, 2);
 
 CMAPI CONFIGRET WINAPI CM_Locate_DevNodeW(PDEVINST devinst, PCWSTR id, ULONG flags);
+CMAPI CONFIGRET WINAPI CM_Create_DevNodeW(PDEVINST devinst, PWSTR id, DEVINST parent, ULONG flags);
+CMAPI CONFIGRET WINAPI CM_Register_Device_InterfaceW(DEVINST devinst, GUID *klass, PCWSTR reference, PWSTR link,
+                                                     PULONG length, ULONG flags);
+CMAPI CONFIGRET WINAPI CM_Unregister_Device_InterfaceW(PCWSTR link, ULONG flags);
 CMAPI CONFIGRET WINAPI CM_Locate_DevNodeA(PDEVINST devinst, PCSTR id, ULONG flags);
 CMAPI CONFIGRET WINAPI CM_Get_Parent(PDEVINST out, DEVINST devinst, ULONG flags);
 CMAPI CONFIGRET WINAPI CM_Get_Child(PDEVINST out, DEVINST devinst, ULONG flags);

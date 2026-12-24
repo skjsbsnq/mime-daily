@@ -14,6 +14,9 @@ typedef struct EVENT_SOURCE {
     WCHAR Name[];
 } EVENT_SOURCE;
 
+
+LSTATUS AdvOpenPredefinedKey(HKEY key, HKEY *result);
+
 ADVAPI HANDLE WINAPI RegisterEventSourceW(LPCWSTR server, LPCWSTR source)
 {
     if (!AdvIsLocalSystem(server)) {
@@ -2168,3 +2171,12 @@ ADVAPI ULONG WINAPI WmiExecuteMethodA(
   return WmiExecuteMethodW(
     block, wname, method_id, in_size, in_buf, out_size, out_buf);
 }
+
+/* ---- B8 upstream additions ---- */
+
+LSTATUS AdvOpenPredefinedKey(HKEY key, HKEY *result)
+{
+    *result = nullptr;
+    return RegOpenKeyExW(key, nullptr, 0, MAXIMUM_ALLOWED, result);
+}
+

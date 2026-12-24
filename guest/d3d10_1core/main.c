@@ -1,12 +1,37 @@
-/*
- * d3d10_1core.dll: the old direct3d 10.1 core, whose work d3d11.dll does now.
- * like d3d10core.dll, whose kmt.c it shares, making a device is not
- * implemented. only the argument count of D3D10CoreCreateDevice1 is known.
- */
 #include <mime/win32/winbase.h>
+#include <mime/win32/d3d10_1.h>
 
-DECLSPEC_EXPORT HRESULT WINAPI D3D10CoreCreateDevice1(void *factory, void *adapter, UINT flags, UINT level, UINT sdk,
-                                                      void *reserved, void **device)
+HRESULT D3d10CoreCreateDeviceImpl(
+  void *factory,
+  void *adapter,
+  UINT flags,
+  UINT level,
+  BOOL is_10_1,
+  void **device
+);
+
+DECLSPEC_EXPORT HRESULT WINAPI D3D10CoreCreateDevice1(
+  void *factory,
+  void *adapter,
+  UINT flags,
+  UINT level,
+  UINT sdk,
+  void *reserved,
+  void **device
+)
 {
-    return E_NOTIMPL;
+  if (sdk && sdk != D3D10_1_SDK_VERSION && sdk != D3D10_SDK_VERSION) {
+    if (device)
+      *device = nullptr;
+    return E_INVALIDARG;
+  }
+
+  return D3d10CoreCreateDeviceImpl(
+    factory,
+    adapter,
+    flags,
+    level,
+    TRUE,
+    device
+  );
 }

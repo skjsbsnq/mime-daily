@@ -11,8 +11,8 @@ EXPORTS
     HlinkCreateFromMoniker@32 @3
     HlinkCreateFromString@32 @4
     HlinkCreateShortcut@24 @23
-    HlinkCreateShortcutFromMoniker@32 @29
-    HlinkCreateShortcutFromString@32 @27
+    HlinkCreateShortcutFromMoniker@28 @29
+    HlinkCreateShortcutFromString@28 @27
     HlinkGetSpecialReference@8 @22
     HlinkGetValueFromParams@12 @28
     HlinkIsShortcut@4 @25

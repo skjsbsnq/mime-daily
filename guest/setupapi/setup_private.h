@@ -94,7 +94,33 @@ typedef struct FILE_QUEUE {
     ULONG Magic;
     QUEUE_ITEM *Items;
     ULONG Count, Capacity;
+    DWORD Flags;
+    WCHAR AltPlatformRoot[MAX_PATH];
 } FILE_QUEUE;
+
+static inline PWSTR SetupAnsiToWideBuf(
+  PCSTR src,
+  WCHAR *scratch,
+  int scratch_chars
+) {
+  if (!src) {
+    return nullptr;
+  }
+
+  int n = MultiByteToWideChar(CP_ACP, 0, src, -1, scratch, scratch_chars);
+  if (n > 0) {
+    return scratch;
+  }
+
+  return SetupToWide(src);
+}
+
+static inline void SetupFreeWideBuf(PWSTR ptr, WCHAR *scratch)
+{
+  if (ptr && ptr != scratch) {
+    SetupFree(ptr);
+  }
+}
 
 FILE_QUEUE *SetupQueueOf(HSPFILEQ queue);
 BOOL SetupQueueAdd(FILE_QUEUE *queue, QUEUE_KIND kind, PCWSTR source_directory, PCWSTR source_name, PCWSTR target_directory,

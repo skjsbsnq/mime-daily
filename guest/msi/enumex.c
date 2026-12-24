@@ -5,6 +5,7 @@
  */
 #include "msi_private.h"
 #include <mime/win32/winver.h>
+#include <mime/win32/wintrust.h>
 
 static constexpr WCHAR g_catalog[] = L"Software\\Classes\\Installer\\Products";
 static constexpr WCHAR g_everyone[] = L"S-1-1-0";
@@ -171,14 +172,104 @@ UINT WINAPI MsiDeterminePatchSequenceW(LPCWSTR product, LPCWSTR sid, MSIINSTALLC
     return ERROR_SUCCESS;
 }
 
-/* no patch xml is extracted: no file here is a patch package the installer applies. */
-UINT WINAPI MsiExtractPatchXMLDataW(LPCWSTR patch, DWORD reserved, LPWSTR xml, LPDWORD size)
+UINT WINAPI MsiExtractPatchXMLDataW(
+  LPCWSTR patch_path,
+  DWORD reserved,
+  LPWSTR xml,
+  LPDWORD size
+)
 {
-    if (!patch || !*patch || (xml && !size))
-        return ERROR_INVALID_PARAMETER;
-    if (GetFileAttributesW(patch) == INVALID_FILE_ATTRIBUTES)
-        return ERROR_FILE_NOT_FOUND;
+  if (!patch_path || !*patch_path || reserved || (xml && !size)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (GetFileAttributesW(patch_path) == INVALID_FILE_ATTRIBUTES) {
+    return ERROR_FILE_NOT_FOUND;
+  }
+
+  MIME_MSI_DATABASE *patch = nullptr;
+  UINT error = MimeMsiOpenStorageFile(patch_path, 0x86, &patch);
+  if (error) {
+    return error == ERROR_NOT_ENOUGH_MEMORY ? error :
+      ERROR_PATCH_PACKAGE_INVALID;
+  }
+
+  MIME_MSI_SUMMARY_VALUE targets = {};
+  MIME_MSI_SUMMARY_VALUE revision = {};
+  error = MimeMsiSummaryProperty(patch, 7, &targets);
+  if (!error) {
+    MimeMsiSummaryProperty(patch, 9, &revision);
+  }
+
+  patch->Object.Destroy(&patch->Object);
+
+  if (error || targets.Type != 30 || !targets.Text || !*targets.Text) {
+    MimeMsiFree(targets.Text);
+    MimeMsiFree(revision.Text);
     return ERROR_PATCH_PACKAGE_INVALID;
+  }
+
+  PCWSTR guid = (revision.Type == 30 && revision.Text &&
+                 wcslen(revision.Text) >= 38) ? revision.Text : L"";
+  WCHAR patch_guid[39] = {};
+  if (guid[0]) {
+    memcpy(patch_guid, guid, 38 * sizeof(WCHAR));
+  }
+
+  SIZE_T cap = wcslen(targets.Text) * 2 + 512;
+  PWSTR buf = MimeMsiAllocate(cap * sizeof(WCHAR));
+  if (!buf) {
+    MimeMsiFree(targets.Text);
+    MimeMsiFree(revision.Text);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  SIZE_T at = (SIZE_T)_snwprintf(
+    buf,
+    cap,
+    L"<MsiPatch xmlns=\"http://www.microsoft.com/msi/patch_applicability.xsd\""
+    L" SchemaVersion=\"1.0.0.0\" PatchGUID=\"%s\">",
+    patch_guid
+  );
+
+  for (PCWSTR p = targets.Text; *p;) {
+    PCWSTR sep = wcschr(p, L';');
+    SIZE_T len = sep ? (SIZE_T)(sep - p) : wcslen(p);
+    if (len == 38 && at + 100 < cap) {
+      WCHAR code[39];
+      memcpy(code, p, 38 * sizeof(WCHAR));
+      code[38] = 0;
+      at += (SIZE_T)_snwprintf(
+        buf + at,
+        cap - at,
+        L"<TargetProduct><TargetProductCode>%s</TargetProductCode>"
+        L"</TargetProduct>",
+        code
+      );
+    }
+
+    p = sep ? sep + 1 : p + len;
+  }
+
+  if (at + 16 < cap) {
+    wcscpy(buf + at, L"</MsiPatch>");
+  }
+
+  if (xml) {
+    error = MimeMsiCopyString(buf, xml, size);
+  }
+  else if (size) {
+    *size = (DWORD)wcslen(buf);
+    error = ERROR_SUCCESS;
+  }
+  else {
+    error = ERROR_SUCCESS;
+  }
+
+  MimeMsiFree(buf);
+  MimeMsiFree(targets.Text);
+  MimeMsiFree(revision.Text);
+  return error;
 }
 
 /* the strings are empty when the file has no version or language. */
@@ -238,4 +329,208 @@ UINT WINAPI MsiIsProductElevatedW(LPCWSTR product, BOOL *elevated)
         return error;
     *elevated = context == MSIINSTALLCONTEXT_MACHINE;
     return ERROR_SUCCESS;
+}
+
+typedef LONG (WINAPI *PFN_WIN_VERIFY_TRUST)(HWND, GUID *, PVOID);
+typedef BOOL (WINAPI *PFN_CRYPT_QUERY_OBJECT)(
+  DWORD,
+  const void *,
+  DWORD,
+  DWORD,
+  DWORD,
+  DWORD *,
+  DWORD *,
+  DWORD *,
+  HCERTSTORE *,
+  HCRYPTMSG *,
+  const void **
+);
+typedef BOOL (WINAPI *PFN_CRYPT_MSG_GET_PARAM)(
+  HCRYPTMSG,
+  DWORD,
+  DWORD,
+  void *,
+  DWORD *
+);
+typedef PCCERT_CONTEXT (WINAPI *PFN_CERT_FIND_IN_STORE)(
+  HCERTSTORE,
+  DWORD,
+  DWORD,
+  DWORD,
+  const void *,
+  PCCERT_CONTEXT
+);
+typedef BOOL (WINAPI *PFN_CERT_GET_PROP)(
+  PCCERT_CONTEXT,
+  DWORD,
+  void *,
+  DWORD *
+);
+typedef BOOL (WINAPI *PFN_CERT_CLOSE_STORE)(HCERTSTORE, DWORD);
+typedef BOOL (WINAPI *PFN_CRYPT_MSG_CLOSE)(HCRYPTMSG);
+typedef BOOL (WINAPI *PFN_CERT_FREE_CTX)(PCCERT_CONTEXT);
+
+HRESULT WINAPI MsiGetFileSignatureInformationW(
+  LPCWSTR path,
+  DWORD flags,
+  const void **cert_context,
+  BYTE *hash_data,
+  LPDWORD hash_size
+)
+{
+  if (!path || !*path || !cert_context || (hash_data && !hash_size) ||
+      (flags & ~MSI_INVALID_HASH_IS_FATAL)) {
+    return E_INVALIDARG;
+  }
+
+  *cert_context = nullptr;
+
+  if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  HMODULE wt_mod = LoadLibraryW(L"wintrust.dll");
+  HMODULE cr_mod = LoadLibraryW(L"crypt32.dll");
+  if (!wt_mod || !cr_mod) {
+    DWORD err = GetLastError();
+    if (wt_mod) {
+      FreeLibrary(wt_mod);
+    }
+
+    if (cr_mod) {
+      FreeLibrary(cr_mod);
+    }
+
+    return HRESULT_FROM_WIN32(err);
+  }
+
+  PFN_WIN_VERIFY_TRUST fn_verify =
+    (void *)GetProcAddress(wt_mod, "WinVerifyTrust");
+  PFN_CRYPT_QUERY_OBJECT fn_query =
+    (void *)GetProcAddress(cr_mod, "CryptQueryObject");
+  PFN_CRYPT_MSG_GET_PARAM fn_msg_param =
+    (void *)GetProcAddress(cr_mod, "CryptMsgGetParam");
+  PFN_CERT_FIND_IN_STORE fn_find_cert =
+    (void *)GetProcAddress(cr_mod, "CertFindCertificateInStore");
+  PFN_CERT_GET_PROP fn_get_prop =
+    (void *)GetProcAddress(cr_mod, "CertGetCertificateContextProperty");
+  PFN_CERT_CLOSE_STORE fn_close_store =
+    (void *)GetProcAddress(cr_mod, "CertCloseStore");
+  PFN_CRYPT_MSG_CLOSE fn_close_msg =
+    (void *)GetProcAddress(cr_mod, "CryptMsgClose");
+  PFN_CERT_FREE_CTX fn_free_cert =
+    (void *)GetProcAddress(cr_mod, "CertFreeCertificateContext");
+
+  HRESULT hr = TRUST_E_PROVIDER_UNKNOWN;
+  if (fn_verify && fn_query && fn_msg_param && fn_find_cert &&
+      fn_close_store && fn_close_msg && fn_free_cert) {
+    WINTRUST_FILE_INFO file_info = {};
+    file_info.cbStruct = sizeof(file_info);
+    file_info.pcwszFilePath = path;
+
+    WINTRUST_DATA wt_data = {};
+    wt_data.cbStruct = sizeof(wt_data);
+    wt_data.dwUIChoice = WTD_UI_NONE;
+    wt_data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wt_data.dwUnionChoice = WTD_CHOICE_FILE;
+    wt_data.pFile = &file_info;
+    wt_data.dwStateAction = WTD_STATEACTION_IGNORE;
+
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    hr = (HRESULT)fn_verify(nullptr, &action, &wt_data);
+
+    if (SUCCEEDED(hr) ||
+        (hr == (HRESULT)TRUST_E_BAD_DIGEST &&
+         !(flags & MSI_INVALID_HASH_IS_FATAL))) {
+      DWORD enc = 0, ctype = 0, ftype = 0;
+      HCERTSTORE store = nullptr;
+      HCRYPTMSG msg = nullptr;
+
+      BOOL queried = fn_query(
+        CERT_QUERY_OBJECT_FILE,
+        path,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY,
+        0,
+        &enc,
+        &ctype,
+        &ftype,
+        &store,
+        &msg,
+        nullptr
+      );
+
+      if (queried && store && msg) {
+        DWORD signer_bytes = 0;
+        if (fn_msg_param(
+              msg,
+              CMSG_SIGNER_INFO_PARAM,
+              0,
+              nullptr,
+              &signer_bytes
+            ) &&
+            signer_bytes >= sizeof(CMSG_SIGNER_INFO)) {
+          CMSG_SIGNER_INFO *signer = MimeMsiAllocate(signer_bytes);
+          if (signer && fn_msg_param(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                signer,
+                &signer_bytes
+              )) {
+            CERT_INFO info = {};
+            info.Issuer = signer->Issuer;
+            info.SerialNumber = signer->SerialNumber;
+
+            PCCERT_CONTEXT cert = fn_find_cert(
+              store,
+              X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+              0,
+              CERT_FIND_SUBJECT_CERT,
+              &info,
+              nullptr
+            );
+
+            if (cert) {
+              if (hash_size && fn_get_prop) {
+                if (!fn_get_prop(
+                      cert,
+                      CERT_HASH_PROP_ID,
+                      hash_data,
+                      hash_size
+                    )) {
+                  DWORD err = GetLastError();
+                  if (hash_data) {
+                    hr = HRESULT_FROM_WIN32(err);
+                    fn_free_cert(cert);
+                    cert = nullptr;
+                  }
+                }
+              }
+
+              *cert_context = cert;
+            }
+          }
+
+          MimeMsiFree(signer);
+        }
+      }
+
+      if (msg) {
+        fn_close_msg(msg);
+      }
+
+      if (store) {
+        fn_close_store(store, 0);
+      }
+
+      if (SUCCEEDED(hr) && !*cert_context) {
+        hr = TRUST_E_NOSIGNATURE;
+      }
+    }
+  }
+
+  FreeLibrary(cr_mod);
+  FreeLibrary(wt_mod);
+  return hr;
 }

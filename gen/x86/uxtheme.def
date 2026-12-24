@@ -75,3 +75,7 @@ EXPORTS
     ShouldAppsUseDarkMode=_UxShouldAppsUseDarkMode@0 @132 NONAME
     AllowDarkModeForWindow=_UxAllowDarkModeForWindow@8 @133 NONAME
     SetPreferredAppMode=_UxSetPreferredAppMode@4 @135 NONAME
+    GetThemeAnimationProperty=_GetThemeAnimationProperty@28
+    GetThemeAnimationTransform=_GetThemeAnimationTransform@28
+    GetThemeTimingFunction=_GetThemeTimingFunction@20
+    ThemeInitApiHook=_ThemeInitApiHook@8

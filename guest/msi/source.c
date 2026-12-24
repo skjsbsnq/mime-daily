@@ -460,3 +460,484 @@ UINT MimeMsiFindProductSourceFile(PCWSTR product, PCWSTR relative, PWSTR *full)
         MimeMsiFree(candidate);
     }
 }
+
+static UINT resolve_user_context(PCWSTR user, MSIINSTALLCONTEXT *context)
+{
+  *context = MSIINSTALLCONTEXT_MACHINE;
+  if (!user || !*user) {
+    return ERROR_SUCCESS;
+  }
+
+  HMODULE module = LoadLibraryW(L"advapi32.dll");
+  if (!module) {
+    return GetLastError();
+  }
+
+  BOOL (WINAPI *get_user)(PWSTR, DWORD *) =
+    (void *)GetProcAddress(module, "GetUserNameW");
+  WCHAR name[256], computer[256], qualified[514];
+  DWORD size = RTL_NUMBER_OF(name);
+  DWORD computer_size = RTL_NUMBER_OF(computer);
+  BOOL found = get_user && get_user(name, &size) &&
+    GetComputerNameW(computer, &computer_size);
+
+  if (found) {
+    _snwprintf(
+      qualified,
+      RTL_NUMBER_OF(qualified),
+      L"%s\\%s",
+      computer,
+      name
+    );
+    found = !_wcsicmp(user, name) || !_wcsicmp(user, qualified);
+  }
+
+  FreeLibrary(module);
+  if (!found) {
+    return ERROR_BAD_USERNAME;
+  }
+
+  *context = MSIINSTALLCONTEXT_USERUNMANAGED;
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiSourceListClearAllExW(
+  LPCWSTR product,
+  LPCWSTR sid,
+  MSIINSTALLCONTEXT context,
+  DWORD options
+)
+{
+  DWORD types = options & ~MSICODE_PATCH;
+  DWORD allowed =
+    MSISOURCETYPE_NETWORK | MSISOURCETYPE_URL | MSISOURCETYPE_MEDIA;
+
+  if (!types || (types & ~allowed)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY root;
+  WCHAR path[160], sub[176];
+  AcquireSRWLockExclusive(&source_lock);
+  UINT error = source_product(product, sid, context, options, &root, path);
+  MIME_MSI_PACKAGE journal = {.TransactionActive = TRUE};
+
+  if (!error && (types & MSISOURCETYPE_NETWORK)) {
+    _snwprintf(sub, RTL_NUMBER_OF(sub), L"%s\\Net", path);
+    error = MimeMsiDeleteRegistryTree(&journal, root, sub, 0);
+    if (missing(error)) {
+      error = ERROR_SUCCESS;
+    }
+  }
+
+  if (!error && (types & MSISOURCETYPE_URL)) {
+    _snwprintf(sub, RTL_NUMBER_OF(sub), L"%s\\URL", path);
+    error = MimeMsiDeleteRegistryTree(&journal, root, sub, 0);
+    if (missing(error)) {
+      error = ERROR_SUCCESS;
+    }
+  }
+
+  if (!error && (types & MSISOURCETYPE_MEDIA)) {
+    _snwprintf(sub, RTL_NUMBER_OF(sub), L"%s\\Media", path);
+    error = MimeMsiDeleteRegistryTree(&journal, root, sub, 0);
+    if (missing(error)) {
+      error = ERROR_SUCCESS;
+    }
+  }
+
+  if (!error) {
+    PWSTR last = nullptr;
+    if (!read_text(root, path, L"LastUsedSource", &last) && last && *last) {
+      BOOL clear_last =
+        (last[0] == L'n' && (types & MSISOURCETYPE_NETWORK)) ||
+        (last[0] == L'u' && (types & MSISOURCETYPE_URL)) ||
+        (last[0] == L'm' && (types & MSISOURCETYPE_MEDIA));
+      if (clear_last) {
+        error = MimeMsiDeleteRegistryValue(
+          &journal,
+          root,
+          path,
+          L"LastUsedSource"
+        );
+        if (missing(error)) {
+          error = ERROR_SUCCESS;
+        }
+      }
+    }
+
+    MimeMsiFree(last);
+  }
+
+  error = finish(&journal, error);
+  ReleaseSRWLockExclusive(&source_lock);
+  return error;
+}
+
+UINT WINAPI MsiSourceListClearAllW(
+  LPCWSTR product,
+  LPCWSTR user,
+  DWORD reserved
+)
+{
+  if (reserved) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  MSIINSTALLCONTEXT context;
+  UINT error = resolve_user_context(user, &context);
+  if (error) {
+    return error;
+  }
+
+  DWORD all_types =
+    MSISOURCETYPE_NETWORK | MSISOURCETYPE_URL | MSISOURCETYPE_MEDIA;
+  return MsiSourceListClearAllExW(product, nullptr, context, all_types);
+}
+
+UINT WINAPI MsiSourceListClearSourceW(
+  LPCWSTR product,
+  LPCWSTR sid,
+  MSIINSTALLCONTEXT context,
+  DWORD options,
+  LPCWSTR source
+)
+{
+  DWORD type = options & ~MSICODE_PATCH;
+  if (!source || !*source ||
+      (type != MSISOURCETYPE_NETWORK && type != MSISOURCETYPE_URL)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY root;
+  WCHAR path[160], list[176], name[16];
+  AcquireSRWLockExclusive(&source_lock);
+  UINT error = source_product(product, sid, context, options, &root, path);
+
+  PWSTR normalized = nullptr;
+  PWSTR *entries = nullptr;
+  DWORD count = 0;
+
+  if (!error) {
+    normalized = normalize_source(source, type);
+    entries = MimeMsiAllocate(sizeof(*entries) * 65536);
+    if (!normalized || !entries) {
+      error = ERROR_NOT_ENOUGH_MEMORY;
+    }
+  }
+
+  if (!error) {
+    _snwprintf(
+      list,
+      RTL_NUMBER_OF(list),
+      L"%s\\%s",
+      path,
+      type == MSISOURCETYPE_URL ? L"URL" : L"Net"
+    );
+
+    while (count < 65536) {
+      _snwprintf(name, RTL_NUMBER_OF(name), L"%u", count + 1);
+      error = read_text(root, list, name, &entries[count]);
+      if (missing(error)) {
+        error = ERROR_SUCCESS;
+        break;
+      }
+
+      if (error) {
+        break;
+      }
+
+      count++;
+    }
+  }
+
+  if (!error && count) {
+    DWORD found = count;
+    for (DWORD i = 0; i < count; i++) {
+      BOOL match = type == MSISOURCETYPE_URL ?
+        !wcscmp(entries[i], normalized) :
+        !_wcsicmp(entries[i], normalized);
+      if (match) {
+        found = i;
+        break;
+      }
+    }
+
+    if (found < count) {
+      MIME_MSI_PACKAGE journal = {.TransactionActive = TRUE};
+      for (DWORD i = found; !error && i + 1 < count; i++) {
+        _snwprintf(name, RTL_NUMBER_OF(name), L"%u", i + 1);
+        error = write_text(&journal, root, list, name, entries[i + 1]);
+      }
+
+      if (!error) {
+        _snwprintf(name, RTL_NUMBER_OF(name), L"%u", count);
+        error = MimeMsiDeleteRegistryValue(&journal, root, list, name);
+        if (missing(error)) {
+          error = ERROR_SUCCESS;
+        }
+      }
+
+      error = finish(&journal, error);
+    }
+  }
+
+  for (DWORD i = 0; i < count; i++) {
+    MimeMsiFree(entries[i]);
+  }
+
+  MimeMsiFree(entries);
+  MimeMsiFree(normalized);
+  ReleaseSRWLockExclusive(&source_lock);
+  return error;
+}
+
+UINT WINAPI MsiSourceListForceResolutionExW(
+  LPCWSTR product,
+  LPCWSTR sid,
+  MSIINSTALLCONTEXT context,
+  DWORD options
+)
+{
+  if (options & ~MSICODE_PATCH) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY root;
+  WCHAR path[160];
+  AcquireSRWLockExclusive(&source_lock);
+  UINT error = source_product(product, sid, context, options, &root, path);
+  MIME_MSI_PACKAGE journal = {.TransactionActive = TRUE};
+
+  if (!error) {
+    error = MimeMsiDeleteRegistryValue(
+      &journal,
+      root,
+      path,
+      L"LastUsedSource"
+    );
+    if (missing(error)) {
+      error = ERROR_SUCCESS;
+    }
+  }
+
+  error = finish(&journal, error);
+  ReleaseSRWLockExclusive(&source_lock);
+  return error;
+}
+
+UINT WINAPI MsiSourceListForceResolutionW(
+  LPCWSTR product,
+  LPCWSTR user,
+  DWORD reserved
+)
+{
+  if (reserved) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  MSIINSTALLCONTEXT context;
+  UINT error = resolve_user_context(user, &context);
+  if (error) {
+    return error;
+  }
+
+  return MsiSourceListForceResolutionExW(product, nullptr, context, 0);
+}
+
+UINT WINAPI MsiSourceListAddMediaDiskW(
+  LPCWSTR product,
+  LPCWSTR sid,
+  MSIINSTALLCONTEXT context,
+  DWORD options,
+  DWORD disk_id,
+  LPCWSTR volume_label,
+  LPCWSTR disk_prompt
+)
+{
+  if ((options & ~MSICODE_PATCH) || !disk_id ||
+      (!volume_label && !disk_prompt)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY root;
+  WCHAR path[160], media[176], name[16];
+  AcquireSRWLockExclusive(&source_lock);
+  UINT error = source_product(product, sid, context, options, &root, path);
+
+  PCWSTR vol = volume_label ? volume_label : L"";
+  PCWSTR prompt = disk_prompt ? disk_prompt : L"";
+  SIZE_T cap = wcslen(vol) + wcslen(prompt) + 2;
+  PWSTR combined = error ? nullptr : MimeMsiAllocate(cap * sizeof(WCHAR));
+  if (!error && !combined) {
+    error = ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  MIME_MSI_PACKAGE journal = {.TransactionActive = TRUE};
+  if (!error) {
+    _snwprintf(combined, cap, L"%s;%s", vol, prompt);
+    _snwprintf(media, RTL_NUMBER_OF(media), L"%s\\Media", path);
+    _snwprintf(name, RTL_NUMBER_OF(name), L"%u", disk_id);
+    error = write_text(&journal, root, media, name, combined);
+  }
+
+  error = finish(&journal, error);
+  MimeMsiFree(combined);
+  ReleaseSRWLockExclusive(&source_lock);
+  return error;
+}
+
+UINT WINAPI MsiSourceListClearMediaDiskW(
+  LPCWSTR product,
+  LPCWSTR sid,
+  MSIINSTALLCONTEXT context,
+  DWORD options,
+  DWORD disk_id
+)
+{
+  if ((options & ~MSICODE_PATCH) || !disk_id) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY root;
+  WCHAR path[160], media[176], name[16];
+  AcquireSRWLockExclusive(&source_lock);
+  UINT error = source_product(product, sid, context, options, &root, path);
+  MIME_MSI_PACKAGE journal = {.TransactionActive = TRUE};
+
+  if (!error) {
+    _snwprintf(media, RTL_NUMBER_OF(media), L"%s\\Media", path);
+    _snwprintf(name, RTL_NUMBER_OF(name), L"%u", disk_id);
+    error = MimeMsiDeleteRegistryValue(&journal, root, media, name);
+    if (missing(error)) {
+      error = ERROR_SUCCESS;
+    }
+  }
+
+  error = finish(&journal, error);
+  ReleaseSRWLockExclusive(&source_lock);
+  return error;
+}
+
+static BOOL parse_disk_id(PCWSTR text, DWORD *out)
+{
+  if (!text || !*text) {
+    return FALSE;
+  }
+
+  ULONGLONG value = 0;
+  for (PCWSTR p = text; *p; p++) {
+    if (*p < L'0' || *p > L'9') {
+      return FALSE;
+    }
+
+    value = value * 10 + (ULONGLONG)(*p - L'0');
+    if (value > UINT32_MAX) {
+      return FALSE;
+    }
+  }
+
+  *out = (DWORD)value;
+  return value != 0;
+}
+
+UINT WINAPI MsiSourceListEnumMediaDisksW(
+  LPCWSTR product,
+  LPCWSTR sid,
+  MSIINSTALLCONTEXT context,
+  DWORD options,
+  DWORD index,
+  LPDWORD disk_id,
+  LPWSTR volume_label,
+  LPDWORD volume_size,
+  LPWSTR disk_prompt,
+  LPDWORD prompt_size
+)
+{
+  if ((options & ~MSICODE_PATCH) || (volume_label && !volume_size) ||
+      (disk_prompt && !prompt_size)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY root;
+  WCHAR path[160], media[176];
+  AcquireSRWLockShared(&source_lock);
+  UINT error = source_product(product, sid, context, options, &root, path);
+
+  HKEY key = nullptr;
+  if (!error) {
+    _snwprintf(media, RTL_NUMBER_OF(media), L"%s\\Media", path);
+    error = RegOpenKeyExW(root, media, 0, KEY_READ, &key);
+    if (missing(error)) {
+      error = ERROR_NO_MORE_ITEMS;
+    }
+  }
+
+  DWORD seen = 0;
+  DWORD found_id = 0;
+  PWSTR raw = nullptr;
+
+  for (DWORD i = 0; !error; i++) {
+    WCHAR vname[64];
+    DWORD vlen = RTL_NUMBER_OF(vname);
+    LSTATUS st = RegEnumValueW(
+      key,
+      i,
+      vname,
+      &vlen,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    if (st == ERROR_NO_MORE_ITEMS) {
+      error = ERROR_NO_MORE_ITEMS;
+      break;
+    }
+
+    if (st) {
+      error = (UINT)st;
+      break;
+    }
+
+    DWORD id = 0;
+    if (!parse_disk_id(vname, &id)) {
+      continue;
+    }
+
+    if (seen++ < index) {
+      continue;
+    }
+
+    found_id = id;
+    error = MimeMsiRegistryText(key, vname, &raw);
+    break;
+  }
+
+  if (key) {
+    RegCloseKey(key);
+  }
+
+  if (!error) {
+    if (disk_id) {
+      *disk_id = found_id;
+    }
+
+    PWSTR sep = raw ? wcschr(raw, L';') : nullptr;
+    PCWSTR vol = raw ? raw : L"";
+    PCWSTR prompt = L"";
+
+    if (sep) {
+      *sep = 0;
+      prompt = sep + 1;
+    }
+
+    UINT e1 = copy_text(vol, volume_label, volume_size);
+    UINT e2 = copy_text(prompt, disk_prompt, prompt_size);
+    error = e1 ? e1 : e2;
+  }
+
+  MimeMsiFree(raw);
+  ReleaseSRWLockShared(&source_lock);
+  return error;
+}

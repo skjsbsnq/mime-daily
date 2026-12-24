@@ -2042,3 +2042,910 @@ ADVAPI DWORD WINAPI SetSecurityInfoExW(HANDLE handle, SE_OBJECT_TYPE type, SECUR
         return ERROR_INVALID_PARAMETER;
     return set_security_ex(type, nullptr, handle, info, access, audit, owner, group);
 }
+
+typedef struct TRUSTEE_A_RAW {
+  struct TRUSTEE_A_RAW *pMultipleTrustee;
+  DWORD MultipleTrusteeOperation;
+  DWORD TrusteeForm;
+  DWORD TrusteeType;
+  LPSTR ptstrName;
+} TRUSTEE_A_RAW, *PTRUSTEE_A_RAW;
+
+typedef struct EXPLICIT_ACCESS_A_RAW {
+  DWORD grfAccessPermissions;
+  DWORD grfAccessMode;
+  DWORD grfInheritance;
+  TRUSTEE_A_RAW Trustee;
+} EXPLICIT_ACCESS_A_RAW, *PEXPLICIT_ACCESS_A_RAW;
+
+ADVAPI BOOL WINAPI GetSecurityDescriptorOwner(
+  PSECURITY_DESCRIPTOR sd, PSID *owner, LPBOOL defaulted);
+ADVAPI BOOL WINAPI GetSecurityDescriptorGroup(
+  PSECURITY_DESCRIPTOR sd, PSID *group, LPBOOL defaulted);
+ADVAPI BOOL WINAPI GetSecurityDescriptorDacl(
+  PSECURITY_DESCRIPTOR sd, LPBOOL present, PACL *dacl, LPBOOL defaulted);
+ADVAPI BOOL WINAPI GetSecurityDescriptorSacl(
+  PSECURITY_DESCRIPTOR sd, LPBOOL present, PACL *sacl, LPBOOL defaulted);
+ADVAPI DWORD WINAPI GetExplicitEntriesFromAclW(
+  PACL pacl, PULONG count, PEXPLICIT_ACCESS_W *entries);
+ADVAPI DWORD WINAPI GetExplicitEntriesFromAclA(
+  PACL pacl, PULONG count, PEXPLICIT_ACCESS_A_RAW *entries);
+ADVAPI DWORD WINAPI GetEffectiveRightsFromAclW(
+  PACL pacl, PTRUSTEE_W trustee, PACCESS_MASK access);
+
+static BOOL objsec_ansi_to_stack(LPCSTR s, WCHAR *buf, DWORD cap)
+{
+  if (!s) {
+    return TRUE;
+  }
+  return MultiByteToWideChar(CP_ACP, 0, s, -1, buf, (int)cap) > 0;
+}
+
+static PSTR objsec_wide_to_local_ansi(PCWSTR ws)
+{
+  if (!ws) {
+    return nullptr;
+  }
+  int req = WideCharToMultiByte(
+    CP_ACP, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+  if (req <= 0) {
+    return nullptr;
+  }
+  PSTR out = LocalAlloc(LMEM_FIXED, (SIZE_T)req);
+  if (!out) {
+    return nullptr;
+  }
+  WideCharToMultiByte(CP_ACP, 0, ws, -1, out, req, nullptr, nullptr);
+  return out;
+}
+
+static DWORD convert_actrl_a_to_w(const ACTRL *src, ACTRL **out)
+{
+  *out = nullptr;
+  if (!src) {
+    return ERROR_SUCCESS;
+  }
+  ULONG total_entries = 0;
+  for (ULONG p = 0; p < src->Count; p++) {
+    if (src->Properties && src->Properties[p].List) {
+      total_entries += src->Properties[p].List->Count;
+    }
+  }
+  ACTRL *dst = AdvAllocZero(
+    sizeof(ACTRL) + src->Count * sizeof(ACTRL_PROPERTY) +
+    src->Count * sizeof(ACTRL_LIST) + total_entries * sizeof(ACTRL_ENTRY));
+  if (!dst) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  ACTRL_PROPERTY *props = (ACTRL_PROPERTY *)(dst + 1);
+  ACTRL_LIST *lists = (ACTRL_LIST *)(props + src->Count);
+  ACTRL_ENTRY *ents = (ACTRL_ENTRY *)(lists + src->Count);
+  dst->Count = src->Count;
+  dst->Properties = props;
+
+  ULONG ent_idx = 0;
+  for (ULONG p = 0; p < src->Count; p++) {
+    props[p].Property = nullptr;
+    if (src->Properties && src->Properties[p].Property) {
+      props[p].Property = AdvAnsiToWide((LPCSTR)src->Properties[p].Property);
+    }
+    if (src->Properties && src->Properties[p].List) {
+      const ACTRL_LIST *sl = src->Properties[p].List;
+      props[p].List = &lists[p];
+      lists[p].Count = sl->Count;
+      lists[p].Entries = &ents[ent_idx];
+      for (ULONG i = 0; i < sl->Count; i++) {
+        ACTRL_ENTRY e = sl->Entries[i];
+        if (e.Trustee.TrusteeForm == TRUSTEE_IS_NAME && e.Trustee.ptstrName) {
+          e.Trustee.ptstrName = AdvAnsiToWide((LPCSTR)e.Trustee.ptstrName);
+        }
+        ents[ent_idx++] = e;
+      }
+    }
+  }
+  *out = dst;
+  return ERROR_SUCCESS;
+}
+
+static void free_converted_actrl(ACTRL *list)
+{
+  if (!list) {
+    return;
+  }
+  for (ULONG p = 0; p < list->Count; p++) {
+    if (list->Properties[p].Property) {
+      AdvFree((PVOID)list->Properties[p].Property);
+    }
+    if (list->Properties[p].List) {
+      for (ULONG i = 0; i < list->Properties[p].List->Count; i++) {
+        ACTRL_ENTRY *e = &list->Properties[p].List->Entries[i];
+        if (e->Trustee.TrusteeForm == TRUSTEE_IS_NAME && e->Trustee.ptstrName) {
+          AdvFree(e->Trustee.ptstrName);
+        }
+      }
+    }
+  }
+  AdvFree(list);
+}
+
+typedef struct ACTRL_OVERLAPPED_RAW {
+  PVOID Provider;
+  ULONG Reserved2;
+  HANDLE Event;
+} ACTRL_OVERLAPPED_RAW;
+
+ADVAPI DWORD WINAPI CancelOverlappedAccess(ACTRL_OVERLAPPED_RAW *overlapped)
+{
+  if (!overlapped) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (overlapped->Event) {
+    SetEvent(overlapped->Event);
+  }
+  overlapped->Reserved2 = ERROR_CANCELLED;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI GetOverlappedAccessResults(
+  ACTRL_OVERLAPPED_RAW *overlapped, BOOL wait, LPDWORD result, LPDWORD flags)
+{
+  if (!overlapped) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (wait && overlapped->Event) {
+    WaitForSingleObject(overlapped->Event, INFINITE);
+  }
+  if (result) {
+    *result = overlapped->Reserved2;
+  }
+  if (flags) {
+    *flags = 0;
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI GetNamedSecurityInfoExA(
+  LPCSTR name, SE_OBJECT_TYPE type, SECURITY_INFORMATION info, LPCSTR provider,
+  LPCSTR property, ACTRL **access, ACTRL **audit, LPSTR *owner, LPSTR *group)
+{
+  if (!name || !valid_name_type(type)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  WCHAR wname[260], wprov[128], wprop[128];
+  if (!objsec_ansi_to_stack(name, wname, RTL_NUMBER_OF(wname)) ||
+      !objsec_ansi_to_stack(provider, wprov, RTL_NUMBER_OF(wprov)) ||
+      !objsec_ansi_to_stack(property, wprop, RTL_NUMBER_OF(wprop))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  LPWSTR wowner = nullptr, wgroup = nullptr;
+  DWORD err = GetNamedSecurityInfoExW(
+    wname, type, info, provider ? wprov : nullptr, property ? wprop : nullptr,
+    access, audit, owner ? &wowner : nullptr, group ? &wgroup : nullptr);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  if (owner) {
+    *owner = objsec_wide_to_local_ansi(wowner);
+  }
+  if (group) {
+    *group = objsec_wide_to_local_ansi(wgroup);
+  }
+  LocalFree(wowner);
+  LocalFree(wgroup);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI GetSecurityInfoExA(
+  HANDLE handle, SE_OBJECT_TYPE type, SECURITY_INFORMATION info,
+  LPCSTR provider, LPCSTR property, ACTRL **access, ACTRL **audit,
+  LPSTR *owner, LPSTR *group)
+{
+  if (!handle) {
+    return ERROR_INVALID_HANDLE;
+  }
+  if (!valid_handle_type(type)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  WCHAR wprov[128], wprop[128];
+  if (!objsec_ansi_to_stack(provider, wprov, RTL_NUMBER_OF(wprov)) ||
+      !objsec_ansi_to_stack(property, wprop, RTL_NUMBER_OF(wprop))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  LPWSTR wowner = nullptr, wgroup = nullptr;
+  DWORD err = GetSecurityInfoExW(
+    handle, type, info, provider ? wprov : nullptr, property ? wprop : nullptr,
+    access, audit, owner ? &wowner : nullptr, group ? &wgroup : nullptr);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  if (owner) {
+    *owner = objsec_wide_to_local_ansi(wowner);
+  }
+  if (group) {
+    *group = objsec_wide_to_local_ansi(wgroup);
+  }
+  LocalFree(wowner);
+  LocalFree(wgroup);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI SetNamedSecurityInfoExA(
+  LPCSTR name, SE_OBJECT_TYPE type, SECURITY_INFORMATION info, LPCSTR provider,
+  ACTRL *access, ACTRL *audit, LPSTR owner, LPSTR group, ACTRL *old_list)
+{
+  (void)old_list;
+  if (!name || !valid_name_type(type)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  WCHAR wname[260], wprov[128], wowner[260], wgroup[260];
+  if (!objsec_ansi_to_stack(name, wname, RTL_NUMBER_OF(wname)) ||
+      !objsec_ansi_to_stack(provider, wprov, RTL_NUMBER_OF(wprov)) ||
+      !objsec_ansi_to_stack(owner, wowner, RTL_NUMBER_OF(wowner)) ||
+      !objsec_ansi_to_stack(group, wgroup, RTL_NUMBER_OF(wgroup))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  ACTRL *wacc = nullptr, *waud = nullptr;
+  DWORD err = convert_actrl_a_to_w(access, &wacc);
+  if (!err) {
+    err = convert_actrl_a_to_w(audit, &waud);
+  }
+  if (!err) {
+    err = SetNamedSecurityInfoExW(
+      wname, type, info, provider ? wprov : nullptr, wacc, waud,
+      owner ? wowner : nullptr, group ? wgroup : nullptr, nullptr);
+  }
+  free_converted_actrl(wacc);
+  free_converted_actrl(waud);
+  return err;
+}
+
+ADVAPI DWORD WINAPI SetSecurityInfoExA(
+  HANDLE handle, SE_OBJECT_TYPE type, SECURITY_INFORMATION info,
+  LPCSTR provider, ACTRL *access, ACTRL *audit, LPSTR owner, LPSTR group,
+  ACTRL *old_list)
+{
+  (void)old_list;
+  if (!handle) {
+    return ERROR_INVALID_HANDLE;
+  }
+  if (!valid_handle_type(type)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  WCHAR wprov[128], wowner[260], wgroup[260];
+  if (!objsec_ansi_to_stack(provider, wprov, RTL_NUMBER_OF(wprov)) ||
+      !objsec_ansi_to_stack(owner, wowner, RTL_NUMBER_OF(wowner)) ||
+      !objsec_ansi_to_stack(group, wgroup, RTL_NUMBER_OF(wgroup))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  ACTRL *wacc = nullptr, *waud = nullptr;
+  DWORD err = convert_actrl_a_to_w(access, &wacc);
+  if (!err) {
+    err = convert_actrl_a_to_w(audit, &waud);
+  }
+  if (!err) {
+    err = SetSecurityInfoExW(
+      handle, type, info, provider ? wprov : nullptr, wacc, waud,
+      owner ? wowner : nullptr, group ? wgroup : nullptr, nullptr);
+  }
+  free_converted_actrl(wacc);
+  free_converted_actrl(waud);
+  return err;
+}
+
+ADVAPI DWORD WINAPI ConvertAccessToSecurityDescriptorW(
+  ACTRL *access, ACTRL *audit, LPWSTR owner_name, LPWSTR group_name,
+  PSECURITY_DESCRIPTOR *out_sd)
+{
+  if (!out_sd) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *out_sd = nullptr;
+
+  BYTE owner_buf[SECURITY_MAX_SID_SIZE], group_buf[SECURITY_MAX_SID_SIZE];
+  PSID owner = nullptr, group = nullptr;
+  PACL dacl = nullptr, sacl = nullptr;
+  DWORD err = account_sid(owner_name, &owner, owner_buf);
+  if (!err) {
+    err = account_sid(group_name, &group, group_buf);
+  }
+  if (!err && access) {
+    err = acl_from_entries(access, FALSE, &dacl);
+  }
+  if (!err && audit) {
+    err = acl_from_entries(audit, TRUE, &sacl);
+  }
+  if (!err) {
+    SECURITY_DESCRIPTOR sd;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    if (owner) {
+      SetSecurityDescriptorOwner(&sd, owner, FALSE);
+    }
+    if (group) {
+      SetSecurityDescriptorGroup(&sd, group, FALSE);
+    }
+    if (dacl) {
+      SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
+    }
+    if (sacl) {
+      SetSecurityDescriptorSacl(&sd, TRUE, sacl, FALSE);
+    }
+    DWORD len = 0;
+    MakeSelfRelativeSD(&sd, nullptr, &len);
+    if (len == 0) {
+      err = GetLastError();
+    }
+    else {
+      PSECURITY_DESCRIPTOR rel = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, len);
+      if (!rel) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+      }
+      else if (MakeSelfRelativeSD(&sd, rel, &len)) {
+        *out_sd = rel;
+        err = ERROR_SUCCESS;
+      }
+      else {
+        err = GetLastError();
+        LocalFree(rel);
+      }
+    }
+  }
+  if (dacl) {
+    LocalFree(dacl);
+  }
+  if (sacl) {
+    LocalFree(sacl);
+  }
+  return err;
+}
+
+ADVAPI DWORD WINAPI ConvertAccessToSecurityDescriptorA(
+  ACTRL *access, ACTRL *audit, LPSTR owner_name, LPSTR group_name,
+  PSECURITY_DESCRIPTOR *out_sd)
+{
+  WCHAR wowner[260], wgroup[260];
+  if (!objsec_ansi_to_stack(owner_name, wowner, RTL_NUMBER_OF(wowner)) ||
+      !objsec_ansi_to_stack(group_name, wgroup, RTL_NUMBER_OF(wgroup))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  ACTRL *wacc = nullptr, *waud = nullptr;
+  DWORD err = convert_actrl_a_to_w(access, &wacc);
+  if (!err) {
+    err = convert_actrl_a_to_w(audit, &waud);
+  }
+  if (!err) {
+    err = ConvertAccessToSecurityDescriptorW(
+      wacc, waud, owner_name ? wowner : nullptr, group_name ? wgroup : nullptr,
+      out_sd);
+  }
+  free_converted_actrl(wacc);
+  free_converted_actrl(waud);
+  return err;
+}
+
+ADVAPI DWORD WINAPI ConvertSecurityDescriptorToAccessW(
+  HANDLE object, SE_OBJECT_TYPE type, PSECURITY_DESCRIPTOR sd, ACTRL **access,
+  ACTRL **audit, LPWSTR *owner_name, LPWSTR *group_name)
+{
+  (void)object;
+  (void)type;
+  if (!sd) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (access) {
+    *access = nullptr;
+  }
+  if (audit) {
+    *audit = nullptr;
+  }
+  if (owner_name) {
+    *owner_name = nullptr;
+  }
+  if (group_name) {
+    *group_name = nullptr;
+  }
+
+  DWORD err = ERROR_SUCCESS;
+  BOOL present = FALSE, defaulted = FALSE;
+  if (access) {
+    PACL dacl = nullptr;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present) {
+      err = entries_from_acl(dacl, FALSE, access);
+    }
+  }
+  if (!err && audit) {
+    PACL sacl = nullptr;
+    if (GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted) && present) {
+      err = entries_from_acl(sacl, TRUE, audit);
+    }
+  }
+  if (!err && owner_name) {
+    PSID owner = nullptr;
+    if (GetSecurityDescriptorOwner(sd, &owner, &defaulted) && owner) {
+      *owner_name = account_text(owner);
+      if (!*owner_name) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  if (!err && group_name) {
+    PSID group = nullptr;
+    if (GetSecurityDescriptorGroup(sd, &group, &defaulted) && group) {
+      *group_name = account_text(group);
+      if (!*group_name) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  return err;
+}
+
+ADVAPI DWORD WINAPI ConvertSecurityDescriptorToAccessA(
+  HANDLE object, SE_OBJECT_TYPE type, PSECURITY_DESCRIPTOR sd, ACTRL **access,
+  ACTRL **audit, LPSTR *owner_name, LPSTR *group_name)
+{
+  LPWSTR wowner = nullptr, wgroup = nullptr;
+  DWORD err = ConvertSecurityDescriptorToAccessW(
+    object, type, sd, access, audit, owner_name ? &wowner : nullptr,
+    group_name ? &wgroup : nullptr);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  if (owner_name) {
+    *owner_name = objsec_wide_to_local_ansi(wowner);
+  }
+  if (group_name) {
+    *group_name = objsec_wide_to_local_ansi(wgroup);
+  }
+  LocalFree(wowner);
+  LocalFree(wgroup);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI ConvertSecurityDescriptorToAccessNamedW(
+  LPCWSTR name, SE_OBJECT_TYPE type, PSECURITY_DESCRIPTOR sd, ACTRL **access,
+  ACTRL **audit, LPWSTR *owner_name, LPWSTR *group_name)
+{
+  (void)name;
+  return ConvertSecurityDescriptorToAccessW(
+    nullptr, type, sd, access, audit, owner_name, group_name);
+}
+
+ADVAPI DWORD WINAPI ConvertSecurityDescriptorToAccessNamedA(
+  LPCSTR name, SE_OBJECT_TYPE type, PSECURITY_DESCRIPTOR sd, ACTRL **access,
+  ACTRL **audit, LPSTR *owner_name, LPSTR *group_name)
+{
+  (void)name;
+  return ConvertSecurityDescriptorToAccessA(
+    nullptr, type, sd, access, audit, owner_name, group_name);
+}
+
+ADVAPI DWORD WINAPI GetAccessPermissionsForObjectW(
+  LPCWSTR obj, SE_OBJECT_TYPE type, LPCWSTR obj_type, LPCWSTR provider,
+  PULONG count, PVOID *access_list, PULONG audit_count, PVOID *audit_list,
+  LPWSTR *owner)
+{
+  (void)obj_type;
+  if (!obj || !valid_name_type(type)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (count) {
+    *count = 0;
+  }
+  if (audit_count) {
+    *audit_count = 0;
+  }
+  SECURITY_INFORMATION info = 0;
+  if (access_list) {
+    info |= DACL_SECURITY_INFORMATION;
+  }
+  if (audit_list) {
+    info |= SACL_SECURITY_INFORMATION;
+  }
+  if (owner) {
+    info |= OWNER_SECURITY_INFORMATION;
+  }
+  if (!info) {
+    info = DACL_SECURITY_INFORMATION;
+  }
+  ACTRL *acc = nullptr, *aud = nullptr;
+  DWORD err = GetNamedSecurityInfoExW(
+    obj, type, info, provider, nullptr, access_list ? &acc : nullptr,
+    audit_list ? &aud : nullptr, owner, nullptr);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  if (access_list) {
+    *access_list = acc;
+    if (count && acc && acc->Count && acc->Properties[0].List) {
+      *count = acc->Properties[0].List->Count;
+    }
+  }
+  if (audit_list) {
+    *audit_list = aud;
+    if (audit_count && aud && aud->Count && aud->Properties[0].List) {
+      *audit_count = aud->Properties[0].List->Count;
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI GetAccessPermissionsForObjectA(
+  LPCSTR obj, SE_OBJECT_TYPE type, LPCSTR obj_type, LPCSTR provider,
+  PULONG count, PVOID *access_list, PULONG audit_count, PVOID *audit_list,
+  LPSTR *owner)
+{
+  WCHAR wobj[260], wtype[128], wprov[128];
+  if (!obj || !objsec_ansi_to_stack(obj, wobj, RTL_NUMBER_OF(wobj)) ||
+      !objsec_ansi_to_stack(obj_type, wtype, RTL_NUMBER_OF(wtype)) ||
+      !objsec_ansi_to_stack(provider, wprov, RTL_NUMBER_OF(wprov))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  LPWSTR wowner = nullptr;
+  DWORD err = GetAccessPermissionsForObjectW(
+    wobj, type, obj_type ? wtype : nullptr, provider ? wprov : nullptr, count,
+    access_list, audit_count, audit_list, owner ? &wowner : nullptr);
+  if (err == ERROR_SUCCESS && owner) {
+    *owner = objsec_wide_to_local_ansi(wowner);
+  }
+  LocalFree(wowner);
+  return err;
+}
+
+static PTRUSTEE_W make_sid_trustee_w(PSID sid)
+{
+  if (!sid || !AdvSidValid(sid)) {
+    return nullptr;
+  }
+  DWORD slen = AdvSidLength(sid);
+  PTRUSTEE_W t = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(*t) + slen);
+  if (!t) {
+    return nullptr;
+  }
+  PSID copy = (PSID)(t + 1);
+  memcpy(copy, sid, slen);
+  BuildTrusteeWithSidW(t, copy);
+  return t;
+}
+
+ADVAPI DWORD WINAPI LookupSecurityDescriptorPartsW(
+  PTRUSTEE_W *owner, PTRUSTEE_W *group, PULONG access_count,
+  PEXPLICIT_ACCESS_W *access, PULONG audit_count, PEXPLICIT_ACCESS_W *audit,
+  PSECURITY_DESCRIPTOR sd)
+{
+  if (!sd) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (owner) {
+    *owner = nullptr;
+  }
+  if (group) {
+    *group = nullptr;
+  }
+  if (access_count) {
+    *access_count = 0;
+  }
+  if (access) {
+    *access = nullptr;
+  }
+  if (audit_count) {
+    *audit_count = 0;
+  }
+  if (audit) {
+    *audit = nullptr;
+  }
+
+  BOOL present = FALSE, defaulted = FALSE;
+  if (owner) {
+    PSID sid = nullptr;
+    if (GetSecurityDescriptorOwner(sd, &sid, &defaulted) && sid) {
+      *owner = make_sid_trustee_w(sid);
+      if (!*owner) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  if (group) {
+    PSID sid = nullptr;
+    if (GetSecurityDescriptorGroup(sd, &sid, &defaulted) && sid) {
+      *group = make_sid_trustee_w(sid);
+      if (!*group) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  if (access && access_count) {
+    PACL dacl = nullptr;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present &&
+        dacl) {
+      DWORD err = GetExplicitEntriesFromAclW(dacl, access_count, access);
+      if (err != ERROR_SUCCESS) {
+        return err;
+      }
+    }
+  }
+  if (audit && audit_count) {
+    PACL sacl = nullptr;
+    if (GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted) && present &&
+        sacl) {
+      DWORD err = GetExplicitEntriesFromAclW(sacl, audit_count, audit);
+      if (err != ERROR_SUCCESS) {
+        return err;
+      }
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI LookupSecurityDescriptorPartsA(
+  PTRUSTEE_A_RAW *owner, PTRUSTEE_A_RAW *group, PULONG access_count,
+  PEXPLICIT_ACCESS_A_RAW *access, PULONG audit_count,
+  PEXPLICIT_ACCESS_A_RAW *audit, PSECURITY_DESCRIPTOR sd)
+{
+  if (!sd) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (owner) {
+    *owner = nullptr;
+  }
+  if (group) {
+    *group = nullptr;
+  }
+  if (access_count) {
+    *access_count = 0;
+  }
+  if (access) {
+    *access = nullptr;
+  }
+  if (audit_count) {
+    *audit_count = 0;
+  }
+  if (audit) {
+    *audit = nullptr;
+  }
+  BOOL present = FALSE, defaulted = FALSE;
+  if (owner) {
+    PSID sid = nullptr;
+    if (GetSecurityDescriptorOwner(sd, &sid, &defaulted) && sid) {
+      *owner = (PTRUSTEE_A_RAW)make_sid_trustee_w(sid);
+      if (!*owner) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  if (group) {
+    PSID sid = nullptr;
+    if (GetSecurityDescriptorGroup(sd, &sid, &defaulted) && sid) {
+      *group = (PTRUSTEE_A_RAW)make_sid_trustee_w(sid);
+      if (!*group) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  if (access && access_count) {
+    PACL dacl = nullptr;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present &&
+        dacl) {
+      DWORD err = GetExplicitEntriesFromAclA(dacl, access_count, access);
+      if (err != ERROR_SUCCESS) {
+        return err;
+      }
+    }
+  }
+  if (audit && audit_count) {
+    PACL sacl = nullptr;
+    if (GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted) && present &&
+        sacl) {
+      DWORD err = GetExplicitEntriesFromAclA(sacl, audit_count, audit);
+      if (err != ERROR_SUCCESS) {
+        return err;
+      }
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
+static DWORD merge_actrl_list(
+  ULONG count, const ACTRL_ENTRY *entries, DWORD mode, BOOL audit,
+  const ACTRL *old_list, ACTRL **new_list)
+{
+  if (!new_list || (count && !entries)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *new_list = nullptr;
+
+  PACL old_acl = nullptr;
+  DWORD err = ERROR_SUCCESS;
+  if (old_list) {
+    err = acl_from_entries(old_list, audit, &old_acl);
+    if (err != ERROR_SUCCESS) {
+      return err;
+    }
+  }
+
+  EXPLICIT_ACCESS_W *ea =
+    count ? AdvAllocZero(count * sizeof(EXPLICIT_ACCESS_W)) : nullptr;
+  if (count && !ea) {
+    LocalFree(old_acl);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  for (ULONG i = 0; i < count; i++) {
+    ea[i].grfAccessPermissions =
+      entries[i].Access | entries[i].ProvSpecificAccess;
+    ea[i].grfAccessMode = mode;
+    ea[i].grfInheritance = entries[i].Inheritance;
+    ea[i].Trustee = entries[i].Trustee;
+  }
+  PACL merged = nullptr;
+  err = SetEntriesInAclW(count, ea, old_acl, &merged);
+  AdvFree(ea);
+  LocalFree(old_acl);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  err = entries_from_acl(merged, audit, new_list);
+  LocalFree(merged);
+  return err;
+}
+
+ADVAPI DWORD WINAPI SetEntriesInAccessListW(
+  ULONG count, const ACTRL_ENTRY *entries, DWORD mode, LPCWSTR property,
+  ACTRL *old_list, ACTRL **new_list)
+{
+  (void)property;
+  return merge_actrl_list(count, entries, mode, FALSE, old_list, new_list);
+}
+
+ADVAPI DWORD WINAPI SetEntriesInAccessListA(
+  ULONG count, const ACTRL_ENTRY *entries, DWORD mode, LPCSTR property,
+  ACTRL *old_list, ACTRL **new_list)
+{
+  (void)property;
+  ACTRL *wold = nullptr;
+  DWORD err = convert_actrl_a_to_w(old_list, &wold);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  ACTRL_ENTRY *wents =
+    count ? AdvAllocZero(count * sizeof(ACTRL_ENTRY)) : nullptr;
+  if (count && !wents) {
+    free_converted_actrl(wold);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  for (ULONG i = 0; i < count; i++) {
+    wents[i] = entries[i];
+    if (wents[i].Trustee.TrusteeForm == TRUSTEE_IS_NAME &&
+        wents[i].Trustee.ptstrName) {
+      wents[i].Trustee.ptstrName =
+        AdvAnsiToWide((LPCSTR)wents[i].Trustee.ptstrName);
+    }
+  }
+  err = merge_actrl_list(count, wents, mode, FALSE, wold, new_list);
+  for (ULONG i = 0; i < count; i++) {
+    if (wents[i].Trustee.TrusteeForm == TRUSTEE_IS_NAME &&
+        wents[i].Trustee.ptstrName) {
+      AdvFree(wents[i].Trustee.ptstrName);
+    }
+  }
+  AdvFree(wents);
+  free_converted_actrl(wold);
+  return err;
+}
+
+ADVAPI DWORD WINAPI SetEntriesInAuditListW(
+  ULONG count, const ACTRL_ENTRY *entries, DWORD mode, LPCWSTR property,
+  ACTRL *old_list, ACTRL **new_list)
+{
+  (void)property;
+  return merge_actrl_list(count, entries, mode, TRUE, old_list, new_list);
+}
+
+ADVAPI DWORD WINAPI SetEntriesInAuditListA(
+  ULONG count, const ACTRL_ENTRY *entries, DWORD mode, LPCSTR property,
+  ACTRL *old_list, ACTRL **new_list)
+{
+  (void)property;
+  ACTRL *wold = nullptr;
+  DWORD err = convert_actrl_a_to_w(old_list, &wold);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  ACTRL_ENTRY *wents =
+    count ? AdvAllocZero(count * sizeof(ACTRL_ENTRY)) : nullptr;
+  if (count && !wents) {
+    free_converted_actrl(wold);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  for (ULONG i = 0; i < count; i++) {
+    wents[i] = entries[i];
+    if (wents[i].Trustee.TrusteeForm == TRUSTEE_IS_NAME &&
+        wents[i].Trustee.ptstrName) {
+      wents[i].Trustee.ptstrName =
+        AdvAnsiToWide((LPCSTR)wents[i].Trustee.ptstrName);
+    }
+  }
+  err = merge_actrl_list(count, wents, mode, TRUE, wold, new_list);
+  for (ULONG i = 0; i < count; i++) {
+    if (wents[i].Trustee.TrusteeForm == TRUSTEE_IS_NAME &&
+        wents[i].Trustee.ptstrName) {
+      AdvFree(wents[i].Trustee.ptstrName);
+    }
+  }
+  AdvFree(wents);
+  free_converted_actrl(wold);
+  return err;
+}
+
+typedef struct TRUSTEE_ACCESS_RAW {
+  LPWSTR Property;
+  ACCESS_MASK Access;
+  ULONG AccessFlags;
+  ULONG ReturnedAccess;
+} TRUSTEE_ACCESS_RAW;
+
+ADVAPI DWORD WINAPI TrusteeAccessToObjectW(
+  LPCWSTR obj_name, SE_OBJECT_TYPE type, LPCWSTR provider, PTRUSTEE_W trustee,
+  ULONG count, TRUSTEE_ACCESS_RAW *access_list)
+{
+  (void)provider;
+  if (!obj_name || !trustee || !valid_name_type(type) ||
+      (count && !access_list)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  PACL dacl = nullptr;
+  PVOID sd = nullptr;
+  DWORD err = get_security(
+    type, obj_name, nullptr, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+    nullptr, &sd);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  ACCESS_MASK eff = 0;
+  if (dacl) {
+    err = GetEffectiveRightsFromAclW(dacl, trustee, &eff);
+  }
+  else {
+    eff = 0x001FFFFFu;
+  }
+  LocalFree(sd);
+  if (err != ERROR_SUCCESS) {
+    return err;
+  }
+  for (ULONG i = 0; i < count; i++) {
+    access_list[i].ReturnedAccess =
+      (eff & access_list[i].Access) == access_list[i].Access
+        ? 0 /* TRUSTEE_ACCESS_ALLOWED */
+        : 1;
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI TrusteeAccessToObjectA(
+  LPCSTR obj_name, SE_OBJECT_TYPE type, LPCSTR provider,
+  PTRUSTEE_A_RAW trustee, ULONG count, TRUSTEE_ACCESS_RAW *access_list)
+{
+  if (!obj_name || !trustee) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  WCHAR wobj[260], wprov[128], wtrust[260];
+  if (!objsec_ansi_to_stack(obj_name, wobj, RTL_NUMBER_OF(wobj)) ||
+      !objsec_ansi_to_stack(provider, wprov, RTL_NUMBER_OF(wprov))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  TRUSTEE_W tw;
+  memset(&tw, 0, sizeof(tw));
+  tw.MultipleTrusteeOperation = trustee->MultipleTrusteeOperation;
+  tw.TrusteeForm = trustee->TrusteeForm;
+  tw.TrusteeType = trustee->TrusteeType;
+  if (trustee->TrusteeForm == TRUSTEE_IS_NAME && trustee->ptstrName) {
+    if (!objsec_ansi_to_stack(
+          trustee->ptstrName, wtrust, RTL_NUMBER_OF(wtrust))) {
+      return ERROR_INVALID_PARAMETER;
+    }
+    tw.ptstrName = wtrust;
+  }
+  else {
+    tw.ptstrName = (LPWSTR)trustee->ptstrName;
+  }
+  return TrusteeAccessToObjectW(
+    wobj, type, provider ? wprov : nullptr, &tw, count, access_list);
+}

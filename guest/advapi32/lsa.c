@@ -5,6 +5,23 @@
  */
 #include "advapi32_private.h"
 
+#define LSA_ACCOUNT_SIGNATURE 0x4C534141 /* "LSAA" */
+
+#define LSA_TRUST_SIGNATURE 0x4C534154 /* "LSAT" */
+
+#define LSA_SECRET_MAGIC 0x4C534543u
+
+#define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035L)
+
+#define STATUS_NO_SUCH_PRIVILEGE ((NTSTATUS)0xC0000060L)
+
+#define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001AL)
+
+#define LSA_MAX_SYSACCESS 32
+
+#define LSA_MAX_CAPS 16
+
+
 #define STATUS_NONE_MAPPED_ ((NTSTATUS)0xC0000073L)
 #define STATUS_RPC_SERVER_UNAVAILABLE_ ((NTSTATUS)0xC0020017L)
 
@@ -64,6 +81,8 @@ typedef struct POLICY_OBJECT {
 #define POLICY_SIGNATURE 0x4C534150 /* "LSAP" */
 
 ADVAPI BOOL WINAPI CheckTokenMembership(HANDLE token, PSID sid, PBOOL member);
+ADVAPI BOOL WINAPI GetUserNameW(LPWSTR buffer, LPDWORD size);
+ADVAPI BOOL WINAPI LookupPrivilegeDisplayNameW(LPCWSTR system, LPCWSTR name, LPWSTR display, LPDWORD size, LPDWORD language);
 ADVAPI BOOL WINAPI LookupAccountNameA(LPCSTR system, LPCSTR account, PSID sid, LPDWORD sid_size, LPSTR domain,
                                       LPDWORD domain_size, PSID_NAME_USE use);
 ADVAPI BOOL WINAPI LookupAccountSidA(LPCSTR system, PSID sid, LPSTR name, LPDWORD name_size, LPSTR domain,
@@ -72,6 +91,293 @@ ADVAPI BOOL WINAPI LookupAccountSidA(LPCSTR system, PSID sid, LPSTR name, LPDWOR
 /* ------------------------------------------------------------------ handles and memory */
 
 /* lsa results are freed with LsaFreeMemory and come from the process heap. */
+
+typedef struct LSA_SECRET_NODE {
+  struct LSA_SECRET_NODE *Next;
+  ULONG Magic;
+  PWSTR Name;
+  PBYTE Current;
+  USHORT CurrentLen;
+  LARGE_INTEGER CurrentTime;
+  PBYTE Old;
+  USHORT OldLen;
+  LARGE_INTEGER OldTime;
+}
+
+LSA_SECRET_NODE;
+
+static LSA_SECRET_NODE *g_lsa_secrets;
+
+typedef struct LSA_TRANSLATED_SID_V1 {
+  SID_NAME_USE Use;
+  ULONG RelativeId;
+  LONG DomainIndex;
+}
+
+LSA_TRANSLATED_SID_V1;
+
+typedef struct POLICY_PRIVILEGE_DEF_RAW {
+  LSA_UNICODE_STRING Name;
+  LUID LocalValue;
+}
+
+POLICY_PRIVILEGE_DEF_RAW;
+
+typedef struct LSA_QUOTA_LIMITS_RAW {
+  SIZE_T PagedPoolLimit;
+  SIZE_T NonPagedPoolLimit;
+  SIZE_T MinimumWorkingSetSize;
+  SIZE_T MaximumWorkingSetSize;
+  SIZE_T PagefileLimit;
+  LARGE_INTEGER TimeLimit;
+}
+
+LSA_QUOTA_LIMITS_RAW;
+
+typedef struct LSA_ACCOUNT_RECORD {
+  struct LSA_ACCOUNT_RECORD *Next;
+  BYTE Sid[SECURITY_MAX_SID_SIZE];
+  DWORD SidLen;
+  ULONG SystemAccess;
+  LSA_QUOTA_LIMITS_RAW Quotas;
+  ULONG PrivCount;
+  LUID_AND_ATTRIBUTES Privs[48];
+}
+
+LSA_ACCOUNT_RECORD;
+
+typedef struct LSA_ACCOUNT_HANDLE {
+  ULONG Signature;
+  ACCESS_MASK Access;
+  LSA_ACCOUNT_RECORD *Record;
+}
+
+LSA_ACCOUNT_HANDLE;
+
+typedef struct LSA_TRUST_RECORD {
+  struct LSA_TRUST_RECORD *Next;
+  WCHAR Name[128];
+  WCHAR FlatName[64];
+  BYTE Sid[SECURITY_MAX_SID_SIZE];
+  DWORD SidLen;
+  ULONG TrustDirection;
+  ULONG TrustType;
+  ULONG TrustAttributes;
+  ULONG PosixOffset;
+}
+
+LSA_TRUST_RECORD;
+
+typedef struct LSA_TRUST_HANDLE {
+  ULONG Signature;
+  ACCESS_MASK Access;
+  LSA_TRUST_RECORD *Record;
+}
+
+LSA_TRUST_HANDLE;
+
+typedef struct LSA_TRUST_INFO_EX_RAW {
+  LSA_UNICODE_STRING Name;
+  LSA_UNICODE_STRING FlatName;
+  PSID Sid;
+  ULONG TrustDirection;
+  ULONG TrustType;
+  ULONG TrustAttributes;
+}
+
+LSA_TRUST_INFO_EX_RAW;
+
+typedef struct LSA_KERB_TICKET_INFO_RAW {
+  ULONG AuthenticationOptions;
+  LARGE_INTEGER MaxServiceTicketAge;
+  LARGE_INTEGER MaxTicketAge;
+  LARGE_INTEGER MaxRenewAge;
+  LARGE_INTEGER MaxClockSkew;
+  LARGE_INTEGER Reserved;
+}
+
+LSA_KERB_TICKET_INFO_RAW;
+
+typedef struct LSA_SYSACCESS_ENTRY {
+  BYTE Sid[SECURITY_MAX_SID_SIZE];
+  DWORD SidLen;
+  ULONG Access;
+  BOOL Active;
+}
+
+LSA_SYSACCESS_ENTRY;
+
+static SRWLOCK g_lsa_state_lock = SRWLOCK_INIT;
+static SRWLOCK g_lsa_secret_lock = SRWLOCK_INIT;
+static LSA_KERB_TICKET_INFO_RAW g_lsa_kerb_info = {0, {{0, 10}}, {{0, 10}}, {{0, 168}}, {{0, 5}}, {{0, 0}}};
+
+static LSA_ACCOUNT_RECORD *g_lsa_accounts = nullptr;
+
+static LSA_TRUST_RECORD *g_lsa_trusts = nullptr;
+
+static BOOLEAN g_lsa_arso_enabled = FALSE;
+
+static LSA_SYSACCESS_ENTRY g_lsa_sysaccess[LSA_MAX_SYSACCESS];
+
+typedef struct LSA_CAP_STORAGE {
+  BYTE Sid[SECURITY_MAX_SID_SIZE];
+  DWORD SidLen;
+  BOOL Active;
+}
+
+LSA_CAP_STORAGE;
+
+static LSA_CAP_STORAGE g_lsa_caps[LSA_MAX_CAPS];
+
+typedef struct LSA_SYSACCESS_IN_RAW {
+  PSID Sid;
+  ULONG Access;
+}
+
+LSA_SYSACCESS_IN_RAW;
+
+static PWSTR dup_lsa_name(const LSA_UNICODE_STRING *u);
+
+static LSA_SECRET_NODE *find_secret_by_name_locked(PCWSTR name);
+
+static LSA_SECRET_NODE *find_secret_by_handle_locked(LSA_HANDLE h);
+
+static PLSA_UNICODE_STRING dup_secret_bytes(const BYTE *data, USHORT len);
+
+static LARGE_INTEGER lsa_now_time(void);
+
+static PUNICODE_STRING alloc_lsa_ustr(PCWSTR text);
+
+ADVAPI NTSTATUS WINAPI LsaGetUserName( PUNICODE_STRING *user_name, PUNICODE_STRING *domain_name);
+
+static LSA_ACCOUNT_HANDLE *account_of(LSA_HANDLE h);
+
+static LSA_TRUST_HANDLE *trust_of(LSA_HANDLE h);
+
+static BOOL lsa_valid_any_handle(LSA_HANDLE h);
+
+static LSA_ACCOUNT_RECORD *find_account_locked(PSID sid);
+
+static LSA_TRUST_RECORD *find_trust_by_sid_locked(PSID sid);
+
+static LSA_TRUST_RECORD *find_trust_by_name_locked(PLSA_UNICODE_STRING name);
+
+ADVAPI NTSTATUS WINAPI LsaOpenPolicySce( PLSA_UNICODE_STRING system, PLSA_OBJECT_ATTRIBUTES attributes, ACCESS_MASK access, PLSA_HANDLE handle);
+
+ADVAPI NTSTATUS WINAPI LsaLookupNames( LSA_HANDLE handle, ULONG count, PLSA_UNICODE_STRING names, LSA_REFERENCED_DOMAIN_LIST **domains, LSA_TRANSLATED_SID_V1 **sids);
+
+ADVAPI NTSTATUS WINAPI LsaLookupPrivilegeValue( LSA_HANDLE handle, PLSA_UNICODE_STRING name, PLUID luid);
+
+ADVAPI NTSTATUS WINAPI LsaLookupPrivilegeName( LSA_HANDLE handle, PLUID luid, PLSA_UNICODE_STRING *name);
+
+ADVAPI NTSTATUS WINAPI LsaLookupPrivilegeDisplayName( LSA_HANDLE handle, PLSA_UNICODE_STRING name, PLSA_UNICODE_STRING *display_name, PSHORT language);
+
+ADVAPI NTSTATUS WINAPI LsaEnumeratePrivileges( LSA_HANDLE handle, PULONG enum_ctx, PVOID *buffer, ULONG max_len, PULONG count);
+
+ADVAPI NTSTATUS WINAPI LsaManageSidNameMapping( ULONG operation, PVOID input, PVOID *output);
+
+ADVAPI NTSTATUS WINAPI LsaCreateAccount( LSA_HANDLE policy, PSID sid, ACCESS_MASK access, PLSA_HANDLE acct_handle);
+
+ADVAPI NTSTATUS WINAPI LsaOpenAccount( LSA_HANDLE policy, PSID sid, ACCESS_MASK access, PLSA_HANDLE acct_handle);
+
+ADVAPI NTSTATUS WINAPI LsaEnumerateAccounts( LSA_HANDLE policy, PULONG enum_ctx, PVOID *buffer, ULONG max_len, PULONG count);
+
+ADVAPI NTSTATUS WINAPI LsaAddPrivilegesToAccount( LSA_HANDLE acct_handle, PPRIVILEGE_SET privs);
+
+ADVAPI NTSTATUS WINAPI LsaRemovePrivilegesFromAccount( LSA_HANDLE acct_handle, BOOLEAN all_privs, PPRIVILEGE_SET privs);
+
+ADVAPI NTSTATUS WINAPI LsaEnumeratePrivilegesOfAccount( LSA_HANDLE acct_handle, PPRIVILEGE_SET *privs);
+
+ADVAPI NTSTATUS WINAPI LsaGetSystemAccessAccount( LSA_HANDLE acct_handle, PULONG access);
+
+ADVAPI NTSTATUS WINAPI LsaSetSystemAccessAccount( LSA_HANDLE acct_handle, ULONG access);
+
+ADVAPI NTSTATUS WINAPI LsaGetQuotasForAccount( LSA_HANDLE acct_handle, LSA_QUOTA_LIMITS_RAW *quotas);
+
+ADVAPI NTSTATUS WINAPI LsaSetQuotasForAccount( LSA_HANDLE acct_handle, const LSA_QUOTA_LIMITS_RAW *quotas);
+
+static void copy_lsa_ustr_to_buf( const LSA_UNICODE_STRING *src, WCHAR *dst, SIZE_T cap);
+
+ADVAPI NTSTATUS WINAPI LsaCreateTrustedDomain( LSA_HANDLE policy, const LSA_TRUST_INFORMATION *trust_info, ACCESS_MASK access, PLSA_HANDLE trust_handle);
+
+ADVAPI NTSTATUS WINAPI LsaCreateTrustedDomainEx( LSA_HANDLE policy, const LSA_TRUST_INFO_EX_RAW *trust_info, PVOID auth_info, ACCESS_MASK access, PLSA_HANDLE trust_handle);
+
+ADVAPI NTSTATUS WINAPI LsaOpenTrustedDomain( LSA_HANDLE policy, PSID sid, ACCESS_MASK access, PLSA_HANDLE trust_handle);
+
+ADVAPI NTSTATUS WINAPI LsaOpenTrustedDomainByName( LSA_HANDLE policy, PLSA_UNICODE_STRING name, ACCESS_MASK access, PLSA_HANDLE trust_handle);
+
+ADVAPI NTSTATUS WINAPI LsaDeleteTrustedDomain(LSA_HANDLE policy, PSID sid);
+
+ADVAPI NTSTATUS WINAPI LsaEnumerateTrustedDomainsEx( LSA_HANDLE policy, PULONG enum_ctx, PVOID *buffer, ULONG max_len, PULONG count);
+
+static NTSTATUS query_trust_info_rec( const LSA_TRUST_RECORD *rec, ULONG info_class, PVOID *buffer);
+
+static NTSTATUS set_trust_info_rec( LSA_TRUST_RECORD *rec, ULONG info_class, PVOID buffer);
+
+ADVAPI NTSTATUS WINAPI LsaQueryInfoTrustedDomain( LSA_HANDLE trust_handle, ULONG info_class, PVOID *buffer);
+
+ADVAPI NTSTATUS WINAPI LsaSetInformationTrustedDomain( LSA_HANDLE trust_handle, ULONG info_class, PVOID buffer);
+
+ADVAPI NTSTATUS WINAPI LsaQueryTrustedDomainInfo( LSA_HANDLE policy, PSID sid, ULONG info_class, PVOID *buffer);
+
+ADVAPI NTSTATUS WINAPI LsaSetTrustedDomainInformation( LSA_HANDLE policy, PSID sid, ULONG info_class, PVOID buffer);
+
+ADVAPI NTSTATUS WINAPI LsaQueryTrustedDomainInfoByName( LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG info_class, PVOID *buffer);
+
+ADVAPI NTSTATUS WINAPI LsaSetTrustedDomainInfoByName( LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG info_class, PVOID buffer);
+
+ADVAPI NTSTATUS WINAPI LsaQueryForestTrustInformation( LSA_HANDLE policy, PLSA_UNICODE_STRING name, PVOID *ft_info);
+
+ADVAPI NTSTATUS WINAPI LsaQueryForestTrustInformation2( LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG type, PVOID *ft_info);
+
+ADVAPI NTSTATUS WINAPI LsaSetForestTrustInformation( LSA_HANDLE policy, PLSA_UNICODE_STRING name, PVOID ft_info, BOOLEAN check_only, PVOID *collisions);
+
+ADVAPI NTSTATUS WINAPI LsaSetForestTrustInformation2( LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG type, PVOID ft_info, BOOLEAN check_only, PVOID *collisions);
+
+ADVAPI NTSTATUS WINAPI LsaQueryDomainInformationPolicy( LSA_HANDLE policy, ULONG info_class, PVOID *buffer);
+
+ADVAPI NTSTATUS WINAPI LsaSetDomainInformationPolicy( LSA_HANDLE policy, ULONG info_class, PVOID buffer);
+
+ADVAPI NTSTATUS WINAPI LsaQuerySecurityObject( LSA_HANDLE obj, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR *sd);
+
+ADVAPI NTSTATUS WINAPI LsaSetSecurityObject( LSA_HANDLE obj, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR sd);
+
+ADVAPI NTSTATUS WINAPI LsaClearAuditLog(LSA_HANDLE policy);
+
+ADVAPI NTSTATUS WINAPI LsaQueryCAPs( PSID *cap_ids, ULONG cap_id_count, PVOID *caps, PULONG cap_count);
+
+ADVAPI NTSTATUS WINAPI LsaSetCAPs(PVOID caps, ULONG cap_count, ULONG flags);
+
+ADVAPI NTSTATUS WINAPI LsaGetAppliedCAPIDs( PLSA_UNICODE_STRING system, PSID **cap_ids, PULONG count);
+
+ADVAPI NTSTATUS WINAPI LsaGetRemoteUserName( PLSA_UNICODE_STRING system, PUNICODE_STRING *user, PUNICODE_STRING *domain);
+
+ADVAPI NTSTATUS WINAPI LsaConfigureAutoLogonCredentials(void);
+
+ADVAPI NTSTATUS WINAPI LsaDisableUserArso(PSID user_sid);
+
+ADVAPI NTSTATUS WINAPI LsaEnableUserArso(PSID user_sid);
+
+ADVAPI NTSTATUS WINAPI LsaIsUserArsoAllowed(PBOOLEAN allowed);
+
+ADVAPI NTSTATUS WINAPI LsaIsUserArsoEnabled(PSID user_sid, PBOOLEAN enabled);
+
+ADVAPI NTSTATUS WINAPI LsaGetDeviceRegistrationInfo(PVOID *info);
+
+ADVAPI NTSTATUS WINAPI LsaInvokeTrustScanner( LSA_HANDLE policy, PVOID p2, PVOID p3, PVOID p4);
+
+ADVAPI NTSTATUS WINAPI LsaProfileDeleted(PSID user_sid);
+
+ADVAPI NTSTATUS WINAPI LsaPurgeLocalSystemAccessTable(void);
+
+ADVAPI NTSTATUS WINAPI LsaQueryLocalSystemAccess(PSID sid, PULONG access);
+
+ADVAPI NTSTATUS WINAPI LsaQueryLocalSystemAccessAll(PVOID *list);
+
+ADVAPI NTSTATUS WINAPI LsaSetLocalSystemAccess(const LSA_SYSACCESS_IN_RAW *in);
+
+ADVAPI NTSTATUS WINAPI LsaValidateProcUniqueLuid(PLUID luid);
+
 static PVOID lsa_alloc(SIZE_T size)
 {
     return AdvAllocZero(size);
@@ -125,11 +431,14 @@ ADVAPI NTSTATUS WINAPI LsaOpenPolicy(PLSA_UNICODE_STRING system, PLSA_OBJECT_ATT
 
 ADVAPI NTSTATUS WINAPI LsaClose(LSA_HANDLE handle)
 {
-    POLICY_OBJECT *p = policy_of(handle);
-    if (!p)
+    if (!handle)
         return STATUS_INVALID_HANDLE;
-    p->Signature = 0;
-    AdvFree(p);
+    ULONG sig = *(const ULONG *)handle;
+    if (sig != POLICY_SIGNATURE && sig != LSA_ACCOUNT_SIGNATURE &&
+        sig != LSA_TRUST_SIGNATURE)
+        return STATUS_INVALID_HANDLE;
+    *(ULONG *)handle = 0;
+    AdvFree(handle);
     return STATUS_SUCCESS;
 }
 
@@ -889,62 +1198,226 @@ ADVAPI NTSTATUS WINAPI LsaRemoveAccountRights(LSA_HANDLE handle, PSID account, B
     return status;
 }
 
-ADVAPI NTSTATUS WINAPI LsaCreateSecret(LSA_HANDLE handle, PLSA_UNICODE_STRING name, ACCESS_MASK access, PLSA_HANDLE secret)
+ADVAPI NTSTATUS WINAPI LsaCreateSecret(
+  LSA_HANDLE handle, PLSA_UNICODE_STRING name, ACCESS_MASK access,
+  PLSA_HANDLE secret)
 {
-    (void)name;
-    (void)access;
-    if (secret)
-        *secret = nullptr;
-    return policy_of(handle) ? STATUS_ACCESS_DENIED : STATUS_INVALID_HANDLE;
-}
-
-ADVAPI NTSTATUS WINAPI LsaOpenSecret(LSA_HANDLE handle, PLSA_UNICODE_STRING name, ACCESS_MASK access, PLSA_HANDLE secret)
-{
-    (void)name;
-    (void)access;
-    if (secret)
-        *secret = nullptr;
-    return policy_of(handle) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_INVALID_HANDLE;
-}
-
-ADVAPI NTSTATUS WINAPI LsaQuerySecret(LSA_HANDLE secret, PLSA_UNICODE_STRING *current, PLARGE_INTEGER current_time,
-                                      PLSA_UNICODE_STRING *old, PLARGE_INTEGER old_time)
-{
-    (void)secret;
-    (void)current;
-    (void)current_time;
-    (void)old;
-    (void)old_time;
+  (void)access;
+  if (!secret) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *secret = nullptr;
+  if (!policy_of(handle)) {
     return STATUS_INVALID_HANDLE;
+  }
+  PWSTR key = dup_lsa_name(name);
+  if (!key) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RtlAcquireSRWLockExclusive(&g_lsa_secret_lock);
+  if (find_secret_by_name_locked(key)) {
+    RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+    AdvFree(key);
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+  LSA_SECRET_NODE *node = AdvAlloc(sizeof(*node));
+  if (!node) {
+    RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+    AdvFree(key);
+    return STATUS_NO_MEMORY;
+  }
+  memset(node, 0, sizeof(*node));
+  node->Magic = LSA_SECRET_MAGIC;
+  node->Name = key;
+  node->Next = g_lsa_secrets;
+  g_lsa_secrets = node;
+  RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+
+  *secret = (LSA_HANDLE)node;
+  return STATUS_SUCCESS;
 }
 
-ADVAPI NTSTATUS WINAPI LsaSetSecret(LSA_HANDLE secret, PLSA_UNICODE_STRING current, PLSA_UNICODE_STRING old)
+ADVAPI NTSTATUS WINAPI LsaOpenSecret(
+  LSA_HANDLE handle, PLSA_UNICODE_STRING name, ACCESS_MASK access,
+  PLSA_HANDLE secret)
 {
-    (void)secret;
-    (void)current;
-    (void)old;
+  (void)access;
+  if (!secret) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *secret = nullptr;
+  if (!policy_of(handle)) {
     return STATUS_INVALID_HANDLE;
+  }
+  PWSTR key = dup_lsa_name(name);
+  if (!key) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RtlAcquireSRWLockShared(&g_lsa_secret_lock);
+  LSA_SECRET_NODE *node = find_secret_by_name_locked(key);
+  RtlReleaseSRWLockShared(&g_lsa_secret_lock);
+  AdvFree(key);
+
+  if (!node) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  *secret = (LSA_HANDLE)node;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQuerySecret(
+  LSA_HANDLE secret, PLSA_UNICODE_STRING *current, PLARGE_INTEGER current_time,
+  PLSA_UNICODE_STRING *old, PLARGE_INTEGER old_time)
+{
+  if (current) {
+    *current = nullptr;
+  }
+  if (old) {
+    *old = nullptr;
+  }
+
+  RtlAcquireSRWLockShared(&g_lsa_secret_lock);
+  LSA_SECRET_NODE *node = find_secret_by_handle_locked(secret);
+  if (!node) {
+    RtlReleaseSRWLockShared(&g_lsa_secret_lock);
+    return STATUS_INVALID_HANDLE;
+  }
+  if (current) {
+    *current = dup_secret_bytes(node->Current, node->CurrentLen);
+  }
+  if (current_time) {
+    *current_time = node->CurrentTime;
+  }
+  if (old) {
+    *old = dup_secret_bytes(node->Old, node->OldLen);
+  }
+  if (old_time) {
+    *old_time = node->OldTime;
+  }
+  RtlReleaseSRWLockShared(&g_lsa_secret_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetSecret(
+  LSA_HANDLE secret, PLSA_UNICODE_STRING current, PLSA_UNICODE_STRING old)
+{
+  RtlAcquireSRWLockExclusive(&g_lsa_secret_lock);
+  LSA_SECRET_NODE *node = find_secret_by_handle_locked(secret);
+  if (!node) {
+    RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+    return STATUS_INVALID_HANDLE;
+  }
+
+  LARGE_INTEGER now = lsa_now_time();
+  if (old && old->Buffer && old->Length) {
+    PBYTE copy = AdvAlloc(old->Length);
+    if (!copy) {
+      RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+      return STATUS_NO_MEMORY;
+    }
+    memcpy(copy, old->Buffer, old->Length);
+    AdvFree(node->Old);
+    node->Old = copy;
+    node->OldLen = old->Length;
+    node->OldTime = now;
+  }
+  else {
+    AdvFree(node->Old);
+    node->Old = node->Current;
+    node->OldLen = node->CurrentLen;
+    node->OldTime = node->CurrentTime;
+    node->Current = nullptr;
+    node->CurrentLen = 0;
+  }
+
+  if (current && current->Buffer && current->Length) {
+    PBYTE copy = AdvAlloc(current->Length);
+    if (!copy) {
+      RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+      return STATUS_NO_MEMORY;
+    }
+    memcpy(copy, current->Buffer, current->Length);
+    AdvFree(node->Current);
+    node->Current = copy;
+    node->CurrentLen = current->Length;
+  }
+  else {
+    AdvFree(node->Current);
+    node->Current = nullptr;
+    node->CurrentLen = 0;
+  }
+  node->CurrentTime = now;
+  RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+  return STATUS_SUCCESS;
 }
 
 ADVAPI NTSTATUS WINAPI LsaDelete(LSA_HANDLE object)
 {
-    (void)object;
+  LSA_SECRET_NODE *removed = nullptr;
+  RtlAcquireSRWLockExclusive(&g_lsa_secret_lock);
+  for (LSA_SECRET_NODE **p = &g_lsa_secrets; *p; p = &(*p)->Next) {
+    if ((LSA_HANDLE)*p == object && (*p)->Magic == LSA_SECRET_MAGIC) {
+      removed = *p;
+      *p = removed->Next;
+      break;
+    }
+  }
+  RtlReleaseSRWLockExclusive(&g_lsa_secret_lock);
+
+  if (!removed) {
     return STATUS_INVALID_HANDLE;
+  }
+  removed->Magic = 0;
+  AdvFree(removed->Name);
+  AdvFree(removed->Current);
+  AdvFree(removed->Old);
+  AdvFree(removed);
+  return STATUS_SUCCESS;
 }
 
-ADVAPI NTSTATUS WINAPI LsaStorePrivateData(LSA_HANDLE handle, PLSA_UNICODE_STRING key, PLSA_UNICODE_STRING data)
+ADVAPI NTSTATUS WINAPI LsaStorePrivateData(
+  LSA_HANDLE handle, PLSA_UNICODE_STRING key, PLSA_UNICODE_STRING data)
 {
-    (void)key;
-    (void)data;
-    return policy_of(handle) ? STATUS_ACCESS_DENIED : STATUS_INVALID_HANDLE;
+  if (!policy_of(handle)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  LSA_HANDLE sec = nullptr;
+  NTSTATUS st = LsaOpenSecret(handle, key, 0, &sec);
+  if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+    if (!data) {
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    st = LsaCreateSecret(handle, key, 0, &sec);
+  }
+  if (!NT_SUCCESS(st)) {
+    return st;
+  }
+  if (!data) {
+    return LsaDelete(sec);
+  }
+  return LsaSetSecret(sec, data, nullptr);
 }
 
-ADVAPI NTSTATUS WINAPI LsaRetrievePrivateData(LSA_HANDLE handle, PLSA_UNICODE_STRING key, PLSA_UNICODE_STRING *data)
+ADVAPI NTSTATUS WINAPI LsaRetrievePrivateData(
+  LSA_HANDLE handle, PLSA_UNICODE_STRING key, PLSA_UNICODE_STRING *data)
 {
-    (void)key;
-    if (data)
-        *data = nullptr;
-    return policy_of(handle) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_INVALID_HANDLE;
+  if (data) {
+    *data = nullptr;
+  }
+  if (!policy_of(handle)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!data) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  LSA_HANDLE sec = nullptr;
+  NTSTATUS st = LsaOpenSecret(handle, key, 0, &sec);
+  if (!NT_SUCCESS(st)) {
+    return st;
+  }
+  return LsaQuerySecret(sec, data, nullptr, nullptr, nullptr);
 }
 
 /* ------------------------------------------------------------------ the internal client lookups of sechost */
@@ -1113,10 +1586,1510 @@ ADVAPI NTSTATUS WINAPI LsaLookupUserAccountType(PSID sid, ULONG *type)
 }
 
 /* mappings of capability sids to names are kept by lsass, which this machine does not have. */
-ADVAPI NTSTATUS WINAPI LsaLookupManageSidNameMapping(ULONG operation, PVOID input, PVOID *output)
+ADVAPI NTSTATUS WINAPI LsaLookupManageSidNameMapping(
+  ULONG operation, PVOID input, PVOID *output)
 {
-    (void)operation;
-    (void)input;
-    (void)output;
-    return STATUS_NOT_IMPLEMENTED;
+  if (!input || !output || operation > 2) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PULONG out = AdvAlloc(sizeof(ULONG));
+  if (!out) {
+    return STATUS_NO_MEMORY;
+  }
+  *out = 0;
+  *output = out;
+  return STATUS_SUCCESS;
 }
+
+/* ---- B8 upstream additions ---- */
+
+static PWSTR dup_lsa_name(const LSA_UNICODE_STRING *u)
+{
+  if (!u || !u->Buffer || !u->Length || (u->Length & 1u)) {
+    return nullptr;
+  }
+  SIZE_T chars = u->Length / sizeof(WCHAR);
+  PWSTR out = AdvAlloc((chars + 1) * sizeof(WCHAR));
+  if (!out) {
+    return nullptr;
+  }
+  memcpy(out, u->Buffer, chars * sizeof(WCHAR));
+  out[chars] = 0;
+  return out;
+}
+
+static LSA_SECRET_NODE *find_secret_by_name_locked(PCWSTR name)
+{
+  for (LSA_SECRET_NODE *cur = g_lsa_secrets; cur; cur = cur->Next) {
+    if (!_wcsicmp(cur->Name, name)) {
+      return cur;
+    }
+  }
+  return nullptr;
+}
+
+static LSA_SECRET_NODE *find_secret_by_handle_locked(LSA_HANDLE h)
+{
+  for (LSA_SECRET_NODE *cur = g_lsa_secrets; cur; cur = cur->Next) {
+    if ((LSA_HANDLE)cur == h && cur->Magic == LSA_SECRET_MAGIC) {
+      return cur;
+    }
+  }
+  return nullptr;
+}
+
+static PLSA_UNICODE_STRING dup_secret_bytes(const BYTE *data, USHORT len)
+{
+  if (!data) {
+    return nullptr;
+  }
+  PLSA_UNICODE_STRING out = AdvAlloc(sizeof(*out) + len + sizeof(WCHAR));
+  if (!out) {
+    return nullptr;
+  }
+  BYTE *dst = (BYTE *)(out + 1);
+  if (len) {
+    memcpy(dst, data, len);
+  }
+  dst[len] = 0;
+  dst[len + 1] = 0;
+  out->Length = len;
+  out->MaximumLength = len;
+  out->Buffer = (PWSTR)dst;
+  return out;
+}
+
+static LARGE_INTEGER lsa_now_time(void)
+{
+  FILETIME ft = {};
+  GetSystemTimeAsFileTime(&ft);
+  LARGE_INTEGER li;
+  li.LowPart = ft.dwLowDateTime;
+  li.HighPart = (LONG)ft.dwHighDateTime;
+  return li;
+}
+
+static PUNICODE_STRING alloc_lsa_ustr(PCWSTR text)
+{
+  SIZE_T chars = wcslen(text);
+  SIZE_T bytes = chars * sizeof(WCHAR);
+  PUNICODE_STRING out =
+    AdvAlloc(sizeof(UNICODE_STRING) + bytes + sizeof(WCHAR));
+  if (!out) {
+    return nullptr;
+  }
+  PWSTR dst = (PWSTR)(out + 1);
+  memcpy(dst, text, bytes + sizeof(WCHAR));
+  out->Length = (USHORT)bytes;
+  out->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+  out->Buffer = dst;
+  return out;
+}
+
+ADVAPI NTSTATUS WINAPI LsaGetUserName(
+  PUNICODE_STRING *user_name, PUNICODE_STRING *domain_name)
+{
+  if (!user_name) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *user_name = nullptr;
+  if (domain_name) {
+    *domain_name = nullptr;
+  }
+
+  WCHAR user[256] = {};
+  DWORD ulen = RTL_NUMBER_OF(user);
+  if (!GetUserNameW(user, &ulen)) {
+    return STATUS_UNSUCCESSFUL;
+  }
+
+  PUNICODE_STRING u = alloc_lsa_ustr(user);
+  if (!u) {
+    return STATUS_NO_MEMORY;
+  }
+
+  if (domain_name) {
+    WCHAR comp[256] = {};
+    DWORD clen = RTL_NUMBER_OF(comp);
+    if (!GetComputerNameW(comp, &clen)) {
+      wcscpy(comp, L"WORKGROUP");
+    }
+    PUNICODE_STRING d = alloc_lsa_ustr(comp);
+    if (!d) {
+      LsaFreeMemory(u);
+      return STATUS_NO_MEMORY;
+    }
+    *domain_name = d;
+  }
+
+  *user_name = u;
+  return STATUS_SUCCESS;
+}
+
+static LSA_ACCOUNT_HANDLE *account_of(LSA_HANDLE h)
+{
+  LSA_ACCOUNT_HANDLE *a = h;
+  return a && a->Signature == LSA_ACCOUNT_SIGNATURE ? a : nullptr;
+}
+
+static LSA_TRUST_HANDLE *trust_of(LSA_HANDLE h)
+{
+  LSA_TRUST_HANDLE *t = h;
+  return t && t->Signature == LSA_TRUST_SIGNATURE ? t : nullptr;
+}
+
+static BOOL lsa_valid_any_handle(LSA_HANDLE h)
+{
+  return policy_of(h) || account_of(h) || trust_of(h);
+}
+
+static LSA_ACCOUNT_RECORD *find_account_locked(PSID sid)
+{
+  if (!sid || !AdvSidValid(sid)) {
+    return nullptr;
+  }
+  for (LSA_ACCOUNT_RECORD *r = g_lsa_accounts; r; r = r->Next) {
+    if (AdvSidEqual((const SID *)r->Sid, sid)) {
+      return r;
+    }
+  }
+  return nullptr;
+}
+
+static LSA_TRUST_RECORD *find_trust_by_sid_locked(PSID sid)
+{
+  if (!sid || !AdvSidValid(sid)) {
+    return nullptr;
+  }
+  for (LSA_TRUST_RECORD *r = g_lsa_trusts; r; r = r->Next) {
+    if (r->SidLen && AdvSidEqual((const SID *)r->Sid, sid)) {
+      return r;
+    }
+  }
+  return nullptr;
+}
+
+static LSA_TRUST_RECORD *find_trust_by_name_locked(PLSA_UNICODE_STRING name)
+{
+  if (!name || !name->Buffer || !name->Length) {
+    return nullptr;
+  }
+  WCHAR buf[128];
+  ULONG chars = name->Length / sizeof(WCHAR);
+  if (chars >= RTL_NUMBER_OF(buf)) {
+    return nullptr;
+  }
+  memcpy(buf, name->Buffer, chars * sizeof(WCHAR));
+  buf[chars] = 0;
+  for (LSA_TRUST_RECORD *r = g_lsa_trusts; r; r = r->Next) {
+    if (!_wcsicmp(r->Name, buf) || !_wcsicmp(r->FlatName, buf)) {
+      return r;
+    }
+  }
+  return nullptr;
+}
+
+ADVAPI NTSTATUS WINAPI LsaOpenPolicySce(
+  PLSA_UNICODE_STRING system, PLSA_OBJECT_ATTRIBUTES attributes,
+  ACCESS_MASK access, PLSA_HANDLE handle)
+{
+  return LsaOpenPolicy(system, attributes, access, handle);
+}
+
+ADVAPI NTSTATUS WINAPI LsaLookupNames(
+  LSA_HANDLE handle, ULONG count, PLSA_UNICODE_STRING names,
+  LSA_REFERENCED_DOMAIN_LIST **domains, LSA_TRANSLATED_SID_V1 **sids)
+{
+  if (!domains || !sids) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *domains = nullptr;
+  *sids = nullptr;
+
+  LSA_TRANSLATED_SID2 *sids2 = nullptr;
+  NTSTATUS st = LsaLookupNames2(handle, 0, count, names, domains, &sids2);
+  if (!NT_SUCCESS(st) && st != STATUS_SOME_NOT_MAPPED &&
+      st != STATUS_NONE_MAPPED_) {
+    return st;
+  }
+
+  LSA_TRANSLATED_SID_V1 *out = lsa_alloc((SIZE_T)count * sizeof(*out));
+  if (!out) {
+    LsaFreeMemory(*domains);
+    LsaFreeMemory(sids2);
+    *domains = nullptr;
+    return STATUS_NO_MEMORY;
+  }
+  for (ULONG i = 0; i < count; i++) {
+    out[i].Use = sids2[i].Use;
+    out[i].DomainIndex = sids2[i].DomainIndex;
+    out[i].RelativeId = 0;
+    if (sids2[i].Sid && AdvSidValid(sids2[i].Sid)) {
+      const SID *s = (const SID *)sids2[i].Sid;
+      if (s->SubAuthorityCount > 0) {
+        out[i].RelativeId = s->SubAuthority[s->SubAuthorityCount - 1];
+      }
+    }
+  }
+  LsaFreeMemory(sids2);
+  *sids = out;
+  return st;
+}
+
+ADVAPI NTSTATUS WINAPI LsaLookupPrivilegeValue(
+  LSA_HANDLE handle, PLSA_UNICODE_STRING name, PLUID luid)
+{
+  if (!policy_of(handle)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!name || !name->Buffer || !luid) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  WCHAR buf[128];
+  ULONG chars = name->Length / sizeof(WCHAR);
+  if (!chars || chars >= RTL_NUMBER_OF(buf)) {
+    return STATUS_NO_SUCH_PRIVILEGE;
+  }
+  memcpy(buf, name->Buffer, chars * sizeof(WCHAR));
+  buf[chars] = 0;
+  if (!LookupPrivilegeValueW(nullptr, buf, luid)) {
+    return STATUS_NO_SUCH_PRIVILEGE;
+  }
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaLookupPrivilegeName(
+  LSA_HANDLE handle, PLUID luid, PLSA_UNICODE_STRING *name)
+{
+  if (!policy_of(handle)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!luid || !name) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *name = nullptr;
+  WCHAR buf[128];
+  DWORD len = RTL_NUMBER_OF(buf);
+  if (!LookupPrivilegeNameW(nullptr, luid, buf, &len)) {
+    return STATUS_NO_SUCH_PRIVILEGE;
+  }
+  PUNICODE_STRING out = alloc_lsa_ustr(buf);
+  if (!out) {
+    return STATUS_NO_MEMORY;
+  }
+  *name = out;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaLookupPrivilegeDisplayName(
+  LSA_HANDLE handle, PLSA_UNICODE_STRING name,
+  PLSA_UNICODE_STRING *display_name, PSHORT language)
+{
+  if (!policy_of(handle)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!name || !name->Buffer || !display_name) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *display_name = nullptr;
+  WCHAR nbuf[128], dbuf[260];
+  ULONG chars = name->Length / sizeof(WCHAR);
+  if (!chars || chars >= RTL_NUMBER_OF(nbuf)) {
+    return STATUS_NO_SUCH_PRIVILEGE;
+  }
+  memcpy(nbuf, name->Buffer, chars * sizeof(WCHAR));
+  nbuf[chars] = 0;
+  DWORD dlen = RTL_NUMBER_OF(dbuf), lang = 0;
+  if (!LookupPrivilegeDisplayNameW(nullptr, nbuf, dbuf, &dlen, &lang)) {
+    return STATUS_NO_SUCH_PRIVILEGE;
+  }
+  PUNICODE_STRING out = alloc_lsa_ustr(dbuf);
+  if (!out) {
+    return STATUS_NO_MEMORY;
+  }
+  if (language) {
+    *language = (SHORT)lang;
+  }
+  *display_name = out;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaEnumeratePrivileges(
+  LSA_HANDLE handle, PULONG enum_ctx, PVOID *buffer, ULONG max_len,
+  PULONG count)
+{
+  (void)max_len;
+  if (!policy_of(handle)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!enum_ctx || !buffer || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *buffer = nullptr;
+  *count = 0;
+
+  if (*enum_ctx >= 36) {
+    return STATUS_NO_MORE_ENTRIES;
+  }
+
+  WCHAR names[36][64];
+  LUID luids[36];
+  ULONG found = 0;
+  SIZE_T str_bytes = 0;
+  ULONG start = *enum_ctx < 2 ? 2 : *enum_ctx;
+  for (ULONG id = start; id <= 35 && found < 36; id++) {
+    LUID l = {id, 0};
+    DWORD nlen = RTL_NUMBER_OF(names[found]);
+    if (LookupPrivilegeNameW(nullptr, &l, names[found], &nlen)) {
+      luids[found] = l;
+      str_bytes += align4((wcslen(names[found]) + 1) * sizeof(WCHAR));
+      found++;
+    }
+  }
+  *enum_ctx = 36;
+  if (!found) {
+    return STATUS_NO_MORE_ENTRIES;
+  }
+  POLICY_PRIVILEGE_DEF_RAW *out =
+    lsa_alloc(found * sizeof(*out) + str_bytes);
+  if (!out) {
+    return STATUS_NO_MEMORY;
+  }
+  BYTE *at = (BYTE *)(out + found);
+  for (ULONG i = 0; i < found; i++) {
+    put_string(&out[i].Name, &at, names[i]);
+    out[i].LocalValue = luids[i];
+  }
+  *buffer = out;
+  *count = found;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaManageSidNameMapping(
+  ULONG operation, PVOID input, PVOID *output)
+{
+  return LsaLookupManageSidNameMapping(operation, input, output);
+}
+
+ADVAPI NTSTATUS WINAPI LsaCreateAccount(
+  LSA_HANDLE policy, PSID sid, ACCESS_MASK access, PLSA_HANDLE acct_handle)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sid || !AdvSidValid(sid) || !acct_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *acct_handle = nullptr;
+
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  if (find_account_locked(sid)) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+  LSA_ACCOUNT_RECORD *rec = AdvAllocZero(sizeof(*rec));
+  LSA_ACCOUNT_HANDLE *h = AdvAllocZero(sizeof(*h));
+  if (!rec || !h) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    AdvFree(rec);
+    AdvFree(h);
+    return STATUS_NO_MEMORY;
+  }
+  rec->SidLen = AdvSidLength(sid);
+  memcpy(rec->Sid, sid, rec->SidLen);
+  rec->Next = g_lsa_accounts;
+  g_lsa_accounts = rec;
+
+  h->Signature = LSA_ACCOUNT_SIGNATURE;
+  h->Access = access;
+  h->Record = rec;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  *acct_handle = h;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaOpenAccount(
+  LSA_HANDLE policy, PSID sid, ACCESS_MASK access, PLSA_HANDLE acct_handle)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sid || !AdvSidValid(sid) || !acct_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *acct_handle = nullptr;
+
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  LSA_ACCOUNT_RECORD *rec = find_account_locked(sid);
+  if (!rec) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  LSA_ACCOUNT_HANDLE *h = AdvAllocZero(sizeof(*h));
+  if (!h) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    return STATUS_NO_MEMORY;
+  }
+  h->Signature = LSA_ACCOUNT_SIGNATURE;
+  h->Access = access;
+  h->Record = rec;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  *acct_handle = h;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaEnumerateAccounts(
+  LSA_HANDLE policy, PULONG enum_ctx, PVOID *buffer, ULONG max_len,
+  PULONG count)
+{
+  (void)max_len;
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!enum_ctx || !buffer || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *buffer = nullptr;
+  *count = 0;
+
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  ULONG total = 0;
+  SIZE_T sid_bytes = 0;
+  for (LSA_ACCOUNT_RECORD *r = g_lsa_accounts; r; r = r->Next) {
+    if (total >= *enum_ctx) {
+      sid_bytes += align4(r->SidLen);
+    }
+    total++;
+  }
+  if (*enum_ctx >= total) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_NO_MORE_ENTRIES;
+  }
+  ULONG n = total - *enum_ctx;
+  PSID *out = lsa_alloc(n * sizeof(PSID) + sid_bytes);
+  if (!out) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_NO_MEMORY;
+  }
+  BYTE *at = (BYTE *)(out + n);
+  ULONG idx = 0, out_i = 0;
+  for (LSA_ACCOUNT_RECORD *r = g_lsa_accounts; r; r = r->Next, idx++) {
+    if (idx < *enum_ctx) {
+      continue;
+    }
+    memcpy(at, r->Sid, r->SidLen);
+    out[out_i++] = at;
+    at += align4(r->SidLen);
+  }
+  *enum_ctx = total;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  *buffer = out;
+  *count = out_i;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaAddPrivilegesToAccount(
+  LSA_HANDLE acct_handle, PPRIVILEGE_SET privs)
+{
+  LSA_ACCOUNT_HANDLE *h = account_of(acct_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!privs) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  LSA_ACCOUNT_RECORD *rec = h->Record;
+  for (DWORD i = 0; i < privs->PrivilegeCount; i++) {
+    BOOL exists = FALSE;
+    for (ULONG j = 0; j < rec->PrivCount; j++) {
+      if (rec->Privs[j].Luid.LowPart == privs->Privilege[i].Luid.LowPart &&
+          rec->Privs[j].Luid.HighPart == privs->Privilege[i].Luid.HighPart) {
+        rec->Privs[j].Attributes = privs->Privilege[i].Attributes;
+        exists = TRUE;
+        break;
+      }
+    }
+    if (!exists && rec->PrivCount < RTL_NUMBER_OF(rec->Privs)) {
+      rec->Privs[rec->PrivCount++] = privs->Privilege[i];
+    }
+  }
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaRemovePrivilegesFromAccount(
+  LSA_HANDLE acct_handle, BOOLEAN all_privs, PPRIVILEGE_SET privs)
+{
+  LSA_ACCOUNT_HANDLE *h = account_of(acct_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!all_privs && !privs) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  LSA_ACCOUNT_RECORD *rec = h->Record;
+  if (all_privs) {
+    rec->PrivCount = 0;
+  }
+  else {
+    for (DWORD i = 0; i < privs->PrivilegeCount; i++) {
+      for (ULONG j = 0; j < rec->PrivCount; j++) {
+        if (rec->Privs[j].Luid.LowPart == privs->Privilege[i].Luid.LowPart &&
+            rec->Privs[j].Luid.HighPart == privs->Privilege[i].Luid.HighPart) {
+          rec->Privs[j] = rec->Privs[--rec->PrivCount];
+          break;
+        }
+      }
+    }
+  }
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaEnumeratePrivilegesOfAccount(
+  LSA_HANDLE acct_handle, PPRIVILEGE_SET *privs)
+{
+  LSA_ACCOUNT_HANDLE *h = account_of(acct_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!privs) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *privs = nullptr;
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  LSA_ACCOUNT_RECORD *rec = h->Record;
+  SIZE_T sz = FIELD_OFFSET(PRIVILEGE_SET, Privilege) +
+              (rec->PrivCount ? rec->PrivCount : 1) *
+                sizeof(LUID_AND_ATTRIBUTES);
+  PPRIVILEGE_SET out = lsa_alloc(sz);
+  if (!out) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_NO_MEMORY;
+  }
+  out->PrivilegeCount = rec->PrivCount;
+  out->Control = 0;
+  for (ULONG i = 0; i < rec->PrivCount; i++) {
+    out->Privilege[i] = rec->Privs[i];
+  }
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  *privs = out;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaGetSystemAccessAccount(
+  LSA_HANDLE acct_handle, PULONG access)
+{
+  LSA_ACCOUNT_HANDLE *h = account_of(acct_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!access) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  *access = h->Record->SystemAccess;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetSystemAccessAccount(
+  LSA_HANDLE acct_handle, ULONG access)
+{
+  LSA_ACCOUNT_HANDLE *h = account_of(acct_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  h->Record->SystemAccess = access;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaGetQuotasForAccount(
+  LSA_HANDLE acct_handle, LSA_QUOTA_LIMITS_RAW *quotas)
+{
+  LSA_ACCOUNT_HANDLE *h = account_of(acct_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!quotas) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  *quotas = h->Record->Quotas;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetQuotasForAccount(
+  LSA_HANDLE acct_handle, const LSA_QUOTA_LIMITS_RAW *quotas)
+{
+  LSA_ACCOUNT_HANDLE *h = account_of(acct_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!quotas) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  h->Record->Quotas = *quotas;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+static void copy_lsa_ustr_to_buf(
+  const LSA_UNICODE_STRING *src, WCHAR *dst, SIZE_T cap)
+{
+  if (!src || !src->Buffer || !src->Length) {
+    dst[0] = 0;
+    return;
+  }
+  SIZE_T chars = src->Length / sizeof(WCHAR);
+  if (chars >= cap) {
+    chars = cap - 1;
+  }
+  memcpy(dst, src->Buffer, chars * sizeof(WCHAR));
+  dst[chars] = 0;
+}
+
+ADVAPI NTSTATUS WINAPI LsaCreateTrustedDomain(
+  LSA_HANDLE policy, const LSA_TRUST_INFORMATION *trust_info,
+  ACCESS_MASK access, PLSA_HANDLE trust_handle)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!trust_info || !trust_handle || !trust_info->Sid ||
+      !AdvSidValid(trust_info->Sid)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *trust_handle = nullptr;
+
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  if (find_trust_by_sid_locked(trust_info->Sid)) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+  LSA_TRUST_RECORD *rec = AdvAllocZero(sizeof(*rec));
+  LSA_TRUST_HANDLE *h = AdvAllocZero(sizeof(*h));
+  if (!rec || !h) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    AdvFree(rec);
+    AdvFree(h);
+    return STATUS_NO_MEMORY;
+  }
+  copy_lsa_ustr_to_buf(&trust_info->Name, rec->Name, RTL_NUMBER_OF(rec->Name));
+  copy_lsa_ustr_to_buf(
+    &trust_info->Name, rec->FlatName, RTL_NUMBER_OF(rec->FlatName));
+  rec->SidLen = AdvSidLength(trust_info->Sid);
+  memcpy(rec->Sid, trust_info->Sid, rec->SidLen);
+  rec->TrustDirection = 3;
+  rec->TrustType = 2;
+  rec->Next = g_lsa_trusts;
+  g_lsa_trusts = rec;
+
+  h->Signature = LSA_TRUST_SIGNATURE;
+  h->Access = access;
+  h->Record = rec;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  *trust_handle = h;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaCreateTrustedDomainEx(
+  LSA_HANDLE policy, const LSA_TRUST_INFO_EX_RAW *trust_info, PVOID auth_info,
+  ACCESS_MASK access, PLSA_HANDLE trust_handle)
+{
+  (void)auth_info;
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!trust_info || !trust_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *trust_handle = nullptr;
+
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  if ((trust_info->Sid && find_trust_by_sid_locked(trust_info->Sid)) ||
+      find_trust_by_name_locked((PLSA_UNICODE_STRING)&trust_info->Name)) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+  LSA_TRUST_RECORD *rec = AdvAllocZero(sizeof(*rec));
+  LSA_TRUST_HANDLE *h = AdvAllocZero(sizeof(*h));
+  if (!rec || !h) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    AdvFree(rec);
+    AdvFree(h);
+    return STATUS_NO_MEMORY;
+  }
+  copy_lsa_ustr_to_buf(&trust_info->Name, rec->Name, RTL_NUMBER_OF(rec->Name));
+  copy_lsa_ustr_to_buf(
+    &trust_info->FlatName, rec->FlatName, RTL_NUMBER_OF(rec->FlatName));
+  if (trust_info->Sid && AdvSidValid(trust_info->Sid)) {
+    rec->SidLen = AdvSidLength(trust_info->Sid);
+    memcpy(rec->Sid, trust_info->Sid, rec->SidLen);
+  }
+  rec->TrustDirection = trust_info->TrustDirection;
+  rec->TrustType = trust_info->TrustType;
+  rec->TrustAttributes = trust_info->TrustAttributes;
+  rec->Next = g_lsa_trusts;
+  g_lsa_trusts = rec;
+
+  h->Signature = LSA_TRUST_SIGNATURE;
+  h->Access = access;
+  h->Record = rec;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  *trust_handle = h;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaOpenTrustedDomain(
+  LSA_HANDLE policy, PSID sid, ACCESS_MASK access, PLSA_HANDLE trust_handle)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sid || !AdvSidValid(sid) || !trust_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *trust_handle = nullptr;
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  LSA_TRUST_RECORD *rec = find_trust_by_sid_locked(sid);
+  if (!rec) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  LSA_TRUST_HANDLE *h = AdvAllocZero(sizeof(*h));
+  if (!h) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_NO_MEMORY;
+  }
+  h->Signature = LSA_TRUST_SIGNATURE;
+  h->Access = access;
+  h->Record = rec;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  *trust_handle = h;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaOpenTrustedDomainByName(
+  LSA_HANDLE policy, PLSA_UNICODE_STRING name, ACCESS_MASK access,
+  PLSA_HANDLE trust_handle)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!name || !trust_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *trust_handle = nullptr;
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  LSA_TRUST_RECORD *rec = find_trust_by_name_locked(name);
+  if (!rec) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  LSA_TRUST_HANDLE *h = AdvAllocZero(sizeof(*h));
+  if (!h) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_NO_MEMORY;
+  }
+  h->Signature = LSA_TRUST_SIGNATURE;
+  h->Access = access;
+  h->Record = rec;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  *trust_handle = h;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaDeleteTrustedDomain(LSA_HANDLE policy, PSID sid)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sid || !AdvSidValid(sid)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  LSA_TRUST_RECORD **link = &g_lsa_trusts;
+  while (*link && !((*link)->SidLen &&
+                    AdvSidEqual((const SID *)(*link)->Sid, sid))) {
+    link = &(*link)->Next;
+  }
+  LSA_TRUST_RECORD *rm = *link;
+  if (rm) {
+    *link = rm->Next;
+  }
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  if (!rm) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  AdvFree(rm);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaEnumerateTrustedDomainsEx(
+  LSA_HANDLE policy, PULONG enum_ctx, PVOID *buffer, ULONG max_len,
+  PULONG count)
+{
+  (void)max_len;
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!enum_ctx || !buffer || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *buffer = nullptr;
+  *count = 0;
+
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  ULONG total = 0;
+  SIZE_T extra = 0;
+  for (LSA_TRUST_RECORD *r = g_lsa_trusts; r; r = r->Next) {
+    if (total >= *enum_ctx) {
+      extra += align4((wcslen(r->Name) + 1) * sizeof(WCHAR));
+      extra += align4((wcslen(r->FlatName) + 1) * sizeof(WCHAR));
+      extra += align4(r->SidLen);
+    }
+    total++;
+  }
+  if (*enum_ctx >= total) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_NO_MORE_ENTRIES;
+  }
+  ULONG n = total - *enum_ctx;
+  LSA_TRUST_INFO_EX_RAW *out = lsa_alloc(n * sizeof(*out) + extra);
+  if (!out) {
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    return STATUS_NO_MEMORY;
+  }
+  BYTE *at = (BYTE *)(out + n);
+  ULONG idx = 0, out_i = 0;
+  for (LSA_TRUST_RECORD *r = g_lsa_trusts; r; r = r->Next, idx++) {
+    if (idx < *enum_ctx) {
+      continue;
+    }
+    put_string(&out[out_i].Name, &at, r->Name);
+    put_string(&out[out_i].FlatName, &at, r->FlatName);
+    if (r->SidLen) {
+      memcpy(at, r->Sid, r->SidLen);
+      out[out_i].Sid = at;
+      at += align4(r->SidLen);
+    }
+    out[out_i].TrustDirection = r->TrustDirection;
+    out[out_i].TrustType = r->TrustType;
+    out[out_i].TrustAttributes = r->TrustAttributes;
+    out_i++;
+  }
+  *enum_ctx = total;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  *buffer = out;
+  *count = out_i;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS query_trust_info_rec(
+  const LSA_TRUST_RECORD *rec, ULONG info_class, PVOID *buffer)
+{
+  *buffer = nullptr;
+  if (info_class == 1) {
+    SIZE_T sz = sizeof(LSA_UNICODE_STRING) +
+                align4((wcslen(rec->Name) + 1) * sizeof(WCHAR));
+    LSA_UNICODE_STRING *u = lsa_alloc(sz);
+    if (!u) {
+      return STATUS_NO_MEMORY;
+    }
+    BYTE *at = (BYTE *)(u + 1);
+    put_string(u, &at, rec->Name);
+    *buffer = u;
+    return STATUS_SUCCESS;
+  }
+  if (info_class == 3) {
+    PULONG p = lsa_alloc(sizeof(ULONG));
+    if (!p) {
+      return STATUS_NO_MEMORY;
+    }
+    *p = rec->PosixOffset;
+    *buffer = p;
+    return STATUS_SUCCESS;
+  }
+  if (info_class == 6) {
+    SIZE_T sz = sizeof(LSA_TRUST_INFO_EX_RAW) +
+                align4((wcslen(rec->Name) + 1) * sizeof(WCHAR)) +
+                align4((wcslen(rec->FlatName) + 1) * sizeof(WCHAR)) +
+                align4(rec->SidLen);
+    LSA_TRUST_INFO_EX_RAW *out = lsa_alloc(sz);
+    if (!out) {
+      return STATUS_NO_MEMORY;
+    }
+    BYTE *at = (BYTE *)(out + 1);
+    put_string(&out->Name, &at, rec->Name);
+    put_string(&out->FlatName, &at, rec->FlatName);
+    if (rec->SidLen) {
+      memcpy(at, rec->Sid, rec->SidLen);
+      out->Sid = at;
+    }
+    out->TrustDirection = rec->TrustDirection;
+    out->TrustType = rec->TrustType;
+    out->TrustAttributes = rec->TrustAttributes;
+    *buffer = out;
+    return STATUS_SUCCESS;
+  }
+  return STATUS_INVALID_INFO_CLASS;
+}
+
+static NTSTATUS set_trust_info_rec(
+  LSA_TRUST_RECORD *rec, ULONG info_class, PVOID buffer)
+{
+  if (!buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (info_class == 3) {
+    rec->PosixOffset = *(const ULONG *)buffer;
+    return STATUS_SUCCESS;
+  }
+  if (info_class == 6) {
+    const LSA_TRUST_INFO_EX_RAW *in = (const LSA_TRUST_INFO_EX_RAW *)buffer;
+    rec->TrustDirection = in->TrustDirection;
+    rec->TrustType = in->TrustType;
+    rec->TrustAttributes = in->TrustAttributes;
+    return STATUS_SUCCESS;
+  }
+  return STATUS_INVALID_INFO_CLASS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryInfoTrustedDomain(
+  LSA_HANDLE trust_handle, ULONG info_class, PVOID *buffer)
+{
+  LSA_TRUST_HANDLE *h = trust_of(trust_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  NTSTATUS st = query_trust_info_rec(h->Record, info_class, buffer);
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return st;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetInformationTrustedDomain(
+  LSA_HANDLE trust_handle, ULONG info_class, PVOID buffer)
+{
+  LSA_TRUST_HANDLE *h = trust_of(trust_handle);
+  if (!h) {
+    return STATUS_INVALID_HANDLE;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  NTSTATUS st = set_trust_info_rec(h->Record, info_class, buffer);
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return st;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryTrustedDomainInfo(
+  LSA_HANDLE policy, PSID sid, ULONG info_class, PVOID *buffer)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sid || !buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  LSA_TRUST_RECORD *rec = find_trust_by_sid_locked(sid);
+  NTSTATUS st = rec ? query_trust_info_rec(rec, info_class, buffer)
+                    : STATUS_OBJECT_NAME_NOT_FOUND;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return st;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetTrustedDomainInformation(
+  LSA_HANDLE policy, PSID sid, ULONG info_class, PVOID buffer)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sid || !buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  LSA_TRUST_RECORD *rec = find_trust_by_sid_locked(sid);
+  NTSTATUS st = rec ? set_trust_info_rec(rec, info_class, buffer)
+                    : STATUS_OBJECT_NAME_NOT_FOUND;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return st;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryTrustedDomainInfoByName(
+  LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG info_class, PVOID *buffer)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!name || !buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  LSA_TRUST_RECORD *rec = find_trust_by_name_locked(name);
+  NTSTATUS st = rec ? query_trust_info_rec(rec, info_class, buffer)
+                    : STATUS_OBJECT_NAME_NOT_FOUND;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return st;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetTrustedDomainInfoByName(
+  LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG info_class, PVOID buffer)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!name || !buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  LSA_TRUST_RECORD *rec = find_trust_by_name_locked(name);
+  NTSTATUS st = rec ? set_trust_info_rec(rec, info_class, buffer)
+                    : STATUS_OBJECT_NAME_NOT_FOUND;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return st;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryForestTrustInformation(
+  LSA_HANDLE policy, PLSA_UNICODE_STRING name, PVOID *ft_info)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!name || !ft_info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *ft_info = nullptr;
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  BOOL found = find_trust_by_name_locked(name) != nullptr;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return found ? STATUS_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryForestTrustInformation2(
+  LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG type, PVOID *ft_info)
+{
+  (void)type;
+  return LsaQueryForestTrustInformation(policy, name, ft_info);
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetForestTrustInformation(
+  LSA_HANDLE policy, PLSA_UNICODE_STRING name, PVOID ft_info,
+  BOOLEAN check_only, PVOID *collisions)
+{
+  (void)check_only;
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!name || !ft_info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (collisions) {
+    *collisions = nullptr;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  BOOL found = find_trust_by_name_locked(name) != nullptr;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return found ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetForestTrustInformation2(
+  LSA_HANDLE policy, PLSA_UNICODE_STRING name, ULONG type, PVOID ft_info,
+  BOOLEAN check_only, PVOID *collisions)
+{
+  (void)type;
+  return LsaSetForestTrustInformation(
+    policy, name, ft_info, check_only, collisions);
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryDomainInformationPolicy(
+  LSA_HANDLE policy, ULONG info_class, PVOID *buffer)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *buffer = nullptr;
+  if (info_class == 3) {
+    LSA_KERB_TICKET_INFO_RAW *out = lsa_alloc(sizeof(*out));
+    if (!out) {
+      return STATUS_NO_MEMORY;
+    }
+    AcquireSRWLockShared(&g_lsa_state_lock);
+    *out = g_lsa_kerb_info;
+    ReleaseSRWLockShared(&g_lsa_state_lock);
+    *buffer = out;
+    return STATUS_SUCCESS;
+  }
+  if (info_class == 2) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  return STATUS_INVALID_INFO_CLASS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetDomainInformationPolicy(
+  LSA_HANDLE policy, ULONG info_class, PVOID buffer)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (info_class == 3) {
+    AcquireSRWLockExclusive(&g_lsa_state_lock);
+    g_lsa_kerb_info = *(const LSA_KERB_TICKET_INFO_RAW *)buffer;
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    return STATUS_SUCCESS;
+  }
+  return STATUS_INVALID_INFO_CLASS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQuerySecurityObject(
+  LSA_HANDLE obj, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR *sd)
+{
+  if (!lsa_valid_any_handle(obj)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sd) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *sd = nullptr;
+
+  BYTE admin_sid[SECURITY_MAX_SID_SIZE];
+  AdvMakeSid(admin_sid, 5, 2, 32, 544);
+  SECURITY_DESCRIPTOR abs_sd;
+  InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION);
+  if (info & OWNER_SECURITY_INFORMATION) {
+    SetSecurityDescriptorOwner(&abs_sd, admin_sid, FALSE);
+  }
+  if (info & GROUP_SECURITY_INFORMATION) {
+    SetSecurityDescriptorGroup(&abs_sd, admin_sid, FALSE);
+  }
+  if (info & DACL_SECURITY_INFORMATION) {
+    SetSecurityDescriptorDacl(&abs_sd, TRUE, nullptr, FALSE);
+  }
+  DWORD len = 0;
+  MakeSelfRelativeSD(&abs_sd, nullptr, &len);
+  if (!len) {
+    return STATUS_UNSUCCESSFUL;
+  }
+  PSECURITY_DESCRIPTOR out = lsa_alloc(len);
+  if (!out) {
+    return STATUS_NO_MEMORY;
+  }
+  if (!MakeSelfRelativeSD(&abs_sd, out, &len)) {
+    AdvFree(out);
+    return STATUS_UNSUCCESSFUL;
+  }
+  *sd = out;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetSecurityObject(
+  LSA_HANDLE obj, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR sd)
+{
+  (void)info;
+  if (!lsa_valid_any_handle(obj)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!sd) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaClearAuditLog(LSA_HANDLE policy)
+{
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!is_administrator()) {
+    return STATUS_ACCESS_DENIED;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  g_lsa_kerb_info.Reserved.QuadPart++;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryCAPs(
+  PSID *cap_ids, ULONG cap_id_count, PVOID *caps, PULONG cap_count)
+{
+  if (!caps || !cap_count || (cap_id_count && !cap_ids)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *caps = nullptr;
+  *cap_count = 0;
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  ULONG matched = 0;
+  for (DWORD i = 0; i < LSA_MAX_CAPS; i++) {
+    if (!g_lsa_caps[i].Active) {
+      continue;
+    }
+    if (!cap_id_count) {
+      matched++;
+    }
+    else {
+      for (ULONG j = 0; j < cap_id_count; j++) {
+        if (cap_ids[j] &&
+            AdvSidEqual((const SID *)g_lsa_caps[i].Sid, cap_ids[j])) {
+          matched++;
+          break;
+        }
+      }
+    }
+  }
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  *cap_count = matched;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetCAPs(PVOID caps, ULONG cap_count, ULONG flags)
+{
+  (void)flags;
+  if (cap_count && !caps) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!is_administrator()) {
+    return STATUS_ACCESS_DENIED;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  if (!cap_count) {
+    memset(g_lsa_caps, 0, sizeof(g_lsa_caps));
+  }
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaGetAppliedCAPIDs(
+  PLSA_UNICODE_STRING system, PSID **cap_ids, PULONG count)
+{
+  if (!cap_ids || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *cap_ids = nullptr;
+  *count = 0;
+  if (system && system->Buffer && system->Length) {
+    WCHAR name[260];
+    copy_lsa_ustr_to_buf(system, name, RTL_NUMBER_OF(name));
+    if (!AdvIsLocalSystem(name)) {
+      return STATUS_RPC_SERVER_UNAVAILABLE_;
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaGetRemoteUserName(
+  PLSA_UNICODE_STRING system, PUNICODE_STRING *user, PUNICODE_STRING *domain)
+{
+  if (system && system->Buffer && system->Length) {
+    WCHAR name[260];
+    copy_lsa_ustr_to_buf(system, name, RTL_NUMBER_OF(name));
+    if (!AdvIsLocalSystem(name)) {
+      return STATUS_RPC_SERVER_UNAVAILABLE_;
+    }
+  }
+  return LsaGetUserName(user, domain);
+}
+
+ADVAPI NTSTATUS WINAPI LsaConfigureAutoLogonCredentials(void)
+{
+  if (!is_administrator()) {
+    return STATUS_ACCESS_DENIED;
+  }
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", 0,
+        KEY_READ, &key) == ERROR_SUCCESS) {
+    RegCloseKey(key);
+  }
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaDisableUserArso(PSID user_sid)
+{
+  if (user_sid && !AdvSidValid(user_sid)) {
+    return STATUS_INVALID_SID;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  g_lsa_arso_enabled = FALSE;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaEnableUserArso(PSID user_sid)
+{
+  if (user_sid && !AdvSidValid(user_sid)) {
+    return STATUS_INVALID_SID;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  g_lsa_arso_enabled = TRUE;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaIsUserArsoAllowed(PBOOLEAN allowed)
+{
+  if (!allowed) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *allowed = TRUE;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaIsUserArsoEnabled(PSID user_sid, PBOOLEAN enabled)
+{
+  if (!enabled) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (user_sid && !AdvSidValid(user_sid)) {
+    return STATUS_INVALID_SID;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  *enabled = g_lsa_arso_enabled;
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaGetDeviceRegistrationInfo(PVOID *info)
+{
+  if (!info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *info = nullptr;
+  return STATUS_NOT_FOUND;
+}
+
+ADVAPI NTSTATUS WINAPI LsaInvokeTrustScanner(
+  LSA_HANDLE policy, PVOID p2, PVOID p3, PVOID p4)
+{
+  (void)p2;
+  (void)p3;
+  (void)p4;
+  if (!policy_of(policy)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  ULONG count = 0;
+  for (LSA_TRUST_RECORD *r = g_lsa_trusts; r; r = r->Next) {
+    count++;
+  }
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return count ? STATUS_SUCCESS : STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaProfileDeleted(PSID user_sid)
+{
+  if (!user_sid || !AdvSidValid(user_sid)) {
+    return STATUS_INVALID_SID;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  g_lsa_arso_enabled = FALSE;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaPurgeLocalSystemAccessTable(void)
+{
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  memset(g_lsa_sysaccess, 0, sizeof(g_lsa_sysaccess));
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryLocalSystemAccess(PSID sid, PULONG access)
+{
+  if (!sid || !AdvSidValid(sid) || !access) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *access = 0;
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  BOOL found = FALSE;
+  for (DWORD i = 0; i < LSA_MAX_SYSACCESS; i++) {
+    if (g_lsa_sysaccess[i].Active &&
+        AdvSidEqual((const SID *)g_lsa_sysaccess[i].Sid, sid)) {
+      *access = g_lsa_sysaccess[i].Access;
+      found = TRUE;
+      break;
+    }
+  }
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  return found ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+ADVAPI NTSTATUS WINAPI LsaQueryLocalSystemAccessAll(PVOID *list)
+{
+  if (!list) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *list = nullptr;
+  PULONG out = lsa_alloc(sizeof(ULONG));
+  if (!out) {
+    return STATUS_NO_MEMORY;
+  }
+  AcquireSRWLockShared(&g_lsa_state_lock);
+  ULONG n = 0;
+  for (DWORD i = 0; i < LSA_MAX_SYSACCESS; i++) {
+    if (g_lsa_sysaccess[i].Active) {
+      n++;
+    }
+  }
+  ReleaseSRWLockShared(&g_lsa_state_lock);
+  *out = n;
+  *list = out;
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaSetLocalSystemAccess(const LSA_SYSACCESS_IN_RAW *in)
+{
+  if (!in || !in->Sid || !AdvSidValid(in->Sid)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_lsa_state_lock);
+  DWORD free_slot = LSA_MAX_SYSACCESS;
+  for (DWORD i = 0; i < LSA_MAX_SYSACCESS; i++) {
+    if (g_lsa_sysaccess[i].Active &&
+        AdvSidEqual((const SID *)g_lsa_sysaccess[i].Sid, in->Sid)) {
+      g_lsa_sysaccess[i].Access = in->Access;
+      ReleaseSRWLockExclusive(&g_lsa_state_lock);
+      return STATUS_SUCCESS;
+    }
+    if (!g_lsa_sysaccess[i].Active && free_slot == LSA_MAX_SYSACCESS) {
+      free_slot = i;
+    }
+  }
+  if (free_slot == LSA_MAX_SYSACCESS) {
+    ReleaseSRWLockExclusive(&g_lsa_state_lock);
+    return STATUS_NO_MEMORY;
+  }
+  g_lsa_sysaccess[free_slot].SidLen = AdvSidLength(in->Sid);
+  memcpy(
+    g_lsa_sysaccess[free_slot].Sid, in->Sid,
+    g_lsa_sysaccess[free_slot].SidLen);
+  g_lsa_sysaccess[free_slot].Access = in->Access;
+  g_lsa_sysaccess[free_slot].Active = TRUE;
+  ReleaseSRWLockExclusive(&g_lsa_state_lock);
+  return STATUS_SUCCESS;
+}
+
+ADVAPI NTSTATUS WINAPI LsaValidateProcUniqueLuid(PLUID luid)
+{
+  if (!luid || (!luid->LowPart && !luid->HighPart)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+

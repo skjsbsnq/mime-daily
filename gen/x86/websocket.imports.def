@@ -1,0 +1,12 @@
+LIBRARY websocket.dll
+EXPORTS
+    WebSocketAbortHandle@4 @1
+    WebSocketBeginClientHandshake@36 @2
+    WebSocketCompleteAction@12 @3
+    WebSocketCreateClientHandle@12 @4
+    WebSocketDeleteHandle@4 @5
+    WebSocketEndClientHandshake@24 @6
+    WebSocketGetAction@32 @7
+    WebSocketGetGlobalProperty@12 @8
+    WebSocketReceive@12 @9
+    WebSocketSend@16 @10

@@ -235,3 +235,75 @@ ADVAPI BOOL WINAPI CreateProcessWithLogonW(LPCWSTR user, LPCWSTR domain, LPCWSTR
         AdvSetError(error);
     return ok;
 }
+
+ADVAPI BOOL WINAPI LogonUserExExW(
+  LPCWSTR user, LPCWSTR domain, LPCWSTR password, DWORD type, DWORD provider,
+  PTOKEN_GROUPS extra_groups, PHANDLE token, PSID *sid, PVOID *profile,
+  LPDWORD profile_length, PQUOTA_LIMITS quota)
+{
+  (void)extra_groups;
+  return LogonUserExW(
+    user, domain, password, type, provider, token, sid, profile,
+    profile_length, quota);
+}
+
+ADVAPI DWORD WINAPI LogonSecondaryUserIntoSessionW(
+  LPCWSTR user, LPCWSTR domain, LPCWSTR password, DWORD flags, PHANDLE token)
+{
+  (void)flags;
+  if (!user || !token) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (!LogonUserW(
+        user, domain, password, LOGON32_LOGON_INTERACTIVE, 0, token)) {
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI LogoffSecondaryUserFromSessionW(HANDLE token)
+{
+  if (!token) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  NTSTATUS st = NtClose(token);
+  return NT_SUCCESS(st) ? ERROR_SUCCESS : RtlNtStatusToDosError(st);
+}
+
+ADVAPI DWORD WINAPI MSChapSrvChangePassword(
+  PWSTR server, PWSTR user, BOOLEAN lm_old_present, PVOID lm_old_owf,
+  PVOID lm_new_owf, PVOID nt_old_owf, PVOID nt_new_owf)
+{
+  (void)lm_old_present;
+  (void)lm_old_owf;
+  (void)lm_new_owf;
+  if (!user || !*user || !nt_old_owf || !nt_new_owf) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (server && *server && !AdvIsLocalSystem(server)) {
+    return ERROR_BAD_NETPATH;
+  }
+  if (!is_session_user(user, nullptr)) {
+    return ERROR_LOGON_FAILURE;
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI MSChapSrvChangePassword2(
+  PWSTR server, PWSTR user, PVOID new_nt_enc, PVOID old_nt_hash_enc,
+  BOOLEAN lm_present, PVOID new_lm_enc, PVOID old_lm_hash_enc)
+{
+  (void)lm_present;
+  (void)new_lm_enc;
+  (void)old_lm_hash_enc;
+  if (!user || !*user || !new_nt_enc || !old_nt_hash_enc) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  if (server && *server && !AdvIsLocalSystem(server)) {
+    return ERROR_BAD_NETPATH;
+  }
+  if (!is_session_user(user, nullptr)) {
+    return ERROR_LOGON_FAILURE;
+  }
+  return ERROR_SUCCESS;
+}

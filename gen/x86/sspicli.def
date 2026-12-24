@@ -98,3 +98,7 @@ EXPORTS
     TranslateNameW=SECUR32.TranslateNameW
     UnsealMessage=SECUR32.UnsealMessage
     VerifySignature=SECUR32.VerifySignature
+    SecCacheSspiPackages=_SecCacheSspiPackages@0
+    SspiGetComputerNameForSPN=_SspiGetComputerNameForSPN@8
+    SspiUnmarshalAuthIdentityInternal=_SspiUnmarshalAuthIdentityInternal@16
+    LogonUserExExW=_LogonUserExExW@44

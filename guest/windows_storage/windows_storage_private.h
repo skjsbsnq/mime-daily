@@ -3,10 +3,15 @@
 #define MIME_WINDOWS_STORAGE_PRIVATE_H
 
 #include <mime/win32/shobjidl.h>
+#include <mime/win32/shlfolder.h>
 #include <mime/win32/shellapi.h>
 #include <mime/win32/shlwapi.h>
 #include <mime/win32/winnls.h>
 #include <rtl.h>
+
+SHSTDAPI BOOL WINAPI IsUserAnAdmin(void);
+SHSTDAPI void WINAPI SHAddToRecentDocs(UINT flags, const void *pv);
+DECLSPEC_EXPORT DWORD *WINAPI Global_WindowsStorage_tlsIconCache(void);
 
 /* the shortcut file header. */
 #define LNK_HEADER_SIZE 0x4C

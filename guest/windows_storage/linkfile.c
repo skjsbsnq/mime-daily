@@ -522,3 +522,196 @@ BYTE *LkInfoCreate(LPCWSTR path, DWORD *info_size)
     *info_size = total;
     return info;
 }
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateItemFromLink(
+  IShellLinkW *link, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!link || !riid) {
+    return E_INVALIDARG;
+  }
+
+  PIDLIST_ABSOLUTE pidl = nullptr;
+  HRESULT hr = link->lpVtbl->GetIDList(link, &pidl);
+  if (SUCCEEDED(hr) && pidl) {
+    hr = SHCreateItemFromIDList(pidl, riid, ppv);
+    ILFree(pidl);
+    return hr;
+  }
+
+  WCHAR path[MAX_PATH];
+  hr = link->lpVtbl->GetPath(link, path, MAX_PATH, nullptr, 0);
+  if (SUCCEEDED(hr) && path[0]) {
+    return SHCreateItemFromParsingName(path, nullptr, riid, ppv);
+  }
+  return E_FAIL;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateLinkFromItem(
+  DWORD flags, IShellItem *item, DWORD show_cmd, DWORD reserved, REFIID riid,
+  void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!item || !riid) {
+    return E_INVALIDARG;
+  }
+
+  IShellLinkW *link = nullptr;
+  HRESULT hr = LinkCreate(nullptr, &IID_IShellLinkW, (void **)&link);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  PIDLIST_ABSOLUTE pidl = nullptr;
+  if (SUCCEEDED(SHGetIDListFromObject((IUnknown *)item, &pidl)) && pidl) {
+    link->lpVtbl->SetIDList(link, pidl);
+    ILFree(pidl);
+  }
+  else {
+    LPWSTR path = nullptr;
+    if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH,
+                                               &path)) &&
+        path) {
+      link->lpVtbl->SetPath(link, path);
+      CoTaskMemFree(path);
+    }
+  }
+  if (show_cmd) {
+    link->lpVtbl->SetShowCmd(link, (int)show_cmd);
+  }
+
+  hr = link->lpVtbl->QueryInterface(link, riid, ppv);
+  link->lpVtbl->Release(link);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateLinkToPidl(
+  PCIDLIST_ABSOLUTE pidl, PCWSTR dir, PWSTR out_path, UINT cch, DWORD flags)
+{
+  if (!pidl || !dir) {
+    return E_INVALIDARG;
+  }
+
+  IShellLinkW *link = nullptr;
+  HRESULT hr = LinkCreate(nullptr, &IID_IShellLinkW, (void **)&link);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  link->lpVtbl->SetIDList(link, pidl);
+
+  WCHAR target[MAX_PATH] = L"Shortcut";
+  SHGetPathFromIDListW(pidl, target);
+  PCWSTR base = PathFindFileNameW(target);
+  WCHAR link_path[MAX_PATH];
+  _snwprintf(link_path, MAX_PATH, L"%ls\\%ls.lnk", dir,
+             base && base[0] ? base : L"Shortcut");
+  link_path[MAX_PATH - 1] = 0;
+
+  IPersistFile *pf = nullptr;
+  hr = link->lpVtbl->QueryInterface(link, &IID_IPersistFile, (void **)&pf);
+  if (SUCCEEDED(hr) && pf) {
+    hr = pf->lpVtbl->Save(pf, link_path, TRUE);
+    pf->lpVtbl->Release(pf);
+  }
+  link->lpVtbl->Release(link);
+  if (SUCCEEDED(hr) && out_path && cch) {
+    lstrcpynW(out_path, link_path, (int)cch);
+  }
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI BuildUniqueLinkName(
+  PCWSTR target, PCWSTR dir, BOOL prefix, PWSTR out_path, UINT cch)
+{
+  if (!target || !dir || !out_path || !cch) {
+    return E_INVALIDARG;
+  }
+  typedef BOOL(WINAPI *NEW_LINK_FN)(LPCWSTR, LPCWSTR, LPWSTR, BOOL *, UINT);
+  HMODULE sh = GetModuleHandleW(L"shell32.dll");
+  NEW_LINK_FN fn =
+    sh ? (NEW_LINK_FN)(void *)GetProcAddress(sh, "SHGetNewLinkInfoW") : nullptr;
+  if (fn) {
+    WCHAR tmp[MAX_PATH];
+    BOOL copy = FALSE;
+    if (fn(target, dir, tmp, &copy, prefix ? 2u : 0u)) {
+      lstrcpynW(out_path, tmp, (int)cch);
+      return S_OK;
+    }
+  }
+  PCWSTR base = PathFindFileNameW(target);
+  _snwprintf(out_path, cch, L"%ls\\%ls.lnk", dir,
+             base && base[0] ? base : L"Shortcut");
+  out_path[cch - 1] = 0;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SetLinkFlags(
+  IShellLinkW *link, DWORD mask, DWORD flags)
+{
+  if (!link) {
+    return E_INVALIDARG;
+  }
+  IShellLinkDataList *dl = nullptr;
+  HRESULT hr = link->lpVtbl->QueryInterface(
+    link, &IID_IShellLinkDataList, (void **)&dl);
+  if (FAILED(hr) || !dl) {
+    return hr;
+  }
+  DWORD cur = 0;
+  dl->lpVtbl->GetFlags(dl, &cur);
+  cur = (cur & ~mask) | (flags & mask);
+  hr = dl->lpVtbl->SetFlags(dl, cur);
+  dl->lpVtbl->Release(dl);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SerializeLinkToText(
+  IShellLinkW *link, PWSTR *out_text)
+{
+  if (!out_text) {
+    return E_POINTER;
+  }
+  *out_text = nullptr;
+  if (!link) {
+    return E_INVALIDARG;
+  }
+  WCHAR path[MAX_PATH] = {0};
+  HRESULT hr = link->lpVtbl->GetPath(link, path, MAX_PATH, nullptr, 0);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  SIZE_T bytes = (wcslen(path) + 1) * sizeof(WCHAR);
+  *out_text = CoTaskMemAlloc(bytes);
+  if (!*out_text) {
+    return E_OUTOFMEMORY;
+  }
+  memcpy(*out_text, path, bytes);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI DeserializeTextToLink(
+  PCWSTR text, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!text || !riid) {
+    return E_INVALIDARG;
+  }
+  IShellLinkW *link = nullptr;
+  HRESULT hr = LinkCreate(nullptr, &IID_IShellLinkW, (void **)&link);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  link->lpVtbl->SetPath(link, text);
+  hr = link->lpVtbl->QueryInterface(link, riid, ppv);
+  link->lpVtbl->Release(link);
+  return hr;
+}

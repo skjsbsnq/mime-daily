@@ -233,5 +233,214 @@ SHSTDAPI BOOL WINAPI Shell_GetImageLists(struct _IMAGELIST **large, struct _IMAG
 
 SHSTDAPI BOOL WINAPI FileIconInit(BOOL restore)
 {
-    return TRUE;
+  HIMAGELIST large = ShSystemList(SHIL_LARGE);
+  HIMAGELIST small = ShSystemList(SHIL_SMALL);
+  return large != nullptr && small != nullptr;
+}
+
+SHSTDAPI int WINAPI Shell_GetCachedImageIndexW(
+  LPCWSTR icon_path, int icon_index, UINT flags)
+{
+  if (!icon_path || !icon_path[0]) {
+    return -1;
+  }
+
+  SH_ICON_SOURCE src;
+  memset(&src, 0, sizeof(src));
+  src.Stock = -1;
+  src.Index = icon_index;
+  src.Fallback = SIID_DOCNOASSOC;
+  lstrcpynW(src.Path, icon_path, MAX_PATH);
+  return ShSystemIconIndex(&src, 0);
+}
+
+SHSTDAPI int WINAPI Shell_GetCachedImageIndexA(
+  LPCSTR icon_path, int icon_index, UINT flags)
+{
+  if (!icon_path || !icon_path[0]) {
+    return -1;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (!MultiByteToWideChar(CP_ACP, 0, icon_path, -1, wide, MAX_PATH)) {
+    return -1;
+  }
+  return Shell_GetCachedImageIndexW(wide, icon_index, flags);
+}
+
+SHSTDAPI int WINAPI Shell_GetCachedImageIndex(
+  LPCWSTR icon_path, int icon_index, UINT flags)
+{
+  return Shell_GetCachedImageIndexW(icon_path, icon_index, flags);
+}
+
+SHSTDAPI int WINAPI SHMapPIDLToSystemImageListIndex(
+  IShellFolder *folder, PCUITEMID_CHILD pidl, int *index_sel)
+{
+  SH_ICON_SOURCE src;
+  SH_ICON_SOURCE open_src;
+  ShIconSourceStock(SIID_DOCNOASSOC, &src);
+  ShIconSourceStock(SIID_DOCNOASSOC, &open_src);
+
+  if (folder && pidl) {
+    IExtractIconW *ext = nullptr;
+    PCUITEMID_CHILD arr[1] = {pidl};
+    if (SUCCEEDED(folder->lpVtbl->GetUIObjectOf(
+          folder, nullptr, 1, arr, &IID_IExtractIconW, nullptr,
+          (void **)&ext)) &&
+        ext) {
+      WCHAR path[MAX_PATH];
+      int idx = 0;
+      UINT flags = 0;
+      if (SUCCEEDED(ext->lpVtbl->GetIconLocation(
+            ext, 0, path, MAX_PATH, &idx, &flags)) &&
+          path[0]) {
+        memset(&src, 0, sizeof(src));
+        src.Stock = -1;
+        src.Index = idx;
+        src.Fallback = SIID_DOCNOASSOC;
+        lstrcpynW(src.Path, path, MAX_PATH);
+      }
+      if (index_sel &&
+          SUCCEEDED(ext->lpVtbl->GetIconLocation(
+            ext, GIL_OPENICON, path, MAX_PATH, &idx, &flags)) &&
+          path[0]) {
+        memset(&open_src, 0, sizeof(open_src));
+        open_src.Stock = -1;
+        open_src.Index = idx;
+        open_src.Fallback = SIID_DOCNOASSOC;
+        lstrcpynW(open_src.Path, path, MAX_PATH);
+      }
+      else {
+        open_src = src;
+      }
+      ext->lpVtbl->Release(ext);
+    }
+    else {
+      LPWSTR name = nullptr;
+      if (SUCCEEDED(ShDisplayText(folder, pidl, SHGDN_FORPARSING, &name)) &&
+          name) {
+        DWORD attr = GetFileAttributesW(name);
+        BOOL disk = (attr != INVALID_FILE_ATTRIBUTES);
+        ShIconSourceForPath(name, disk ? attr : 0, disk, FALSE, &src);
+        ShIconSourceForPath(name, disk ? attr : 0, disk, TRUE, &open_src);
+        CoTaskMemFree(name);
+      }
+    }
+  }
+
+  int normal = ShSystemIconIndex(&src, 0);
+  if (index_sel) {
+    *index_sel = ShSystemIconIndex(&open_src, 0);
+  }
+  return normal;
+}
+
+SHSTDAPI void WINAPI SHUpdateImageW(
+  LPCWSTR hash_item, int index, UINT flags, int image_index)
+{
+  if (!hash_item) {
+    return;
+  }
+
+  int idx = image_index;
+  if (idx < 0) {
+    idx = Shell_GetCachedImageIndexW(hash_item, index, flags);
+  }
+  if (idx >= 0) {
+    DWORD val = (DWORD)idx;
+    SHChangeNotify(SHCNE_UPDATEIMAGE, SHCNF_DWORD, &val, nullptr);
+  }
+}
+
+SHSTDAPI void WINAPI SHUpdateImageA(
+  LPCSTR hash_item, int index, UINT flags, int image_index)
+{
+  if (!hash_item) {
+    return;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (MultiByteToWideChar(CP_ACP, 0, hash_item, -1, wide, MAX_PATH) > 0) {
+    SHUpdateImageW(wide, index, flags, image_index);
+  }
+}
+
+SHSTDAPI int WINAPI SHHandleUpdateImage(PCIDLIST_ABSOLUTE pidl_extra)
+{
+  if (!pidl_extra) {
+    return -1;
+  }
+
+  const BYTE *raw = (const BYTE *)pidl_extra;
+  USHORT cb = *(const USHORT *)raw;
+  if (cb >= 6) {
+    return *(const int *)(raw + 2);
+  }
+  return -1;
+}
+
+SHSTDAPI int WINAPI SHELL32_LookupBackIconIndex(
+  LPCWSTR path, int index, UINT flags)
+{
+  return Shell_GetCachedImageIndexW(path, index, flags);
+}
+
+SHSTDAPI int WINAPI SHELL32_LookupFrontIconIndex(
+  LPCWSTR path, int index, UINT flags)
+{
+  return Shell_GetCachedImageIndexW(path, index, flags);
+}
+
+SHSTDAPI int WINAPI SHELL32_AddToBackIconTable(LPCWSTR path, int index)
+{
+  return Shell_GetCachedImageIndexW(path, index, 0);
+}
+
+SHSTDAPI int WINAPI SHELL32_AddToFrontIconTable(
+  LPCWSTR path, int index, UINT flags, int back_idx)
+{
+  return Shell_GetCachedImageIndexW(path, index, flags);
+}
+
+SHSTDAPI void WINAPI SHELL32_PurgeSystemIcon(int index)
+{
+  if (index >= 0) {
+    DWORD val = (DWORD)index;
+    SHChangeNotify(SHCNE_UPDATEIMAGE, SHCNF_DWORD, &val, nullptr);
+  }
+}
+
+SHSTDAPI HRESULT WINAPI SHELL32_RefreshOverlayImages(void)
+{
+  SHChangeNotify(SHCNE_UPDATEIMAGE, SHCNF_DWORD, nullptr, nullptr);
+  return S_OK;
+}
+
+SHSTDAPI int WINAPI SHELL32_SHAddSparseIcon(
+  LPCWSTR path, int index, UINT flags)
+{
+  return Shell_GetCachedImageIndexW(path, index, flags);
+}
+
+SHSTDAPI BOOL WINAPI SHELL32_IconCacheCreate(void)
+{
+  return FileIconInit(FALSE);
+}
+
+SHSTDAPI void WINAPI SHELL32_IconCacheDestroy(HANDLE unused)
+{
+  AcquireSRWLockExclusive(&g_lock);
+  g_count = 0;
+  ReleaseSRWLockExclusive(&g_lock);
+}
+
+SHSTDAPI void WINAPI SHELL32_IconCacheHandleAssociationChanged(void)
+{
+  SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+}
+
+SHSTDAPI BOOL WINAPI SHELL32_IconCacheRestore(BOOL restore)
+{
+  return FileIconInit(restore);
 }

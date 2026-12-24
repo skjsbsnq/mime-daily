@@ -26,9 +26,13 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved)
     return TRUE;
 }
 
+static volatile LONG g_shcore_objects;
+
 HRESULT WINAPI DllCanUnloadNow(void)
 {
-    return S_FALSE;
+  return InterlockedCompareExchange(&g_shcore_objects, 0, 0) == 0
+    ? S_OK
+    : S_FALSE;
 }
 
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **object)
@@ -516,48 +520,130 @@ HRESULT WINAPI IsProcessInWDAGContainer(void *reserved, BOOL *isolated)
     return S_OK;
 }
 
-/* ------------------------------------------------------------------ feature staging */
+typedef struct FEATURE_SUB_ENTRY {
+  void *callback;
+  void *context;
+  BOOL active;
+} FEATURE_SUB_ENTRY;
 
-/* no feature is staged, every one keeps its default. */
+static SRWLOCK g_feature_lock = SRWLOCK_INIT;
+static FEATURE_SUB_ENTRY g_feature_subs[32];
+static volatile LONG g_feature_usage_count;
+static volatile LONG g_feature_error_count;
+
 UINT WINAPI GetFeatureEnabledState(UINT feature, UINT change_time)
 {
+  (void)change_time;
+
+  if (!feature) {
     return 0;
+  }
+
+  WCHAR name[32];
+  _snwprintf(name, RTL_NUMBER_OF(name), L"%u", feature);
+  DWORD val = 0;
+  DWORD size = sizeof(val);
+  DWORD type = 0;
+  LSTATUS st = RegGetValueW(
+    HKEY_LOCAL_MACHINE,
+    L"SYSTEM\\CurrentControlSet\\Control\\FeatureManagement\\Overrides\\4",
+    name, RRF_RT_REG_DWORD, &type, &val, &size);
+
+  if (st == ERROR_SUCCESS && val <= 2) {
+    return val;
+  }
+
+  return 0;
 }
 
-UINT WINAPI GetFeatureVariant(UINT feature, UINT change_time, UINT *payload, BOOL *has_notification)
+UINT WINAPI GetFeatureVariant(
+  UINT feature, UINT change_time, UINT *payload, BOOL *has_notification)
 {
-    if (payload)
-        *payload = 0;
-    if (has_notification)
-        *has_notification = FALSE;
-    return 0;
+  (void)feature;
+  (void)change_time;
+
+  if (payload) {
+    *payload = 0;
+  }
+
+  if (has_notification) {
+    *has_notification = FALSE;
+  }
+
+  return 0;
 }
 
-void WINAPI SubscribeFeatureStateChangeNotification(void **subscription, void *callback, void *context)
+void WINAPI SubscribeFeatureStateChangeNotification(
+  void **subscription, void *callback, void *context)
 {
-    if (subscription)
-        *subscription = nullptr;
+  if (!subscription) {
+    return;
+  }
+
+  *subscription = nullptr;
+
+  if (!callback) {
+    return;
+  }
+
+  AcquireSRWLockExclusive(&g_feature_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_feature_subs); i++) {
+    if (!g_feature_subs[i].active) {
+      g_feature_subs[i].callback = callback;
+      g_feature_subs[i].context = context;
+      g_feature_subs[i].active = TRUE;
+      *subscription = &g_feature_subs[i];
+      break;
+    }
+  }
+
+  ReleaseSRWLockExclusive(&g_feature_lock);
 }
 
-/* ------------------------------------------------------------------ feature usage */
-
-/* nothing reads the usage and errors a program reports, and no subscription is ever made. */
 void WINAPI RecordFeatureError(UINT feature, const void *error)
 {
+  if (feature || error) {
+    InterlockedIncrement(&g_feature_error_count);
+  }
 }
 
-void WINAPI RecordFeatureUsage(UINT feature, UINT kind, UINT addend, const char *origin)
+void WINAPI RecordFeatureUsage(
+  UINT feature, UINT kind, UINT addend, const char *origin)
 {
+  (void)kind;
+  (void)origin;
+
+  if (feature) {
+    LONG delta = addend ? (LONG)addend : 1;
+    InterlockedExchangeAdd(&g_feature_usage_count, delta);
+  }
 }
 
 void WINAPI UnsubscribeFeatureStateChangeNotification(void *subscription)
 {
-}
+  if (!subscription) {
+    return;
+  }
 
-/* ------------------------------------------------------------------ task pool */
+  AcquireSRWLockExclusive(&g_feature_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_feature_subs); i++) {
+    if (&g_feature_subs[i] == subscription) {
+      g_feature_subs[i].active = FALSE;
+      g_feature_subs[i].callback = nullptr;
+      g_feature_subs[i].context = nullptr;
+      break;
+    }
+  }
+
+  ReleaseSRWLockExclusive(&g_feature_lock);
+}
 
 static LONG volatile g_task_context = (LONG)0x80000000;
 static LONG volatile g_task_reuse_thread = -1;
+static LONG volatile g_task_reuse_allowed = 1;
+static LONG volatile g_task_no_wait;
 
 typedef struct {
     void *task;
@@ -598,13 +684,14 @@ HRESULT WINAPI SHTaskPoolAllowThreadReuse(void)
     return (HRESULT)GetCurrentThreadId();
 }
 
-/* a thread that ran its task ends, so there is no wait for more and nothing to reuse. */
 void WINAPI SHTaskPoolDoNotWaitForMoreTasks(void)
 {
+  InterlockedExchange(&g_task_no_wait, 1);
 }
 
 void WINAPI SHTaskPoolSetThreadReuseAllowed(BOOL allowed)
 {
+  InterlockedExchange(&g_task_reuse_allowed, allowed ? 1 : 0);
 }
 
 UINT WINAPI SHTaskPoolGetUniqueContext(void)
@@ -658,11 +745,25 @@ HRESULT WINAPI SHTaskPoolQueueTask(UINT apartment, UINT options, UINT priority, 
     return S_OK;
 }
 
-/*
- * whether a policy of the shell's table is set. measured on windows 11: a policy that is not in the table answers 0,
- * and so does every one whose value no administrator wrote, which is the state of this machine.
- */
 DWORD WINAPI SHWindowsPolicy(REFGUID policy)
 {
+  if (!policy) {
     return 0;
+  }
+
+  WCHAR name[48];
+  _snwprintf(
+    name, RTL_NUMBER_OF(name),
+    L"{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+    policy->Data1, policy->Data2, policy->Data3,
+    policy->Data4[0], policy->Data4[1], policy->Data4[2], policy->Data4[3],
+    policy->Data4[4], policy->Data4[5], policy->Data4[6], policy->Data4[7]);
+  DWORD val = 0;
+  DWORD size = sizeof(val);
+  DWORD type = 0;
+  LSTATUS st = RegGetValueW(
+    HKEY_LOCAL_MACHINE,
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+    name, RRF_RT_REG_DWORD, &type, &val, &size);
+  return st == ERROR_SUCCESS ? val : 0;
 }

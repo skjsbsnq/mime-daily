@@ -7,6 +7,17 @@
 #include "mime_svc_nt.h"
 
 void MimeMapViewOfSection32(void);
+void NtQueryTimer(void);
+void NtSetEventEx(void);
+void NtSetEventBoostPriority(void);
+void NtWaitForMultipleObjects32(void);
+void NtGetCurrentProcessorNumberEx(void);
+void NtCompareObjects(void);
+void NtCreateDirectoryObjectEx(void);
+void NtSetInformationSymbolicLink(void);
+void NtMakePermanentObject(void);
+void NtAlertThreadByThreadIdEx(void);
+void NtPrivilegeCheck(void);
 void NtAlpcCreatePort(void);
 void NtAlpcConnectPort(void);
 void NtAlpcConnectPortEx(void);
@@ -947,4 +958,15 @@ void KiInitializeSystemServices(void)
     KiRegisterService(MIME_SVC_NtWaitForWorkViaWorkerFactory, (void *)NtWaitForWorkViaWorkerFactory, STACK_ARGS(5));
     KiRegisterService(MIME_SVC_NtSetInformationKey, (void *)NtSetInformationKey, STACK_ARGS(4));
     KiRegisterService(MIME_SVC_MimeMapViewOfSection32, (void *)MimeMapViewOfSection32, STACK_ARGS(2));
+    KiRegisterService(MIME_SVC_NtQueryTimer, (void *)NtQueryTimer, STACK_ARGS(5));
+    KiRegisterService(MIME_SVC_NtSetEventEx, (void *)NtSetEventEx, STACK_ARGS(3));
+    KiRegisterService(MIME_SVC_NtSetEventBoostPriority, (void *)NtSetEventBoostPriority, STACK_ARGS(1));
+    KiRegisterService(MIME_SVC_NtWaitForMultipleObjects32, (void *)NtWaitForMultipleObjects32, STACK_ARGS(5));
+    KiRegisterService(MIME_SVC_NtGetCurrentProcessorNumberEx, (void *)NtGetCurrentProcessorNumberEx, STACK_ARGS(1));
+    KiRegisterService(MIME_SVC_NtCompareObjects, (void *)NtCompareObjects, STACK_ARGS(2));
+    KiRegisterService(MIME_SVC_NtCreateDirectoryObjectEx, (void *)NtCreateDirectoryObjectEx, STACK_ARGS(5));
+    KiRegisterService(MIME_SVC_NtSetInformationSymbolicLink, (void *)NtSetInformationSymbolicLink, STACK_ARGS(4));
+    KiRegisterService(MIME_SVC_NtMakePermanentObject, (void *)NtMakePermanentObject, STACK_ARGS(1));
+    KiRegisterService(MIME_SVC_NtAlertThreadByThreadIdEx, (void *)NtAlertThreadByThreadIdEx, STACK_ARGS(2));
+    KiRegisterService(MIME_SVC_NtPrivilegeCheck, (void *)NtPrivilegeCheck, STACK_ARGS(3));
 }

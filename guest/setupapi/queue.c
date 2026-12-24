@@ -691,3 +691,823 @@ SETUPAPI BOOL WINAPI SetupIterateCabinetA(PCSTR cabinet, DWORD reserved, PSP_FIL
     SetupFree(wide);
     return ok;
 }
+
+/* --------------------------- queue queries, scan, indirect & prompts */
+
+#define FILEOP_COPY_Q 0u
+#define FILEOP_RENAME_Q 1u
+#define FILEOP_DELETE_Q 2u
+#define FILEOP_BACKUP_Q 3u
+
+#define SPQ_SCAN_FILE_PRESENCE 0x00000001u
+#define SPQ_SCAN_USE_CALLBACK 0x00000004u
+#define SPQ_SCAN_USE_CALLBACKEX 0x00000008u
+#define SPQ_SCAN_PRUNE_COPY_QUEUE 0x00000020u
+
+#define DPROMPT_SUCCESS 0u
+#define DPROMPT_CANCEL 1u
+#define DPROMPT_SKIPFILE 2u
+
+typedef struct _SP_FILE_COPY_PARAMS_W_EX {
+  DWORD cbSize;
+  HSPFILEQ QueueHandle;
+  PCWSTR SourceRootPath;
+  PCWSTR SourcePath;
+  PCWSTR SourceFilename;
+  PCWSTR SourceDescription;
+  PCWSTR SourceTagfile;
+  PCWSTR TargetDirectory;
+  PCWSTR TargetFilename;
+  DWORD CopyStyle;
+  HINF LayoutInf;
+  PCWSTR SecurityDescriptor;
+} SP_FILE_COPY_PARAMS_W_EX;
+
+typedef struct _SP_FILE_COPY_PARAMS_A_EX {
+  DWORD cbSize;
+  HSPFILEQ QueueHandle;
+  PCSTR SourceRootPath;
+  PCSTR SourcePath;
+  PCSTR SourceFilename;
+  PCSTR SourceDescription;
+  PCSTR SourceTagfile;
+  PCSTR TargetDirectory;
+  PCSTR TargetFilename;
+  DWORD CopyStyle;
+  HINF LayoutInf;
+  PCSTR SecurityDescriptor;
+} SP_FILE_COPY_PARAMS_A_EX;
+
+typedef struct _SP_BACKUP_QUEUE_PARAMS_W_EX {
+  DWORD cbSize;
+  WCHAR FullInfPath[MAX_PATH];
+  INT FilenameOffset;
+  WCHAR ReinstallInstance[MAX_PATH];
+} SP_BACKUP_QUEUE_PARAMS_W_EX;
+
+typedef struct _SP_BACKUP_QUEUE_PARAMS_A_EX {
+  DWORD cbSize;
+  CHAR FullInfPath[MAX_PATH];
+  INT FilenameOffset;
+  CHAR ReinstallInstance[MAX_PATH];
+} SP_BACKUP_QUEUE_PARAMS_A_EX;
+
+SETUPAPI BOOL WINAPI SetupCommitFileQueue(
+  HWND owner,
+  HSPFILEQ queue,
+  PSP_FILE_CALLBACK_A handler,
+  PVOID context
+) {
+  return SetupCommitFileQueueA(owner, queue, handler, context);
+}
+
+SETUPAPI UINT WINAPI SetupDefaultQueueCallback(
+  PVOID context,
+  UINT notification,
+  UINT_PTR param1,
+  UINT_PTR param2
+) {
+  return SetupDefaultQueueCallbackA(context, notification, param1, param2);
+}
+
+SETUPAPI BOOL WINAPI SetupGetFileQueueCount(
+  HSPFILEQ queue,
+  UINT subqueue,
+  PUINT count
+) {
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  if (!count) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  QUEUE_KIND wanted;
+  if (subqueue == FILEOP_COPY_Q) {
+    wanted = QUEUE_COPY;
+  }
+  else if (subqueue == FILEOP_RENAME_Q) {
+    wanted = QUEUE_RENAME;
+  }
+  else if (subqueue == FILEOP_DELETE_Q) {
+    wanted = QUEUE_DELETE;
+  }
+  else if (subqueue == FILEOP_BACKUP_Q) {
+    *count = 0;
+    return TRUE;
+  }
+  else {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UINT total = 0;
+  for (ULONG i = 0; i < q->Count; i++) {
+    if (q->Items[i].Kind == wanted) {
+      total++;
+    }
+  }
+
+  *count = total;
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupGetFileQueueFlags(HSPFILEQ queue, PDWORD flags)
+{
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  if (!flags) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  *flags = q->Flags;
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupSetFileQueueFlags(
+  HSPFILEQ queue,
+  DWORD mask,
+  DWORD flags
+) {
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  q->Flags = (q->Flags & ~mask) | (flags & mask);
+  return TRUE;
+}
+
+SETUPAPI DWORD WINAPI pSetupGetQueueFlags(HSPFILEQ queue)
+{
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  return q ? q->Flags : 0;
+}
+
+SETUPAPI BOOL WINAPI pSetupSetQueueFlags(HSPFILEQ queue, DWORD flags)
+{
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  q->Flags = flags;
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupQueueCopyIndirectW(
+  SP_FILE_COPY_PARAMS_W_EX *params
+) {
+  if (!params ||
+      (params->cbSize != sizeof(SP_FILE_COPY_PARAMS_W_EX) &&
+       params->cbSize != sizeof(SP_FILE_COPY_PARAMS_W_EX) - sizeof(PCWSTR))) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  return SetupQueueCopyW(
+    params->QueueHandle,
+    params->SourceRootPath,
+    params->SourcePath,
+    params->SourceFilename,
+    params->SourceDescription,
+    params->SourceTagfile,
+    params->TargetDirectory,
+    params->TargetFilename,
+    params->CopyStyle
+  );
+}
+
+SETUPAPI BOOL WINAPI SetupQueueCopyIndirectA(
+  SP_FILE_COPY_PARAMS_A_EX *params
+) {
+  if (!params ||
+      (params->cbSize != sizeof(SP_FILE_COPY_PARAMS_A_EX) &&
+       params->cbSize != sizeof(SP_FILE_COPY_PARAMS_A_EX) - sizeof(PCSTR))) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  return SetupQueueCopyA(
+    params->QueueHandle,
+    params->SourceRootPath,
+    params->SourcePath,
+    params->SourceFilename,
+    params->SourceDescription,
+    params->SourceTagfile,
+    params->TargetDirectory,
+    params->TargetFilename,
+    params->CopyStyle
+  );
+}
+
+SETUPAPI BOOL WINAPI SetupQueueDefaultCopyW(
+  HSPFILEQ queue,
+  HINF inf,
+  PCWSTR source_root,
+  PCWSTR source_filename,
+  PCWSTR target_filename,
+  DWORD copy_style
+) {
+  if (!SetupQueueOf(queue) || !SetupInfOf(inf) || !source_filename) {
+    if (GetLastError() == ERROR_SUCCESS) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+    }
+
+    return FALSE;
+  }
+
+  WCHAR target_dir[MAX_PATH] = {0};
+  if (!SetupGetTargetPathW(
+        inf, nullptr, nullptr, target_dir, RTL_NUMBER_OF(target_dir), nullptr
+      )) {
+    GetSystemDirectoryW(target_dir, RTL_NUMBER_OF(target_dir));
+  }
+
+  WCHAR src_sub[MAX_PATH] = {0};
+  UINT src_id = 0;
+  SetupGetSourceFileLocationW(
+    inf, nullptr, source_filename, &src_id,
+    src_sub, RTL_NUMBER_OF(src_sub), nullptr
+  );
+
+  return SetupQueueCopyW(
+    queue, source_root, src_sub[0] ? src_sub : nullptr,
+    source_filename, nullptr, nullptr,
+    target_dir, target_filename ? target_filename : source_filename,
+    copy_style
+  );
+}
+
+SETUPAPI BOOL WINAPI SetupQueueDefaultCopyA(
+  HSPFILEQ queue,
+  HINF inf,
+  PCSTR source_root,
+  PCSTR source_filename,
+  PCSTR target_filename,
+  DWORD copy_style
+) {
+  WCHAR rbuf[260], sbuf[260], tbuf[260];
+  PWSTR root_w = SetupAnsiToWideBuf(source_root, rbuf, RTL_NUMBER_OF(rbuf));
+  PWSTR src_w = SetupAnsiToWideBuf(source_filename, sbuf, RTL_NUMBER_OF(sbuf));
+  PWSTR dst_w = SetupAnsiToWideBuf(target_filename, tbuf, RTL_NUMBER_OF(tbuf));
+
+  BOOL ok = SetupQueueDefaultCopyW(
+    queue, inf, root_w, src_w, dst_w, copy_style
+  );
+
+  SetupFreeWideBuf(root_w, rbuf);
+  SetupFreeWideBuf(src_w, sbuf);
+  SetupFreeWideBuf(dst_w, tbuf);
+  return ok;
+}
+
+static BOOL scan_queue_impl(
+  HSPFILEQ queue,
+  DWORD flags,
+  HWND owner,
+  PVOID callback,
+  PVOID context,
+  PDWORD result,
+  BOOL ansi
+) {
+  (void)owner;
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  if (!result) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  DWORD existing = 0;
+  DWORD total_copy = 0;
+
+  for (ULONG i = 0; i < q->Count; i++) {
+    QUEUE_ITEM *it = &q->Items[i];
+    if (it->Kind != QUEUE_COPY) {
+      continue;
+    }
+
+    total_copy++;
+    WCHAR target[MAX_PATH * 2];
+    if (it->TargetDirectory && it->TargetDirectory[0]) {
+      _snwprintf(
+        target, RTL_NUMBER_OF(target), L"%ls\\%ls",
+        it->TargetDirectory, it->TargetName ? it->TargetName : it->SourceName
+      );
+    }
+    else {
+      SetupCopyText(
+        target, it->TargetName ? it->TargetName : it->SourceName,
+        RTL_NUMBER_OF(target)
+      );
+    }
+
+    BOOL present = GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES;
+    if (present) {
+      existing++;
+    }
+
+    if (callback &&
+        (flags & (SPQ_SCAN_USE_CALLBACK | SPQ_SCAN_USE_CALLBACKEX))) {
+      UINT ret = NO_ERROR;
+      if (flags & SPQ_SCAN_USE_CALLBACKEX) {
+        if (ansi) {
+          PSTR t_a = SetupToAnsi(target);
+          FILEPATHS_A fp = {
+              t_a, t_a, present ? NO_ERROR : ERROR_FILE_NOT_FOUND, 0};
+          ret = ((PSP_FILE_CALLBACK_A)callback)(
+            context, 0, (UINT_PTR)&fp, 0
+          );
+          SetupFree(t_a);
+        }
+        else {
+          FILEPATHS_W fp = {
+              target, target, present ? NO_ERROR : ERROR_FILE_NOT_FOUND, 0};
+          ret = ((PSP_FILE_CALLBACK_W)callback)(
+            context, 0, (UINT_PTR)&fp, 0
+          );
+        }
+      }
+      else {
+        if (ansi) {
+          PSTR t_a = SetupToAnsi(target);
+          ret = ((PSP_FILE_CALLBACK_A)callback)(
+            context, 0, (UINT_PTR)t_a, 0
+          );
+          SetupFree(t_a);
+        }
+        else {
+          ret = ((PSP_FILE_CALLBACK_W)callback)(
+            context, 0, (UINT_PTR)target, 0
+          );
+        }
+      }
+
+      if (ret != NO_ERROR) {
+        SetLastError(ret);
+        return FALSE;
+      }
+    }
+  }
+
+  if (flags & SPQ_SCAN_FILE_PRESENCE) {
+    if (!total_copy || existing == total_copy) {
+      *result = 1;
+    }
+    else if (existing > 0) {
+      *result = 2;
+    }
+    else {
+      *result = 0;
+    }
+  }
+  else {
+    *result = 0;
+  }
+
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupScanFileQueueW(
+  HSPFILEQ queue,
+  DWORD flags,
+  HWND owner,
+  PSP_FILE_CALLBACK_W callback,
+  PVOID context,
+  PDWORD result
+) {
+  return scan_queue_impl(queue, flags, owner, callback, context, result, FALSE);
+}
+
+SETUPAPI BOOL WINAPI SetupScanFileQueueA(
+  HSPFILEQ queue,
+  DWORD flags,
+  HWND owner,
+  PSP_FILE_CALLBACK_A callback,
+  PVOID context,
+  PDWORD result
+) {
+  return scan_queue_impl(queue, flags, owner, callback, context, result, TRUE);
+}
+
+SETUPAPI BOOL WINAPI SetupScanFileQueue(
+  HSPFILEQ queue,
+  DWORD flags,
+  HWND owner,
+  PSP_FILE_CALLBACK_A callback,
+  PVOID context,
+  PDWORD result
+) {
+  return SetupScanFileQueueA(queue, flags, owner, callback, context, result);
+}
+
+SETUPAPI BOOL WINAPI pSetupScanFileQueue(
+  HSPFILEQ queue,
+  DWORD flags,
+  HWND owner,
+  PSP_FILE_CALLBACK_W callback,
+  PVOID context,
+  PDWORD result,
+  PVOID reserved1,
+  PVOID reserved2,
+  PVOID reserved3
+) {
+  (void)reserved1;
+  (void)reserved2;
+  (void)reserved3;
+  return SetupScanFileQueueW(queue, flags, owner, callback, context, result);
+}
+
+SETUPAPI BOOL WINAPI SetupSetFileQueueAlternatePlatformW(
+  HSPFILEQ queue,
+  PVOID alt_platform,
+  PCWSTR catalog_file
+) {
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  (void)alt_platform;
+  if (catalog_file) {
+    SetupCopyText(
+      q->AltPlatformRoot, catalog_file, RTL_NUMBER_OF(q->AltPlatformRoot)
+    );
+  }
+  else {
+    q->AltPlatformRoot[0] = 0;
+  }
+
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupSetFileQueueAlternatePlatformA(
+  HSPFILEQ queue,
+  PVOID alt_platform,
+  PCSTR catalog_file
+) {
+  WCHAR buf[260];
+  PWSTR wide = SetupAnsiToWideBuf(catalog_file, buf, RTL_NUMBER_OF(buf));
+  BOOL ok = SetupSetFileQueueAlternatePlatformW(queue, alt_platform, wide);
+  SetupFreeWideBuf(wide, buf);
+  return ok;
+}
+
+SETUPAPI BOOL WINAPI SetupPrepareQueueForRestoreW(
+  HSPFILEQ queue,
+  PCWSTR backup_path,
+  DWORD flags
+) {
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  if (!backup_path || !*backup_path) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  (void)flags;
+  SetupCopyText(
+    q->AltPlatformRoot, backup_path, RTL_NUMBER_OF(q->AltPlatformRoot)
+  );
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupPrepareQueueForRestoreA(
+  HSPFILEQ queue,
+  PCSTR backup_path,
+  DWORD flags
+) {
+  WCHAR buf[260];
+  PWSTR wide = SetupAnsiToWideBuf(backup_path, buf, RTL_NUMBER_OF(buf));
+  BOOL ok = SetupPrepareQueueForRestoreW(queue, wide, flags);
+  SetupFreeWideBuf(wide, buf);
+  return ok;
+}
+
+SETUPAPI BOOL WINAPI SetupGetBackupInformationW(
+  HSPFILEQ queue,
+  SP_BACKUP_QUEUE_PARAMS_W_EX *params
+) {
+  FILE_QUEUE *q = SetupQueueOf(queue);
+  if (!q) {
+    return FALSE;
+  }
+
+  if (!params ||
+      (params->cbSize != sizeof(SP_BACKUP_QUEUE_PARAMS_W_EX) &&
+       params->cbSize !=
+           sizeof(DWORD) + MAX_PATH * sizeof(WCHAR) + sizeof(INT))) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  SetupCopyText(
+    params->FullInfPath, q->AltPlatformRoot, RTL_NUMBER_OF(params->FullInfPath)
+  );
+  PWSTR slash = wcsrchr(params->FullInfPath, L'\\');
+  params->FilenameOffset = slash ? (INT)(slash - params->FullInfPath + 1) : 0;
+  if (params->cbSize >= sizeof(SP_BACKUP_QUEUE_PARAMS_W_EX)) {
+    params->ReinstallInstance[0] = 0;
+  }
+
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupGetBackupInformationA(
+  HSPFILEQ queue,
+  SP_BACKUP_QUEUE_PARAMS_A_EX *params
+) {
+  if (!params ||
+      (params->cbSize != sizeof(SP_BACKUP_QUEUE_PARAMS_A_EX) &&
+       params->cbSize != sizeof(DWORD) + MAX_PATH + sizeof(INT))) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  SP_BACKUP_QUEUE_PARAMS_W_EX wide = {0};
+  wide.cbSize = sizeof(wide);
+  if (!SetupGetBackupInformationW(queue, &wide)) {
+    return FALSE;
+  }
+
+  WideCharToMultiByte(
+    CP_ACP, 0, wide.FullInfPath, -1,
+    params->FullInfPath, MAX_PATH, nullptr, nullptr
+  );
+  PSTR slash = strrchr(params->FullInfPath, '\\');
+  params->FilenameOffset = slash ? (INT)(slash - params->FullInfPath + 1) : 0;
+  if (params->cbSize >= sizeof(SP_BACKUP_QUEUE_PARAMS_A_EX)) {
+    params->ReinstallInstance[0] = 0;
+  }
+
+  return TRUE;
+}
+
+SETUPAPI UINT WINAPI SetupPromptForDiskW(
+  HWND owner,
+  PCWSTR dialog_title,
+  PCWSTR disk_name,
+  PCWSTR path_to_source,
+  PCWSTR file_sought,
+  PCWSTR tag_file,
+  DWORD disk_prompt_style,
+  PWSTR path_buffer,
+  DWORD path_buffer_size,
+  PDWORD path_required_size
+) {
+  (void)owner;
+  (void)dialog_title;
+  (void)disk_name;
+  (void)tag_file;
+  (void)disk_prompt_style;
+
+  if (!file_sought || !*file_sought) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DPROMPT_CANCEL;
+  }
+
+  if (path_to_source && *path_to_source) {
+    WCHAR full[MAX_PATH * 2];
+    _snwprintf(
+      full, RTL_NUMBER_OF(full), L"%ls\\%ls", path_to_source, file_sought
+    );
+    if (GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES) {
+      DWORD need = (DWORD)wcslen(path_to_source) + 1;
+      if (path_required_size) {
+        *path_required_size = need;
+      }
+
+      if (path_buffer) {
+        if (path_buffer_size < need) {
+          SetLastError(ERROR_INSUFFICIENT_BUFFER);
+          return DPROMPT_CANCEL;
+        }
+
+        memcpy(path_buffer, path_to_source, need * sizeof(WCHAR));
+      }
+
+      return DPROMPT_SUCCESS;
+    }
+  }
+
+  SetLastError(ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupPromptForDiskA(
+  HWND owner,
+  PCSTR dialog_title,
+  PCSTR disk_name,
+  PCSTR path_to_source,
+  PCSTR file_sought,
+  PCSTR tag_file,
+  DWORD disk_prompt_style,
+  PSTR path_buffer,
+  DWORD path_buffer_size,
+  PDWORD path_required_size
+) {
+  WCHAR pbuf[260], fbuf[260];
+  PWSTR path_w = SetupAnsiToWideBuf(path_to_source, pbuf, RTL_NUMBER_OF(pbuf));
+  PWSTR file_w = SetupAnsiToWideBuf(file_sought, fbuf, RTL_NUMBER_OF(fbuf));
+  WCHAR out_w[MAX_PATH] = {0};
+  DWORD wreq = 0;
+
+  UINT res = SetupPromptForDiskW(
+    owner, nullptr, nullptr, path_w, file_w, nullptr,
+    disk_prompt_style, out_w, RTL_NUMBER_OF(out_w), &wreq
+  );
+  SetupFreeWideBuf(path_w, pbuf);
+  SetupFreeWideBuf(file_w, fbuf);
+  (void)dialog_title;
+  (void)disk_name;
+  (void)tag_file;
+
+  if (res == DPROMPT_SUCCESS) {
+    int need = WideCharToMultiByte(
+      CP_ACP, 0, out_w, -1, nullptr, 0, nullptr, nullptr
+    );
+    if (path_required_size) {
+      *path_required_size = (DWORD)need;
+    }
+
+    if (path_buffer) {
+      if (path_buffer_size < (DWORD)need) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return DPROMPT_CANCEL;
+      }
+
+      WideCharToMultiByte(
+        CP_ACP, 0, out_w, -1, path_buffer, (int)path_buffer_size,
+        nullptr, nullptr
+      );
+    }
+  }
+
+  return res;
+}
+
+SETUPAPI UINT WINAPI SetupCopyErrorW(
+  HWND owner,
+  PCWSTR title,
+  PCWSTR disk_name,
+  PCWSTR path_to_source,
+  PCWSTR source_file,
+  PCWSTR target_file,
+  UINT win32_error,
+  DWORD style,
+  PWSTR path_buffer,
+  DWORD path_buffer_size,
+  PDWORD path_required_size
+) {
+  (void)owner;
+  (void)title;
+  (void)disk_name;
+  (void)path_to_source;
+  (void)source_file;
+  (void)target_file;
+  (void)style;
+  (void)path_buffer;
+  (void)path_buffer_size;
+  (void)path_required_size;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupCopyErrorA(
+  HWND owner,
+  PCSTR title,
+  PCSTR disk_name,
+  PCSTR path_to_source,
+  PCSTR source_file,
+  PCSTR target_file,
+  UINT win32_error,
+  DWORD style,
+  PSTR path_buffer,
+  DWORD path_buffer_size,
+  PDWORD path_required_size
+) {
+  (void)owner;
+  (void)title;
+  (void)disk_name;
+  (void)path_to_source;
+  (void)source_file;
+  (void)target_file;
+  (void)style;
+  (void)path_buffer;
+  (void)path_buffer_size;
+  (void)path_required_size;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupDeleteErrorW(
+  HWND owner,
+  PCWSTR title,
+  PCWSTR file,
+  UINT win32_error,
+  DWORD style
+) {
+  (void)owner;
+  (void)title;
+  (void)file;
+  (void)style;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupDeleteErrorA(
+  HWND owner,
+  PCSTR title,
+  PCSTR file,
+  UINT win32_error,
+  DWORD style
+) {
+  (void)owner;
+  (void)title;
+  (void)file;
+  (void)style;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupRenameErrorW(
+  HWND owner,
+  PCWSTR title,
+  PCWSTR source_file,
+  PCWSTR target_file,
+  UINT win32_error,
+  DWORD style
+) {
+  (void)owner;
+  (void)title;
+  (void)source_file;
+  (void)target_file;
+  (void)style;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupRenameErrorA(
+  HWND owner,
+  PCSTR title,
+  PCSTR source_file,
+  PCSTR target_file,
+  UINT win32_error,
+  DWORD style
+) {
+  (void)owner;
+  (void)title;
+  (void)source_file;
+  (void)target_file;
+  (void)style;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupBackupErrorW(
+  HWND owner,
+  PCWSTR title,
+  PCWSTR source_file,
+  PCWSTR target_file,
+  UINT win32_error,
+  DWORD style
+) {
+  (void)owner;
+  (void)title;
+  (void)source_file;
+  (void)target_file;
+  (void)style;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}
+
+SETUPAPI UINT WINAPI SetupBackupErrorA(
+  HWND owner,
+  PCSTR title,
+  PCSTR source_file,
+  PCSTR target_file,
+  UINT win32_error,
+  DWORD style
+) {
+  (void)owner;
+  (void)title;
+  (void)source_file;
+  (void)target_file;
+  (void)style;
+  SetLastError(win32_error ? win32_error : ERROR_CANCELLED);
+  return DPROMPT_CANCEL;
+}

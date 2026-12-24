@@ -16,3 +16,11 @@ EXPORTS
     AuthzUninstallSecurityEventSource=_AuthzUninstallSecurityEventSource@8 @34
     AuthzUnregisterSecurityEventSource=_AuthzUnregisterSecurityEventSource@8 @36
     AuthzCachedAccessCheck=_AuthzCachedAccessCheck@20 @3
+    AuthzFreeAuditEvent=_AuthzFreeAuditEvent@4 @7
+    AuthzInitializeContextFromAuthzContext=_AuthzInitializeContextFromAuthzContext@28 @14
+    AuthziFreeAuditEventType=_AuthziFreeAuditEventType@4 @40
+    AuthziInitializeAuditEvent=_AuthziInitializeAuditEvent@44 @44
+    AuthziInitializeAuditEventType=_AuthziInitializeAuditEventType@20 @45
+    AuthziInitializeAuditParams=AuthziInitializeAuditParams @46
+    AuthziLogAuditEvent=_AuthziLogAuditEvent@12 @51
+    GetCentralAccessPoliciesByDN=_GetCentralAccessPoliciesByDN@20 @63

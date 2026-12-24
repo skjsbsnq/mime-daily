@@ -8,6 +8,7 @@
  * "This PC", and a virtual folder is one item naming its class.
  */
 #include "shell32_private.h"
+#include <mime/win32/shlwapi.h>
 
 typedef struct _SH_FOLDER {
     int Csidl;
@@ -991,4 +992,416 @@ HRESULT ShKnownFolderClassObject(REFCLSID clsid, REFIID riid, void **object)
     if (!IsEqualCLSID(clsid, &CLSID_KnownFolderManager_))
         return CLASS_E_CLASSNOTAVAILABLE;
     return g_kfm_factory.lpVtbl->QueryInterface(&g_kfm_factory, riid, object);
+}
+
+SHSTDAPI HRESULT WINAPI SHSetKnownFolderPath(
+  REFKNOWNFOLDERID id, DWORD flags, HANDLE token, PCWSTR path)
+{
+  if (!id || !path || !*path || (flags & 0xFF000000u)) {
+    return E_INVALIDARG;
+  }
+
+  const SH_FOLDER *folder = folder_by_id(id);
+  if (!folder || !folder->Value) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR expanded[MAX_PATH];
+  DWORD chars = ExpandEnvironmentStringsW(path, expanded, MAX_PATH);
+  if (!chars || chars > MAX_PATH) {
+    return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+  }
+
+  HKEY root = folder->Common ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+  HKEY key = nullptr;
+  LSTATUS status = RegCreateKeyExW(
+    root, SHELL_FOLDERS_KEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+    nullptr);
+  if (status != ERROR_SUCCESS) {
+    return HRESULT_FROM_WIN32((DWORD)status);
+  }
+
+  DWORD type = wcschr(path, L'%') ? REG_EXPAND_SZ : REG_SZ;
+  DWORD bytes = (DWORD)((wcslen(path) + 1) * sizeof(WCHAR));
+  status = RegSetValueExW(
+    key, folder->Value, 0, type, (const BYTE *)path, bytes);
+  RegCloseKey(key);
+  return status == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32((DWORD)status);
+}
+
+static volatile LONG g_sf_cache_gen;
+
+SHSTDAPI void WINAPI SHFlushSFCache(void)
+{
+  InterlockedIncrement(&g_sf_cache_gen);
+  SHChangeNotify(0x00001000L, 0, nullptr, nullptr);
+}
+
+SHSTDAPI HRESULT WINAPI SHGetFolderPathEx(
+  REFKNOWNFOLDERID id, DWORD flags, HANDLE token, LPWSTR path, UINT chars)
+{
+  if (!id || !path || !chars) {
+    return E_INVALIDARG;
+  }
+
+  PWSTR known = nullptr;
+  HRESULT hr = SHGetKnownFolderPath(id, flags, token, &known);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  SIZE_T len = wcslen(known);
+  if (len >= chars) {
+    CoTaskMemFree(known);
+    return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+  }
+
+  memcpy(path, known, (len + 1) * sizeof(WCHAR));
+  CoTaskMemFree(known);
+  return S_OK;
+}
+
+static BOOL localized_ini_path(LPCWSTR path, WCHAR *ini, SIZE_T chars)
+{
+  if (!path || !path[0]) {
+    return FALSE;
+  }
+
+  DWORD attr = GetFileAttributesW(path);
+  if (attr == INVALID_FILE_ATTRIBUTES) {
+    return FALSE;
+  }
+
+  SIZE_T len = wcslen(path);
+  if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+    if (len + 13 >= chars) {
+      return FALSE;
+    }
+    memcpy(ini, path, len * sizeof(WCHAR));
+    if (len > 0 && ini[len - 1] != L'\\') {
+      ini[len++] = L'\\';
+    }
+    wcscpy(ini + len, L"desktop.ini");
+    return TRUE;
+  }
+
+  LPCWSTR slash = wcsrchr(path, L'\\');
+  if (!slash) {
+    return FALSE;
+  }
+
+  SIZE_T dir_len = (SIZE_T)(slash - path);
+  if (dir_len + 13 >= chars) {
+    return FALSE;
+  }
+  memcpy(ini, path, dir_len * sizeof(WCHAR));
+  ini[dir_len] = L'\\';
+  wcscpy(ini + dir_len + 1, L"desktop.ini");
+  return TRUE;
+}
+
+SHSTDAPI HRESULT WINAPI SHSetLocalizedName(
+  PCWSTR path, PCWSTR res_module, int res_id)
+{
+  if (!path || !res_module) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR ini[MAX_PATH];
+  if (!localized_ini_path(path, ini, MAX_PATH)) {
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+  }
+
+  DWORD attr = GetFileAttributesW(path);
+  LPCWSTR section = L".ShellClassInfo";
+  LPCWSTR key = L"LocalizedResourceName";
+  if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    section = L"LocalizedFileNames";
+    LPCWSTR base = wcsrchr(path, L'\\');
+    key = base ? base + 1 : path;
+  }
+
+  WCHAR val[MAX_PATH + 32];
+  _snwprintf(val, RTL_NUMBER_OF(val), L"@%ls,-%d", res_module, res_id);
+  val[RTL_NUMBER_OF(val) - 1] = 0;
+
+  if (!WritePrivateProfileStringW(section, key, val, ini)) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+  return S_OK;
+}
+
+SHSTDAPI HRESULT WINAPI SHRemoveLocalizedName(PCWSTR path)
+{
+  if (!path) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR ini[MAX_PATH];
+  if (!localized_ini_path(path, ini, MAX_PATH)) {
+    return S_OK;
+  }
+
+  DWORD attr = GetFileAttributesW(path);
+  LPCWSTR section = L".ShellClassInfo";
+  LPCWSTR key = L"LocalizedResourceName";
+  if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    section = L"LocalizedFileNames";
+    LPCWSTR base = wcsrchr(path, L'\\');
+    key = base ? base + 1 : path;
+  }
+
+  WritePrivateProfileStringW(section, key, nullptr, ini);
+  return S_OK;
+}
+
+SHSTDAPI HRESULT WINAPI SHSetFolderPathW(
+  int csidl, HANDLE token, DWORD flags, LPCWSTR path)
+{
+  if (!path || !path[0]) {
+    return E_INVALIDARG;
+  }
+
+  int folder_id = csidl & ~CSIDL_FLAG_MASK;
+  const KNOWNFOLDERID *kf = nullptr;
+  switch (folder_id) {
+    case CSIDL_DESKTOP:
+    case CSIDL_DESKTOPDIRECTORY:
+      kf = &FOLDERID_Desktop;
+      break;
+    case CSIDL_PERSONAL:
+      kf = &FOLDERID_Documents;
+      break;
+    case CSIDL_APPDATA:
+      kf = &FOLDERID_RoamingAppData;
+      break;
+    case CSIDL_LOCAL_APPDATA:
+      kf = &FOLDERID_LocalAppData;
+      break;
+    case CSIDL_MYPICTURES:
+      kf = &FOLDERID_Pictures;
+      break;
+    case CSIDL_MYMUSIC:
+      kf = &FOLDERID_Music;
+      break;
+    case CSIDL_MYVIDEO:
+      kf = &FOLDERID_Videos;
+      break;
+    case CSIDL_FAVORITES:
+      kf = &FOLDERID_Favorites;
+      break;
+    case CSIDL_STARTUP:
+      kf = &FOLDERID_Startup;
+      break;
+    case CSIDL_PROGRAMS:
+      kf = &FOLDERID_Programs;
+      break;
+    case CSIDL_STARTMENU:
+      kf = &FOLDERID_StartMenu;
+      break;
+    default:
+      return E_INVALIDARG;
+  }
+
+  return SHSetKnownFolderPath(kf, flags, token, path);
+}
+
+SHSTDAPI HRESULT WINAPI SHSetFolderPathA(
+  int csidl, HANDLE token, DWORD flags, LPCSTR path)
+{
+  if (!path || !path[0]) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH) > 0) {
+    return SHSetFolderPathW(csidl, token, flags, wide);
+  }
+
+  LPWSTR heap = ShWiden(path);
+  if (!heap) {
+    return E_OUTOFMEMORY;
+  }
+  HRESULT hr = SHSetFolderPathW(csidl, token, flags, heap);
+  ShFree(heap);
+  return hr;
+}
+
+SHSTDAPI BOOL WINAPI SHGetNewLinkInfoW(
+  LPCWSTR link_to, LPCWSTR dir, LPWSTR name, BOOL *must_copy, UINT flags)
+{
+  if (!link_to || !dir || !name) {
+    return FALSE;
+  }
+
+  if (must_copy) {
+    *must_copy = FALSE;
+  }
+
+  WCHAR target[MAX_PATH];
+  if (flags & 0x0001u) {
+    if (!ShPathFromIdList((PCUIDLIST_ABSOLUTE)link_to, target, MAX_PATH)) {
+      if (!ShIdListLastName((PCUIDLIST_ABSOLUTE)link_to, target, MAX_PATH)) {
+        lstrcpynW(target, L"Shortcut", MAX_PATH);
+      }
+    }
+  }
+  else {
+    lstrcpynW(target, link_to, MAX_PATH);
+  }
+
+  LPCWSTR base = PathFindFileNameW(target);
+  if (!base || !base[0]) {
+    base = L"Shortcut";
+  }
+
+  WCHAR stem[MAX_PATH];
+  lstrcpynW(stem, base, MAX_PATH);
+  LPWSTR ext = PathFindExtensionW(stem);
+  if (ext && ext[0]) {
+    if (_wcsicmp(ext, L".lnk") == 0 && must_copy) {
+      *must_copy = TRUE;
+    }
+    *ext = 0;
+  }
+  if (!stem[0]) {
+    lstrcpynW(stem, L"Shortcut", MAX_PATH);
+  }
+
+  WCHAR spec[MAX_PATH];
+  PCWSTR suffix = (flags & 0x0008u) ? L"" : L".lnk";
+  if (flags & 0x0002u) {
+    _snwprintf(spec, MAX_PATH, L"Shortcut to %ls%ls", stem, suffix);
+  }
+  else {
+    _snwprintf(spec, MAX_PATH, L"%ls%ls", stem, suffix);
+  }
+  spec[MAX_PATH - 1] = 0;
+
+  if (flags & 0x0004u) {
+    return SUCCEEDED(PathCchCombine(name, MAX_PATH, dir, spec));
+  }
+
+  return PathYetAnotherMakeUniqueName(name, dir, nullptr, spec);
+}
+
+SHSTDAPI BOOL WINAPI SHGetNewLinkInfoA(
+  LPCSTR link_to, LPCSTR dir, LPSTR name, BOOL *must_copy, UINT flags)
+{
+  if (!link_to || !dir || !name) {
+    return FALSE;
+  }
+
+  WCHAR w_dir[MAX_PATH];
+  WCHAR w_to[MAX_PATH];
+  WCHAR w_name[MAX_PATH];
+  if (!MultiByteToWideChar(CP_ACP, 0, dir, -1, w_dir, MAX_PATH)) {
+    return FALSE;
+  }
+
+  LPCWSTR target_ptr = nullptr;
+  if (flags & 0x0001u) {
+    target_ptr = (LPCWSTR)link_to;
+  }
+  else {
+    if (!MultiByteToWideChar(CP_ACP, 0, link_to, -1, w_to, MAX_PATH)) {
+      return FALSE;
+    }
+    target_ptr = w_to;
+  }
+
+  if (!SHGetNewLinkInfoW(target_ptr, w_dir, w_name, must_copy, flags)) {
+    return FALSE;
+  }
+
+  return WideCharToMultiByte(
+           CP_ACP, 0, w_name, -1, name, MAX_PATH, nullptr, nullptr) > 0;
+}
+
+SHSTDAPI HRESULT WINAPI SHResolveLibrary(IShellItem *item)
+{
+  if (!item) {
+    return E_INVALIDARG;
+  }
+
+  LPWSTR path = nullptr;
+  HRESULT hr = item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path);
+  if (SUCCEEDED(hr) && path) {
+    DWORD attr = GetFileAttributesW(path);
+    CoTaskMemFree(path);
+    return attr != INVALID_FILE_ATTRIBUTES
+             ? S_OK
+             : HRESULT_FROM_WIN32(GetLastError());
+  }
+  return S_OK;
+}
+
+typedef struct _SH_FOLDER_CUSTOM_SETTINGS {
+  DWORD dwSize;
+  DWORD dwMask;
+  GUID *pvid;
+  LPWSTR pszWebViewTemplate;
+  DWORD cchWebViewTemplate;
+  LPWSTR pszWebViewTemplateVersion;
+  LPWSTR pszInfoTip;
+  DWORD cchInfoTip;
+  CLSID *pclsid;
+  DWORD dwFlags;
+  LPWSTR pszIconFile;
+  DWORD cchIconFile;
+  int iIconIndex;
+  LPWSTR pszLogo;
+  DWORD cchLogo;
+} SH_FOLDER_CUSTOM_SETTINGS;
+
+SHSTDAPI HRESULT WINAPI SHGetSetFolderCustomSettings(
+  SH_FOLDER_CUSTOM_SETTINGS *pfcs, PCWSTR path, DWORD read_write)
+{
+  if (!pfcs || pfcs->dwSize < sizeof(*pfcs) || !path || !path[0]) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR ini[MAX_PATH];
+  if (FAILED(PathCchCombine(ini, MAX_PATH, path, L"desktop.ini"))) {
+    return E_INVALIDARG;
+  }
+
+  BOOL is_write = (read_write & 0x00000002u) != 0;
+  if (is_write) {
+    if ((pfcs->dwMask & 0x00000010u) && pfcs->pszIconFile) {
+      WritePrivateProfileStringW(
+        L".ShellClassInfo", L"IconFile", pfcs->pszIconFile, ini);
+      WCHAR idx_buf[32];
+      _snwprintf(idx_buf, 32, L"%d", pfcs->iIconIndex);
+      WritePrivateProfileStringW(
+        L".ShellClassInfo", L"IconIndex", idx_buf, ini);
+    }
+    if ((pfcs->dwMask & 0x00000004u) && pfcs->pszInfoTip) {
+      WritePrivateProfileStringW(
+        L".ShellClassInfo", L"InfoTip", pfcs->pszInfoTip, ini);
+    }
+    if ((pfcs->dwMask & 0x00000020u) && pfcs->pszLogo) {
+      WritePrivateProfileStringW(
+        L".ShellClassInfo", L"Logo", pfcs->pszLogo, ini);
+    }
+    return S_OK;
+  }
+
+  if ((pfcs->dwMask & 0x00000010u) && pfcs->pszIconFile && pfcs->cchIconFile) {
+    GetPrivateProfileStringW(
+      L".ShellClassInfo", L"IconFile", L"", pfcs->pszIconFile,
+      pfcs->cchIconFile, ini);
+    pfcs->iIconIndex = (int)GetPrivateProfileIntW(
+      L".ShellClassInfo", L"IconIndex", 0, ini);
+  }
+  if ((pfcs->dwMask & 0x00000004u) && pfcs->pszInfoTip && pfcs->cchInfoTip) {
+    GetPrivateProfileStringW(
+      L".ShellClassInfo", L"InfoTip", L"", pfcs->pszInfoTip, pfcs->cchInfoTip,
+      ini);
+  }
+  if ((pfcs->dwMask & 0x00000020u) && pfcs->pszLogo && pfcs->cchLogo) {
+    GetPrivateProfileStringW(
+      L".ShellClassInfo", L"Logo", L"", pfcs->pszLogo, pfcs->cchLogo, ini);
+  }
+  return S_OK;
 }

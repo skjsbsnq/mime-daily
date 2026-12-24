@@ -236,6 +236,48 @@ RPC_STATUS RPC_ENTRY MesIncrementalHandleReset(handle_t handle, void *state, MID
     }
 }
 
+/* B8 (from f59f602a): reset an existing fixed or incremental MES handle for a new operation. */
+RPC_STATUS RPC_ENTRY MesBufferHandleReset(handle_t handle, ULONG handle_style, MIDL_ES_CODE operation,
+                                         char **buffer, ULONG buffer_size, ULONG *encoded_size)
+{
+    MES_HANDLE *h = nullptr;
+    NTSTATUS status = begin_operation(handle, &h);
+    if (!NT_SUCCESS(status))
+        return status;
+    __try {
+        if ((ULONG)operation > MES_DECODE_NDR64 || (ULONG)operation < 0)
+            return STATUS_INVALID_PARAMETER;
+        if (handle_style != MES_FIXED_BUFFER_HANDLE && handle_style != MES_INCREMENTAL_HANDLE)
+            return STATUS_INVALID_PARAMETER;
+        if (operation == MES_ENCODE_NDR64 || operation == MES_DECODE_NDR64)
+            return RPC_NT_UNSUPPORTED_TRANS_SYN;
+        if (handle_style == MES_FIXED_BUFFER_HANDLE) {
+            if (!buffer || !*buffer || buffer_size < 16 ||
+                (ULONG_PTR)*buffer > ~(ULONG_PTR)0 - buffer_size)
+                return STATUS_INVALID_PARAMETER;
+            if ((ULONG_PTR)(*buffer) & 7)
+                return STATUS_INVALID_BUFFER_SIZE;
+        }
+        handle_clear(h, operation);
+        h->HandleStyle = (UCHAR)handle_style;
+        h->MesVersion = 1;
+        if (handle_style == MES_FIXED_BUFFER_HANDLE) {
+            h->Buffer = (unsigned char *)*buffer;
+            h->BufferSize = buffer_size;
+            h->DynBuffer = nullptr;
+            h->EncodedSize = encoded_size;
+            h->RpcMsg.Buffer = *buffer;
+            h->RpcMsg.BufferLength = buffer_size;
+            h->StubMsg.Buffer = (unsigned char *)*buffer;
+            h->StubMsg.BufferStart = (unsigned char *)*buffer;
+            h->StubMsg.BufferEnd = (unsigned char *)*buffer + buffer_size;
+        }
+        return STATUS_SUCCESS;
+    } __finally {
+        end_operation(h);
+    }
+}
+
 RPC_STATUS RPC_ENTRY MesDecodeBufferHandleCreate(char *buffer, ULONG size, handle_t *handle)
 {
     if (!buffer || size < 16 || (ULONG_PTR)buffer > ~(ULONG_PTR)0 - size)

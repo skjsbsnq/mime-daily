@@ -1929,3 +1929,336 @@ int MimeMsiDialogMessage(MSIHANDLE install, UINT kind, UINT type, MSIHANDLE reco
     }
     return cancel_requested ? IDCANCEL : IDOK;
 }
+
+typedef struct MIME_MSI_PREVIEW {
+  MIME_MSI_OBJECT Object;
+  MIME_MSI_DATABASE *Database;
+  PWSTR ActiveDialog;
+  PWSTR ActiveControl;
+  PWSTR ActiveBillboard;
+} MIME_MSI_PREVIEW;
+
+static void destroy_preview(MIME_MSI_OBJECT *object)
+{
+  MIME_MSI_PREVIEW *preview = (void *)object;
+
+  if (preview->Database) {
+    MimeMsiRelease(&preview->Database->Object);
+  }
+
+  MimeMsiFree(preview->ActiveDialog);
+  MimeMsiFree(preview->ActiveControl);
+  MimeMsiFree(preview->ActiveBillboard);
+  MimeMsiFree(preview);
+}
+
+static BOOL preview_table_has_row(
+  MIME_MSI_DATABASE *database,
+  PCWSTR table_name,
+  PCWSTR col1,
+  PCWSTR val1,
+  PCWSTR col2,
+  PCWSTR val2
+)
+{
+  MIME_MSI_TABLE *table = nullptr;
+  if (MimeMsiLoadTable(database, table_name, &table)) {
+    return FALSE;
+  }
+
+  ULONG c1 = MimeMsiColumn(table, col1, TRUE);
+  ULONG c2 = col2 ? MimeMsiColumn(table, col2, TRUE) : UINT32_MAX;
+  if (c1 == UINT32_MAX || (col2 && c2 == UINT32_MAX)) {
+    return FALSE;
+  }
+
+  for (ULONG row = 0; row < table->Rows; row++) {
+    PCWSTR v1 = MimeMsiText(database, table, row, c1);
+    if (!v1 || wcscmp(v1, val1)) {
+      continue;
+    }
+
+    if (col2) {
+      PCWSTR v2 = MimeMsiText(database, table, row, c2);
+      if (!v2 || wcscmp(v2, val2)) {
+        continue;
+      }
+    }
+
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+UINT WINAPI MsiEnableUIPreview(MSIHANDLE db_handle, MSIHANDLE *out)
+{
+  if (!out) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  *out = 0;
+  AcquireSRWLockExclusive(&MimeMsiLock);
+
+  MIME_MSI_DATABASE *database =
+    (void *)MimeMsiGetHandle(db_handle, MIME_MSI_KIND_DATABASE);
+
+  if (!database) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INVALID_HANDLE;
+  }
+
+  MIME_MSI_PREVIEW *preview = MimeMsiAllocate(sizeof(*preview));
+  if (!preview) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  preview->Object.Kind = MIME_MSI_KIND_PREVIEW;
+  preview->Object.Destroy = destroy_preview;
+  preview->Database = database;
+  database->Object.References++;
+
+  *out = MimeMsiAddHandle(&preview->Object);
+  if (!*out) {
+    destroy_preview(&preview->Object);
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiPreviewDialogW(MSIHANDLE handle, LPCWSTR dialog_name)
+{
+  AcquireSRWLockExclusive(&MimeMsiLock);
+
+  MIME_MSI_PREVIEW *preview =
+    (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_PREVIEW);
+
+  if (!preview) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INVALID_HANDLE;
+  }
+
+  if (!dialog_name || !*dialog_name) {
+    MimeMsiFree(preview->ActiveDialog);
+    MimeMsiFree(preview->ActiveControl);
+    MimeMsiFree(preview->ActiveBillboard);
+    preview->ActiveDialog = nullptr;
+    preview->ActiveControl = nullptr;
+    preview->ActiveBillboard = nullptr;
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_SUCCESS;
+  }
+
+  if (!preview_table_has_row(
+        preview->Database,
+        L"Dialog",
+        L"Dialog",
+        dialog_name,
+        nullptr,
+        nullptr
+      )) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_FUNCTION_FAILED;
+  }
+
+  PWSTR copy = MimeMsiDuplicate(dialog_name);
+  if (!copy) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  MimeMsiFree(preview->ActiveDialog);
+  MimeMsiFree(preview->ActiveControl);
+  MimeMsiFree(preview->ActiveBillboard);
+  preview->ActiveDialog = copy;
+  preview->ActiveControl = nullptr;
+  preview->ActiveBillboard = nullptr;
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiPreviewBillboardW(
+  MSIHANDLE handle,
+  LPCWSTR control_name,
+  LPCWSTR billboard
+)
+{
+  if (!control_name || !*control_name) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  AcquireSRWLockExclusive(&MimeMsiLock);
+
+  MIME_MSI_PREVIEW *preview =
+    (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_PREVIEW);
+
+  if (!preview) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INVALID_HANDLE;
+  }
+
+  if (!preview->ActiveDialog ||
+      !preview_table_has_row(
+        preview->Database,
+        L"Control",
+        L"Dialog_",
+        preview->ActiveDialog,
+        L"Control",
+        control_name
+      )) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_FUNCTION_FAILED;
+  }
+
+  if (!billboard || !*billboard) {
+    MimeMsiFree(preview->ActiveControl);
+    MimeMsiFree(preview->ActiveBillboard);
+    preview->ActiveControl = nullptr;
+    preview->ActiveBillboard = nullptr;
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_SUCCESS;
+  }
+
+  if (!preview_table_has_row(
+        preview->Database,
+        L"Billboard",
+        L"Billboard",
+        billboard,
+        nullptr,
+        nullptr
+      )) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_FUNCTION_FAILED;
+  }
+
+  PWSTR ctrl_copy = MimeMsiDuplicate(control_name);
+  PWSTR bb_copy = MimeMsiDuplicate(billboard);
+  if (!ctrl_copy || !bb_copy) {
+    MimeMsiFree(ctrl_copy);
+    MimeMsiFree(bb_copy);
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  MimeMsiFree(preview->ActiveControl);
+  MimeMsiFree(preview->ActiveBillboard);
+  preview->ActiveControl = ctrl_copy;
+  preview->ActiveBillboard = bb_copy;
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return ERROR_SUCCESS;
+}
+
+int WINAPI MsiMessageBoxExW(
+  HWND hwnd,
+  LPCWSTR text,
+  LPCWSTR caption,
+  UINT type,
+  DWORD reserved,
+  WORD language,
+  DWORD flags
+)
+{
+  (void)reserved;
+  (void)flags;
+
+  HWND owner = hwnd ? hwnd : MimeMsiInterfaceOwner();
+  PCWSTR title = caption ? caption : L"Windows Installer";
+  return MessageBoxExW(owner, text ? text : L"", title, type, language);
+}
+
+int WINAPI MsiMessageBoxW(
+  HWND hwnd,
+  LPCWSTR text,
+  LPCWSTR caption,
+  UINT type,
+  DWORD reserved,
+  WORD language
+)
+{
+  return MsiMessageBoxExW(hwnd, text, caption, type, reserved, language, 0);
+}
+
+int WINAPI MsiLoadStringW(
+  HINSTANCE instance,
+  UINT id,
+  LPWSTR buffer,
+  int max,
+  WORD language
+)
+{
+  if (!buffer || max <= 0) {
+    return 0;
+  }
+
+  HMODULE mod = instance ? (HMODULE)instance : MimeMsiModule;
+  HRSRC res = FindResourceExW(
+    mod,
+    MAKEINTRESOURCEW(6),
+    MAKEINTRESOURCEW((id >> 4) + 1),
+    language
+  );
+
+  if (!res && language) {
+    res = FindResourceExW(
+      mod,
+      MAKEINTRESOURCEW(6),
+      MAKEINTRESOURCEW((id >> 4) + 1),
+      0
+    );
+  }
+
+  if (!res) {
+    return LoadStringW(mod, id, buffer, max);
+  }
+
+  HGLOBAL loaded = LoadResource(mod, res);
+  const WORD *data = loaded ? LockResource(loaded) : nullptr;
+  DWORD bytes = SizeofResource(mod, res);
+
+  if (!data || bytes < sizeof(WORD)) {
+    buffer[0] = 0;
+    return 0;
+  }
+
+  const WORD *end = data + bytes / sizeof(WORD);
+  UINT index = id & 15;
+  const WORD *ptr = data;
+
+  for (UINT i = 0; i < index; i++) {
+    if (ptr >= end) {
+      buffer[0] = 0;
+      return 0;
+    }
+
+    WORD len = *ptr++;
+    if (ptr + len > end) {
+      buffer[0] = 0;
+      return 0;
+    }
+
+    ptr += len;
+  }
+
+  if (ptr >= end) {
+    buffer[0] = 0;
+    return 0;
+  }
+
+  WORD len = *ptr++;
+  if (ptr + len > end) {
+    buffer[0] = 0;
+    return 0;
+  }
+
+  int copy = (int)len < max - 1 ? (int)len : max - 1;
+  if (copy > 0) {
+    memcpy(buffer, ptr, (SIZE_T)copy * sizeof(WCHAR));
+  }
+
+  buffer[copy] = 0;
+  return copy;
+}

@@ -98,3 +98,5 @@ EXPORTS
     UnsubscribeFeatureStateChangeNotification @97
     SHRegGetValueFromHKCUHKLM @122
     SHWindowsPolicy @190 NONAME
+    RegisterScaleChangeNotificationsForWindow @240 NONAME
+    RevokeScaleChangeNotificationsForWindow @246 NONAME

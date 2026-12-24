@@ -31,11 +31,16 @@ ADVAPI DWORD WINAPI I_ScSetServiceBitsA(SERVICE_STATUS_HANDLE handle, DWORD bits
     return SetServiceBits(handle, bits, set, update) ? ERROR_SUCCESS : GetLastError();
 }
 
-/* svchost.exe passes the callback for the manager's low resource notices, which the manager never sends. */
+static PVOID g_svchost_notify_cb;
+
 ADVAPI DWORD WINAPI I_RegisterSvchostNotificationCallback(PVOID callback)
 {
-    (void)callback;
-    return ERROR_SUCCESS;
+  if (!callback) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  InterlockedExchangePointer(&g_svchost_notify_cb, callback);
+  return ERROR_SUCCESS;
 }
 
 

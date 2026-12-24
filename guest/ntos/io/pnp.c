@@ -8,6 +8,8 @@
  */
 #define MIME_KERNEL_PNP
 #include "../cm/cm.h"
+#include "../se/se.h"
+#include <mime/ntrtlsec.h>
 #include <mime/pnp.h>
 #include "pnp_property.h"
 
@@ -505,6 +507,51 @@ static BOOLEAN path_matches(const DEVINTERFACE *i, PCWSTR path)
     return path[n] == L'\\' && same(path + n + 1, i->Reference);
 }
 
+/*
+ * the key of a phantom device, for an administrator. the key is the administrators' to change, since the calls that
+ * set it up and remove it come from the caller's cfgmgr32 where windows' go through the manager.
+ */
+static NTSTATUS create_phantom(PCWSTR instance)
+{
+    if (!instance[0] || wcslen(instance) >= INSTANCE_CHARS)
+        return STATUS_INVALID_PARAMETER;
+    PTOKEN token = SepReferenceEffectiveToken(PsCurrentThread());
+    BOOLEAN elevated = token && SepElevated(token);
+    if (token)
+        ObDereferenceObject(token);
+    if (!elevated)
+        return STATUS_ACCESS_DENIED;
+    /* the registry's lock is taken outside the tree's, as where a driver adds a device. */
+    lock();
+    BOOLEAN live = find(instance) != nullptr;
+    unlock();
+    if (live)
+        return STATUS_OBJECT_NAME_COLLISION;
+    WCHAR path[INSTANCE_CHARS + 64] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
+    wcscat(path, instance);
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN registry_locked = lock_registry();
+    if (CmpOpenPath(path, FALSE)) {
+        status = STATUS_OBJECT_NAME_COLLISION;
+    } else {
+        CM_NODE *key = CmpOpenPath(path, TRUE);
+        ULONG phantom = 1;
+        if (!key) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        } else {
+            CmpSetValue(key, L"Phantom", 7, REG_DWORD, &phantom, sizeof(phantom));
+            SD_ACE aces[] = {{CONTAINER_INHERIT_ACE, 0xF003F /* KEY_ALL_ACCESS */, SeSidSystem},
+                             {CONTAINER_INHERIT_ACE, 0xF003F, SeSidAdministrators},
+                             {CONTAINER_INHERIT_ACE, 0x20019 /* KEY_READ */, SeSidUsers}};
+            SD_BLOB *sd;
+            if (!key->Sd && NT_SUCCESS(SeSdBuild(SeSidSystem, SeSidSystem, SE_DACL_PROTECTED, aces, 3, &sd)))
+                key->Sd = sd;
+        }
+    }
+    unlock_registry(registry_locked);
+    return status;
+}
+
 static NTSTATUS answer(MIME_PNP_REQUEST *r, ULONG capacity, MIME_PNP_CLASS klass)
 {
     ULONG at = 0;
@@ -655,6 +702,9 @@ NTSTATUS NTAPI NtPlugPlayControl(ULONG klass, PVOID user_buffer, ULONG length)
         ULONG capacity = (length - (ULONG)sizeof(MIME_PNP_REQUEST)) / sizeof(WCHAR);
         if (klass == MIME_PNP_WAIT_CHANGE) {
             status = wait_change(r);
+            r->OutChars = 0;
+        } else if (klass == MIME_PNP_CREATE_PHANTOM) {
+            status = create_phantom(r->Instance);
             r->OutChars = 0;
         } else {
             lock();

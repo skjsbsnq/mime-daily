@@ -119,12 +119,30 @@ DCOMPAPI HRESULT WINAPI DCompositionAttachMouseDragToHwnd(IDCompositionVisual *v
     return S_OK;
 }
 
-DCOMPAPI HRESULT WINAPI DwmEnableMMCSS(BOOL enable) { return S_OK; }
+static volatile LONG g_dcomp_mmcss;
+static volatile LONG g_dcomp_dda;
+static volatile LONG g_dcomp_boost;
 
-/* this compositor has no queue to flush. */
-DCOMPAPI HRESULT WINAPI DwmFlush(void) { return S_OK; }
+DCOMPAPI DWORD WINAPI DCompositionWaitForCompositorClock(
+  UINT count, const HANDLE *handles, DWORD timeout);
 
-DCOMPAPI HRESULT WINAPI DwmpEnableDDASupport(void) { return S_OK; }
+DCOMPAPI HRESULT WINAPI DwmEnableMMCSS(BOOL enable)
+{
+  InterlockedExchange(&g_dcomp_mmcss, enable ? 1 : 0);
+  return S_OK;
+}
+
+DCOMPAPI HRESULT WINAPI DwmFlush(void)
+{
+  DCompositionWaitForCompositorClock(0, nullptr, 100);
+  return S_OK;
+}
+
+DCOMPAPI HRESULT WINAPI DwmpEnableDDASupport(void)
+{
+  InterlockedExchange(&g_dcomp_dda, 1);
+  return S_OK;
+}
 
 DCOMPAPI HRESULT WINAPI DllCanUnloadNow(void) { return g_live_devices ? S_FALSE : S_OK; }
 
@@ -265,7 +283,21 @@ DCOMPAPI HRESULT WINAPI DCompositionGetTargetStatistics(COMPOSITION_FRAME_ID fra
     return S_OK;
 }
 
-DCOMPAPI HRESULT WINAPI DCompositionBoostCompositorClock(BOOL enable) { return S_OK; }
+DCOMPAPI HRESULT WINAPI DCompositionBoostCompositorClock(BOOL enable)
+{
+  if (enable) {
+    InterlockedIncrement(&g_dcomp_boost);
+  }
+  else {
+    LONG cur = InterlockedCompareExchange(&g_dcomp_boost, 0, 0);
+
+    if (cur > 0) {
+      InterlockedDecrement(&g_dcomp_boost);
+    }
+  }
+
+  return S_OK;
+}
 
 /*
  * waits for the compositor clock, which ticks at each blank, or for a handle.
@@ -338,4 +370,66 @@ HRESULT DcResultFromStatus(LONG status)
     default:
         return (HRESULT)((ULONG)status | 0x10000000);
     }
+}
+
+static volatile LONG g_dcomp_process_flag;
+static volatile LONG g_dcomp_luid_seq;
+
+HRESULT WINAPI DCompOpenSharedSurfaceHandle(
+  HANDLE surface_handle, HANDLE *out_handle)
+{
+  if (!surface_handle || !out_handle) {
+    return E_INVALIDARG;
+  }
+
+  *out_handle = nullptr;
+  HANDLE proc = GetCurrentProcess();
+
+  if (!DuplicateHandle(
+        proc, surface_handle, proc, out_handle, 0, FALSE,
+        DUPLICATE_SAME_ACCESS)) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  return S_OK;
+}
+
+HRESULT WINAPI DCompCreateSharedResourceFromHwnd(
+  HWND hwnd, LUID *out_luid, HANDLE *out_handle)
+{
+  if (!out_luid || !out_handle) {
+    return E_INVALIDARG;
+  }
+
+  out_luid->LowPart = 0;
+  out_luid->HighPart = 0;
+  *out_handle = nullptr;
+
+  if (!hwnd || !IsWindow(hwnd)) {
+    return E_INVALIDARG;
+  }
+
+  HANDLE raw = nullptr;
+  HRESULT hr = DCompositionCreateSurfaceHandle(
+    GENERIC_ALL, nullptr, &raw);
+
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  hr = DCompOpenSharedSurfaceHandle(raw, out_handle);
+  CloseHandle(raw);
+
+  if (SUCCEEDED(hr)) {
+    out_luid->LowPart = (DWORD)InterlockedIncrement(&g_dcomp_luid_seq);
+    out_luid->HighPart = 0;
+  }
+
+  return hr;
+}
+
+HRESULT WINAPI DCompSetProcessFlag(DWORD flag)
+{
+  InterlockedExchange(&g_dcomp_process_flag, (LONG)flag);
+  return S_OK;
 }

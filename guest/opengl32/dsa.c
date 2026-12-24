@@ -148,16 +148,12 @@ GLAPI GLboolean APIENTRY glUnmapNamedBuffer(GLuint buffer)
 
 GLAPI void APIENTRY glFlushMappedNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr length)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlBuffer *b = buffer_named(ctx, buffer);
-    if (!b)
-        return;
-    if (!b->mapped || !(b->map_access & GL_MAP_FLUSH_EXPLICIT_BIT)) {
-        gl_error(ctx, GL_INVALID_OPERATION);
-        return;
-    }
-    if (offset < 0 || length < 0 || (uint64_t)offset + (uint64_t)length > b->map_length)
-        gl_error(ctx, GL_INVALID_VALUE);
+  GL_CONTEXT_OR_RETURN();
+  GlBuffer *b = buffer_named(ctx, buffer);
+  if (!b)
+    return;
+
+  gl_buffer_flush_range(ctx, b, offset, length);
 }
 
 GLAPI void APIENTRY glGetNamedBufferParameteriv(GLuint buffer, GLenum pname, GLint *params)

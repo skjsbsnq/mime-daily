@@ -31,6 +31,41 @@ HRESULT UrlDownload(LPCWSTR url, DWORD kind, DWORD bindf, IBindStatusCallback *c
 
 /* moniker.c */
 IBindStatusCallback *UrlBoundCallback(IBindCtx *context);
+IEnumFORMATETC *UrlBoundFormatEnumerator(IBindCtx *context);
 
 /* zone.c */
 DWORD UrlZoneOf(LPCWSTR url);
+HRESULT UrlMapUrlToZone(LPCWSTR url, DWORD *zone);
+HRESULT UrlFeatureControl(DWORD feature, DWORD flags, BOOL set, BOOL enable);
+void UrlFeatureNotifyChange(void);
+
+/* uri.c */
+BOOL UrlSchemeDefaultPort(DWORD scheme, DWORD *port);
+
+/* main.c */
+HWND UrlThreadNotifyHwnd(void);
+
+static inline LPWSTR url_widen_stack(LPCSTR src, WCHAR *buf, DWORD cap)
+{
+  if (!src) {
+    return nullptr;
+  }
+
+  int n = MultiByteToWideChar(CP_ACP, 0, src, -1, buf, (int)cap);
+  if (n > 0) {
+    return buf;
+  }
+
+  if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return nullptr;
+  }
+
+  return UrlWiden(src);
+}
+
+static inline void url_widen_free(LPWSTR str, WCHAR *buf)
+{
+  if (str && str != buf) {
+    UrlFree(str);
+  }
+}

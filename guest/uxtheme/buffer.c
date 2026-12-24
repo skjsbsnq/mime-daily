@@ -248,33 +248,117 @@ THEMEAPI BufferedPaintSetAlpha(HPAINTBUFFER handle, const RECT *rect, BYTE alpha
     return for_pixels(handle, rect, FALSE, alpha);
 }
 
-/* no animation ever runs: the buffer paints the final state, and *from is NULL as when windows skips one. */
-THEMEAPI_(HANIMATIONBUFFER) BeginBufferedAnimation(HWND hwnd, HDC target, const RECT *rect,
-                                                   BP_BUFFERFORMAT format, BP_PAINTPARAMS *paint_params,
-                                                   BP_ANIMATIONPARAMS *animation_params, HDC *from, HDC *to)
+typedef struct UX_ANIM_ENTRY {
+  HWND hwnd;
+  HANIMATIONBUFFER buffer;
+} UX_ANIM_ENTRY;
+
+static SRWLOCK g_anim_lock = SRWLOCK_INIT;
+static UX_ANIM_ENTRY g_anims[32];
+
+THEMEAPI_(HANIMATIONBUFFER) BeginBufferedAnimation(
+  HWND hwnd, HDC target, const RECT *rect, BP_BUFFERFORMAT format,
+  BP_PAINTPARAMS *paint_params, BP_ANIMATIONPARAMS *animation_params,
+  HDC *from, HDC *to)
 {
-    if (from)
-        *from = nullptr;
-    if (to)
-        *to = nullptr;
-    if (!from || !to) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return nullptr;
+  (void)animation_params;
+
+  if (from) {
+    *from = nullptr;
+  }
+
+  if (to) {
+    *to = nullptr;
+  }
+
+  if (!from || !to) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+
+  HANIMATIONBUFFER buf = (HANIMATIONBUFFER)BeginBufferedPaint(
+    target, rect, format, paint_params, to);
+
+  if (buf && hwnd) {
+    AcquireSRWLockExclusive(&g_anim_lock);
+
+    for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_anims); i++) {
+      if (!g_anims[i].buffer) {
+        g_anims[i].hwnd = hwnd;
+        g_anims[i].buffer = buf;
+        break;
+      }
     }
-    return (HANIMATIONBUFFER)BeginBufferedPaint(target, rect, format, paint_params, to);
+
+    ReleaseSRWLockExclusive(&g_anim_lock);
+  }
+
+  return buf;
 }
 
 THEMEAPI EndBufferedAnimation(HANIMATIONBUFFER buffer, BOOL update_target)
 {
-    return EndBufferedPaint((HPAINTBUFFER)buffer, update_target);
+  if (buffer) {
+    AcquireSRWLockExclusive(&g_anim_lock);
+
+    for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_anims); i++) {
+      if (g_anims[i].buffer == buffer) {
+        g_anims[i].hwnd = nullptr;
+        g_anims[i].buffer = nullptr;
+        break;
+      }
+    }
+
+    ReleaseSRWLockExclusive(&g_anim_lock);
+  }
+
+  return EndBufferedPaint((HPAINTBUFFER)buffer, update_target);
 }
 
 THEMEAPI_(BOOL) BufferedPaintRenderAnimation(HWND hwnd, HDC target)
 {
+  if (!hwnd || !target) {
     return FALSE;
+  }
+
+  BOOL active = FALSE;
+  AcquireSRWLockShared(&g_anim_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_anims); i++) {
+    if (g_anims[i].buffer && g_anims[i].hwnd == hwnd) {
+      active = TRUE;
+      break;
+    }
+  }
+
+  ReleaseSRWLockShared(&g_anim_lock);
+  return active;
 }
 
 THEMEAPI BufferedPaintStopAllAnimations(HWND hwnd)
 {
-    return S_OK;
+  if (!hwnd || !IsWindow(hwnd)) {
+    return E_INVALIDARG;
+  }
+
+  HANIMATIONBUFFER to_end[32];
+  SIZE_T count = 0;
+
+  AcquireSRWLockExclusive(&g_anim_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_anims); i++) {
+    if (g_anims[i].buffer && g_anims[i].hwnd == hwnd) {
+      to_end[count++] = g_anims[i].buffer;
+      g_anims[i].hwnd = nullptr;
+      g_anims[i].buffer = nullptr;
+    }
+  }
+
+  ReleaseSRWLockExclusive(&g_anim_lock);
+
+  for (SIZE_T i = 0; i < count; i++) {
+    EndBufferedPaint((HPAINTBUFFER)to_end[i], FALSE);
+  }
+
+  return S_OK;
 }

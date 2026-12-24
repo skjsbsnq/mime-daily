@@ -428,3 +428,204 @@ DWORD WINAPI DsClientMakeSpnForTargetServerA(LPCSTR service_class, LPCSTR servic
 {
     return DsMakeSpnA(service_class, service_name, nullptr, 0, nullptr, length, spn);
 }
+
+typedef struct DS_AUTH_IDENT_W {
+  PWSTR User;
+  ULONG UserLength;
+  PWSTR Domain;
+  ULONG DomainLength;
+  PWSTR Password;
+  ULONG PasswordLength;
+  ULONG Flags;
+} DS_AUTH_IDENT_W;
+
+#define DS_AUTH_IDENT_UNICODE 0x2u
+
+DWORD WINAPI DsBindWithSpnExWWorker(
+  LPCWSTR controller, LPCWSTR domain, PVOID auth, LPCWSTR spn,
+  DWORD flags, HANDLE *bound)
+{
+  return DsBindWithSpnExW(controller, domain, auth, spn, flags, bound);
+}
+
+DWORD WINAPI DsCrackNamesWWorker(
+  HANDLE bound, DWORD flags, DWORD offered, DWORD desired, DWORD count,
+  LPCWSTR *names, DS_NAME_RESULTW **result)
+{
+  return DsCrackNamesW(bound, flags, offered, desired, count, names, result);
+}
+
+void WINAPI DsFreeNameResultWWorker(DS_NAME_RESULTW *result)
+{
+  DsFreeNameResultW(result);
+}
+
+DWORD WINAPI DsUnBindWWorker(HANDLE *bound)
+{
+  return DsUnBindW(bound);
+}
+
+DWORD WINAPI DsMakePasswordCredentialsWWorker(
+  LPCWSTR user, LPCWSTR domain, LPCWSTR password, PVOID *out_ident)
+{
+  if (!out_ident) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  *out_ident = nullptr;
+
+  if (!user && !domain && !password) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  ULONG u_len = user ? (ULONG)text_length(user) : 0;
+  ULONG d_len = domain ? (ULONG)text_length(domain) : 0;
+  ULONG p_len = password ? (ULONG)text_length(password) : 0;
+  SIZE_T total = sizeof(DS_AUTH_IDENT_W) +
+                 ((SIZE_T)(u_len + 1) + (d_len + 1) + (p_len + 1)) *
+                   sizeof(WCHAR);
+  DS_AUTH_IDENT_W *id = LocalAlloc(LMEM_ZEROINIT, total);
+
+  if (!id) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  WCHAR *cursor = (WCHAR *)(id + 1);
+
+  if (user) {
+    memcpy(cursor, user, (SIZE_T)(u_len + 1) * sizeof(WCHAR));
+    id->User = cursor;
+    id->UserLength = u_len;
+    cursor += u_len + 1;
+  }
+
+  if (domain) {
+    memcpy(cursor, domain, (SIZE_T)(d_len + 1) * sizeof(WCHAR));
+    id->Domain = cursor;
+    id->DomainLength = d_len;
+    cursor += d_len + 1;
+  }
+
+  if (password) {
+    memcpy(cursor, password, (SIZE_T)(p_len + 1) * sizeof(WCHAR));
+    id->Password = cursor;
+    id->PasswordLength = p_len;
+  }
+
+  id->Flags = DS_AUTH_IDENT_UNICODE;
+  *out_ident = id;
+  return ERROR_SUCCESS;
+}
+
+DWORD WINAPI DsMakePasswordCredentialsW(
+  LPCWSTR user, LPCWSTR domain, LPCWSTR password, PVOID *out_ident)
+{
+  return DsMakePasswordCredentialsWWorker(user, domain, password, out_ident);
+}
+
+void WINAPI DsFreePasswordCredentialsWorker(PVOID ident)
+{
+  if (!ident) {
+    return;
+  }
+
+  DS_AUTH_IDENT_W *id = (DS_AUTH_IDENT_W *)ident;
+
+  if (id->Password && id->PasswordLength) {
+    volatile WCHAR *p = id->Password;
+
+    for (ULONG i = 0; i < id->PasswordLength; i++) {
+      p[i] = 0;
+    }
+  }
+
+  LocalFree(ident);
+}
+
+void WINAPI DsFreePasswordCredentials(PVOID ident)
+{
+  DsFreePasswordCredentialsWorker(ident);
+}
+
+DWORD WINAPI DsGetDomainControllerInfoWWorker(
+  HANDLE bound, LPCWSTR domain, DWORD info_level, DWORD *out_count,
+  PVOID *out_info)
+{
+  if (out_count) {
+    *out_count = 0;
+  }
+
+  if (out_info) {
+    *out_info = nullptr;
+  }
+
+  if (!domain || !out_count || !out_info || info_level < 1 || info_level > 3) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (!bound) {
+    return ERROR_INVALID_HANDLE;
+  }
+
+  return ERROR_NO_SUCH_DOMAIN;
+}
+
+void WINAPI DsFreeDomainControllerInfoWWorker(
+  DWORD info_level, DWORD count, PVOID info)
+{
+  (void)info_level;
+  (void)count;
+
+  if (info) {
+    LocalFree(info);
+  }
+}
+
+DWORD WINAPI DsReadNgcKeyWWorker(
+  HANDLE bound, LPCWSTR account_dn, DWORD *out_len, PBYTE *out_data)
+{
+  if (out_len) {
+    *out_len = 0;
+  }
+
+  if (out_data) {
+    *out_data = nullptr;
+  }
+
+  if (!account_dn || !out_len || !out_data) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (!bound) {
+    return ERROR_INVALID_HANDLE;
+  }
+
+  return ERROR_NO_SUCH_DOMAIN;
+}
+
+DWORD WINAPI DsWriteNgcKeyWWorker(
+  HANDLE bound, LPCWSTR account_dn, DWORD len, const BYTE *data)
+{
+  if (!account_dn || (len && !data)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (!bound) {
+    return ERROR_INVALID_HANDLE;
+  }
+
+  return ERROR_NO_SUCH_DOMAIN;
+}
+
+DWORD WINAPI DsWriteNgcKeyW(
+  HANDLE bound, LPCWSTR account_dn, DWORD len, const BYTE *data)
+{
+  return DsWriteNgcKeyWWorker(bound, account_dn, len, data);
+}
+
+void WINAPI DsFreeNgcKeyWorker(PBYTE data)
+{
+  if (data) {
+    LocalFree(data);
+  }
+}

@@ -1,35 +1,150 @@
 LIBRARY urlmon.dll
 EXPORTS
-    CoInternetCreateZoneManager@12
-    CoInternetCombineIUri@20
-    CoInternetCombineUrl@28
-    CoInternetCompareUrl@12
-    CoInternetCreateSecurityManager@12
-    CoInternetGetSession@12
-    CoInternetParseUrl@28
-    CreateAsyncBindCtx@16
-    CreateAsyncBindCtxEx@24
-    CreateIUriBuilder@16
-    CreateURLMoniker@12
-    CreateURLMonikerEx2@16
-    CreateURLMonikerEx@16
-    CreateUri@16
-    CreateUriWithFragment@20
-    FindMimeFromData@32
-    HlinkSimpleNavigateToMoniker@32
-    HlinkSimpleNavigateToString@32
-    IsAsyncMoniker@4
-    MkParseDisplayNameEx@16
-    ObtainUserAgentString@12
-    RegisterBindStatusCallback@16
-    RevokeBindStatusCallback@8
-    URLDownloadToCacheFileA@24
-    URLDownloadToCacheFileW@24
-    URLDownloadToFileA@20
-    URLDownloadToFileW@20
-    URLOpenBlockingStreamA@20
-    URLOpenBlockingStreamW@20
-    URLOpenStreamA@16
-    URLOpenStreamW@16
-    UrlMkGetSessionOption@20
-    UrlMkSetSessionOption@16
+    CoInternetCreateZoneManager@12 @136
+    AsyncGetClassBits@44 @121
+    CoInternetCombineIUri@20 @131
+    CoInternetCombineUrl@28 @132
+    CoInternetCompareUrl@12 @134
+    CoInternetCreateSecurityManager@12 @135
+    CoInternetGetSession@12 @143
+    CoInternetParseUrl@28 @149
+    CompatFlagsFromClsid@12 @155
+    CopyBindInfo@8 @156
+    CreateAsyncBindCtx@16 @158
+    CreateAsyncBindCtxEx@24 @159
+    CreateIUriBuilder@16 @161
+    CreateURLMoniker@12 @162
+    CreateURLMonikerEx2@16 @163
+    CreateURLMonikerEx@16 @164
+    CreateUri@16 @165
+    CreateUriWithFragment@20 @168
+    FindMimeFromData@32 @179
+    HlinkSimpleNavigateToMoniker@32 @196
+    HlinkSimpleNavigateToString@32 @197
+    IsAsyncMoniker@4 @201
+    MkParseDisplayNameEx@16 @207
+    ObtainUserAgentString@12 @208
+    RegisterBindStatusCallback@16 @212
+    ReleaseBindInfo@4 @217
+    RevokeBindStatusCallback@8 @219
+    URLDownloadToCacheFileA@24 @227
+    URLDownloadToCacheFileW@24 @228
+    URLDownloadToFileA@20 @229
+    URLDownloadToFileW@20 @230
+    URLOpenBlockingStreamA@20 @232
+    URLOpenBlockingStreamW@20 @233
+    URLOpenStreamA@16 @236
+    URLOpenStreamW@16 @237
+    UrlMkGetSessionOption@20 @240
+    UrlMkSetSessionOption@16 @241
+    DllCanUnloadNow@0 @169
+    DllGetClassObject@12 @170
+    AsyncInstallDistributionUnit@36 @122
+    BindAsyncMoniker@20 @123
+    CAuthenticateHostUI_CreateInstance@12 @124
+    CDLGetLongPathNameA@12 @125
+    CDLGetLongPathNameW@12 @126
+    CORPolicyProvider@4 @127
+    CoGetClassObjectFromURL@40 @128
+    CoInstall@20 @129
+    CoInternetCanonicalizeIUri@12 @130
+    CoInternetCombineUrlEx@20 @133
+    CoInternetFeatureSettingsChanged@0 @137
+    CoInternetGetMobileBrowserAppCompatMode@4 @138
+    CoInternetGetMobileBrowserForceDesktopMode@4 @139
+    CoInternetGetProtocolFlags@12 @140
+    CoInternetGetSecurityUrl@16 @141
+    CoInternetGetSecurityUrlEx@16 @142
+    CoInternetIsFeatureEnabled@8 @144
+    CoInternetIsFeatureEnabledForIUri@16 @145
+    CoInternetIsFeatureEnabledForUrl@16 @146
+    CoInternetIsFeatureZoneElevationEnabled@16 @147
+    CoInternetParseIUri@28 @148
+    CoInternetQueryInfo@28 @150
+    CoInternetSetFeatureEnabled@12 @151
+    CoInternetSetMobileBrowserAppCompatMode@4 @152
+    CoInternetSetMobileBrowserForceDesktopMode@4 @153
+    CompareSecurityIds@20 @154
+    CopyStgMedium@8 @157
+    CreateFormatEnumerator@12 @160
+    CreateUriFromMultiByteString@24 @166
+    CreateUriPriv@32 @167
+    DllInstall@8 @171
+    DllRegisterServer@0 @172
+    DllRegisterServerEx@0 @173
+    DllUnregisterServer@0 @174
+    Extract@8 @175
+    FaultInIEFeature@16 @176
+    FileBearsMarkOfTheWeb@8 @109
+    FindMediaType@8 @177
+    FindMediaTypeClass@16 @178
+    GetAddSitesFileUrl@4 @180
+    GetClassFileOrMime@28 @181
+    GetClassURL@8 @182
+    GetComponentIDFromCLSSPEC@8 @183
+    GetIDNFlagsForUri@4 @184
+    GetIUriPriv@8 @186
+    GetIUriPriv2@8 @185
+    GetLabelsFromNamedHost@20 @187
+    GetMarkOfTheWeb@16 @188
+    GetPortFromUrlScheme@8 @110
+    GetPropertyFromName@8 @117
+    GetPropertyName@4 @118
+    GetSoftwareUpdateInfo@8 @189
+    GetUrlmonThreadNotificationHwnd@0 @190
+    GetZoneFromAlternateDataStreamEx@8 @191
+    HlinkGoBack@4 @192
+    HlinkGoForward@4 @193
+    HlinkNavigateMoniker@8 @194
+    HlinkNavigateString@8 @195
+    IECompatLogCSSFix@12 @322
+    IEGetUserPrivateNamespaceName@0 @198
+    IEInstallScope@4 @199
+    IntlPercentEncodeNormalize@16 @200
+    IsDWORDProperty@4 @119
+    IsIntranetAvailable@0 @202
+    IsJITInProgress@0 @203
+    IsLoggingEnabledA@4 @204
+    IsLoggingEnabledW@4 @205
+    IsStringProperty@4 @120
+    IsValidURL@12 @206
+    PrivateCoInstall@20 @209
+    QueryAssociations@16 @210
+    QueryClsidAssociation@12 @211
+    RegisterFormatEnumerator@12 @213
+    RegisterMediaTypeClass@20 @214
+    RegisterMediaTypes@12 @215
+    RegisterWebPlatformPermanentSecurityManager@4 @216
+    RestrictHTTP2@4 @218
+    RevokeFormatEnumerator@8 @220
+    SetAccessForIEAppContainer@12 @221
+    SetSoftwareUpdateAdvertisementState@16 @222
+    ShouldDisplayPunycodeForUri@4 @223
+    ShouldShowIntranetWarningSecband@4 @224
+    ShowTrustAlertDialog@16 @225
+    URLDownloadA@20 @226
+    URLDownloadW@20 @231
+    URLOpenPullStreamA@16 @234
+    URLOpenPullStreamW@16 @235
+    UnregisterWebPlatformPermanentSecurityManager@0 @238
+    UrlMkBuildVersion@0 @239
+    UrlmonCleanupCurrentThread@0 @242
+    WriteHitLogging@4 @243
+    ZonesReInit@4 @244
+    UrlmonOrd101@0 @101
+    UrlmonOrd102@0 @102
+    UrlmonOrd103@8 @103
+    UrlmonOrd104@24 @104
+    UrlmonOrd105@12 @105
+    UrlmonOrd111@8 @111
+    UrlmonOrd112@16 @112
+    UrlmonOrd113@8 @113
+    UrlmonOrd115@4 @115
+    UrlmonOrd503@20 @503
+    UrlmonOrd504@24 @504
+    UrlmonOrd601@20 @601
+    UrlmonOrd602@16 @602
+    UrlmonOrd604@32 @604
+    UrlmonOrd605@24 @605
+    UrlmonOrd606@0 @606
+    UrlmonOrd607@0 @607

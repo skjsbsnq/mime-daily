@@ -196,26 +196,106 @@ SECURITYAPI SECURITY_STATUS SEC_ENTRY FreeContextBuffer(void *buffer)
     return SEC_E_OK;
 }
 
-/* only lsa loads new packages, and there is none. */
-SECURITYAPI SECURITY_STATUS SEC_ENTRY AddSecurityPackageW(LPWSTR name, PSECURITY_PACKAGE_OPTIONS options)
+typedef struct DYNAMIC_SEC_PKG {
+  struct DYNAMIC_SEC_PKG *Next;
+  PWSTR Name;
+} DYNAMIC_SEC_PKG;
+
+static SRWLOCK g_dyn_pkg_lock = SRWLOCK_INIT;
+static DYNAMIC_SEC_PKG *g_dyn_pkgs;
+
+SECURITYAPI SECURITY_STATUS SEC_ENTRY AddSecurityPackageW(
+  LPWSTR name, PSECURITY_PACKAGE_OPTIONS options)
 {
-    return SEC_E_UNSUPPORTED_FUNCTION;
+  if (!name || !*name) {
+    return SEC_E_INVALID_PARAMETER;
+  }
+  if (options && options->Size != sizeof(SECURITY_PACKAGE_OPTIONS)) {
+    return SEC_E_INVALID_PARAMETER;
+  }
+  if (SecFindPackageW(name)) {
+    return SEC_E_SECPKG_NOT_FOUND;
+  }
+
+  SIZE_T bytes = (wcslen(name) + 1) * sizeof(WCHAR);
+  DYNAMIC_SEC_PKG *entry = SecHeapAlloc(sizeof(*entry));
+  PWSTR copy = SecHeapAlloc(bytes);
+  if (!entry || !copy) {
+    SecHeapFree(entry);
+    SecHeapFree(copy);
+    return SEC_E_INSUFFICIENT_MEMORY;
+  }
+  memcpy(copy, name, bytes);
+  entry->Name = copy;
+
+  AcquireSRWLockExclusive(&g_dyn_pkg_lock);
+  for (DYNAMIC_SEC_PKG *cur = g_dyn_pkgs; cur; cur = cur->Next) {
+    if (!_wcsicmp(cur->Name, name)) {
+      ReleaseSRWLockExclusive(&g_dyn_pkg_lock);
+      SecHeapFree(copy);
+      SecHeapFree(entry);
+      return SEC_E_OK;
+    }
+  }
+  entry->Next = g_dyn_pkgs;
+  g_dyn_pkgs = entry;
+  ReleaseSRWLockExclusive(&g_dyn_pkg_lock);
+  return SEC_E_OK;
 }
 
-SECURITYAPI SECURITY_STATUS SEC_ENTRY AddSecurityPackageA(LPSTR name, PSECURITY_PACKAGE_OPTIONS options)
+SECURITYAPI SECURITY_STATUS SEC_ENTRY AddSecurityPackageA(
+  LPSTR name, PSECURITY_PACKAGE_OPTIONS options)
 {
-    return SEC_E_UNSUPPORTED_FUNCTION;
+  if (!name || !*name) {
+    return SEC_E_INVALID_PARAMETER;
+  }
+  PWSTR wide = SecAnsiToWide(name);
+  if (!wide) {
+    return SEC_E_INSUFFICIENT_MEMORY;
+  }
+  SECURITY_STATUS st = AddSecurityPackageW(wide, options);
+  SecHeapFree(wide);
+  return st;
 }
 
-/* windows answers this for every package. */
 SECURITYAPI SECURITY_STATUS SEC_ENTRY DeleteSecurityPackageW(LPWSTR name)
 {
-    return SEC_E_UNSUPPORTED_FUNCTION;
+  if (!name || !*name) {
+    return SEC_E_INVALID_PARAMETER;
+  }
+
+  DYNAMIC_SEC_PKG *removed = nullptr;
+  AcquireSRWLockExclusive(&g_dyn_pkg_lock);
+  for (DYNAMIC_SEC_PKG **p = &g_dyn_pkgs; *p; p = &(*p)->Next) {
+    if (!_wcsicmp((*p)->Name, name)) {
+      removed = *p;
+      *p = removed->Next;
+      break;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_dyn_pkg_lock);
+
+  if (removed) {
+    SecHeapFree(removed->Name);
+    SecHeapFree(removed);
+    return SEC_E_OK;
+  }
+  return SecFindPackageW(name) ? SEC_E_UNSUPPORTED_FUNCTION
+                               : SEC_E_SECPKG_NOT_FOUND;
 }
 
 SECURITYAPI SECURITY_STATUS SEC_ENTRY DeleteSecurityPackageA(LPSTR name)
 {
-    return SEC_E_UNSUPPORTED_FUNCTION;
+  if (!name || !*name) {
+    return SEC_E_INVALID_PARAMETER;
+  }
+  PWSTR wide = SecAnsiToWide(name);
+  if (!wide) {
+    return SEC_E_INSUFFICIENT_MEMORY;
+  }
+  SECURITY_STATUS st = DeleteSecurityPackageW(wide);
+  SecHeapFree(wide);
+  return st;
 }
 
 /*

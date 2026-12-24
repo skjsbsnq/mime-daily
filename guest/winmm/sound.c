@@ -302,3 +302,67 @@ WINMMAPI BOOL WINAPI sndPlaySoundA(LPCSTR sound, UINT flags)
 {
     return PlaySoundA(sound, nullptr, flags & (SND_ASYNC | SND_NODEFAULT | SND_MEMORY | SND_LOOP | SND_NOSTOP));
 }
+
+WINMMAPI DWORD WINAPI sndOpenSound(
+  PCWSTR event_name, PCWSTR app_name, DWORD flags, PHANDLE out_handle)
+{
+  if (!out_handle) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  *out_handle = nullptr;
+
+  if (!event_name || !event_name[0]) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  WCHAR key[256];
+  WCHAR value[MAX_PATH];
+  WCHAR path[MAX_PATH];
+  WCHAR full[MAX_PATH];
+  PCWSTR app = (app_name && app_name[0]) ? app_name : L".Default";
+  SIZE_T app_len = (SIZE_T)lstrlenW(app);
+  SIZE_T evt_len = (SIZE_T)lstrlenW(event_name);
+
+  if (app_len + evt_len < 190) {
+    lstrcpyW(key, L"AppEvents\\Schemes\\Apps\\");
+    lstrcatW(key, app);
+    lstrcatW(key, L"\\");
+    lstrcatW(key, event_name);
+    lstrcatW(key, L"\\.Current");
+
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    LSTATUS st = RegGetValueW(
+      HKEY_CURRENT_USER, key, nullptr,
+      RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, value, &size);
+
+    if (st == ERROR_SUCCESS && value[0]) {
+      if (ExpandEnvironmentStringsW(value, path, MAX_PATH) &&
+          SearchPathW(nullptr, path, L".wav", MAX_PATH, full, nullptr)) {
+        HANDLE f = CreateFileW(
+          full, GENERIC_READ, FILE_SHARE_READ, nullptr,
+          OPEN_EXISTING, 0, nullptr);
+
+        if (f != INVALID_HANDLE_VALUE) {
+          *out_handle = f;
+          return ERROR_SUCCESS;
+        }
+      }
+    }
+  }
+
+  if (!(flags & SND_ALIAS) &&
+      SearchPathW(nullptr, event_name, L".wav", MAX_PATH, full, nullptr)) {
+    HANDLE f = CreateFileW(
+      full, GENERIC_READ, FILE_SHARE_READ, nullptr,
+      OPEN_EXISTING, 0, nullptr);
+
+    if (f != INVALID_HANDLE_VALUE) {
+      *out_handle = f;
+      return ERROR_SUCCESS;
+    }
+  }
+
+  return ERROR_FILE_NOT_FOUND;
+}

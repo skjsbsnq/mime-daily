@@ -56,42 +56,58 @@ static int hex_digit(WCHAR c)
     return -1;
 }
 
-/* a field decoded: "+" a space, runs of escapes as utf-8, an escape that makes no utf-8 kept as written. */
 static HRESULT decode(const WCHAR *text, SIZE_T length, HSTRING *out)
 {
-    WCHAR *result = HeapAlloc(GetProcessHeap(), 0, (length + 1) * sizeof(WCHAR));
-    BYTE *bytes = HeapAlloc(GetProcessHeap(), 0, length + 1);
+  WCHAR stack_res[256];
+  BYTE stack_bytes[256];
+  WCHAR *result = stack_res;
+  BYTE *bytes = stack_bytes;
+
+  if (length >= RTL_NUMBER_OF(stack_res)) {
+    result = HeapAlloc(GetProcessHeap(), 0, (length + 1) * sizeof(WCHAR));
+    bytes = HeapAlloc(GetProcessHeap(), 0, length + 1);
     if (!result || !bytes) {
-        HeapFree(GetProcessHeap(), 0, result);
-        HeapFree(GetProcessHeap(), 0, bytes);
-        return E_OUTOFMEMORY;
+      HeapFree(GetProcessHeap(), 0, result);
+      HeapFree(GetProcessHeap(), 0, bytes);
+      return E_OUTOFMEMORY;
     }
-    SIZE_T n = 0;
-    for (SIZE_T i = 0; i < length;) {
-        if (text[i] == L'+') {
-            result[n++] = L' ';
-            i++;
-            continue;
-        }
-        SIZE_T count = 0, j = i;
-        while (j + 2 < length && text[j] == L'%' && hex_digit(text[j + 1]) >= 0 && hex_digit(text[j + 2]) >= 0) {
-            bytes[count++] = (BYTE)(hex_digit(text[j + 1]) << 4 | hex_digit(text[j + 2]));
-            j += 3;
-        }
-        int wide = count ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)bytes, (int)count,
-                                               result + n, (int)(length + 1 - n))
-                         : 0;
-        if (wide > 0) {
-            n += (SIZE_T)wide;
-            i = j;
-        } else {
-            result[n++] = text[i++];
-        }
+  }
+
+  SIZE_T n = 0;
+  for (SIZE_T i = 0; i < length;) {
+    if (text[i] == L'+') {
+      result[n++] = L' ';
+      i++;
+      continue;
     }
-    HRESULT hr = WindowsCreateString(result, (UINT32)n, out);
+    SIZE_T count = 0;
+    SIZE_T j = i;
+    while (j + 2 < length && text[j] == L'%' &&
+           hex_digit(text[j + 1]) >= 0 && hex_digit(text[j + 2]) >= 0) {
+      bytes[count++] = (BYTE)(
+          hex_digit(text[j + 1]) << 4 | hex_digit(text[j + 2]));
+      j += 3;
+    }
+    int wide = count ? MultiByteToWideChar(
+                         CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)bytes,
+                         (int)count, result + n, (int)(length + 1 - n)
+                       )
+                     : 0;
+    if (wide > 0) {
+      n += (SIZE_T)wide;
+      i = j;
+    }
+    else {
+      result[n++] = text[i++];
+    }
+  }
+
+  HRESULT hr = WindowsCreateString(result, (UINT32)n, out);
+  if (result != stack_res) {
     HeapFree(GetProcessHeap(), 0, result);
     HeapFree(GetProcessHeap(), 0, bytes);
-    return hr;
+  }
+  return hr;
 }
 
 static DECODER *decoder_of(void *iface)

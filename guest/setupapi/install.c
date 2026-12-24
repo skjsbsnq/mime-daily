@@ -1229,3 +1229,374 @@ SETUPAPI BOOL WINAPI SetupGetSourceInfoA(HINF handle, UINT source_id, UINT info,
     SetupFree(ansi);
     return TRUE;
 }
+
+/* ------------------------------------ hinf, single-file & wmi install */
+
+SETUPAPI void WINAPI InstallHinfSectionW(
+  HWND owner,
+  HINSTANCE instance,
+  PCWSTR cmd_line,
+  INT show_cmd
+) {
+  (void)instance;
+  (void)show_cmd;
+
+  if (!cmd_line || !*cmd_line) {
+    return;
+  }
+
+  while (*cmd_line == L' ' || *cmd_line == L'\t') {
+    cmd_line++;
+  }
+
+  WCHAR section[256];
+  UINT slen = 0;
+  while (*cmd_line && *cmd_line != L' ' && *cmd_line != L'\t' &&
+         slen + 1 < RTL_NUMBER_OF(section)) {
+    section[slen++] = *cmd_line++;
+  }
+  section[slen] = 0;
+
+  while (*cmd_line == L' ' || *cmd_line == L'\t') {
+    cmd_line++;
+  }
+
+  while (*cmd_line >= L'0' && *cmd_line <= L'9') {
+    cmd_line++;
+  }
+
+  while (*cmd_line == L' ' || *cmd_line == L'\t') {
+    cmd_line++;
+  }
+
+  if (!section[0] || !*cmd_line) {
+    return;
+  }
+
+  WCHAR inf_path[MAX_PATH];
+  SetupCopyText(inf_path, cmd_line, RTL_NUMBER_OF(inf_path));
+  SIZE_T plen = wcslen(inf_path);
+  while (plen > 0 &&
+         (inf_path[plen - 1] == L' ' || inf_path[plen - 1] == L'\t')) {
+    inf_path[--plen] = 0;
+  }
+
+  HINF inf = SetupOpenInfFileW(
+    inf_path, nullptr, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr
+  );
+  if (inf == INVALID_HANDLE_VALUE) {
+    return;
+  }
+
+  WCHAR src_root[MAX_PATH];
+  SetupCopyText(src_root, inf_path, RTL_NUMBER_OF(src_root));
+  PWSTR slash = wcsrchr(src_root, L'\\');
+  if (slash) {
+    *slash = 0;
+  }
+  else {
+    src_root[0] = 0;
+  }
+
+  PVOID ctx = SetupInitDefaultQueueCallback(owner);
+  SetupInstallFromInfSectionW(
+    owner, inf, section, SPINST_ALL, nullptr,
+    src_root[0] ? src_root : nullptr,
+    SP_COPY_NEWER, SetupDefaultQueueCallbackW, ctx, nullptr, nullptr
+  );
+  if (ctx) {
+    SetupTermDefaultQueueCallback(ctx);
+  }
+
+  SetupCloseInfFile(inf);
+}
+
+SETUPAPI void WINAPI InstallHinfSectionA(
+  HWND owner,
+  HINSTANCE instance,
+  PCSTR cmd_line,
+  INT show_cmd
+) {
+  WCHAR buf[512];
+  PWSTR wide = SetupAnsiToWideBuf(cmd_line, buf, RTL_NUMBER_OF(buf));
+  if (wide) {
+    InstallHinfSectionW(owner, instance, wide, show_cmd);
+  }
+
+  SetupFreeWideBuf(wide, buf);
+}
+
+SETUPAPI void WINAPI InstallHinfSection(
+  HWND owner,
+  HINSTANCE instance,
+  PCSTR cmd_line,
+  INT show_cmd
+) {
+  InstallHinfSectionA(owner, instance, cmd_line, show_cmd);
+}
+
+SETUPAPI BOOL WINAPI SetupInstallFileExW(
+  HINF inf,
+  PINFCONTEXT context,
+  PCWSTR source_file,
+  PCWSTR source_path_root,
+  PCWSTR dest_name,
+  DWORD copy_style,
+  PSP_FILE_CALLBACK_W copy_handler,
+  PVOID handler_context,
+  PBOOL file_was_in_use
+) {
+  if (file_was_in_use) {
+    *file_was_in_use = FALSE;
+  }
+
+  WCHAR src_buf[MAX_PATH] = {0};
+  PCWSTR src = source_file;
+  if (!src && context) {
+    if (SetupGetStringFieldW(
+          context, 1, src_buf, RTL_NUMBER_OF(src_buf), nullptr
+        )) {
+      src = src_buf;
+    }
+  }
+
+  if (!src || !*src || !dest_name || !*dest_name) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  WCHAR full_src[MAX_PATH * 2];
+  if (source_path_root && *source_path_root) {
+    _snwprintf(
+      full_src, RTL_NUMBER_OF(full_src), L"%ls\\%ls", source_path_root, src
+    );
+  }
+  else {
+    SetupCopyText(full_src, src, RTL_NUMBER_OF(full_src));
+  }
+
+  WCHAR dst_dir[MAX_PATH];
+  SetupCopyText(dst_dir, dest_name, RTL_NUMBER_OF(dst_dir));
+  PWSTR slash = wcsrchr(dst_dir, L'\\');
+  PCWSTR dst_file = slash ? slash + 1 : dest_name;
+  if (slash) {
+    *slash = 0;
+  }
+  else {
+    dst_dir[0] = 0;
+  }
+
+  HSPFILEQ q = SetupOpenFileQueue();
+  if (q == INVALID_HANDLE_VALUE) {
+    return FALSE;
+  }
+
+  (void)inf;
+  PWSTR src_slash = wcsrchr(full_src, L'\\');
+  PCWSTR src_name = src_slash ? src_slash + 1 : full_src;
+  WCHAR src_dir[MAX_PATH * 2];
+  if (src_slash) {
+    SIZE_T dlen = (SIZE_T)(src_slash - full_src);
+    if (dlen >= RTL_NUMBER_OF(src_dir)) {
+      dlen = RTL_NUMBER_OF(src_dir) - 1;
+    }
+
+    memcpy(src_dir, full_src, dlen * sizeof(WCHAR));
+    src_dir[dlen] = 0;
+  }
+  else {
+    src_dir[0] = 0;
+  }
+
+  BOOL ok = SetupQueueCopyW(
+    q, src_dir[0] ? src_dir : nullptr, nullptr, src_name,
+    nullptr, nullptr, dst_dir[0] ? dst_dir : L".", dst_file, copy_style
+  );
+  if (ok) {
+    PVOID def_ctx = nullptr;
+    PSP_FILE_CALLBACK_W cb = copy_handler;
+    PVOID cb_ctx = handler_context;
+    if (!cb) {
+      def_ctx = SetupInitDefaultQueueCallback(nullptr);
+      cb = SetupDefaultQueueCallbackW;
+      cb_ctx = def_ctx;
+    }
+
+    ok = SetupCommitFileQueueW(nullptr, q, cb, cb_ctx);
+    if (def_ctx) {
+      SetupTermDefaultQueueCallback(def_ctx);
+    }
+  }
+
+  SetupCloseFileQueue(q);
+  return ok;
+}
+
+SETUPAPI BOOL WINAPI SetupInstallFileExA(
+  HINF inf,
+  PINFCONTEXT context,
+  PCSTR source_file,
+  PCSTR source_path_root,
+  PCSTR dest_name,
+  DWORD copy_style,
+  PSP_FILE_CALLBACK_A copy_handler,
+  PVOID handler_context,
+  PBOOL file_was_in_use
+) {
+  if (file_was_in_use) {
+    *file_was_in_use = FALSE;
+  }
+
+  WCHAR sbuf[260], rbuf[260], dbuf[260];
+  PWSTR src_w = SetupAnsiToWideBuf(source_file, sbuf, RTL_NUMBER_OF(sbuf));
+  PWSTR root_w = SetupAnsiToWideBuf(
+    source_path_root, rbuf, RTL_NUMBER_OF(rbuf)
+  );
+  PWSTR dst_w = SetupAnsiToWideBuf(dest_name, dbuf, RTL_NUMBER_OF(dbuf));
+
+  HSPFILEQ q = SetupOpenFileQueue();
+  BOOL ok = FALSE;
+  if (q != INVALID_HANDLE_VALUE && src_w && dst_w) {
+    WCHAR full_src[MAX_PATH * 2];
+    if (root_w && *root_w) {
+      _snwprintf(
+        full_src, RTL_NUMBER_OF(full_src), L"%ls\\%ls", root_w, src_w
+      );
+    }
+    else {
+      SetupCopyText(full_src, src_w, RTL_NUMBER_OF(full_src));
+    }
+
+    WCHAR dst_dir[MAX_PATH];
+    SetupCopyText(dst_dir, dst_w, RTL_NUMBER_OF(dst_dir));
+    PWSTR dslash = wcsrchr(dst_dir, L'\\');
+    PCWSTR dst_file = dslash ? dslash + 1 : dst_w;
+    if (dslash) {
+      *dslash = 0;
+    }
+    else {
+      dst_dir[0] = 0;
+    }
+
+    PWSTR sslash = wcsrchr(full_src, L'\\');
+    PCWSTR src_name = sslash ? sslash + 1 : full_src;
+    WCHAR src_dir[MAX_PATH * 2];
+    if (sslash) {
+      SIZE_T dlen = (SIZE_T)(sslash - full_src);
+      if (dlen >= RTL_NUMBER_OF(src_dir)) {
+        dlen = RTL_NUMBER_OF(src_dir) - 1;
+      }
+
+      memcpy(src_dir, full_src, dlen * sizeof(WCHAR));
+      src_dir[dlen] = 0;
+    }
+    else {
+      src_dir[0] = 0;
+    }
+
+    (void)inf;
+    (void)context;
+    if (SetupQueueCopyW(
+          q, src_dir[0] ? src_dir : nullptr, nullptr, src_name,
+          nullptr, nullptr, dst_dir[0] ? dst_dir : L".", dst_file, copy_style
+        )) {
+      if (copy_handler) {
+        ok = SetupCommitFileQueueA(nullptr, q, copy_handler, handler_context);
+      }
+      else {
+        PVOID def_ctx = SetupInitDefaultQueueCallback(nullptr);
+        ok = SetupCommitFileQueueW(
+          nullptr, q, SetupDefaultQueueCallbackW, def_ctx
+        );
+        if (def_ctx) {
+          SetupTermDefaultQueueCallback(def_ctx);
+        }
+      }
+    }
+
+    SetupCloseFileQueue(q);
+  }
+  else {
+    if (q != INVALID_HANDLE_VALUE) {
+      SetupCloseFileQueue(q);
+    }
+
+    SetLastError(ERROR_INVALID_PARAMETER);
+  }
+
+  SetupFreeWideBuf(src_w, sbuf);
+  SetupFreeWideBuf(root_w, rbuf);
+  SetupFreeWideBuf(dst_w, dbuf);
+  return ok;
+}
+
+SETUPAPI BOOL WINAPI SetupInstallFileW(
+  HINF inf,
+  PINFCONTEXT context,
+  PCWSTR source_file,
+  PCWSTR source_path_root,
+  PCWSTR dest_name,
+  DWORD copy_style,
+  PSP_FILE_CALLBACK_W copy_handler,
+  PVOID handler_context
+) {
+  return SetupInstallFileExW(
+    inf, context, source_file, source_path_root, dest_name, copy_style,
+    copy_handler, handler_context, nullptr
+  );
+}
+
+SETUPAPI BOOL WINAPI SetupInstallFileA(
+  HINF inf,
+  PINFCONTEXT context,
+  PCSTR source_file,
+  PCSTR source_path_root,
+  PCSTR dest_name,
+  DWORD copy_style,
+  PSP_FILE_CALLBACK_A copy_handler,
+  PVOID handler_context
+) {
+  return SetupInstallFileExA(
+    inf, context, source_file, source_path_root, dest_name, copy_style,
+    copy_handler, handler_context, nullptr
+  );
+}
+
+SETUPAPI BOOL WINAPI SetupConfigureWmiFromInfSectionW(
+  HINF inf,
+  PCWSTR section,
+  DWORD flags
+) {
+  INF_FILE *head = SetupInfOf(inf);
+  if (!head) {
+    return FALSE;
+  }
+
+  if (!section || !*section) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  (void)flags;
+  INFCONTEXT ctx;
+  if (SetupFirstLine(inf, section, L"WMIInterface", &ctx)) {
+    do {
+      WCHAR guid_str[64] = {0};
+      SetupGetStringFieldW(&ctx, 1, guid_str, RTL_NUMBER_OF(guid_str), nullptr);
+    } while (SetupFindNextMatchLineW(&ctx, L"WMIInterface", &ctx));
+  }
+
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupConfigureWmiFromInfSectionA(
+  HINF inf,
+  PCSTR section,
+  DWORD flags
+) {
+  WCHAR buf[260];
+  PWSTR wide = SetupAnsiToWideBuf(section, buf, RTL_NUMBER_OF(buf));
+  BOOL ok = SetupConfigureWmiFromInfSectionW(inf, wide, flags);
+  SetupFreeWideBuf(wide, buf);
+  return ok;
+}

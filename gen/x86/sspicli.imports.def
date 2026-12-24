@@ -96,3 +96,7 @@ EXPORTS
     TranslateNameW@20
     UnsealMessage@16
     VerifySignature@16
+    SecCacheSspiPackages@0
+    SspiGetComputerNameForSPN@8
+    SspiUnmarshalAuthIdentityInternal@16
+    LogonUserExExW@44

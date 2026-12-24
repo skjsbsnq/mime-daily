@@ -105,32 +105,139 @@ UINT WINAPI GetDpiForShellUIComponent(SHELL_UI_COMPONENT component)
     return GetDpiForSystem();
 }
 
-/* the scale never changes in mime, so registering only hands out a cookie. */
+typedef struct SCALE_REG_ENTRY {
+  DWORD cookie;
+  HWND window;
+  HANDLE event;
+  UINT message;
+  DISPLAY_DEVICE_TYPE type;
+} SCALE_REG_ENTRY;
+
+static SRWLOCK g_scale_lock = SRWLOCK_INIT;
+static SCALE_REG_ENTRY g_scale_regs[64];
 static LONG g_next_cookie;
 
-HRESULT WINAPI RegisterScaleChangeNotifications(DISPLAY_DEVICE_TYPE type, HWND window, UINT message, DWORD *cookie)
+static DWORD scale_reg_add(
+  DISPLAY_DEVICE_TYPE type, HWND window, HANDLE event, UINT message)
 {
-    *cookie = 0;
-    if (!IsWindow(window))
-        return E_INVALIDARG;
-    *cookie = (DWORD)InterlockedIncrement(&g_next_cookie);
-    return S_OK;
+  DWORD cookie = (DWORD)InterlockedIncrement(&g_next_cookie);
+
+  if (!cookie) {
+    cookie = (DWORD)InterlockedIncrement(&g_next_cookie);
+  }
+
+  AcquireSRWLockExclusive(&g_scale_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_scale_regs); i++) {
+    if (!g_scale_regs[i].cookie) {
+      g_scale_regs[i].cookie = cookie;
+      g_scale_regs[i].window = window;
+      g_scale_regs[i].event = event;
+      g_scale_regs[i].message = message;
+      g_scale_regs[i].type = type;
+      break;
+    }
+  }
+
+  ReleaseSRWLockExclusive(&g_scale_lock);
+  return cookie;
 }
 
-HRESULT WINAPI RevokeScaleChangeNotifications(DISPLAY_DEVICE_TYPE type, DWORD cookie)
+static BOOL scale_reg_remove(DWORD cookie)
 {
-    return S_OK;
+  if (!cookie) {
+    return FALSE;
+  }
+
+  BOOL found = FALSE;
+  AcquireSRWLockExclusive(&g_scale_lock);
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_scale_regs); i++) {
+    if (g_scale_regs[i].cookie == cookie) {
+      memset(&g_scale_regs[i], 0, sizeof(g_scale_regs[i]));
+      found = TRUE;
+      break;
+    }
+  }
+
+  ReleaseSRWLockExclusive(&g_scale_lock);
+  return found;
+}
+
+HRESULT WINAPI RegisterScaleChangeNotifications(
+  DISPLAY_DEVICE_TYPE type, HWND window, UINT message, DWORD *cookie)
+{
+  if (!cookie) {
+    return E_INVALIDARG;
+  }
+
+  *cookie = 0;
+
+  if (!IsWindow(window)) {
+    return E_INVALIDARG;
+  }
+
+  *cookie = scale_reg_add(type, window, nullptr, message);
+  return S_OK;
+}
+
+HRESULT WINAPI RevokeScaleChangeNotifications(
+  DISPLAY_DEVICE_TYPE type, DWORD cookie)
+{
+  (void)type;
+
+  if (!cookie) {
+    return E_INVALIDARG;
+  }
+
+  scale_reg_remove(cookie);
+  return S_OK;
 }
 
 HRESULT WINAPI RegisterScaleChangeEvent(HANDLE event, DWORD_PTR *cookie)
 {
-    if (!event || !cookie)
-        return E_INVALIDARG;
-    *cookie = (DWORD_PTR)InterlockedIncrement(&g_next_cookie);
-    return S_OK;
+  if (!event || !cookie) {
+    return E_INVALIDARG;
+  }
+
+  *cookie = (DWORD_PTR)scale_reg_add(DEVICE_PRIMARY, nullptr, event, 0);
+  return S_OK;
 }
 
 HRESULT WINAPI UnregisterScaleChangeEvent(DWORD_PTR cookie)
 {
-    return S_OK;
+  if (!cookie) {
+    return E_INVALIDARG;
+  }
+
+  scale_reg_remove((DWORD)cookie);
+  return S_OK;
+}
+
+HRESULT WINAPI RegisterScaleChangeNotificationsForWindow(
+  HWND window, UINT message, DWORD *cookie)
+{
+  if (!cookie) {
+    return E_INVALIDARG;
+  }
+
+  *cookie = 0;
+
+  if (!window || !IsWindow(window)) {
+    return E_INVALIDARG;
+  }
+
+  *cookie = scale_reg_add(DEVICE_PRIMARY, window, nullptr, message);
+  return S_OK;
+}
+
+HRESULT WINAPI RevokeScaleChangeNotificationsForWindow(
+  HWND window, DWORD cookie)
+{
+  if (!window || !cookie) {
+    return E_INVALIDARG;
+  }
+
+  scale_reg_remove(cookie);
+  return S_OK;
 }

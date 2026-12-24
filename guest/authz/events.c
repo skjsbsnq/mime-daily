@@ -228,3 +228,225 @@ AUTHZ_EXPORT BOOL WINAPI AuthzEnumerateSecurityEventSources(DWORD flags, SOURCE_
     *length = needed;
     return TRUE;
 }
+
+#define AUDIT_TYPE_MAGIC 0x54415A41u
+#define AUDIT_EVENT_MAGIC 0x45415A41u
+#define AUDIT_PARAMS_MAGIC 0x50415A41u
+
+typedef struct AUTHZ_AUDIT_EVENT_TYPE_OBJ {
+  DWORD magic;
+  DWORD flags;
+  USHORT category_id;
+  USHORT audit_id;
+  USHORT param_count;
+} AUTHZ_AUDIT_EVENT_TYPE_OBJ;
+
+typedef struct AUTHZ_AUDIT_PARAM_ENTRY {
+  DWORD type;
+  ULONG_PTR value0;
+  ULONG_PTR value1;
+} AUTHZ_AUDIT_PARAM_ENTRY;
+
+typedef struct AUTHZ_AUDIT_PARAMS_OBJ {
+  DWORD length;
+  DWORD flags;
+  USHORT count;
+  USHORT magic_hi;
+  AUTHZ_AUDIT_PARAM_ENTRY *params;
+} AUTHZ_AUDIT_PARAMS_OBJ;
+
+typedef struct AUTHZ_AUDIT_EVENT_OBJ {
+  DWORD magic;
+  DWORD flags;
+  HANDLE resource_manager;
+  HANDLE event_type;
+  PVOID audit_params;
+  HANDLE audit_queue;
+  DWORD timeout;
+  PWSTR obj_access;
+  PWSTR obj_type;
+  PWSTR obj_name;
+  PWSTR additional_info;
+} AUTHZ_AUDIT_EVENT_OBJ;
+
+static volatile LONG g_authz_logged_audits;
+
+static PWSTR authz_dup_wstr(PCWSTR text)
+{
+  if (!text) {
+    return nullptr;
+  }
+
+  SIZE_T bytes = (wcslen(text) + 1) * sizeof(WCHAR);
+  PWSTR copy = HeapAlloc(GetProcessHeap(), 0, bytes);
+
+  if (copy) {
+    memcpy(copy, text, bytes);
+  }
+
+  return copy;
+}
+
+AUTHZ_EXPORT BOOL WINAPI AuthziInitializeAuditEventType(
+  DWORD flags, USHORT category_id, USHORT audit_id, USHORT param_count,
+  HANDLE *out_event_type)
+{
+  if (!out_event_type) {
+    return fail(ERROR_INVALID_PARAMETER);
+  }
+
+  *out_event_type = nullptr;
+  AUTHZ_AUDIT_EVENT_TYPE_OBJ *obj = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*obj));
+
+  if (!obj) {
+    return fail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  obj->magic = AUDIT_TYPE_MAGIC;
+  obj->flags = flags;
+  obj->category_id = category_id;
+  obj->audit_id = audit_id;
+  obj->param_count = param_count;
+  *out_event_type = obj;
+  return TRUE;
+}
+
+AUTHZ_EXPORT BOOL WINAPI AuthziFreeAuditEventType(HANDLE event_type)
+{
+  AUTHZ_AUDIT_EVENT_TYPE_OBJ *obj = (AUTHZ_AUDIT_EVENT_TYPE_OBJ *)event_type;
+
+  if (!obj || obj->magic != AUDIT_TYPE_MAGIC) {
+    return fail(ERROR_INVALID_PARAMETER);
+  }
+
+  obj->magic = 0;
+  HeapFree(GetProcessHeap(), 0, obj);
+  return TRUE;
+}
+
+AUTHZ_EXPORT BOOL __cdecl AuthziInitializeAuditParams(
+  DWORD flags, PVOID *out_params, PVOID *reserved, PCWSTR subsystem,
+  DWORD num_params, ...)
+{
+  (void)reserved;
+  (void)subsystem;
+
+  if (!out_params) {
+    return fail(ERROR_INVALID_PARAMETER);
+  }
+
+  USHORT count = (USHORT)num_params;
+  SIZE_T total = sizeof(AUTHZ_AUDIT_PARAMS_OBJ) +
+                 (SIZE_T)count * sizeof(AUTHZ_AUDIT_PARAM_ENTRY);
+  AUTHZ_AUDIT_PARAMS_OBJ *obj = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY, total);
+
+  if (!obj) {
+    return fail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  obj->length = (DWORD)total;
+  obj->flags = flags;
+  obj->count = count;
+  obj->magic_hi = (USHORT)(AUDIT_PARAMS_MAGIC >> 16);
+  obj->params = count ? (AUTHZ_AUDIT_PARAM_ENTRY *)(obj + 1) : nullptr;
+
+  __builtin_va_list ap;
+  __builtin_va_start(ap, num_params);
+
+  for (USHORT i = 0; i < count; i++) {
+    obj->params[i].type = __builtin_va_arg(ap, DWORD);
+    obj->params[i].value0 = __builtin_va_arg(ap, ULONG_PTR);
+  }
+
+  __builtin_va_end(ap);
+  *out_params = obj;
+  return TRUE;
+}
+
+AUTHZ_EXPORT BOOL WINAPI AuthziInitializeAuditEvent(
+  DWORD flags, HANDLE rm, HANDLE event_type, PVOID audit_params,
+  HANDLE queue, DWORD timeout, PWSTR obj_access, PWSTR obj_type,
+  PWSTR obj_name, PWSTR additional_info, HANDLE *out_event)
+{
+  if (!out_event) {
+    return fail(ERROR_INVALID_PARAMETER);
+  }
+
+  *out_event = nullptr;
+  AUTHZ_AUDIT_EVENT_OBJ *ev = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ev));
+
+  if (!ev) {
+    return fail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  ev->magic = AUDIT_EVENT_MAGIC;
+  ev->flags = flags;
+  ev->resource_manager = rm;
+  ev->event_type = event_type;
+  ev->audit_params = audit_params;
+  ev->audit_queue = queue;
+  ev->timeout = timeout;
+  ev->obj_access = authz_dup_wstr(obj_access);
+  ev->obj_type = authz_dup_wstr(obj_type);
+  ev->obj_name = authz_dup_wstr(obj_name);
+  ev->additional_info = authz_dup_wstr(additional_info);
+  *out_event = ev;
+  return TRUE;
+}
+
+AUTHZ_EXPORT BOOL WINAPI AuthzFreeAuditEvent(HANDLE audit_event)
+{
+  AUTHZ_AUDIT_EVENT_OBJ *ev = (AUTHZ_AUDIT_EVENT_OBJ *)audit_event;
+
+  if (!ev || ev->magic != AUDIT_EVENT_MAGIC) {
+    return fail(ERROR_INVALID_PARAMETER);
+  }
+
+  ev->magic = 0;
+  HeapFree(GetProcessHeap(), 0, ev->obj_access);
+  HeapFree(GetProcessHeap(), 0, ev->obj_type);
+  HeapFree(GetProcessHeap(), 0, ev->obj_name);
+  HeapFree(GetProcessHeap(), 0, ev->additional_info);
+  HeapFree(GetProcessHeap(), 0, ev);
+  return TRUE;
+}
+
+AUTHZ_EXPORT BOOL WINAPI AuthziLogAuditEvent(
+  DWORD flags, HANDLE audit_event, PVOID reserved)
+{
+  (void)flags;
+  (void)reserved;
+  AUTHZ_AUDIT_EVENT_OBJ *ev = (AUTHZ_AUDIT_EVENT_OBJ *)audit_event;
+
+  if (!ev || ev->magic != AUDIT_EVENT_MAGIC) {
+    return fail(ERROR_INVALID_HANDLE);
+  }
+
+  InterlockedIncrement(&g_authz_logged_audits);
+  return TRUE;
+}
+
+AUTHZ_EXPORT ULONG WINAPI GetCentralAccessPoliciesByDN(
+  PVOID ldap_or_ctx, DWORD flags, PCWSTR dn, PULONG out_count,
+  PVOID *out_policies)
+{
+  (void)ldap_or_ctx;
+  (void)flags;
+
+  if (out_count) {
+    *out_count = 0;
+  }
+
+  if (out_policies) {
+    *out_policies = nullptr;
+  }
+
+  if (!dn || !out_count || !out_policies) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  return ERROR_NOT_FOUND;
+}

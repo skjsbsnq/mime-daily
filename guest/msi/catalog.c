@@ -1,5 +1,32 @@
 #include "msi_private.h"
 
+
+static DWORD offline_context_mode;
+
+static PWSTR offline_context_path;
+
+static UINT copy_user_field( HKEY key, PCWSTR name, LPWSTR out, LPDWORD size, BOOL *has_any );
+
+static UINT set_reg_sz(HKEY key, PCWSTR name, PCWSTR value);
+
+UINT WINAPI MsiCollectUserInfoW(LPCWSTR product);
+
+static UINT delete_reg_tree_direct(HKEY root, PCWSTR path, ULONG depth);
+
+UINT WINAPI MsiDeleteUserDataW( LPCWSTR product, LPCWSTR sid, LPCWSTR reserved );
+
+UINT WINAPI MsiGetProductCodeFromPackageCodeW( LPCWSTR package_code, LPWSTR product );
+
+UINT WINAPI MsiCreateAndVerifyInstallerDirectory(DWORD reserved);
+
+static UINT copy_reg_tree( HKEY root, PCWSTR src_path, PCWSTR dst_path, ULONG depth );
+
+UINT WINAPI MsiNotifySidChangeW(LPCWSTR old_sid, LPCWSTR new_sid);
+
+UINT WINAPI MsiSetOfflineContextW(DWORD context, LPCWSTR reserved);
+
+UINT WINAPI Migrate10CachedPackagesW( LPCWSTR product, LPCWSTR user, LPCWSTR package, DWORD flags );
+
 UINT MimeMsiCatalogPath(PCWSTR product, WCHAR path[96])
 {
     WCHAR packed[33];
@@ -388,3 +415,521 @@ USERINFOSTATE WINAPI MsiGetUserInfoW(LPCWSTR product, LPWSTR user, LPDWORD user_
     MimeMsiFree(pid);
     return state;
 }
+
+/* ---- B8 upstream additions ---- */
+
+static UINT copy_user_field(
+  HKEY key,
+  PCWSTR name,
+  LPWSTR out,
+  LPDWORD size,
+  BOOL *has_any
+)
+{
+  PWSTR text = nullptr;
+  UINT error = MimeMsiRegistryText(key, name, &text);
+  if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+    error = ERROR_SUCCESS;
+  }
+
+  if (error) {
+    return error;
+  }
+
+  if (text && *text) {
+    *has_any = TRUE;
+  }
+
+  PCWSTR value = text ? text : L"";
+  if (out) {
+    error = MimeMsiCopyString(value, out, size);
+  }
+  else if (size) {
+    *size = (DWORD)wcslen(value);
+  }
+
+  MimeMsiFree(text);
+  return error;
+}
+
+static UINT set_reg_sz(HKEY key, PCWSTR name, PCWSTR value)
+{
+  return (UINT)RegSetValueExW(
+    key,
+    name,
+    0,
+    REG_SZ,
+    (const BYTE *)value,
+    (DWORD)((wcslen(value) + 1) * sizeof(WCHAR))
+  );
+}
+
+UINT WINAPI MsiCollectUserInfoW(LPCWSTR product)
+{
+  WCHAR path[96];
+  UINT error = MimeMsiCatalogPath(product, path);
+  if (error) {
+    return error;
+  }
+
+  HKEY read_key = nullptr;
+  BOOL machine = FALSE;
+  error = open_product(product, &read_key, &machine);
+  if (error) {
+    return error;
+  }
+
+  RegCloseKey(read_key);
+
+  MSIHANDLE session = 0;
+  WCHAR owner[256] = {};
+  WCHAR company[256] = {};
+  WCHAR pid[256] = {};
+
+  if (!MsiOpenProductW(product, &session)) {
+    DWORD len = RTL_NUMBER_OF(owner);
+    MsiGetPropertyW(session, L"USERNAME", owner, &len);
+    len = RTL_NUMBER_OF(company);
+    MsiGetPropertyW(session, L"COMPANYNAME", company, &len);
+    len = RTL_NUMBER_OF(pid);
+    MsiGetPropertyW(session, L"ProductID", pid, &len);
+    MsiCloseHandle(session);
+  }
+
+  if (!owner[0]) {
+    DWORD len = RTL_NUMBER_OF(owner);
+    GetUserNameW(owner, &len);
+  }
+
+  HKEY root = machine ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+  HKEY write_key = nullptr;
+  error = (UINT)RegOpenKeyExW(root, path, 0, KEY_WRITE, &write_key);
+  if (error) {
+    return error;
+  }
+
+  if (owner[0]) {
+    error = set_reg_sz(write_key, L"RegOwner", owner);
+  }
+
+  if (!error && company[0]) {
+    error = set_reg_sz(write_key, L"RegCompany", company);
+  }
+
+  if (!error && pid[0]) {
+    error = set_reg_sz(write_key, L"ProductID", pid);
+  }
+
+  RegCloseKey(write_key);
+  return error;
+}
+
+static UINT delete_reg_tree_direct(HKEY root, PCWSTR path, ULONG depth)
+{
+  if (depth > 32) {
+    return ERROR_BAD_CONFIGURATION;
+  }
+
+  HKEY key = nullptr;
+  LSTATUS st = RegOpenKeyExW(root, path, 0, KEY_READ | KEY_WRITE, &key);
+  if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+    return ERROR_SUCCESS;
+  }
+
+  if (st) {
+    return (UINT)st;
+  }
+
+  for (;;) {
+    WCHAR child[256];
+    DWORD len = RTL_NUMBER_OF(child);
+    st = RegEnumKeyExW(
+      key,
+      0,
+      child,
+      &len,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    if (st == ERROR_NO_MORE_ITEMS) {
+      break;
+    }
+
+    if (st) {
+      RegCloseKey(key);
+      return (UINT)st;
+    }
+
+    SIZE_T sub_cap = wcslen(path) + len + 2;
+    PWSTR sub = MimeMsiAllocate(sub_cap * sizeof(WCHAR));
+    if (!sub) {
+      RegCloseKey(key);
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    _snwprintf(sub, sub_cap, L"%s\\%s", path, child);
+    UINT err = delete_reg_tree_direct(root, sub, depth + 1);
+    MimeMsiFree(sub);
+    if (err) {
+      RegCloseKey(key);
+      return err;
+    }
+  }
+
+  RegCloseKey(key);
+  st = RegDeleteKeyW(root, path);
+  if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+    return ERROR_SUCCESS;
+  }
+
+  return (UINT)st;
+}
+
+UINT WINAPI MsiDeleteUserDataW(
+  LPCWSTR product,
+  LPCWSTR sid,
+  LPCWSTR reserved
+)
+{
+  (void)reserved;
+
+  WCHAR packed[33];
+  if (!product || !MimeMsiPackGuid(product, packed) || (sid && !*sid)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  WCHAR current_sid[256];
+  UINT error = MimeMsiCurrentSid(current_sid);
+  if (error) {
+    return error;
+  }
+
+  PCWSTR target_sid = sid ? sid : current_sid;
+
+  WCHAR user_data[512];
+  _snwprintf(
+    user_data,
+    RTL_NUMBER_OF(user_data),
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer"
+    L"\\UserData\\%s\\Products\\%s",
+    target_sid,
+    packed
+  );
+  delete_reg_tree_direct(HKEY_LOCAL_MACHINE, user_data, 0);
+
+  if (!_wcsicmp(target_sid, current_sid)) {
+    WCHAR prod_path[96];
+    MimeMsiCatalogPath(product, prod_path);
+
+    HKEY key = nullptr;
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, prod_path, 0, KEY_WRITE, &key)) {
+      RegDeleteValueW(key, L"RegOwner");
+      RegDeleteValueW(key, L"RegCompany");
+      RegDeleteValueW(key, L"ProductID");
+      RegCloseKey(key);
+    }
+
+    WCHAR usage_path[128];
+    _snwprintf(usage_path, RTL_NUMBER_OF(usage_path), L"%s\\Usage", prod_path);
+    delete_reg_tree_direct(HKEY_CURRENT_USER, usage_path, 0);
+  }
+
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiGetProductCodeFromPackageCodeW(
+  LPCWSTR package_code,
+  LPWSTR product
+)
+{
+  WCHAR packed_pkg[33];
+  if (!package_code || !product || !MimeMsiPackGuid(package_code, packed_pkg)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  for (DWORD idx = 0;; idx++) {
+    WCHAR candidate[39];
+    UINT error = MsiEnumProductsW(idx, candidate);
+    if (error == ERROR_NO_MORE_ITEMS) {
+      return ERROR_UNKNOWN_PRODUCT;
+    }
+
+    if (error) {
+      return error;
+    }
+
+    WCHAR found_pkg[64] = {};
+    DWORD len = RTL_NUMBER_OF(found_pkg);
+    if (!MsiGetProductInfoW(candidate, L"PackageCode", found_pkg, &len) &&
+        !_wcsicmp(found_pkg, package_code)) {
+      memcpy(product, candidate, sizeof(candidate));
+      return ERROR_SUCCESS;
+    }
+
+    WCHAR local_pkg[MAX_PATH] = {};
+    len = RTL_NUMBER_OF(local_pkg);
+    if (!MsiGetProductInfoW(candidate, L"LocalPackage", local_pkg, &len) &&
+        local_pkg[0]) {
+      MSIHANDLE summary = 0;
+      if (!MsiGetSummaryInformationW(0, local_pkg, 0, &summary)) {
+        UINT type = 0;
+        WCHAR rev[64] = {};
+        DWORD rev_len = RTL_NUMBER_OF(rev);
+        UINT serr = MsiSummaryInfoGetPropertyW(
+          summary,
+          9,
+          &type,
+          nullptr,
+          nullptr,
+          rev,
+          &rev_len
+        );
+        MsiCloseHandle(summary);
+
+        if (!serr && type == 30 && !_wcsicmp(rev, package_code)) {
+          memcpy(product, candidate, sizeof(candidate));
+          return ERROR_SUCCESS;
+        }
+      }
+    }
+  }
+}
+
+UINT WINAPI MsiCreateAndVerifyInstallerDirectory(DWORD reserved)
+{
+  if (reserved) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  WCHAR dir[MAX_PATH];
+  UINT len = GetWindowsDirectoryW(dir, RTL_NUMBER_OF(dir));
+  if (!len || len + 12 >= RTL_NUMBER_OF(dir)) {
+    return ERROR_BAD_PATHNAME;
+  }
+
+  wcscpy(dir + len, L"\\Installer");
+  if (!CreateDirectoryW(dir, nullptr)) {
+    DWORD err = GetLastError();
+    if (err != ERROR_ALREADY_EXISTS) {
+      return err;
+    }
+  }
+
+  DWORD attrs = GetFileAttributesW(dir);
+  if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+    return ERROR_CREATE_FAILED;
+  }
+
+  SetFileAttributesW(
+    dir,
+    attrs | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+  );
+  return ERROR_SUCCESS;
+}
+
+static UINT copy_reg_tree(
+  HKEY root,
+  PCWSTR src_path,
+  PCWSTR dst_path,
+  ULONG depth
+)
+{
+  if (depth > 32) {
+    return ERROR_BAD_CONFIGURATION;
+  }
+
+  HKEY src = nullptr;
+  LSTATUS st = RegOpenKeyExW(root, src_path, 0, KEY_READ, &src);
+  if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+    return ERROR_SUCCESS;
+  }
+
+  if (st) {
+    return (UINT)st;
+  }
+
+  HKEY dst = nullptr;
+  st = RegCreateKeyExW(
+    root,
+    dst_path,
+    0,
+    nullptr,
+    0,
+    KEY_WRITE,
+    nullptr,
+    &dst,
+    nullptr
+  );
+  if (st) {
+    RegCloseKey(src);
+    return (UINT)st;
+  }
+
+  UINT error = ERROR_SUCCESS;
+  for (DWORD idx = 0; !error; idx++) {
+    WCHAR vname[256];
+    DWORD vlen = RTL_NUMBER_OF(vname);
+    DWORD type = 0, dlen = 0;
+    st = RegEnumValueW(src, idx, vname, &vlen, nullptr, &type, nullptr, &dlen);
+    if (st == ERROR_NO_MORE_ITEMS) {
+      break;
+    }
+
+    if (st) {
+      error = (UINT)st;
+      break;
+    }
+
+    BYTE *data = MimeMsiAllocate(dlen ? dlen : 1);
+    if (!data) {
+      error = ERROR_NOT_ENOUGH_MEMORY;
+      break;
+    }
+
+    vlen = RTL_NUMBER_OF(vname);
+    st = RegEnumValueW(src, idx, vname, &vlen, nullptr, &type, data, &dlen);
+    if (!st) {
+      st = RegSetValueExW(dst, vname, 0, type, data, dlen);
+    }
+
+    MimeMsiFree(data);
+    if (st) {
+      error = (UINT)st;
+    }
+  }
+
+  for (DWORD idx = 0; !error; idx++) {
+    WCHAR sub[256];
+    DWORD slen = RTL_NUMBER_OF(sub);
+    st = RegEnumKeyExW(
+      src,
+      idx,
+      sub,
+      &slen,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    if (st == ERROR_NO_MORE_ITEMS) {
+      break;
+    }
+
+    if (st) {
+      error = (UINT)st;
+      break;
+    }
+
+    SIZE_T s_cap = wcslen(src_path) + slen + 2;
+    SIZE_T d_cap = wcslen(dst_path) + slen + 2;
+    PWSTR s_sub = MimeMsiAllocate(s_cap * sizeof(WCHAR));
+    PWSTR d_sub = MimeMsiAllocate(d_cap * sizeof(WCHAR));
+    if (!s_sub || !d_sub) {
+      MimeMsiFree(s_sub);
+      MimeMsiFree(d_sub);
+      error = ERROR_NOT_ENOUGH_MEMORY;
+      break;
+    }
+
+    _snwprintf(s_sub, s_cap, L"%s\\%s", src_path, sub);
+    _snwprintf(d_sub, d_cap, L"%s\\%s", dst_path, sub);
+    error = copy_reg_tree(root, s_sub, d_sub, depth + 1);
+    MimeMsiFree(s_sub);
+    MimeMsiFree(d_sub);
+  }
+
+  RegCloseKey(dst);
+  RegCloseKey(src);
+  return error;
+}
+
+UINT WINAPI MsiNotifySidChangeW(LPCWSTR old_sid, LPCWSTR new_sid)
+{
+  if (!old_sid || !*old_sid || !new_sid || !*new_sid) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (!_wcsicmp(old_sid, new_sid)) {
+    return ERROR_SUCCESS;
+  }
+
+  static const PCWSTR bases[] = {
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData",
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\Managed"
+  };
+
+  for (ULONG i = 0; i < RTL_NUMBER_OF(bases); i++) {
+    WCHAR src[512], dst[512];
+    _snwprintf(src, RTL_NUMBER_OF(src), L"%s\\%s", bases[i], old_sid);
+    _snwprintf(dst, RTL_NUMBER_OF(dst), L"%s\\%s", bases[i], new_sid);
+
+    UINT error = copy_reg_tree(HKEY_LOCAL_MACHINE, src, dst, 0);
+    if (error) {
+      return error;
+    }
+
+    error = delete_reg_tree_direct(HKEY_LOCAL_MACHINE, src, 0);
+    if (error) {
+      return error;
+    }
+  }
+
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiSetOfflineContextW(DWORD context, LPCWSTR reserved)
+{
+  if (context > 1) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  AcquireSRWLockExclusive(&MimeMsiLock);
+
+  if (offline_context_mode && context &&
+      (!reserved || !*reserved || !offline_context_path ||
+       _wcsicmp(offline_context_path, reserved))) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INVALID_HANDLE_STATE;
+  }
+
+  PWSTR copy = context && reserved && *reserved ?
+    MimeMsiDuplicate(reserved) : nullptr;
+  if (context && reserved && *reserved && !copy) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  MimeMsiFree(offline_context_path);
+  offline_context_path = copy;
+  offline_context_mode = context;
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI Migrate10CachedPackagesW(
+  LPCWSTR product,
+  LPCWSTR user,
+  LPCWSTR package,
+  DWORD flags
+)
+{
+  (void)user;
+  (void)flags;
+
+  if (product && *product) {
+    WCHAR packed[33];
+    if (!MimeMsiPackGuid(product, packed)) {
+      return ERROR_INVALID_PARAMETER;
+    }
+
+    if (package && *package &&
+        GetFileAttributesW(package) == INVALID_FILE_ATTRIBUTES) {
+      return ERROR_FILE_NOT_FOUND;
+    }
+  }
+
+  return ERROR_SUCCESS;
+}
+

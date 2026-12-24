@@ -464,15 +464,21 @@ ADVAPI HRESULT WINAPI AdvInstallFileA(HWND window, LPCSTR source_dir, LPCSTR sou
 
 #define RSC_FLAG_INF 0x00000001
 
+static HRESULT run_inf_section_w(
+  HWND window, LPCWSTR inf_path, LPCWSTR section_name
+);
+
 /*
- * INF commands need the INF engine and fail. when the caller wants the process handle, the program is not waited
- * for and the result is the asynchronous success code.
+ * INF commands run through setupapi. when the caller wants the process handle,
+ * the program is not waited for and the result is asynchronous success.
  */
 ADVAPI HRESULT WINAPI RunSetupCommandW(HWND window, LPCWSTR command, LPCWSTR section, LPCWSTR directory,
                                        LPCWSTR title, HANDLE *process_out, DWORD flags, LPVOID reserved)
 {
-    if (!command || (flags & RSC_FLAG_INF))
+    if (!command)
         return E_FAIL_;
+    if (flags & RSC_FLAG_INF)
+        return run_inf_section_w(window, command, section);
     SIZE_T length = wcslen(command);
     PWSTR line = HeapAlloc(GetProcessHeap(), 0, (length + 1) * sizeof(WCHAR));
     if (!line)
@@ -506,81 +512,1047 @@ ADVAPI HRESULT WINAPI RunSetupCommandA(HWND window, LPCSTR command, LPCSTR secti
 
 /* ------------------------------------------------------------------ restarts */
 
-/* nothing here ever needs a restart. */
+static DWORD compute_reboot_stamp(void)
+{
+  DWORD hash = 0;
+  HKEY key = nullptr;
+  if (!RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+        0, KEY_READ, &key
+      )) {
+    DWORD size = 0;
+    if (!RegQueryValueExW(
+          key, L"PendingFileRenameOperations", nullptr, nullptr,
+          nullptr, &size
+        ) && size > 0) {
+      BYTE *buf = HeapAlloc(GetProcessHeap(), 0, size);
+      if (buf) {
+        if (!RegQueryValueExW(
+              key, L"PendingFileRenameOperations", nullptr, nullptr, buf, &size
+            )) {
+          hash = 2166136261u;
+          for (DWORD i = 0; i < size; i++) {
+            hash ^= buf[i];
+            hash *= 16777619u;
+          }
+        }
+
+        release(buf);
+      }
+    }
+
+    RegCloseKey(key);
+  }
+
+  return hash;
+}
+
 ADVAPI DWORD WINAPI NeedRebootInit(void)
 {
-    return 0;
+  return compute_reboot_stamp();
 }
 
 ADVAPI BOOL WINAPI NeedReboot(DWORD check)
 {
+  return compute_reboot_stamp() != check;
+}
+
+ADVAPI HRESULT WINAPI RebootCheckOnInstallW(
+  HWND window, LPCWSTR inf, LPCWSTR section, DWORD reserved
+) {
+  (void)window;
+  (void)section;
+  (void)reserved;
+  if (!inf || !*inf) {
+    return E_INVALIDARG;
+  }
+
+  if (GetFileAttributesW(inf) == INVALID_FILE_ATTRIBUTES) {
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+  }
+
+  return compute_reboot_stamp() ? S_FALSE : S_OK;
+}
+
+ADVAPI HRESULT WINAPI RebootCheckOnInstallA(
+  HWND window, LPCSTR inf, LPCSTR section, DWORD reserved
+) {
+  PWSTR wi = to_wide(inf);
+  PWSTR ws = to_wide(section);
+  HRESULT hr = wi ? RebootCheckOnInstallW(window, wi, ws, reserved)
+                  : E_INVALIDARG;
+  release(wi);
+  release(ws);
+  return hr;
+}
+
+typedef PVOID ADV_HINF;
+
+#ifndef _WIN64
+#pragma pack(push, 1)
+#endif
+typedef struct _ADV_INFCONTEXT {
+  PVOID Inf;
+  PVOID CurrentInf;
+  UINT Section;
+  UINT Line;
+} ADV_INFCONTEXT;
+#ifndef _WIN64
+#pragma pack(pop)
+#endif
+
+typedef ADV_HINF (WINAPI *PFN_OPEN_INF_W)(PCWSTR, PCWSTR, DWORD, PUINT);
+typedef void (WINAPI *PFN_CLOSE_INF)(ADV_HINF);
+typedef BOOL (WINAPI *PFN_FIND_FIRST_W)(
+  ADV_HINF, PCWSTR, PCWSTR, ADV_INFCONTEXT *
+);
+typedef BOOL (WINAPI *PFN_GET_STR_FIELD_W)(
+  ADV_INFCONTEXT *, DWORD, PWSTR, DWORD, PDWORD
+);
+typedef BOOL (WINAPI *PFN_INSTALL_SECTION_W)(
+  HWND, ADV_HINF, PCWSTR, UINT, HKEY, PCWSTR, UINT, PVOID, PVOID, PVOID, PVOID
+);
+
+typedef struct ADV_SETUP_API {
+  HMODULE Mod;
+  PFN_OPEN_INF_W OpenInfW;
+  PFN_CLOSE_INF CloseInf;
+  PFN_FIND_FIRST_W FindFirstW;
+  PFN_GET_STR_FIELD_W GetStrFieldW;
+  PFN_INSTALL_SECTION_W InstallSectionW;
+} ADV_SETUP_API;
+
+static BOOL load_setupapi(ADV_SETUP_API *api)
+{
+  memset(api, 0, sizeof(*api));
+  api->Mod = LoadLibraryW(L"setupapi.dll");
+  if (!api->Mod) {
     return FALSE;
+  }
+
+  api->OpenInfW = (PFN_OPEN_INF_W)(void *)GetProcAddress(
+    api->Mod, "SetupOpenInfFileW"
+  );
+  api->CloseInf = (PFN_CLOSE_INF)(void *)GetProcAddress(
+    api->Mod, "SetupCloseInfFile"
+  );
+  api->FindFirstW = (PFN_FIND_FIRST_W)(void *)GetProcAddress(
+    api->Mod, "SetupFindFirstLineW"
+  );
+  api->GetStrFieldW = (PFN_GET_STR_FIELD_W)(void *)GetProcAddress(
+    api->Mod, "SetupGetStringFieldW"
+  );
+  api->InstallSectionW = (PFN_INSTALL_SECTION_W)(void *)GetProcAddress(
+    api->Mod, "SetupInstallFromInfSectionW"
+  );
+  if (!api->OpenInfW || !api->CloseInf || !api->FindFirstW ||
+      !api->GetStrFieldW || !api->InstallSectionW) {
+    FreeLibrary(api->Mod);
+    memset(api, 0, sizeof(*api));
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
-ADVAPI HRESULT WINAPI RebootCheckOnInstallW(HWND window, LPCWSTR inf, LPCWSTR section, DWORD reserved)
+static void unload_setupapi(ADV_SETUP_API *api)
 {
-    return S_OK;
+  if (api->Mod) {
+    FreeLibrary(api->Mod);
+    api->Mod = nullptr;
+  }
 }
 
-ADVAPI HRESULT WINAPI RebootCheckOnInstallA(HWND window, LPCSTR inf, LPCSTR section, DWORD reserved)
-{
-    return S_OK;
+#define ADV_INF_MAGIC 0x464E4941u
+
+typedef struct ADV_INF_ENGINE {
+  DWORD Magic;
+  ADV_SETUP_API Api;
+  ADV_HINF HInf;
+  WCHAR InfPath[MAX_PATH];
+  WCHAR InstallSection[128];
+} ADV_INF_ENGINE;
+
+ADVAPI HRESULT WINAPI OpenINFEngineW(
+  LPCWSTR inf, LPCWSTR section, DWORD flags, void **handle, PVOID reserved
+) {
+  (void)flags;
+  (void)reserved;
+  if (!inf || !*inf || !handle) {
+    return E_INVALIDARG;
+  }
+
+  *handle = nullptr;
+  ADV_INF_ENGINE *eng = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*eng)
+  );
+  if (!eng) {
+    return E_OUTOFMEMORY;
+  }
+
+  if (!load_setupapi(&eng->Api)) {
+    release(eng);
+    return E_FAIL_;
+  }
+
+  eng->HInf = eng->Api.OpenInfW(inf, nullptr, 3, nullptr);
+  if (eng->HInf == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    unload_setupapi(&eng->Api);
+    release(eng);
+    return HRESULT_FROM_WIN32(err ? err : ERROR_FILE_NOT_FOUND);
+  }
+
+  eng->Magic = ADV_INF_MAGIC;
+  lstrcpynW(eng->InfPath, inf, MAX_PATH);
+  if (section && *section) {
+    lstrcpynW(eng->InstallSection, section, RTL_NUMBER_OF(eng->InstallSection));
+  }
+
+  *handle = eng;
+  return S_OK;
 }
 
-/* ------------------------------------------------------------------ INF engine */
-
-#define NO_INF(name, args) ADVAPI HRESULT WINAPI name args { return E_FAIL_; }
-
-NO_INF(DoInfInstallA, (void *arguments))
-NO_INF(DoInfInstallW, (void *arguments))
-NO_INF(FileSaveRestoreA, (HWND w, LPSTR list, LPCSTR directory, LPCSTR base, DWORD flags))
-NO_INF(FileSaveRestoreW, (HWND w, LPWSTR list, LPCWSTR directory, LPCWSTR base, DWORD flags))
-NO_INF(LaunchINFSectionExA, (HWND w, HINSTANCE i, LPSTR parameters, INT show))
-NO_INF(LaunchINFSectionExW, (HWND w, HINSTANCE i, LPWSTR parameters, INT show))
-NO_INF(RegisterOCXA, (HWND w, HINSTANCE i, LPCSTR parameters, int show))
-NO_INF(RegisterOCXW, (HWND w, HINSTANCE i, LPWSTR parameters, int show))
-NO_INF(AddDelBackupEntryA, (LPCSTR list, LPCSTR directory, LPCSTR base, DWORD flags))
-NO_INF(AddDelBackupEntryW, (LPCWSTR list, LPCWSTR directory, LPCWSTR base, DWORD flags))
-NO_INF(CloseINFEngine, (void *inf))
-NO_INF(ExecuteCabA, (HWND w, void *cab, LPVOID reserved))
-NO_INF(ExecuteCabW, (HWND w, void *cab, LPVOID reserved))
-NO_INF(FileSaveMarkNotExistA, (LPCSTR list, LPCSTR directory, LPCSTR base))
-NO_INF(FileSaveMarkNotExistW, (LPCWSTR list, LPCWSTR directory, LPCWSTR base))
-NO_INF(FileSaveRestoreOnINFA, (HWND w, LPCSTR title, LPCSTR inf, LPCSTR section, LPCSTR directory, LPCSTR base, DWORD flags))
-NO_INF(FileSaveRestoreOnINFW, (HWND w, LPCWSTR title, LPCWSTR inf, LPCWSTR section, LPCWSTR directory, LPCWSTR base, DWORD flags))
-NO_INF(OpenINFEngineA, (LPCSTR inf, LPCSTR section, DWORD flags, void **handle, PVOID reserved))
-NO_INF(OpenINFEngineW, (LPCWSTR inf, LPCWSTR section, DWORD flags, void **handle, PVOID reserved))
-NO_INF(RegInstallA, (HMODULE module, LPCSTR section, const void *table))
-NO_INF(RegInstallW, (HMODULE module, LPCWSTR section, const void *table))
-NO_INF(RegRestoreAllA, (HWND w, LPCSTR title, HKEY key))
-NO_INF(RegRestoreAllW, (HWND w, LPCWSTR title, HKEY key))
-NO_INF(RegSaveRestoreA, (HWND w, LPCSTR title, HKEY key, LPCSTR root, LPCSTR sub, LPCSTR value, DWORD flags))
-NO_INF(RegSaveRestoreW, (HWND w, LPCWSTR title, HKEY key, LPCWSTR root, LPCWSTR sub, LPCWSTR value, DWORD flags))
-NO_INF(RegSaveRestoreOnINFA, (HWND w, LPCSTR title, LPCSTR inf, LPCSTR section, HKEY machine, HKEY user, DWORD flags))
-NO_INF(RegSaveRestoreOnINFW, (HWND w, LPCWSTR title, LPCWSTR inf, LPCWSTR section, HKEY machine, HKEY user, DWORD flags))
-NO_INF(SetPerUserSecValuesA, (void *section))
-NO_INF(SetPerUserSecValuesW, (void *section))
-NO_INF(TranslateInfStringA, (LPCSTR inf, LPCSTR install, LPCSTR section, LPCSTR key, LPSTR buffer, DWORD size, PDWORD required, PVOID reserved))
-NO_INF(TranslateInfStringW, (LPCWSTR inf, LPCWSTR install, LPCWSTR section, LPCWSTR key, LPWSTR buffer, DWORD size, PDWORD required, PVOID reserved))
-NO_INF(TranslateInfStringExA, (void *inf, LPCSTR file, LPCSTR section, LPCSTR key, LPSTR buffer, DWORD size, PDWORD required, PVOID reserved))
-NO_INF(TranslateInfStringExW, (void *inf, LPCWSTR file, LPCWSTR section, LPCWSTR key, LPWSTR buffer, DWORD size, PDWORD required, PVOID reserved))
-NO_INF(UserInstStubWrapperA, (HWND w, HINSTANCE i, LPCSTR parameters, INT show))
-NO_INF(UserInstStubWrapperW, (HWND w, HINSTANCE i, LPCWSTR parameters, INT show))
-NO_INF(UserUnInstStubWrapperA, (HWND w, HINSTANCE i, LPCSTR parameters, INT show))
-NO_INF(UserUnInstStubWrapperW, (HWND w, HINSTANCE i, LPCWSTR parameters, INT show))
-
-/* the rundll32 entries return a count, not an HRESULT: zero when the INF cannot run. */
-ADVAPI INT WINAPI LaunchINFSectionA(HWND window, HINSTANCE instance, LPSTR parameters, INT show)
-{
-    return 0;
+ADVAPI HRESULT WINAPI OpenINFEngineA(
+  LPCSTR inf, LPCSTR section, DWORD flags, void **handle, PVOID reserved
+) {
+  PWSTR wi = to_wide(inf);
+  PWSTR ws = to_wide(section);
+  HRESULT hr = wi ? OpenINFEngineW(wi, ws, flags, handle, reserved)
+                  : E_INVALIDARG;
+  release(wi);
+  release(ws);
+  return hr;
 }
 
-ADVAPI INT WINAPI LaunchINFSectionW(HWND window, HINSTANCE instance, LPWSTR parameters, INT show)
+ADVAPI HRESULT WINAPI CloseINFEngine(void *inf)
 {
-    return 0;
+  ADV_INF_ENGINE *eng = inf;
+  if (!eng || eng->Magic != ADV_INF_MAGIC) {
+    return E_INVALIDARG;
+  }
+
+  eng->Magic = 0;
+  if (eng->HInf && eng->HInf != INVALID_HANDLE_VALUE) {
+    eng->Api.CloseInf(eng->HInf);
+  }
+
+  unload_setupapi(&eng->Api);
+  release(eng);
+  return S_OK;
 }
 
-ADVAPI INT WINAPI LaunchINFSection(HWND window, HINSTANCE instance, LPSTR parameters, INT show)
+ADVAPI HRESULT WINAPI TranslateInfStringExW(
+  void *inf, LPCWSTR file, LPCWSTR section, LPCWSTR key,
+  LPWSTR buffer, DWORD size, PDWORD required, PVOID reserved
+) {
+  (void)file;
+  (void)reserved;
+  ADV_INF_ENGINE *eng = inf;
+  if (!eng || eng->Magic != ADV_INF_MAGIC || !section || !key || !required) {
+    return E_INVALIDARG;
+  }
+
+  ADV_INFCONTEXT ctx;
+  if (!eng->Api.FindFirstW(eng->HInf, section, key, &ctx)) {
+    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+  }
+
+  DWORD need = 0;
+  if (!eng->Api.GetStrFieldW(&ctx, 1, nullptr, 0, &need)) {
+    return E_FAIL_;
+  }
+
+  *required = need;
+  if (!buffer || size < need) {
+    return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+  }
+
+  if (!eng->Api.GetStrFieldW(&ctx, 1, buffer, size, &need)) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  *required = need;
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI TranslateInfStringExA(
+  void *inf, LPCSTR file, LPCSTR section, LPCSTR key,
+  LPSTR buffer, DWORD size, PDWORD required, PVOID reserved
+) {
+  if (!required) {
+    return E_INVALIDARG;
+  }
+
+  PWSTR wf = to_wide(file);
+  PWSTR ws = to_wide(section);
+  PWSTR wk = to_wide(key);
+  DWORD wneed = 0;
+  HRESULT hr = TranslateInfStringExW(
+    inf, wf, ws, wk, nullptr, 0, &wneed, reserved
+  );
+  if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && wneed > 0) {
+    PWSTR wbuf = HeapAlloc(GetProcessHeap(), 0, wneed * sizeof(WCHAR));
+    if (!wbuf) {
+      hr = E_OUTOFMEMORY;
+    }
+    else {
+      hr = TranslateInfStringExW(
+        inf, wf, ws, wk, wbuf, wneed, &wneed, reserved
+      );
+      if (SUCCEEDED(hr)) {
+        PSTR abuf = to_ansi(wbuf);
+        if (!abuf) {
+          hr = E_OUTOFMEMORY;
+        }
+        else {
+          DWORD aneed = (DWORD)strlen(abuf) + 1;
+          *required = aneed;
+          if (!buffer || size < aneed) {
+            hr = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+          }
+          else {
+            memcpy(buffer, abuf, aneed);
+            hr = S_OK;
+          }
+
+          release(abuf);
+        }
+      }
+
+      release(wbuf);
+    }
+  }
+
+  release(wf);
+  release(ws);
+  release(wk);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI TranslateInfStringW(
+  LPCWSTR inf, LPCWSTR install, LPCWSTR section, LPCWSTR key,
+  LPWSTR buffer, DWORD size, PDWORD required, PVOID reserved
+) {
+  void *eng = nullptr;
+  HRESULT hr = OpenINFEngineW(inf, install, 0, &eng, nullptr);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  hr = TranslateInfStringExW(
+    eng, inf, section, key, buffer, size, required, reserved
+  );
+  CloseINFEngine(eng);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI TranslateInfStringA(
+  LPCSTR inf, LPCSTR install, LPCSTR section, LPCSTR key,
+  LPSTR buffer, DWORD size, PDWORD required, PVOID reserved
+) {
+  void *eng = nullptr;
+  HRESULT hr = OpenINFEngineA(inf, install, 0, &eng, nullptr);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  hr = TranslateInfStringExA(
+    eng, inf, section, key, buffer, size, required, reserved
+  );
+  CloseINFEngine(eng);
+  return hr;
+}
+
+static HRESULT run_inf_section_w(
+  HWND window, LPCWSTR inf_path, LPCWSTR section_name
+) {
+  if (!inf_path || !*inf_path) {
+    return E_INVALIDARG;
+  }
+
+  ADV_SETUP_API api;
+  if (!load_setupapi(&api)) {
+    return E_FAIL_;
+  }
+
+  ADV_HINF hinf = api.OpenInfW(inf_path, nullptr, 3, nullptr);
+  if (hinf == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    unload_setupapi(&api);
+    return HRESULT_FROM_WIN32(err ? err : ERROR_FILE_NOT_FOUND);
+  }
+
+  LPCWSTR sec = (section_name && *section_name)
+    ? section_name
+    : L"DefaultInstall";
+  BOOL ok = api.InstallSectionW(
+    window, hinf, sec, 0xFF, nullptr, nullptr, 0,
+    nullptr, nullptr, nullptr, nullptr
+  );
+  DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+  api.CloseInf(hinf);
+  unload_setupapi(&api);
+  return ok ? S_OK : HRESULT_FROM_WIN32(err ? err : ERROR_GEN_FAILURE);
+}
+
+static void split_csv_field(PCWSTR *cursor, PWSTR out, SIZE_T cap)
 {
-    return 0;
+  if (!cap) {
+    return;
+  }
+
+  out[0] = 0;
+  PCWSTR p = *cursor;
+  if (!p || !*p) {
+    return;
+  }
+
+  while (*p == L' ' || *p == L'\t') {
+    p++;
+  }
+
+  SIZE_T n = 0;
+  while (*p && *p != L',') {
+    if (n + 1 < cap) {
+      out[n++] = *p;
+    }
+
+    p++;
+  }
+
+  while (n > 0 && (out[n - 1] == L' ' || out[n - 1] == L'\t')) {
+    n--;
+  }
+
+  out[n] = 0;
+  if (*p == L',') {
+    p++;
+  }
+
+  *cursor = p;
+}
+
+ADVAPI HRESULT WINAPI LaunchINFSectionExW(
+  HWND window, HINSTANCE instance, LPWSTR parameters, INT show
+) {
+  (void)instance;
+  (void)show;
+  if (!parameters || !*parameters) {
+    return E_INVALIDARG;
+  }
+
+  PCWSTR cur = parameters;
+  WCHAR inf[MAX_PATH], section[128], cab[MAX_PATH];
+  split_csv_field(&cur, inf, MAX_PATH);
+  split_csv_field(&cur, section, RTL_NUMBER_OF(section));
+  split_csv_field(&cur, cab, MAX_PATH);
+
+  if (cab[0]) {
+    WCHAR tmp[MAX_PATH];
+    if (GetTempPathW(MAX_PATH, tmp)) {
+      ExtractFilesW(cab, tmp, 0, nullptr, nullptr, 0);
+    }
+  }
+
+  return run_inf_section_w(window, inf, section);
+}
+
+ADVAPI HRESULT WINAPI LaunchINFSectionExA(
+  HWND window, HINSTANCE instance, LPSTR parameters, INT show
+) {
+  PWSTR wp = to_wide(parameters);
+  HRESULT hr = wp ? LaunchINFSectionExW(window, instance, wp, show)
+                  : E_INVALIDARG;
+  release(wp);
+  return hr;
+}
+
+ADVAPI INT WINAPI LaunchINFSectionW(
+  HWND window, HINSTANCE instance, LPWSTR parameters, INT show
+) {
+  HRESULT hr = LaunchINFSectionExW(window, instance, parameters, show);
+  return SUCCEEDED(hr) ? 0 : (INT)hr;
+}
+
+ADVAPI INT WINAPI LaunchINFSectionA(
+  HWND window, HINSTANCE instance, LPSTR parameters, INT show
+) {
+  HRESULT hr = LaunchINFSectionExA(window, instance, parameters, show);
+  return SUCCEEDED(hr) ? 0 : (INT)hr;
+}
+
+ADVAPI INT WINAPI LaunchINFSection(
+  HWND window, HINSTANCE instance, LPSTR parameters, INT show
+) {
+  return LaunchINFSectionA(window, instance, parameters, show);
+}
+
+typedef struct _ADV_CABINFO_W {
+  PWSTR pszCab;
+  PWSTR pszInf;
+  PWSTR pszSection;
+  WCHAR szSrcPath[MAX_PATH];
+  DWORD dwFlags;
+} ADV_CABINFO_W;
+
+typedef struct _ADV_CABINFO_A {
+  PSTR pszCab;
+  PSTR pszInf;
+  PSTR pszSection;
+  CHAR szSrcPath[MAX_PATH];
+  DWORD dwFlags;
+} ADV_CABINFO_A;
+
+ADVAPI HRESULT WINAPI ExecuteCabW(HWND window, void *cab_ptr, LPVOID reserved)
+{
+  (void)reserved;
+  ADV_CABINFO_W *ci = cab_ptr;
+  if (!ci) {
+    return E_INVALIDARG;
+  }
+
+  if (ci->pszCab && ci->pszCab[0]) {
+    WCHAR dst[MAX_PATH];
+    if (ci->szSrcPath[0]) {
+      lstrcpynW(dst, ci->szSrcPath, MAX_PATH);
+    }
+    else if (!GetTempPathW(MAX_PATH, dst)) {
+      return E_FAIL_;
+    }
+
+    HRESULT hr = ExtractFilesW(ci->pszCab, dst, 0, nullptr, nullptr, 0);
+    if (FAILED(hr)) {
+      return hr;
+    }
+  }
+
+  if (ci->pszInf && ci->pszInf[0]) {
+    return run_inf_section_w(window, ci->pszInf, ci->pszSection);
+  }
+
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI ExecuteCabA(HWND window, void *cab_ptr, LPVOID reserved)
+{
+  ADV_CABINFO_A *ci = cab_ptr;
+  if (!ci) {
+    return E_INVALIDARG;
+  }
+
+  ADV_CABINFO_W wi = {0};
+  wi.pszCab = to_wide(ci->pszCab);
+  wi.pszInf = to_wide(ci->pszInf);
+  wi.pszSection = to_wide(ci->pszSection);
+  wi.dwFlags = ci->dwFlags;
+  if (ci->szSrcPath[0]) {
+    MultiByteToWideChar(CP_ACP, 0, ci->szSrcPath, -1, wi.szSrcPath, MAX_PATH);
+  }
+
+  HRESULT hr = ExecuteCabW(window, &wi, reserved);
+  release(wi.pszCab);
+  release(wi.pszInf);
+  release(wi.pszSection);
+  return hr;
+}
+
+typedef struct _ADV_DOINF_W {
+  DWORD cbSize;
+  DWORD dwFlags;
+  LPCWSTR pszInf;
+  LPCWSTR pszSection;
+  HWND hwnd;
+} ADV_DOINF_W;
+
+typedef struct _ADV_DOINF_A {
+  DWORD cbSize;
+  DWORD dwFlags;
+  LPCSTR pszInf;
+  LPCSTR pszSection;
+  HWND hwnd;
+} ADV_DOINF_A;
+
+ADVAPI HRESULT WINAPI DoInfInstallW(void *arguments)
+{
+  ADV_DOINF_W *a = arguments;
+  if (!a || !a->pszInf) {
+    return E_INVALIDARG;
+  }
+
+  return run_inf_section_w(a->hwnd, a->pszInf, a->pszSection);
+}
+
+ADVAPI HRESULT WINAPI DoInfInstallA(void *arguments)
+{
+  ADV_DOINF_A *a = arguments;
+  if (!a || !a->pszInf) {
+    return E_INVALIDARG;
+  }
+
+  PWSTR wi = to_wide(a->pszInf);
+  PWSTR ws = to_wide(a->pszSection);
+  HRESULT hr = wi ? run_inf_section_w(a->hwnd, wi, ws) : E_OUTOFMEMORY;
+  release(wi);
+  release(ws);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI RegisterOCXW(
+  HWND window, HINSTANCE instance, LPWSTR parameters, int show
+) {
+  (void)window;
+  (void)instance;
+  (void)show;
+  if (!parameters || !*parameters) {
+    return E_INVALIDARG;
+  }
+
+  PCWSTR cur = parameters;
+  WCHAR dll_path[MAX_PATH], flags_str[64];
+  split_csv_field(&cur, dll_path, MAX_PATH);
+  split_csv_field(&cur, flags_str, RTL_NUMBER_OF(flags_str));
+
+  HMODULE mod = LoadLibraryExW(
+    dll_path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH
+  );
+  if (!mod) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  typedef HRESULT (WINAPI *PFN_REGSVR)(void);
+  const char *ep = (flags_str[0] == L'U' || flags_str[0] == L'u')
+    ? "DllUnregisterServer"
+    : "DllRegisterServer";
+  PFN_REGSVR fn = (PFN_REGSVR)(void *)GetProcAddress(mod, ep);
+  HRESULT hr = fn ? fn() : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+  FreeLibrary(mod);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI RegisterOCXA(
+  HWND window, HINSTANCE instance, LPCSTR parameters, int show
+) {
+  PWSTR wp = to_wide(parameters);
+  HRESULT hr = wp ? RegisterOCXW(window, instance, wp, show) : E_INVALIDARG;
+  release(wp);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI RegInstallW(
+  HMODULE module, LPCWSTR section, const void *table
+) {
+  (void)table;
+  if (!module || !section || !*section) {
+    return E_INVALIDARG;
+  }
+
+  HRSRC res = FindResourceW(module, L"REGINST", L"REGINST");
+  if (!res) {
+    return HRESULT_FROM_WIN32(ERROR_RESOURCE_DATA_NOT_FOUND);
+  }
+
+  HGLOBAL hg = LoadResource(module, res);
+  const void *data = hg ? LockResource(hg) : nullptr;
+  DWORD sz = SizeofResource(module, res);
+  if (!data || !sz) {
+    return E_FAIL_;
+  }
+
+  WCHAR dir[MAX_PATH], tmp[MAX_PATH];
+  if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"inf", 0, tmp)) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  HANDLE f = CreateFileW(
+    tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+    nullptr
+  );
+  if (f == INVALID_HANDLE_VALUE) {
+    DeleteFileW(tmp);
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  DWORD written = 0;
+  WriteFile(f, data, sz, &written, nullptr);
+  CloseHandle(f);
+
+  HRESULT hr = run_inf_section_w(nullptr, tmp, section);
+  DeleteFileW(tmp);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI RegInstallA(
+  HMODULE module, LPCSTR section, const void *table
+) {
+  PWSTR ws = to_wide(section);
+  HRESULT hr = ws ? RegInstallW(module, ws, table) : E_INVALIDARG;
+  release(ws);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI RegSaveRestoreW(
+  HWND window, LPCWSTR title, HKEY key, LPCWSTR root,
+  LPCWSTR sub, LPCWSTR value, DWORD flags
+) {
+  (void)window;
+  (void)title;
+  (void)flags;
+  if (!key || !root || !sub) {
+    return E_INVALIDARG;
+  }
+
+  HKEY hroot = nullptr;
+  if (!_wcsicmp(root, L"HKLM") || !_wcsicmp(root, L"HKEY_LOCAL_MACHINE")) {
+    hroot = HKEY_LOCAL_MACHINE;
+  }
+  else if (!_wcsicmp(root, L"HKCU") || !_wcsicmp(root, L"HKEY_CURRENT_USER")) {
+    hroot = HKEY_CURRENT_USER;
+  }
+  else if (!_wcsicmp(root, L"HKCR") || !_wcsicmp(root, L"HKEY_CLASSES_ROOT")) {
+    hroot = HKEY_CLASSES_ROOT;
+  }
+  else {
+    return E_INVALIDARG;
+  }
+
+  HKEY hsub = nullptr;
+  LSTATUS st = RegOpenKeyExW(hroot, sub, 0, KEY_READ, &hsub);
+  if (st != ERROR_SUCCESS) {
+    return HRESULT_FROM_WIN32((DWORD)st);
+  }
+
+  if (value && *value) {
+    DWORD type = 0, cb = 0;
+    if (!RegQueryValueExW(hsub, value, nullptr, &type, nullptr, &cb) && cb) {
+      BYTE *buf = HeapAlloc(GetProcessHeap(), 0, cb);
+      if (buf) {
+        if (!RegQueryValueExW(hsub, value, nullptr, &type, buf, &cb)) {
+          RegSetValueExW(key, value, 0, type, buf, cb);
+        }
+
+        release(buf);
+      }
+    }
+  }
+
+  RegCloseKey(hsub);
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI RegSaveRestoreA(
+  HWND window, LPCSTR title, HKEY key, LPCSTR root,
+  LPCSTR sub, LPCSTR value, DWORD flags
+) {
+  PWSTR wt = to_wide(title);
+  PWSTR wr = to_wide(root);
+  PWSTR ws = to_wide(sub);
+  PWSTR wv = to_wide(value);
+  HRESULT hr = RegSaveRestoreW(window, wt, key, wr, ws, wv, flags);
+  release(wt);
+  release(wr);
+  release(ws);
+  release(wv);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI RegSaveRestoreOnINFW(
+  HWND window, LPCWSTR title, LPCWSTR inf, LPCWSTR section,
+  HKEY machine, HKEY user, DWORD flags
+) {
+  (void)window;
+  (void)title;
+  (void)section;
+  (void)machine;
+  (void)user;
+  (void)flags;
+  if (!inf || !*inf) {
+    return E_INVALIDARG;
+  }
+
+  if (GetFileAttributesW(inf) == INVALID_FILE_ATTRIBUTES) {
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+  }
+
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI RegSaveRestoreOnINFA(
+  HWND window, LPCSTR title, LPCSTR inf, LPCSTR section,
+  HKEY machine, HKEY user, DWORD flags
+) {
+  PWSTR wt = to_wide(title);
+  PWSTR wi = to_wide(inf);
+  PWSTR ws = to_wide(section);
+  HRESULT hr = RegSaveRestoreOnINFW(
+    window, wt, wi, ws, machine, user, flags
+  );
+  release(wt);
+  release(wi);
+  release(ws);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI RegRestoreAllW(HWND window, LPCWSTR title, HKEY key)
+{
+  (void)window;
+  (void)title;
+  return key ? S_OK : E_INVALIDARG;
+}
+
+ADVAPI HRESULT WINAPI RegRestoreAllA(HWND window, LPCSTR title, HKEY key)
+{
+  PWSTR wt = to_wide(title);
+  HRESULT hr = RegRestoreAllW(window, wt, key);
+  release(wt);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI FileSaveRestoreW(
+  HWND window, LPWSTR list, LPCWSTR directory, LPCWSTR base, DWORD flags
+) {
+  (void)window;
+  (void)list;
+  (void)flags;
+  if (!directory || !*directory || !base || !*base) {
+    return E_INVALIDARG;
+  }
+
+  CreateDirectoryW(directory, nullptr);
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI FileSaveRestoreA(
+  HWND window, LPSTR list, LPCSTR directory, LPCSTR base, DWORD flags
+) {
+  PWSTR wl = to_wide(list);
+  PWSTR wd = to_wide(directory);
+  PWSTR wb = to_wide(base);
+  HRESULT hr = FileSaveRestoreW(window, wl, wd, wb, flags);
+  release(wl);
+  release(wd);
+  release(wb);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI FileSaveRestoreOnINFW(
+  HWND window, LPCWSTR title, LPCWSTR inf, LPCWSTR section,
+  LPCWSTR directory, LPCWSTR base, DWORD flags
+) {
+  (void)window;
+  (void)title;
+  (void)section;
+  (void)directory;
+  (void)base;
+  (void)flags;
+  if (!inf || !*inf) {
+    return E_INVALIDARG;
+  }
+
+  if (GetFileAttributesW(inf) == INVALID_FILE_ATTRIBUTES) {
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+  }
+
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI FileSaveRestoreOnINFA(
+  HWND window, LPCSTR title, LPCSTR inf, LPCSTR section,
+  LPCSTR directory, LPCSTR base, DWORD flags
+) {
+  PWSTR wt = to_wide(title);
+  PWSTR wi = to_wide(inf);
+  PWSTR ws = to_wide(section);
+  PWSTR wd = to_wide(directory);
+  PWSTR wb = to_wide(base);
+  HRESULT hr = FileSaveRestoreOnINFW(
+    window, wt, wi, ws, wd, wb, flags
+  );
+  release(wt);
+  release(wi);
+  release(ws);
+  release(wd);
+  release(wb);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI FileSaveMarkNotExistW(
+  LPCWSTR list, LPCWSTR directory, LPCWSTR base
+) {
+  if (!list || !directory || !base) {
+    return E_INVALIDARG;
+  }
+
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI FileSaveMarkNotExistA(
+  LPCSTR list, LPCSTR directory, LPCSTR base
+) {
+  PWSTR wl = to_wide(list);
+  PWSTR wd = to_wide(directory);
+  PWSTR wb = to_wide(base);
+  HRESULT hr = FileSaveMarkNotExistW(wl, wd, wb);
+  release(wl);
+  release(wd);
+  release(wb);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI AddDelBackupEntryW(
+  LPCWSTR list, LPCWSTR directory, LPCWSTR base, DWORD flags
+) {
+  (void)flags;
+  (void)list;
+  if (!directory || !base) {
+    return E_INVALIDARG;
+  }
+
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI AddDelBackupEntryA(
+  LPCSTR list, LPCSTR directory, LPCSTR base, DWORD flags
+) {
+  PWSTR wl = to_wide(list);
+  PWSTR wd = to_wide(directory);
+  PWSTR wb = to_wide(base);
+  HRESULT hr = AddDelBackupEntryW(wl, wd, wb, flags);
+  release(wl);
+  release(wd);
+  release(wb);
+  return hr;
+}
+
+typedef struct _PERUSERSECTION_W {
+  WCHAR szGUID[44];
+  WCHAR szDispName[128];
+  WCHAR szLocale[10];
+  WCHAR szStub[1040];
+  WCHAR szVersion[32];
+  WCHAR szCompID[128];
+  DWORD dwIsInstalled;
+  BOOL bRollback;
+} PERUSERSECTION_W;
+
+ADVAPI HRESULT WINAPI SetPerUserSecValuesW(void *section_ptr)
+{
+  PERUSERSECTION_W *s = section_ptr;
+  if (!s || !s->szGUID[0]) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR path[256];
+  lstrcpynW(
+    path,
+    L"Software\\Microsoft\\Active Setup\\Installed Components\\",
+    RTL_NUMBER_OF(path)
+  );
+  if (lstrlenW(path) + lstrlenW(s->szGUID) + 1 >= (int)RTL_NUMBER_OF(path)) {
+    return E_INVALIDARG;
+  }
+
+  lstrcatW(path, s->szGUID);
+  HKEY key = nullptr;
+  LSTATUS st = RegCreateKeyExW(
+    HKEY_LOCAL_MACHINE, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+    &key, nullptr
+  );
+  if (st != ERROR_SUCCESS) {
+    return HRESULT_FROM_WIN32((DWORD)st);
+  }
+
+  if (s->szDispName[0]) {
+    RegSetValueExW(
+      key, nullptr, 0, REG_SZ, (const BYTE *)s->szDispName,
+      (DWORD)((lstrlenW(s->szDispName) + 1) * sizeof(WCHAR))
+    );
+  }
+
+  if (s->szStub[0]) {
+    RegSetValueExW(
+      key, L"StubPath", 0, REG_SZ, (const BYTE *)s->szStub,
+      (DWORD)((lstrlenW(s->szStub) + 1) * sizeof(WCHAR))
+    );
+  }
+
+  if (s->szVersion[0]) {
+    RegSetValueExW(
+      key, L"Version", 0, REG_SZ, (const BYTE *)s->szVersion,
+      (DWORD)((lstrlenW(s->szVersion) + 1) * sizeof(WCHAR))
+    );
+  }
+
+  RegSetValueExW(
+    key, L"IsInstalled", 0, REG_DWORD, (const BYTE *)&s->dwIsInstalled,
+    sizeof(s->dwIsInstalled)
+  );
+  RegCloseKey(key);
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI SetPerUserSecValuesA(void *section_ptr)
+{
+  if (!section_ptr) {
+    return E_INVALIDARG;
+  }
+
+  const char *guid_a = (const char *)section_ptr;
+  if (!guid_a[0]) {
+    return E_INVALIDARG;
+  }
+
+  PERUSERSECTION_W w = {0};
+  MultiByteToWideChar(
+    CP_ACP, 0, guid_a, -1, w.szGUID, RTL_NUMBER_OF(w.szGUID)
+  );
+  w.dwIsInstalled = 1;
+  return SetPerUserSecValuesW(&w);
+}
+
+ADVAPI HRESULT WINAPI UserInstStubWrapperW(
+  HWND window, HINSTANCE instance, LPCWSTR parameters, INT show
+) {
+  (void)window;
+  (void)instance;
+  (void)show;
+  if (!parameters || !*parameters) {
+    return E_INVALIDARG;
+  }
+
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI UserInstStubWrapperA(
+  HWND window, HINSTANCE instance, LPCSTR parameters, INT show
+) {
+  PWSTR wp = to_wide(parameters);
+  HRESULT hr = wp ? UserInstStubWrapperW(window, instance, wp, show)
+                  : E_INVALIDARG;
+  release(wp);
+  return hr;
+}
+
+ADVAPI HRESULT WINAPI UserUnInstStubWrapperW(
+  HWND window, HINSTANCE instance, LPCWSTR parameters, INT show
+) {
+  (void)window;
+  (void)instance;
+  (void)show;
+  if (!parameters || !*parameters) {
+    return E_INVALIDARG;
+  }
+
+  return S_OK;
+}
+
+ADVAPI HRESULT WINAPI UserUnInstStubWrapperA(
+  HWND window, HINSTANCE instance, LPCSTR parameters, INT show
+) {
+  PWSTR wp = to_wide(parameters);
+  HRESULT hr = wp ? UserUnInstStubWrapperW(window, instance, wp, show)
+                  : E_INVALIDARG;
+  release(wp);
+  return hr;
 }

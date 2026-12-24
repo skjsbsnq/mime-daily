@@ -787,19 +787,148 @@ SHSTDAPI HRESULT WINAPI SHBindToParent(PCIDLIST_ABSOLUTE pidl, REFIID riid, void
     return hr;
 }
 
-/*
- * the handle of the old and new names that SHFileOperation hands back with FOF_WANTMAPPINGHANDLE. Mime's
- * SHFileOperation makes none, so there is no handle to release.
- */
 SHSTDAPI void WINAPI SHFreeNameMappings(HANDLE mappings)
 {
+  if (mappings) {
+    HeapFree(GetProcessHeap(), 0, mappings);
+  }
 }
 
-/* the printer user interface of the shell is printui.dll, which is not here. */
-SHSTDAPI BOOL WINAPI SHInvokePrinterCommandW(HWND owner, UINT action, LPCWSTR parameters, LPCWSTR name, BOOL modal)
+SHSTDAPI HRESULT WINAPI SHBindToObject(
+  IShellFolder *folder, PCUIDLIST_RELATIVE pidl, IBindCtx *context,
+  REFIID riid, void **result)
 {
-    SetLastError(ERROR_NOT_SUPPORTED);
+  if (!result) {
+    return E_INVALIDARG;
+  }
+
+  *result = nullptr;
+  if (!riid) {
+    return E_INVALIDARG;
+  }
+
+  IShellFolder *root = folder;
+  if (!root) {
+    HRESULT hr = SHGetDesktopFolder(&root);
+    if (FAILED(hr)) {
+      return hr;
+    }
+  }
+
+  HRESULT hr;
+  if (!pidl || pidl->mkid.cb == 0) {
+    hr = root->lpVtbl->QueryInterface(root, riid, result);
+  }
+  else {
+    hr = root->lpVtbl->BindToObject(root, pidl, context, riid, result);
+  }
+
+  if (!folder) {
+    root->lpVtbl->Release(root);
+  }
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHBindToFolderIDListParentEx(
+  IShellFolder *root, PCUIDLIST_RELATIVE pidl, IBindCtx *context,
+  REFIID riid, void **result, PCUITEMID_CHILD *last)
+{
+  if (!result) {
+    return E_INVALIDARG;
+  }
+
+  *result = nullptr;
+  if (last) {
+    *last = nullptr;
+  }
+  if (!pidl || !riid) {
+    return E_INVALIDARG;
+  }
+
+  if (!root) {
+    return SHBindToParent((PCIDLIST_ABSOLUTE)pidl, riid, result, last);
+  }
+
+  PIDLIST_RELATIVE parent = ILClone(pidl);
+  if (!parent) {
+    return E_OUTOFMEMORY;
+  }
+
+  HRESULT hr;
+  if (!ILRemoveLastID(parent) || parent->mkid.cb == 0) {
+    hr = root->lpVtbl->QueryInterface(root, riid, result);
+  }
+  else {
+    hr = root->lpVtbl->BindToObject(root, parent, context, riid, result);
+  }
+  ILFree(parent);
+
+  if (SUCCEEDED(hr) && last) {
+    *last = ILFindLastID(pidl);
+  }
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHBindToFolderIDListParent(
+  IShellFolder *root, PCUIDLIST_RELATIVE pidl, REFIID riid, void **result,
+  PCUITEMID_CHILD *last)
+{
+  return SHBindToFolderIDListParentEx(root, pidl, nullptr, riid, result, last);
+}
+
+SHSTDAPI BOOL WINAPI SHInvokePrinterCommandW(
+  HWND owner, UINT action, LPCWSTR parameters, LPCWSTR name, BOOL modal);
+
+SHSTDAPI BOOL WINAPI SHInvokePrinterCommandA(
+  HWND owner, UINT action, LPCSTR parameters, LPCSTR name, BOOL modal)
+{
+  LPWSTR wparams = ShWiden(parameters);
+  LPWSTR wname = ShWiden(name);
+  if ((parameters && !wparams) || (name && !wname)) {
+    ShFree(wparams);
+    ShFree(wname);
+    SetLastError(ERROR_OUTOFMEMORY);
     return FALSE;
+  }
+
+  BOOL ok = SHInvokePrinterCommandW(owner, action, wparams, wname, modal);
+  ShFree(wparams);
+  ShFree(wname);
+  return ok;
+}
+
+SHSTDAPI BOOL WINAPI SHInvokePrinterCommandW(
+  HWND owner, UINT action, LPCWSTR parameters, LPCWSTR name, BOOL modal)
+{
+  if (action > 7) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  HMODULE ui = LoadLibraryW(L"printui.dll");
+  if (!ui) {
+    return FALSE;
+  }
+  typedef void(WINAPI *PFN_PRINT_UI)(HWND, HINSTANCE, LPCWSTR, int);
+  PFN_PRINT_UI entry =
+    (PFN_PRINT_UI)(void *)GetProcAddress(ui, "PrintUIEntryW");
+  if (!entry) {
+    DWORD err = GetLastError();
+    FreeLibrary(ui);
+    SetLastError(err);
+    return FALSE;
+  }
+  WCHAR cmd[MAX_PATH * 2];
+  static const LPCWSTR flags[] = {
+    L"/o /n \"%ls\"", L"/p /n \"%ls\"", L"/in /n \"%ls\"",
+    L"/in /n \"%ls\"", L"/k /n \"%ls\"", L"/o /n \"%ls\"",
+    L"/e /n \"%ls\"", L"/s /t2",
+  };
+  _snwprintf(
+    cmd, RTL_NUMBER_OF(cmd), flags[action], parameters ? parameters : L"");
+  cmd[RTL_NUMBER_OF(cmd) - 1] = 0;
+  entry(owner, ui, cmd, SW_SHOWNORMAL);
+  FreeLibrary(ui);
+  return TRUE;
 }
 
 SHSTDAPI HRESULT WINAPI SHGetDesktopFolder(IShellFolder **folder)

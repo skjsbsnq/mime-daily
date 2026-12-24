@@ -178,3 +178,7 @@ EXPORTS
     DEVICEMODE@16
     DeviceCapabilities@20
     EXTDEVICEMODE@32
+    DevicePropertySheets@8
+    DocumentPropertySheets@8
+    RegisterForPrintAsyncNotifications@24
+    UnRegisterForPrintAsyncNotifications@4

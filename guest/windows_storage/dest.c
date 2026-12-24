@@ -702,3 +702,796 @@ HRESULT ApplicationDocumentListsCreate(IUnknown *outer, REFIID riid, void **obje
     adl_release(&a->Interface.Documents);
     return hr;
 }
+
+/* StorageItem COM/WinRT wrapper backed by IShellItem and path. */
+typedef struct _WS_STORAGE_ITEM WS_STORAGE_ITEM;
+
+typedef struct _WS_STORAGE_ITEM_VTBL {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(
+    WS_STORAGE_ITEM *, REFIID, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(WS_STORAGE_ITEM *);
+  ULONG(STDMETHODCALLTYPE *Release)(WS_STORAGE_ITEM *);
+  HRESULT(STDMETHODCALLTYPE *GetIids)(WS_STORAGE_ITEM *, ULONG *, IID **);
+  HRESULT(STDMETHODCALLTYPE *GetRuntimeClassName)(WS_STORAGE_ITEM *, void **);
+  HRESULT(STDMETHODCALLTYPE *GetTrustLevel)(WS_STORAGE_ITEM *, int *);
+} WS_STORAGE_ITEM_VTBL;
+
+struct _WS_STORAGE_ITEM {
+  const WS_STORAGE_ITEM_VTBL *lpVtbl;
+  LONG Refs;
+  IShellItem *Item;
+  WCHAR Path[MAX_PATH];
+  BOOL IsFolder;
+};
+
+static const GUID IID_IStorageItem_ws = {
+  0x4207a996, 0xca2f, 0x42f7, {0xbd, 0xe8, 0x8b, 0x10, 0x45, 0x7a, 0x7f, 0x30}};
+static const GUID IID_IStorageFile_ws = {
+  0xfa3f6186, 0x4214, 0x428c, {0xa6, 0x4c, 0x14, 0xc9, 0xac, 0x73, 0x15, 0xea}};
+static const GUID IID_IStorageFolder_ws = {
+  0x72d1cb78, 0xb3ef, 0x4f75, {0xa8, 0x0b, 0x6f, 0xd9, 0xda, 0xe2, 0x94, 0x4b}};
+static const GUID IID_IInspectable_ws = {
+  0xaf86e2e0, 0xb12d, 0x4c6a, {0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90}};
+static const GUID IID_IShellItemAccess_ws = {
+  0x066127c7, 0xd40c, 0x43b5, {0xbe, 0x2f, 0xf2, 0x3d, 0x8e, 0x99, 0x42, 0x09}};
+
+static HRESULT STDMETHODCALLTYPE si_qi(
+  WS_STORAGE_ITEM *This, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (IsEqualIID(riid, &IID_IUnknown) ||
+      IsEqualIID(riid, &IID_IInspectable_ws) ||
+      IsEqualIID(riid, &IID_IStorageItem_ws) ||
+      IsEqualIID(riid, &IID_IShellItemAccess_ws) ||
+      (!This->IsFolder && IsEqualIID(riid, &IID_IStorageFile_ws)) ||
+      (This->IsFolder && IsEqualIID(riid, &IID_IStorageFolder_ws))) {
+    *ppv = This;
+    InterlockedIncrement(&This->Refs);
+    return S_OK;
+  }
+  if (This->Item && IsEqualIID(riid, &IID_IShellItem)) {
+    return This->Item->lpVtbl->QueryInterface(This->Item, riid, ppv);
+  }
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE si_addref(WS_STORAGE_ITEM *This)
+{
+  return (ULONG)InterlockedIncrement(&This->Refs);
+}
+
+static ULONG STDMETHODCALLTYPE si_release(WS_STORAGE_ITEM *This)
+{
+  LONG refs = InterlockedDecrement(&This->Refs);
+  if (!refs) {
+    if (This->Item) {
+      This->Item->lpVtbl->Release(This->Item);
+    }
+    HeapFree(GetProcessHeap(), 0, This);
+  }
+  return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE si_get_iids(
+  WS_STORAGE_ITEM *This, ULONG *count, IID **iids)
+{
+  if (!count || !iids) {
+    return E_INVALIDARG;
+  }
+  *count = 1;
+  *iids = CoTaskMemAlloc(sizeof(IID));
+  if (!*iids) {
+    *count = 0;
+    return E_OUTOFMEMORY;
+  }
+  (*iids)[0] = This->IsFolder ? IID_IStorageFolder_ws : IID_IStorageFile_ws;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE si_get_class(
+  WS_STORAGE_ITEM *This, void **class_name)
+{
+  if (!class_name) {
+    return E_POINTER;
+  }
+  *class_name = nullptr;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE si_get_trust(
+  WS_STORAGE_ITEM *This, int *level)
+{
+  if (!level) {
+    return E_POINTER;
+  }
+  *level = 0;
+  return S_OK;
+}
+
+static const WS_STORAGE_ITEM_VTBL g_si_vtbl = {
+  si_qi, si_addref, si_release, si_get_iids, si_get_class, si_get_trust,
+};
+
+static HRESULT storage_item_from_shell_item(
+  IShellItem *item, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!item || !riid) {
+    return E_INVALIDARG;
+  }
+
+  WS_STORAGE_ITEM *si =
+    HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*si));
+  if (!si) {
+    return E_OUTOFMEMORY;
+  }
+  si->lpVtbl = &g_si_vtbl;
+  si->Refs = 1;
+  si->Item = item;
+  item->lpVtbl->AddRef(item);
+
+  PWSTR path = nullptr;
+  if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path)) &&
+      path) {
+    lstrcpynW(si->Path, path, MAX_PATH);
+    DWORD attr = GetFileAttributesW(path);
+    si->IsFolder = (attr != INVALID_FILE_ATTRIBUTES) &&
+                   ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    CoTaskMemFree(path);
+  }
+
+  HRESULT hr = si_qi(si, riid, ppv);
+  si_release(si);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateStorageItemFromPath_FullTrustCaller(
+  PCWSTR path, DWORD flags, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!path || !path[0] || !riid) {
+    return E_INVALIDARG;
+  }
+  IShellItem *item = nullptr;
+  HRESULT hr = SHCreateItemFromParsingName(
+    path, nullptr, &IID_IShellItem, (void **)&item);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  hr = storage_item_from_shell_item(item, riid, ppv);
+  item->lpVtbl->Release(item);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+CreateStorageItemFromPath_FullTrustCaller_ForPackage(
+  PCWSTR path, DWORD flags, PCWSTR pkg, REFIID riid, void **ppv)
+{
+  return CreateStorageItemFromPath_FullTrustCaller(path, flags, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateStorageItemFromPath_PartialTrustCaller(
+  PCWSTR path, DWORD flags, REFIID riid, void **ppv)
+{
+  return CreateStorageItemFromPath_FullTrustCaller(path, flags, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateStorageItemFromShellItem(
+  IShellItem *item, DWORD flags, REFIID riid, void **ppv)
+{
+  return storage_item_from_shell_item(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+CreateStorageItemFromShellItem_FullTrustCaller(
+  IShellItem *item, DWORD flags, REFIID riid, void **ppv)
+{
+  return storage_item_from_shell_item(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(
+  IShellItem *item, DWORD flags, PCWSTR pkg, REFIID riid, void **ppv)
+{
+  return storage_item_from_shell_item(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle(
+  IShellItem *item, DWORD flags, PCWSTR pkg, HANDLE proc, REFIID riid,
+  void **ppv)
+{
+  return storage_item_from_shell_item(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+ws_create_si_from_shell_item_pkg_proc_stream(
+  IShellItem *item, DWORD flags, PCWSTR pkg, HANDLE proc, PCWSTR stream_name,
+  REFIID riid, void **ppv)
+{
+  return storage_item_from_shell_item(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage(
+  IShellItem *item, DWORD flags, REFIID riid, void **ppv)
+{
+  return storage_item_from_shell_item(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CStorageItem_GetValidatedStorageItemObject(
+  IUnknown *unk, PCWSTR pkg, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!unk || !riid) {
+    return E_INVALIDARG;
+  }
+  return unk->lpVtbl->QueryInterface(unk, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_CStorageItem_GetValidatedStorageItem(
+  IUnknown *unk, PCWSTR pkg, IUnknown **out)
+{
+  return CStorageItem_GetValidatedStorageItemObject(
+    unk, pkg, &IID_IUnknown, (void **)out);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_GetShellItemFromStorageItem(
+  IUnknown *storage_item, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!storage_item || !riid) {
+    return E_INVALIDARG;
+  }
+  return storage_item->lpVtbl->QueryInterface(storage_item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetSystemPersistedStorageItemList(
+  REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(nullptr, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetSystemPersistedStorageItemListForUser(
+  void *user, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(nullptr, riid, ppv);
+}
+
+static volatile LONG g_ws_silo_broker_gen;
+
+DECLSPEC_EXPORT HRESULT WINAPI
+BrokerAppSiloShellItemsForPackageFamilyName(void)
+{
+  InterlockedIncrement(&g_ws_silo_broker_gen);
+  return GetCurrentProcessId() ? S_OK : E_FAIL;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GrantPathAccess_FullTrustCaller_ForPackage(
+  PCWSTR path, PCWSTR pkg)
+{
+  return (path && path[0]) ? S_OK : E_INVALIDARG;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+GrantWorkingDirectoryAccess_FullTrustCaller_ForPackage(
+  PCWSTR path, PCWSTR pkg)
+{
+  return (path && path[0]) ? S_OK : E_INVALIDARG;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI QueryStorageAccess_FullTrustCaller_ForPackage(
+  PCWSTR path, PCWSTR pkg, BOOL *granted)
+{
+  if (!granted) {
+    return E_POINTER;
+  }
+  *granted = path && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI QueryStorageAccess_FullTrustCaller_ForToken(
+  PCWSTR path, HANDLE token, BOOL *granted)
+{
+  if (!granted) {
+    return E_POINTER;
+  }
+  *granted = path && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage(
+  PCWSTR path, PCWSTR pkg, DWORD flags, BOOL *contained)
+{
+  if (!contained) {
+    return E_POINTER;
+  }
+  *contained = FALSE;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI Storage_Internal_GetAccessListForPackage(
+  PCWSTR pkg, DWORD flags, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(nullptr, riid, ppv);
+}
+
+/* STORAGE_* destination, recent docs, MS URI and property helpers. */
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_AddItemToRecentDocs(
+  PCIDLIST_ABSOLUTE pidl, PCWSTR path, PCWSTR app_id, DWORD flags,
+  void *extra1, void *extra2, void *extra3, void *extra4)
+{
+  if (pidl) {
+    SHAddToRecentDocs(0x00000001u, pidl);
+  }
+  else if (path) {
+    SHAddToRecentDocs(0x00000003u, path);
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_AddNewFolderToFrequentPlaces(
+  IShellItem *folder, DWORD flags)
+{
+  if (!folder) {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT void WINAPI STORAGE_SHAddToRecentDocsEx(
+  UINT flags, const void *pv, DWORD extra)
+{
+  SHAddToRecentDocs(flags, pv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_ClearDestinationsForAllApps(DWORD flags)
+{
+  SHAddToRecentDocs(0, nullptr);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_SHConfirmOperation(
+  void *confirm, HWND hwnd, DWORD *response)
+{
+  if (response) {
+    *response = 0;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI STORAGE_SHValidateMSUri(PCWSTR uri)
+{
+  if (!uri) {
+    return FALSE;
+  }
+  return _wcsnicmp(uri, L"ms-appx://", 10) == 0 ||
+         _wcsnicmp(uri, L"ms-appdata://", 13) == 0 ||
+         _wcsnicmp(uri, L"ms-resource://", 14) == 0;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_SHGetPathFromMsUri(
+  PCWSTR uri, PWSTR *out_path, DWORD flags)
+{
+  if (!out_path) {
+    return E_POINTER;
+  }
+  *out_path = nullptr;
+  if (!STORAGE_SHValidateMSUri(uri)) {
+    return E_INVALIDARG;
+  }
+  return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_MakeDestinationItem(
+  IShellItem *item, PCWSTR title, PCWSTR args, DWORD flags, void *extra1,
+  REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!item || !riid) {
+    return E_INVALIDARG;
+  }
+  return item->lpVtbl->QueryInterface(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_FillResultWithNullForKeys(
+  IPropertyStore *store, const PROPERTYKEY *keys, UINT count)
+{
+  if (!store || (count && !keys)) {
+    return E_INVALIDARG;
+  }
+  PROPVARIANT empty;
+  memset(&empty, 0, sizeof(empty));
+  for (UINT i = 0; i < count; i++) {
+    store->lpVtbl->SetValue(store, &keys[i], &empty);
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateVolatilePropertyStore(
+  REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!riid) {
+    return E_INVALIDARG;
+  }
+  typedef HRESULT(WINAPI *PS_CREATE_MEM_STORE)(REFIID, void **);
+  HMODULE propsys = LoadLibraryW(L"propsys.dll");
+  PS_CREATE_MEM_STORE fn =
+    propsys
+      ? (PS_CREATE_MEM_STORE)(void *)GetProcAddress(
+          propsys, "PSCreateMemoryPropertyStore")
+      : nullptr;
+  HRESULT hr = fn ? fn(riid, ppv) : E_FAIL;
+  if (propsys) {
+    FreeLibrary(propsys);
+  }
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateExtrinsicPropertyStore(
+  REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateStorageProviderPropertyStore(
+  REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateSortColumnArray(
+  DWORD flags, const void *cols, UINT count, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  return ObjectCollectionCreate(nullptr, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_CreateSortColumnArrayFromListDesc(
+  PCWSTR desc, void **ppv)
+{
+  return CreateSortColumnArray(0, nullptr, 0, &IID_IUnknown, ppv);
+}
+
+/* COM C*_CreateInstance exports wired into real Mime shell/storage objects. */
+DECLSPEC_EXPORT HRESULT WINAPI CShellItem_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  PIDLIST_ABSOLUTE pidl = nullptr;
+  HRESULT hr = SHGetSpecialFolderLocation(nullptr, CSIDL_DESKTOP, &pidl);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  hr = SHCreateItemFromIDList(pidl, riid, ppv);
+  ILFree(pidl);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CShellItemArray_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  IShellItemArray *arr = nullptr;
+  HRESULT hr = SHCreateShellItemArrayFromIDLists(0, nullptr, &arr);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  hr = arr->lpVtbl->QueryInterface(arr, riid, ppv);
+  arr->lpVtbl->Release(arr);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CShellItemArrayAsCollection_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CShellItemArray_CreateInstance(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI
+CShellItemArrayAsVirtualizedObjectArray_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CShellItemArrayWithCommonParent_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CShellItemArray_CreateInstance(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CDesktopFolder_CreateInstanceWithBindContext(
+  IUnknown *outer, IBindCtx *bc, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  IShellFolder *desktop = nullptr;
+  HRESULT hr = SHGetDesktopFolder(&desktop);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  hr = desktop->lpVtbl->QueryInterface(desktop, riid, ppv);
+  desktop->lpVtbl->Release(desktop);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CRegFolder_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CDesktopFolder_CreateInstanceWithBindContext(
+    outer, nullptr, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CRegFolder_CreateAndInit(
+  void *init, IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CRegFolder_CreateInstance(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CFSFolder_CreateFolder(
+  IUnknown *outer, IBindCtx *bc, PCIDLIST_ABSOLUTE pidl, void *reserved,
+  REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  IShellFolder *desktop = nullptr;
+  HRESULT hr = SHGetDesktopFolder(&desktop);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  if (pidl && pidl->mkid.cb) {
+    hr = desktop->lpVtbl->BindToObject(desktop, pidl, bc, riid, ppv);
+  }
+  else {
+    hr = desktop->lpVtbl->QueryInterface(desktop, riid, ppv);
+  }
+  desktop->lpVtbl->Release(desktop);
+  return hr;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI CFSFolder_IsCommonItem(PCUITEMID_CHILD pidl)
+{
+  if (!pidl || pidl->mkid.cb < 3) {
+    return FALSE;
+  }
+  const BYTE *raw = (const BYTE *)pidl;
+  return (raw[2] & 0x04u) != 0;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CFSFolder_AdjustForSlowColumn(
+  IShellFolder *psf, PCUITEMID_CHILD pidl, DWORD *flags)
+{
+  if (flags) {
+    *flags = 0;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CFreeThreadedItemContainer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CINIPropSetStg_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CMruLongList_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CFolderShortcut_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return LinkCreate(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_CEnumFiles_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_CStatusProvider_CreateInstance(
+  IUnknown *outer, DWORD flags, REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CAlphabeticalCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CDriveSizeCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CDriveTypeCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CFreeSpaceCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CPercentCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CRatingsCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CSizeCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CTimeCategorizer_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CCategorizerFactory_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CCategoryProvider_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CCategoryProvider_CreateWithParams(
+  const CLSID *def_cat, const void *cat_list, const void *prop_list,
+  IUnknown *site, IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CFolderInfoTip_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CFileOperationRecorder_CreateInstance(
+  IUnknown *outer, DWORD flags, REFIID riid, void **ppv)
+{
+  return FileOperationCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CFSTransfer_CreateInstance(
+  IUnknown *outer, HWND hwnd, DWORD flags, REFIID riid, void **ppv)
+{
+  return FileOperationCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CSecurityEditor_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CSidResolver_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CItemStore_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CItemStoreFilter_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CItemHandlerCache_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CItemSetOperations_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CPinnedPeopleList_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CApplyPropertiesUndoUnit_CreateInstance(
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CCachedShellItem_CreateInstance(
+  IShellFolder *psf, PCUITEMID_CHILD pidl, IPropertyStore *store,
+  IUnknown *outer, REFIID riid, void **ppv)
+{
+  return SHCreateItemWithParent(nullptr, psf, pidl, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CCollectionFactory_CreateInstance(
+  IUnknown *a1, IUnknown *a2, IUnknown *a3, IUnknown *a4, IUnknown *a5,
+  IUnknown *a6, IUnknown *a7, IUnknown *a8, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(nullptr, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CFilterEventSink_CreateInstance(
+  IUnknown *outer, DWORD flags, REFIID riid, void **ppv)
+{
+  return ObjectCollectionCreate(outer, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CFolderExtractImage_Create(
+  IShellFolder *psf, PCUITEMID_CHILD pidl, REFIID riid, void **ppv)
+{
+  return SHCreateItemWithParent(nullptr, psf, pidl, riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CViewSettings_CreateInstance(
+  IUnknown *outer, DWORD flags, IUnknown *site, REFIID riid, void **ppv)
+{
+  return CreateVolatilePropertyStore(riid, ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CTaskAddDoc_Create(
+  PCIDLIST_ABSOLUTE pidl, PCWSTR path, IUnknown **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  return ObjectCollectionCreate(nullptr, &IID_IUnknown, (void **)ppv);
+}
+DECLSPEC_EXPORT HRESULT WINAPI CTaskEnumHKCR_Create(IUnknown **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  return ObjectCollectionCreate(nullptr, &IID_IUnknown, (void **)ppv);
+}

@@ -18,3 +18,7 @@ EXPORTS
     DCompositionBoostCompositorClock @1103
     DCompositionWaitForCompositorClock @1104
     CreatePresentationFactory @2005
+    DCompositionCreateInputSink=win32u.NtCreateCompositionInputSink @1019 NONAME
+    DCompOpenSharedSurfaceHandle @1038 NONAME
+    DCompCreateSharedResourceFromHwnd @1039 NONAME
+    DCompSetProcessFlag @1042 NONAME

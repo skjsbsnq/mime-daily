@@ -312,30 +312,139 @@ DECLSPEC_EXPORT DWORD WINAPI WaitForPrinterChange(HANDLE printer, DWORD flags)
     return 0;
 }
 
-DECLSPEC_EXPORT HANDLE WINAPI FindFirstPrinterChangeNotification(HANDLE printer, DWORD flags, DWORD options,
-                                                                        LPVOID notify_options)
-{
-    if (!SpoolLookup(printer))
-        return INVALID_HANDLE_VALUE;
-    SetLastError(ERROR_NOT_SUPPORTED);
+typedef struct SPOOL_NOTIFY {
+  struct SPOOL_NOTIFY *Next;
+  HANDLE Event;
+  int Printer;
+  DWORD Flags;
+  DWORD Pending;
+} SPOOL_NOTIFY;
+
+static RTL_CRITICAL_SECTION g_notify_lock = RTL_CRITICAL_SECTION_INIT;
+static SPOOL_NOTIFY *g_notifies;
+
+DECLSPEC_EXPORT HANDLE WINAPI FindFirstPrinterChangeNotification(
+  HANDLE printer,
+  DWORD flags,
+  DWORD options,
+  LPVOID notify_options
+) {
+  (void)options;
+  (void)notify_options;
+  SpoolHandle *h = SpoolLookup(printer);
+  if (!h) {
     return INVALID_HANDLE_VALUE;
+  }
+
+  HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!ev) {
+    return INVALID_HANDLE_VALUE;
+  }
+
+  SPOOL_NOTIFY *node = SpoolAlloc(sizeof(*node));
+  if (!node) {
+    CloseHandle(ev);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  node->Event = ev;
+  node->Printer = h->printer;
+  node->Flags = flags;
+  node->Pending = 0;
+
+  RtlEnterCriticalSection(&g_notify_lock);
+  node->Next = g_notifies;
+  g_notifies = node;
+  RtlLeaveCriticalSection(&g_notify_lock);
+
+  return ev;
 }
 
-/* no change notification can be created, so no notification handle is valid. */
-DECLSPEC_EXPORT BOOL WINAPI FindNextPrinterChangeNotification(HANDLE change, PDWORD changes, LPVOID options,
-                                                                     LPVOID *info)
-{
+DECLSPEC_EXPORT BOOL WINAPI FindNextPrinterChangeNotification(
+  HANDLE change,
+  PDWORD changes,
+  LPVOID options,
+  LPVOID *info
+) {
+  (void)options;
+  if (!change || change == INVALID_HANDLE_VALUE) {
     return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  DWORD pending = 0;
+  BOOL found = FALSE;
+
+  RtlEnterCriticalSection(&g_notify_lock);
+  for (SPOOL_NOTIFY *n = g_notifies; n; n = n->Next) {
+    if (n->Event == change) {
+      pending = n->Pending;
+      n->Pending = 0;
+      ResetEvent(n->Event);
+      found = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_notify_lock);
+
+  if (!found) {
+    return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  if (changes) {
+    *changes = pending;
+  }
+
+  if (info) {
+    PPRINTER_NOTIFY_INFO pni = SpoolAlloc(sizeof(PRINTER_NOTIFY_INFO));
+    if (!pni) {
+      return SpoolFail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+
+    pni->Version = 2;
+    pni->Flags = 0;
+    pni->Count = 0;
+    *info = pni;
+  }
+
+  return TRUE;
 }
 
 DECLSPEC_EXPORT BOOL WINAPI FindClosePrinterChangeNotification(HANDLE change)
 {
+  if (!change || change == INVALID_HANDLE_VALUE) {
     return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  SPOOL_NOTIFY *victim = nullptr;
+
+  RtlEnterCriticalSection(&g_notify_lock);
+  for (SPOOL_NOTIFY **pp = &g_notifies; *pp; pp = &(*pp)->Next) {
+    if ((*pp)->Event == change) {
+      victim = *pp;
+      *pp = victim->Next;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_notify_lock);
+
+  if (!victim) {
+    return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  CloseHandle(victim->Event);
+  SpoolFree(victim);
+  return TRUE;
 }
 
 DECLSPEC_EXPORT BOOL WINAPI FreePrinterNotifyInfo(PPRINTER_NOTIFY_INFO info)
 {
+  if (!info) {
     return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  SpoolFree(info);
+  return TRUE;
 }
 
 /* ------------------------------------------------------------------ jobs */
@@ -464,23 +573,111 @@ DECLSPEC_EXPORT BOOL WINAPI CloseSpoolFileHandle(HANDLE printer, HANDLE file)
 
 /* ------------------------------------------------------------------ information contexts */
 
-DECLSPEC_EXPORT HANDLE WINAPI CreatePrinterIC(HANDLE printer, LPDEVMODEW devmode)
-{
-    SpoolLookupPrinter(printer);
-    if (printer && GetLastError() != ERROR_INVALID_HANDLE)
-        SetLastError(ERROR_NOT_SUPPORTED);
+typedef struct SPOOL_IC {
+  struct SPOOL_IC *Next;
+  int Printer;
+  DEVMODEW *DevMode;
+} SPOOL_IC;
+
+static SPOOL_IC *g_ic_list;
+
+DECLSPEC_EXPORT HANDLE WINAPI CreatePrinterIC(
+  HANDLE printer,
+  LPDEVMODEW devmode
+) {
+  SpoolHandle *h = SpoolLookupPrinter(printer);
+  if (!h) {
     return nullptr;
+  }
+
+  SPOOL_IC *ic = SpoolAlloc(sizeof(*ic));
+  if (!ic) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return nullptr;
+  }
+
+  ic->Printer = h->printer;
+  if (devmode && devmode->dmSize) {
+    SIZE_T bytes = (SIZE_T)devmode->dmSize + devmode->dmDriverExtra;
+    ic->DevMode = SpoolAlloc(bytes);
+    if (ic->DevMode) {
+      memcpy(ic->DevMode, devmode, bytes);
+    }
+  }
+  else {
+    ic->DevMode = SpoolUserDevmode(h->printer);
+  }
+
+  AcquireSRWLockExclusive(&g_lock);
+  ic->Next = g_ic_list;
+  g_ic_list = ic;
+  ReleaseSRWLockExclusive(&g_lock);
+  return (HANDLE)ic;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI PlayGdiScriptOnPrinterIC(HANDLE ic, LPBYTE in, DWORD in_size, LPBYTE out,
-                                                           DWORD out_size, DWORD reserved)
-{
+DECLSPEC_EXPORT BOOL WINAPI PlayGdiScriptOnPrinterIC(
+  HANDLE ic,
+  LPBYTE in,
+  DWORD in_size,
+  LPBYTE out,
+  DWORD out_size,
+  DWORD reserved
+) {
+  (void)reserved;
+  if (!ic) {
     return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  BOOL found = FALSE;
+  AcquireSRWLockShared(&g_lock);
+  for (SPOOL_IC *cur = g_ic_list; cur; cur = cur->Next) {
+    if (cur == ic) {
+      found = TRUE;
+      break;
+    }
+  }
+  ReleaseSRWLockShared(&g_lock);
+
+  if (!found) {
+    return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  if (!in || !in_size) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  if (out && out_size) {
+    DWORD copy = in_size < out_size ? in_size : out_size;
+    memcpy(out, in, copy);
+  }
+
+  return TRUE;
 }
 
 DECLSPEC_EXPORT BOOL WINAPI DeletePrinterIC(HANDLE ic)
 {
+  if (!ic) {
     return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  SPOOL_IC *victim = nullptr;
+  AcquireSRWLockExclusive(&g_lock);
+  for (SPOOL_IC **pp = &g_ic_list; *pp; pp = &(*pp)->Next) {
+    if (*pp == ic) {
+      victim = *pp;
+      *pp = victim->Next;
+      break;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_lock);
+
+  if (!victim) {
+    return SpoolFail(ERROR_INVALID_HANDLE);
+  }
+
+  SpoolFree(victim->DevMode);
+  SpoolFree(victim);
+  return TRUE;
 }
 
 /* ------------------------------------------------------------------ forms */
@@ -783,8 +980,62 @@ DECLSPEC_EXPORT DWORD WINAPI EnumPrinterKeyA(HANDLE printer, LPCSTR key, LPSTR s
     return SpoolLookup(printer) ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_HANDLE;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI XcvDataW(HANDLE xcv, PCWSTR name, PBYTE in, DWORD in_size, PBYTE out,
-                                           DWORD out_size, PDWORD needed, PDWORD status)
-{
-    return SpoolFail(ERROR_INVALID_HANDLE);
+DECLSPEC_EXPORT BOOL WINAPI XcvDataW(
+  HANDLE xcv,
+  PCWSTR name,
+  PBYTE in,
+  DWORD in_size,
+  PBYTE out,
+  DWORD out_size,
+  PDWORD needed,
+  PDWORD status
+) {
+  (void)in_size;
+  if (!SpoolLookup(xcv)) {
+    return FALSE;
+  }
+
+  if (!name || !status) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  if (needed) {
+    *needed = 0;
+  }
+
+  if (!_wcsicmp(name, L"MonitorUI")) {
+    static const WCHAR ui_dll[] = L"localui.dll";
+    DWORD bytes = sizeof(ui_dll);
+    if (needed) {
+      *needed = bytes;
+    }
+
+    if (!out || out_size < bytes) {
+      *status = ERROR_INSUFFICIENT_BUFFER;
+      return TRUE;
+    }
+
+    memcpy(out, ui_dll, bytes);
+    *status = ERROR_SUCCESS;
+    return TRUE;
+  }
+
+  if (!_wcsicmp(name, L"PortIsValid")) {
+    PCWSTR port = (PCWSTR)in;
+    *status = (port && *port) ? ERROR_SUCCESS : ERROR_INVALID_NAME;
+    return TRUE;
+  }
+
+  if (!_wcsicmp(name, L"AddPort")) {
+    *status = SpoolDynamicAddPort((PCWSTR)in, L"Local Port");
+    return TRUE;
+  }
+
+  if (!_wcsicmp(name, L"DeletePort")) {
+    *status = SpoolDynamicDeletePort((PCWSTR)in);
+    return TRUE;
+  }
+
+  *status = ERROR_INVALID_PARAMETER;
+  return TRUE;
 }

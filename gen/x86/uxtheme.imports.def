@@ -1,73 +1,81 @@
 LIBRARY uxtheme.dll
 EXPORTS
-    BeginBufferedAnimation@32
-    BeginBufferedPaint@20
-    BufferedPaintClear@8
-    BufferedPaintInit@0
-    BufferedPaintRenderAnimation@8
-    BufferedPaintSetAlpha@12
-    BufferedPaintStopAllAnimations@4
-    BufferedPaintUnInit@0
-    CloseThemeData@4
-    DrawThemeBackground@24
-    DrawThemeBackgroundEx@24
-    DrawThemeEdge@32
-    DrawThemeIcon@28
-    DrawThemeParentBackground@12
-    DrawThemeParentBackgroundEx@16
-    DrawThemeText@36
-    DrawThemeTextEx@36
-    EnableThemeDialogTexture@8
-    EnableTheming@4
-    EndBufferedAnimation@8
-    EndBufferedPaint@8
-    GetBufferedPaintBits@12
-    GetBufferedPaintDC@4
-    GetBufferedPaintTargetDC@4
-    GetBufferedPaintTargetRect@8
-    GetCurrentThemeName@24
-    GetThemeAppProperties@0
-    GetThemeBackgroundContentRect@24
-    GetThemeBackgroundExtent@24
-    GetThemeBackgroundRegion@24
-    GetThemeBitmap@24
-    GetThemeBool@20
-    GetThemeColor@20
-    GetThemeDocumentationProperty@16
-    GetThemeEnumValue@20
-    GetThemeFilename@24
-    GetThemeFont@24
-    GetThemeInt@20
-    GetThemeIntList@20
-    GetThemeMargins@28
-    GetThemeMetric@24
-    GetThemePartSize@28
-    GetThemePosition@20
-    GetThemePropertyOrigin@20
-    GetThemeRect@20
-    GetThemeStream@28
-    GetThemeString@24
-    GetThemeSysBool@8
-    GetThemeSysColor@8
-    GetThemeSysColorBrush@8
-    GetThemeSysFont@12
-    GetThemeSysInt@12
-    GetThemeSysSize@8
-    GetThemeSysString@16
-    GetThemeTextExtent@36
-    GetThemeTextMetrics@20
-    GetThemeTransitionDuration@24
-    GetWindowTheme@4
-    HitTestThemeBackground@40
-    IsAppThemed@0
-    IsCompositionActive@0
-    IsThemeActive@0
-    IsThemeBackgroundPartiallyTransparent@12
-    IsThemeDialogTextureEnabled@4
-    IsThemePartDefined@12
-    OpenThemeData@8
-    OpenThemeDataEx@12
-    OpenThemeDataForDpi@12
-    SetThemeAppProperties@4
-    SetWindowTheme@12
-    SetWindowThemeAttribute@16
+    BeginBufferedAnimation@32 @1
+    BeginBufferedPaint@20 @2
+    BufferedPaintClear@8 @3
+    BufferedPaintInit@0 @4
+    BufferedPaintRenderAnimation@8 @5
+    BufferedPaintSetAlpha@12 @6
+    BufferedPaintStopAllAnimations@4 @7
+    BufferedPaintUnInit@0 @8
+    CloseThemeData@4 @9
+    DrawThemeBackground@24 @10
+    DrawThemeBackgroundEx@24 @11
+    DrawThemeEdge@32 @12
+    DrawThemeIcon@28 @13
+    DrawThemeParentBackground@12 @14
+    DrawThemeParentBackgroundEx@16 @15
+    DrawThemeText@36 @16
+    DrawThemeTextEx@36 @17
+    EnableThemeDialogTexture@8 @18
+    EnableTheming@4 @19
+    EndBufferedAnimation@8 @20
+    EndBufferedPaint@8 @21
+    GetBufferedPaintBits@12 @22
+    GetBufferedPaintDC@4 @23
+    GetBufferedPaintTargetDC@4 @24
+    GetBufferedPaintTargetRect@8 @25
+    GetCurrentThemeName@24 @26
+    GetThemeAppProperties@0 @27
+    GetThemeBackgroundContentRect@24 @28
+    GetThemeBackgroundExtent@24 @29
+    GetThemeBackgroundRegion@24 @30
+    GetThemeBitmap@24 @31
+    GetThemeBool@20 @32
+    GetThemeColor@20 @33
+    GetThemeDocumentationProperty@16 @34
+    GetThemeEnumValue@20 @35
+    GetThemeFilename@24 @36
+    GetThemeFont@24 @37
+    GetThemeInt@20 @38
+    GetThemeIntList@20 @39
+    GetThemeMargins@28 @40
+    GetThemeMetric@24 @41
+    GetThemePartSize@28 @42
+    GetThemePosition@20 @43
+    GetThemePropertyOrigin@20 @44
+    GetThemeRect@20 @45
+    GetThemeStream@28 @46
+    GetThemeString@24 @47
+    GetThemeSysBool@8 @48
+    GetThemeSysColor@8 @49
+    GetThemeSysColorBrush@8 @50
+    GetThemeSysFont@12 @51
+    GetThemeSysInt@12 @52
+    GetThemeSysSize@8 @53
+    GetThemeSysString@16 @54
+    GetThemeTextExtent@36 @55
+    GetThemeTextMetrics@20 @56
+    GetThemeTransitionDuration@24 @57
+    GetWindowTheme@4 @58
+    HitTestThemeBackground@40 @59
+    IsAppThemed@0 @60
+    IsCompositionActive@0 @61
+    IsThemeActive@0 @62
+    IsThemeBackgroundPartiallyTransparent@12 @63
+    IsThemeDialogTextureEnabled@4 @64
+    IsThemePartDefined@12 @65
+    OpenThemeData@8 @66
+    OpenThemeDataEx@12 @67
+    OpenThemeDataForDpi@12 @68
+    SetThemeAppProperties@4 @69
+    SetWindowTheme@12 @70
+    SetWindowThemeAttribute@16 @71
+    RefreshImmersiveColorPolicyState@0 @104
+    ShouldAppsUseDarkMode@0 @132
+    AllowDarkModeForWindow@8 @133
+    SetPreferredAppMode@4 @135
+    GetThemeAnimationProperty@28
+    GetThemeAnimationTransform@28
+    GetThemeTimingFunction@20
+    ThemeInitApiHook@8

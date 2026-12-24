@@ -22,6 +22,17 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved)
     return TRUE;
 }
 
+HANDLE start_device_worker(LPTHREAD_START_ROUTINE run, PVOID arg, DWORD *id)
+{
+  /* The loader knows the DLL by name. The worker's code can live in a
+   * separate mapping and outlast the caller's reference. */
+  HMODULE self;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"cfgmgr32.dll",
+                          &self))
+    return nullptr;
+  return CreateThread(nullptr, 0, run, arg, 0, id);
+}
+
 /* assigns a handle the first time an id is seen. */
 DEVINST node_of(PCWSTR id)
 {
@@ -328,6 +339,46 @@ static CONFIGRET enumerator(PCWSTR id, PULONG type, PVOID buffer, PULONG length)
     return CR_SUCCESS;
 }
 
+static LSTATUS device_text(HKEY key, PCWSTR name, DWORD *kind, PVOID buffer,
+                           DWORD *size)
+{
+  WCHAR local[256], *text = local;
+  DWORD bytes = sizeof(local);
+  LSTATUS error = RegQueryValueExW(key, name, nullptr, kind, (BYTE *)text,
+                                   &bytes);
+  if (error == ERROR_MORE_DATA) {
+    text = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (!text)
+      return ERROR_NOT_ENOUGH_MEMORY;
+    error = RegQueryValueExW(key, name, nullptr, kind, (BYTE *)text, &bytes);
+  }
+
+  if (!error) {
+    /* An INF reference stores the display text after the resource token. */
+    PCWSTR value = text;
+    DWORD count = bytes / sizeof(WCHAR);
+    if (*kind == REG_SZ && count && text[0] == L'@') {
+      for (DWORD i = 1; i + 1 < count && text[i]; i++) {
+        if (text[i] == L'%' && text[i + 1] == L';') {
+          value = text + i + 2;
+          bytes -= (i + 2) * sizeof(WCHAR);
+          break;
+        }
+      }
+    }
+
+    if (buffer && *size >= bytes)
+      memcpy(buffer, value, bytes);
+    else
+      error = ERROR_MORE_DATA;
+  }
+
+  if (text != local)
+    HeapFree(GetProcessHeap(), 0, text);
+  *size = bytes;
+  return error;
+}
+
 CMAPI CONFIGRET WINAPI CM_Get_DevNode_Registry_PropertyW(DEVINST devinst, ULONG property, PULONG type, PVOID buffer,
                                                          PULONG length, ULONG flags)
 {
@@ -344,8 +395,12 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_Registry_PropertyW(DEVINST devinst, ULONG 
     HKEY key = name ? open_enum(id, KEY_READ) : nullptr;
     if (!key)
         return CR_NO_SUCH_VALUE;
-    DWORD kind, size = buffer ? *length : 0;
-    LSTATUS error = RegQueryValueExW(key, name, nullptr, &kind, buffer, &size);
+    DWORD kind = 0, size = buffer ? *length : 0;
+    BOOL text = property == CM_DRP_DEVICEDESC || property == CM_DRP_MFG ||
+                property == CM_DRP_FRIENDLYNAME;
+    LSTATUS error = text ? device_text(key, name, &kind, buffer, &size)
+                         : RegQueryValueExW(key, name, nullptr, &kind, buffer,
+                                            &size);
     RegCloseKey(key);
     if (error == ERROR_FILE_NOT_FOUND)
         return CR_NO_SUCH_VALUE;

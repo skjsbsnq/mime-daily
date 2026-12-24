@@ -1,27 +1,30 @@
 LIBRARY shell32.dll
 EXPORTS
-    CommandLineToArgvW@8
+    CommandLineToArgvW@8 @273
     DllCanUnloadNow@0 @278
     DllGetClassObject@12 @280
-    DragAcceptFiles@8
-    DragFinish@4
-    DragQueryFileA@16
-    DragQueryFileW@16
-    DragQueryPoint@8
-    ExtractIconA@12
-    ExtractIconExA@20
-    ExtractIconExW@20
-    ExtractIconW@12
-    FileIconInit@4
-    FindExecutableA@12
-    FindExecutableW@12
-    GetCurrentProcessExplicitAppUserModelID@4
+    DragAcceptFiles@8 @287
+    DragFinish@4 @288
+    DragQueryFileA@16 @290
+    DragQueryFileW@16 @292
+    DragQueryPoint@8 @293
+    ExtractAssociatedIconA@12 @295
+    ExtractAssociatedIconW@12 @298
+    ExtractIconA@12 @299
+    ExtractIconExA@20 @301
+    ExtractIconExW@20 @302
+    ExtractIconW@12 @303
+    FileIconInit@4 @660
+    FindExecutableA@12 @304
+    FindExecutableW@12 @305
+    GetCurrentProcessExplicitAppUserModelID@4 @307
     ILAppendID@12 @154
     ILClone@4 @18
     ILCloneFirst@4 @19
     ILCombine@8 @25
     ILCreateFromPathA@4 @189
     ILCreateFromPathW@4 @190
+    ILCreateFromPath@4 @157
     ILFindChild@8 @24
     ILFindLastID@4 @16
     ILFree@4 @155
@@ -33,27 +36,28 @@ EXPORTS
     ILRemoveLastID@4 @17
     ILSaveToStream@8 @27
     IsUserAnAdmin@0 @680
+    PathCleanupSpec@8 @171
     PathMakeUniqueName@20 @47
     PathResolve@12 @51
-    SHAddToRecentDocs@8
-    SHAppBarMessage@8
-    SHAssocEnumHandlers@12
-    SHBrowseForFolderA@4
-    SHBrowseForFolderW@4
+    SHAddToRecentDocs@8 @318
+    SHAppBarMessage@8 @319
+    SHAssocEnumHandlers@12 @320
+    SHBrowseForFolderA@4 @327
+    SHBrowseForFolderW@4 @328
     SHChangeNotification_Lock@16 @644
     SHChangeNotification_Unlock@4 @645
-    SHChangeNotify@16
+    SHChangeNotify@16 @329
     SHChangeNotifyDeregister@4 @4
     SHChangeNotifyRegister@24 @2
-    SHCreateAssociationRegistration@8
+    SHCreateAssociationRegistration@8 @333
     SHCreateDirectory@8 @165
-    SHCreateDirectoryExA@12
-    SHCreateDirectoryExW@12
+    SHCreateDirectoryExA@12 @339
+    SHCreateDirectoryExW@12 @340
     SHCreateFileExtractIconA@16
-    SHCreateFileExtractIconW@16
-    SHCreateItemFromIDList@12
-    SHCreateItemFromParsingName@16
-    SHCreateItemInKnownFolder@20
+    SHCreateFileExtractIconW@16 @743
+    SHCreateItemFromIDList@12 @342
+    SHCreateItemFromParsingName@16 @343
+    SHCreateItemInKnownFolder@20 @345
     SHCreateItemWithParent@20 @346
     SHCreateLocalServerRunDll@16 @347
     SHCreateShellItem@16 @350
@@ -61,58 +65,301 @@ EXPORTS
     SHCreateShellItemArrayFromIDLists@12 @353
     SHCreateShellItemArrayFromShellItem@12 @354
     SHCreateStdEnumFmtEtc@12 @74
-    SHDefExtractIconA@24
+    SHDefExtractIconA@24 @3
     SHDefExtractIconW@24 @6
     SHDoDragDrop@20 @88
-    SHFileOperationA@4
-    SHFileOperationW@4
+    SHFileOperationA@4 @487
+    SHFileOperationW@4 @488
     SHGetDataFromIDListA@20 @491
     SHGetDataFromIDListW@20 @492
-    SHGetDesktopFolder@4
-    SHGetFileInfoA@20
-    SHGetFileInfoW@20
-    SHGetFolderLocation@20
-    SHGetFolderPathA@20
-    SHGetFolderPathAndSubDirA@24
-    SHGetFolderPathAndSubDirW@24
-    SHGetFolderPathW@20
+    SHGetDesktopFolder@4 @493
+    SHGetFileInfoA@20 @499
+    SHGetFileInfoW@20 @500
+    SHGetFolderLocation@20 @501
+    SHGetFolderPathA@20 @502
+    SHGetFolderPathAndSubDirA@24 @503
+    SHGetFolderPathAndSubDirW@24 @504
+    SHGetFolderPathW@20 @506
     SHGetIDListFromObject@8 @507
     SHGetImageList@12 @727
-    SHGetKnownFolderIDList@16
+    SHGetKnownFolderIDList@16 @513
     SHGetKnownFolderItem@20 @514
-    SHGetKnownFolderPath@16
-    SHGetLocalizedName@16
-    SHGetMalloc@4
-    SHGetNameFromIDList@12
-    SHGetPathFromIDListA@8
-    SHGetPathFromIDListEx@16
-    SHGetPathFromIDListW@8
-    SHGetPropertyStoreForWindow@12
-    SHGetPropertyStoreFromParsingName@20
+    SHGetKnownFolderPath@16 @515
+    SHGetLocalizedName@16 @516
+    SHGetMalloc@4 @517
+    SHGetNameFromIDList@12 @518
+    SHGetPathFromIDListA@8 @528
+    SHGetPathFromIDListEx@16 @529
+    SHGetPathFromIDListW@8 @530
+    SHGetPropertyStoreForWindow@12 @531
+    SHGetPropertyStoreFromParsingName@20 @533
     SHGetSetSettings@12 @68
     SHGetSettings@8 @534
-    SHGetSpecialFolderLocation@12
-    SHGetSpecialFolderPathA@16
-    SHGetSpecialFolderPathW@16
-    SHGetStockIconInfo@12
-    SHOpenFolderAndSelectItems@16
-    SHOpenWithDialog@8
-    SHParseDisplayName@20
-    SHQueryUserNotificationState@4
+    SHGetSpecialFolderLocation@12 @535
+    SHGetSpecialFolderPathA@16 @536
+    SHGetSpecialFolderPathW@16 @537
+    SHGetStockIconInfo@12 @538
+    SHOpenFolderAndSelectItems@16 @546
+    SHOpenWithDialog@8 @548
+    SHParseDisplayName@20 @549
+    SHQueryUserNotificationState@4 @554
     SHSimpleIDListFromPath@4 @162
-    SetCurrentProcessExplicitAppUserModelID@4
+    SetCurrentProcessExplicitAppUserModelID@4 @564
     ShellAboutA@16 @569
     ShellAboutW@16 @570
-    ShellExecuteA@24
-    ShellExecuteExA@4
-    ShellExecuteExW@4
-    ShellExecuteW@24
-    Shell_GetImageLists@8
-    Shell_NotifyIconA@8
-    Shell_NotifyIconGetRect@8
-    Shell_NotifyIconW@8
-    SHBindToParent@16
-    SHFreeNameMappings@4
-    SHInvokePrinterCommandW@20
-    SHEmptyRecycleBinW@12
-    SHEmptyRecycleBinA@12
+    ShellExecuteA@24 @574
+    ShellExecuteExA@4 @576
+    ShellExecuteExW@4 @577
+    ShellExecuteW@24 @578
+    Shell_GetImageLists@8 @71
+    Shell_NotifyIconA@8 @583
+    Shell_NotifyIconGetRect@8 @584
+    Shell_NotifyIconW@8 @585
+    SHBindToParent@16 @325
+    SHFreeNameMappings@4 @490
+    SHInvokePrinterCommandW@20 @542
+    SHEmptyRecycleBinW@12 @480
+    SHEmptyRecycleBinA@12 @479
+    AppCompat_RunDLLW@16 @255
+    AssocCreateForClasses@16 @263
+    AssocElemCreateForKey@16 @267
+    AssocGetDetailsOfPropKey@20 @268
+    CDefFolderMenu_Create2@36 @701
+    CIDLData_CreateFromIDArray@16 @83
+    CallFileCopyHook@32 @269
+    CheckEscapesW@8 @272
+    Control_RunDLL@16 @274
+    Control_RunDLLA@16 @275
+    Control_RunDLLAsUserW@16 @276
+    Control_RunDLLW@16 @277
+    DAD_AutoScroll@12 @129
+    DAD_DragEnterEx@12 @131
+    DAD_DragEnterEx2@16 @22
+    DAD_DragLeave@0 @132
+    DAD_DragMove@8 @134
+    DAD_SetDragImage@8 @136
+    DAD_ShowDragImage@4 @137
+    DllGetActivationFactory@8 @279
+    DllGetVersion@4 @281
+    DllInstall@8 @282
+    DllRegisterServer@0 @283
+    DllUnregisterServer@0 @284
+    DoEnvironmentSubstA@8 @285
+    DoEnvironmentSubstW@8 @286
+    DragQueryFile@16 @289
+    DragQueryFileAorW@24 @291
+    DriveType@4 @64
+    DuplicateIcon@8 @294
+    ExtractAssociatedIconExA@16 @296
+    ExtractAssociatedIconExW@16 @297
+    ExtractIconEx@20 @300
+    FreeIconList@8 @306
+    GetFileNameFromBrowse@28 @63
+    InitNetworkAddressControl@0 @308
+    InternalExtractIconListA@12 @309
+    InternalExtractIconListW@12 @310
+    IsDesktopExplorerProcess@0 @942
+    IsLFNDrive@4 @119
+    IsLFNDriveA@4 @41
+    IsLFNDriveW@4 @42
+    IsNetDrive@4 @66
+    IsProcessAnExplorer@0 @941
+    LaunchMSHelp_RunDLLW@16 @311
+    OpenAs_RunDLL@16 @81
+    OpenAs_RunDLLA@16 @125
+    OpenAs_RunDLLW@16 @133
+    Options_RunDLL@16 @312
+    Options_RunDLLA@16 @313
+    Options_RunDLLW@16 @314
+    PathGetShortPath@4 @92
+    PathIsExe@4 @43
+    PathIsSlowA@8 @240
+    PathIsSlowW@8 @239
+    PathQualify@4 @49
+    PathYetAnotherMakeUniqueName@16 @75
+    PickIconDlg@16 @62
+    PifMgr_CloseProperties@8 @13
+    PifMgr_GetProperties@20 @10
+    PifMgr_OpenProperties@16 @9
+    PifMgr_SetProperties@20 @11
+    PrepareDiscForBurnRunDllW@16 @135
+    PrintersGetCommand_RunDLL@16 @138
+    PrintersGetCommand_RunDLLA@16 @139
+    PrintersGetCommand_RunDLLW@16 @150
+    ReadCabinetState@8 @654
+    RealDriveType@8 @524
+    RealShellExecuteA@40 @199
+    RealShellExecuteExA@44 @207
+    RealShellExecuteExW@44 @208
+    RealShellExecuteW@40 @226
+    RegenerateUserEnvironment@8 @315
+    RestartDialog@12 @59
+    RestartDialogEx@16 @730
+    RunAsNewUser_RunDLLW@16 @316
+    SHAddDefaultPropertiesByExt@8 @317
+    SHAlloc@4 @196
+    SHAssocEnumHandlersForProtocolByApplication@12 @321
+    SHBindToFolderIDListParent@20 @322
+    SHBindToFolderIDListParentEx@24 @323
+    SHBindToObject@20 @324
+    SHBrowseForFolder@4 @326
+    SHCLSIDFromString@8 @147
+    SHChangeNotifyRegisterThread@4 @330
+    SHChangeNotifySuspendResume@16 @331
+    SHCloneSpecialIDList@12 @89
+    SHCoCreateInstance@20 @102
+    SHCreateCategoryEnum@44 @334
+    SHCreateDataObject@24 @335
+    SHCreateDefaultContextMenu@12 @336
+    SHCreateDefaultExtractIcon@8 @337
+    SHCreateDefaultPropertiesOp@8 @338
+    SHCreateDrvExtIcon@12 @341
+    SHCreateItemFromRelativeName@20 @344
+    SHCreateProcessAsUserW@4 @348
+    SHCreateQueryCancelAutoPlayMoniker@4 @349
+    SHCreateShellFolderView@8 @256
+    SHCreateShellFolderViewEx@8 @174
+    SHCreateShellItemArrayFromDataObject@12 @352
+    SHELL32_AddToBackIconTable@8 @355
+    SHELL32_AddToFrontIconTable@16 @356
+    SHELL32_CDefFolderMenu_Create2@36 @372
+    SHELL32_CDefFolderMenu_Create2Ex@36 @373
+    SHELL32_CDefFolderMenu_MergeMenu@16 @374
+    SHELL32_CallFileCopyHooks@28 @396
+    SHELL32_CreateLinkInfoW@8 @405
+    SHELL32_DestroyLinkInfo@4 @409
+    SHELL32_GetDPIAdjustedLogicalSize@12 @417
+    SHELL32_GetFileNameFromBrowse@28 @419
+    SHELL32_GetLinkInfoData@12 @421
+    SHELL32_GetRatingBucket@8 @422
+    SHELL32_IconCacheCreate@0 @427
+    SHELL32_IconCacheDestroy@4 @428
+    SHELL32_IconCacheHandleAssociationChanged@0 @429
+    SHELL32_IconCacheRestore@4 @430
+    SHELL32_IsGetKeyboardLayoutPresent@0 @436
+    SHELL32_IsSystemUpgradeInProgress@0 @437
+    SHELL32_IsValidLinkInfo@4 @438
+    SHELL32_LookupBackIconIndex@12 @441
+    SHELL32_LookupFrontIconIndex@12 @442
+    SHELL32_NormalizeRating@8 @443
+    SHELL32_PifMgr_CloseProperties@8 @445
+    SHELL32_PifMgr_GetProperties@20 @446
+    SHELL32_PifMgr_OpenProperties@16 @447
+    SHELL32_PifMgr_SetProperties@20 @448
+    SHELL32_PurgeSystemIcon@4 @451
+    SHELL32_RefreshOverlayImages@0 @452
+    SHELL32_RegenerateUserEnvironment@8 @453
+    SHELL32_ResolveLinkInfoW@24 @454
+    SHELL32_SHAddSparseIcon@12 @455
+    SHELL32_SHCreateDefaultContextMenu@12 @457
+    SHELL32_SHCreateLocalServer@16 @458
+    SHELL32_SHCreateShellFolderView@8 @459
+    SHELL32_SHIsVirtualDevice@4 @465
+    SHELL32_SHLogILFromFSIL@8 @467
+    SHELL32_SHOpenWithDialog@8 @468
+    SHELL32_SHStartNetConnectionDialogW@12 @469
+    SHEnableServiceObject@8 @481
+    SHEnumerateUnreadMailAccountsW@16 @482
+    SHEvaluateSystemCommandTemplate@16 @483
+    SHExecuteErrorMessageBox@20 @484
+    SHExtractIconsW@32 @485
+    SHFileOperation@4 @486
+    SHFindFiles@8 @90
+    SHFind_InitMenuPopup@16 @149
+    SHFlushSFCache@0 @526
+    SHFormatDrive@16 @489
+    SHFree@4 @195
+    SHGetAttributesFromDataObject@16 @750
+    SHGetDiskFreeSpaceA@16 @494
+    SHGetDiskFreeSpaceExA@16 @495
+    SHGetDiskFreeSpaceExW@16 @496
+    SHGetDriveMedia@8 @497
+    SHGetFileInfo@20 @498
+    SHGetFolderPathEx@20 @505
+    SHGetIconOverlayIndexA@8 @508
+    SHGetIconOverlayIndexW@8 @509
+    SHGetInstanceExplorer@4 @510
+    SHGetItemFromDataObject@16 @511
+    SHGetNewLinkInfo@20 @519
+    SHGetNewLinkInfoA@20 @179
+    SHGetNewLinkInfoW@20 @180
+    SHGetPathFromIDList@8 @527
+    SHGetPropertyStoreFromIDList@16 @532
+    SHGetRealIDL@12 @98
+    SHGetSetFolderCustomSettings@12 @709
+    SHGetTemporaryPropertyForItem@12 @539
+    SHGetUnreadMailCountW@24 @540
+    SHHandleUpdateImage@4 @193
+    SHHelpShortcuts_RunDLL@16 @228
+    SHHelpShortcuts_RunDLLA@16 @229
+    SHHelpShortcuts_RunDLLW@16 @238
+    SHILCreateFromPath@12 @28
+    SHInvokePrinterCommandA@20 @541
+    SHIsFileAvailableOffline@8 @543
+    SHLimitInputEdit@8 @747
+    SHLoadInProc@4 @544
+    SHLoadNonloadedIconOverlayIdentifiers@0 @545
+    SHMapPIDLToSystemImageListIndex@12 @77
+    SHMultiFileProperties@8 @716
+    SHObjectProperties@16 @178
+    SHOpenOrGetFolderView@16 @547
+    SHOpenPropSheetW@28 @80
+    SHPathPrepareForWriteA@16 @550
+    SHPathPrepareForWriteW@16 @551
+    SHPropStgCreate@32 @685
+    SHPropStgReadMultiple@20 @688
+    SHPropStgWriteMultiple@24 @689
+    SHQueryRecycleBinA@8 @552
+    SHQueryRecycleBinW@8 @553
+    SHRemoveLocalizedName@4 @555
+    SHResolveLibrary@4 @556
+    SHRestricted@4 @100
+    SHSetDefaultProperties@16 @557
+    SHSetFolderPathA@16 @231
+    SHSetFolderPathW@16 @232
+    SHSetInstanceExplorer@4 @176
+    SHSetKnownFolderPath@16 @558
+    SHSetLocalizedName@12 @559
+    SHSetTemporaryPropertyForItem@12 @560
+    SHSetUnreadMailCountW@12 @561
+    SHShellFolderView_Message@12 @73
+    SHShowManageLibraryUI@20 @562
+    SHStartNetConnectionDialogW@12 @14
+    SHTestTokenMembership@8 @245
+    SHUpdateImageA@16 @191
+    SHUpdateImageW@16 @192
+    SHUpdateRecycleBinIcon@0 @563
+    SHValidateUNC@12 @173
+    SheChangeDirA@4 @565
+    SheChangeDirExW@4 @566
+    SheGetDirA@8 @567
+    SheSetCurDrive@4 @568
+    ShellExec_RunDLL@16 @571
+    ShellExec_RunDLLA@16 @572
+    ShellExec_RunDLLW@16 @573
+    ShellExecuteEx@4 @575
+    ShellHookProc@12 @579
+    Shell_GetCachedImageIndex@12 @72
+    Shell_GetCachedImageIndexA@12 @580
+    Shell_GetCachedImageIndexW@12 @581
+    Shell_MergeMenus@24 @67
+    Shell_NotifyIcon@8 @582
+    SignalFileOpen@4 @103
+    StateRepoNewMenuCache_EnsureCacheAsync@0 @586
+    StateRepoNewMenuCache_RebuildCacheAsync@0 @587
+    StgMakeUniqueName@20 @682
+    StrRStrA@12 @604
+    StrRStrW@12 @607
+    UsersLibrariesFolderUI_CreateInstance@16 @612
+    WOWShellExecute@28 @613
+    WaitForExplorerRestartW@16 @614
+    Win32DeleteFile@4 @164
+    WriteCabinetState@4 @652
+    Ord_20_ILGlobalClone@4 @20
+    Ord_93_Win32CreateDirectory@8 @93
+    Ord_156_ILGlobalFree@4 @156
+    SHAddFromPropSheetExtArray@12 @167
+    SHCreatePropSheetExtArray@12 @168
+    SHDestroyPropSheetExtArray@4 @169
+    SHGetItemFromObject@12 @512
+    SHReplaceFromPropSheetExtArray@16 @170

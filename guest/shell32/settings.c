@@ -390,3 +390,122 @@ SHSTDAPI int WINAPI ShellAboutA(HWND hwnd, PCSTR title, PCSTR other, HICON icon)
     ShFree(wide_other);
     return result;
 }
+
+typedef struct _SH_CABINET_STATE {
+  WORD cLength;
+  WORD nVersion;
+  DWORD Flags;
+  UINT fMenuEnumFilter;
+} SH_CABINET_STATE;
+
+SHSTDAPI BOOL WINAPI ReadCabinetState(SH_CABINET_STATE *pcs, int length)
+{
+  if (!pcs || length < (int)sizeof(*pcs)) {
+    return FALSE;
+  }
+
+  memset(pcs, 0, (SIZE_T)length);
+  pcs->cLength = sizeof(*pcs);
+  pcs->nVersion = 2;
+  pcs->Flags = 0x00000001u;
+  pcs->fMenuEnumFilter = SHCONTF_FOLDERS | SHCONTF_NONFOLDERS;
+
+  DWORD size = (DWORD)length;
+  DWORD type = 0;
+  if (RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CabinetState",
+        L"Settings", RRF_RT_REG_BINARY, &type, pcs, &size) == ERROR_SUCCESS &&
+      size >= sizeof(*pcs)) {
+    pcs->cLength = sizeof(*pcs);
+  }
+
+  return TRUE;
+}
+
+SHSTDAPI BOOL WINAPI WriteCabinetState(SH_CABINET_STATE *pcs)
+{
+  if (!pcs || pcs->cLength < sizeof(*pcs)) {
+    return FALSE;
+  }
+
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CabinetState",
+        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) !=
+      ERROR_SUCCESS) {
+    return FALSE;
+  }
+
+  LONG err = RegSetValueExW(
+    key, L"Settings", 0, REG_BINARY, (const BYTE *)pcs, pcs->cLength);
+  RegCloseKey(key);
+  return err == ERROR_SUCCESS;
+}
+
+SHSTDAPI DWORD WINAPI SHRestricted(DWORD rest)
+{
+  static const struct {
+    DWORD Id;
+    LPCWSTR SubKey;
+    LPCWSTR Value;
+  } table[] = {
+    {0x00000001u, L"Explorer", L"NoRun"},
+    {0x00000002u, L"Explorer", L"NoClose"},
+    {0x00000004u, L"Explorer", L"NoSaveSettings"},
+    {0x00000008u, L"Explorer", L"NoFileMenu"},
+    {0x00000010u, L"Explorer", L"NoSetFolders"},
+    {0x00000020u, L"Explorer", L"NoSetTaskbar"},
+    {0x00000040u, L"Explorer", L"NoDesktop"},
+    {0x00000080u, L"Explorer", L"NoFind"},
+    {0x00000100u, L"Explorer", L"NoDrives"},
+    {0x00000200u, L"Explorer", L"NoDriveAutoRun"},
+    {0x00000400u, L"Explorer", L"NoDriveTypeAutoRun"},
+    {0x00000800u, L"Explorer", L"NoNetHood"},
+    {0x00001000u, L"Explorer", L"NoStartBanner"},
+    {0x00002000u, L"Explorer", L"RestrictRun"},
+    {0x00004000u, L"Explorer", L"NoPrinterTabs"},
+    {0x00008000u, L"Explorer", L"NoDeletePrinter"},
+    {0x00010000u, L"Explorer", L"NoAddPrinter"},
+    {0x00020000u, L"Explorer", L"NoStartMenuSubFolders"},
+    {0x00040000u, L"Explorer", L"MyDocsOnNet"},
+    {0x00080000u, L"Explorer", L"NoViewContextMenu"},
+    {0x00100000u, L"Explorer", L"NoTrayContextMenu"},
+    {0x00200000u, L"Explorer", L"NoControlPanel"},
+    {0x00400000u, L"Explorer", L"NoCommonGroups"},
+    {0x00800000u, L"Explorer", L"NoFavoritesMenu"},
+    {0x01000000u, L"Explorer", L"NoRecentDocsMenu"},
+    {0x02000000u, L"Explorer", L"NoRecentDocsHistory"},
+    {0x04000000u, L"Explorer", L"NoViewOnDrive"},
+    {0x08000000u, L"Explorer", L"NoFolderOptions"},
+  };
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(table); i++) {
+    if (table[i].Id != rest) {
+      continue;
+    }
+
+    WCHAR path[128];
+    _snwprintf(
+      path, RTL_NUMBER_OF(path),
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\%ls",
+      table[i].SubKey);
+    DWORD val = 0;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(
+          HKEY_CURRENT_USER, path, table[i].Value, RRF_RT_REG_DWORD, nullptr,
+          &val, &sz) == ERROR_SUCCESS) {
+      return val;
+    }
+    sz = sizeof(val);
+    if (RegGetValueW(
+          HKEY_LOCAL_MACHINE, path, table[i].Value, RRF_RT_REG_DWORD, nullptr,
+          &val, &sz) == ERROR_SUCCESS) {
+      return val;
+    }
+    return 0;
+  }
+
+  return 0;
+}

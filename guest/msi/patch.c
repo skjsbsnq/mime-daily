@@ -330,3 +330,331 @@ UINT MimeMsiApplyPatches(MSIHANDLE handle, PCWSTR product, PCWSTR list)
     MimeMsiFree(copy);
     return error;
 }
+
+static UINT read_xml_file(PCWSTR path, PWSTR *out)
+{
+  *out = nullptr;
+
+  HANDLE file = CreateFileW(
+    path,
+    GENERIC_READ,
+    FILE_SHARE_READ | FILE_SHARE_DELETE,
+    nullptr,
+    OPEN_EXISTING,
+    0,
+    nullptr
+  );
+  if (file == INVALID_HANDLE_VALUE) {
+    return GetLastError();
+  }
+
+  LARGE_INTEGER size;
+  if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+      size.QuadPart > 16 * 1024 * 1024) {
+    CloseHandle(file);
+    return ERROR_PATCH_PACKAGE_INVALID;
+  }
+
+  SIZE_T bytes = (SIZE_T)size.QuadPart;
+  BYTE *raw = MimeMsiAllocate(bytes + 2);
+  if (!raw) {
+    CloseHandle(file);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  DWORD got = 0;
+  BOOL ok = ReadFile(file, raw, (DWORD)bytes, &got, nullptr) && got == bytes;
+  CloseHandle(file);
+
+  if (!ok) {
+    MimeMsiFree(raw);
+    return ERROR_PATCH_PACKAGE_OPEN_FAILED;
+  }
+
+  if (bytes >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+    SIZE_T wchars = (bytes - 2) / sizeof(WCHAR);
+    *out = MimeMsiAllocate((wchars + 1) * sizeof(WCHAR));
+    if (*out) {
+      memcpy(*out, raw + 2, wchars * sizeof(WCHAR));
+    }
+
+    MimeMsiFree(raw);
+    return *out ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  PCSTR utf8 = (PCSTR)raw;
+  SIZE_T len = bytes;
+  if (len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+    utf8 += 3;
+    len -= 3;
+  }
+
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, nullptr, 0);
+  *out = wlen > 0 ?
+    MimeMsiAllocate(((SIZE_T)wlen + 1) * sizeof(WCHAR)) : nullptr;
+  if (*out) {
+    MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, *out, wlen);
+  }
+
+  MimeMsiFree(raw);
+  return *out ? ERROR_SUCCESS : ERROR_PATCH_PACKAGE_INVALID;
+}
+
+static BOOL xml_contains_code(PCWSTR xml, PCWSTR code)
+{
+  SIZE_T clen = wcslen(code);
+  for (PCWSTR p = xml; *p; p++) {
+    if (!_wcsnicmp(p, code, clen)) {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+UINT WINAPI MsiDetermineApplicablePatchesW(
+  LPCWSTR package_path,
+  DWORD count,
+  MSIPATCHSEQUENCEINFOW *patches
+)
+{
+  if (!package_path || !*package_path || !count || !patches) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  MIME_MSI_DATABASE *db = nullptr;
+  UINT error = MimeMsiOpenDatabaseFile(package_path, FALSE, &db);
+  if (error) {
+    return error == ERROR_NOT_ENOUGH_MEMORY ? error :
+      error == ERROR_INSTALL_PACKAGE_INVALID ? error :
+      ERROR_INSTALL_PACKAGE_OPEN_FAILED;
+  }
+
+  WCHAR product_code[39] = {};
+  MIME_MSI_TABLE *prop = nullptr;
+  if (!MimeMsiLoadTable(db, L"Property", &prop)) {
+    ULONG kcol = MimeMsiColumn(prop, L"Property", TRUE);
+    ULONG vcol = MimeMsiColumn(prop, L"Value", TRUE);
+
+    if (kcol != UINT32_MAX && vcol != UINT32_MAX) {
+      for (ULONG r = 0; r < prop->Rows; r++) {
+        PCWSTR k = MimeMsiText(db, prop, r, kcol);
+        PCWSTR v = MimeMsiText(db, prop, r, vcol);
+        if (k && v && !wcscmp(k, L"ProductCode")) {
+          lstrcpynW(product_code, v, RTL_NUMBER_OF(product_code));
+          break;
+        }
+      }
+    }
+  }
+
+  db->Object.Destroy(&db->Object);
+
+  WCHAR packed[33];
+  if (!MimeMsiPackGuid(product_code, packed)) {
+    return ERROR_INSTALL_PACKAGE_INVALID;
+  }
+
+  DWORD order = 0;
+  for (DWORD i = 0; i < count; i++) {
+    patches[i].dwOrder = (DWORD)-1;
+    patches[i].uStatus = ERROR_PATCH_TARGET_NOT_FOUND;
+
+    if (!patches[i].szPatchData || !*patches[i].szPatchData) {
+      patches[i].uStatus = ERROR_INVALID_PARAMETER;
+      continue;
+    }
+
+    if (patches[i].ePatchDataType == MSIPATCH_DATATYPE_PATCHFILE) {
+      MIME_MSI_DATABASE *patch = nullptr;
+      UINT perr = MimeMsiOpenStorageFile(patches[i].szPatchData, 0x86, &patch);
+      if (perr) {
+        patches[i].uStatus = perr == ERROR_INSTALL_PACKAGE_INVALID ?
+          ERROR_PATCH_PACKAGE_INVALID : ERROR_PATCH_PACKAGE_OPEN_FAILED;
+        continue;
+      }
+
+      MIME_MSI_SUMMARY_VALUE targets = {};
+      perr = MimeMsiSummaryProperty(patch, 7, &targets);
+      patch->Object.Destroy(&patch->Object);
+
+      if (perr || targets.Type != 30 || !targets.Text) {
+        patches[i].uStatus = ERROR_PATCH_PACKAGE_INVALID;
+      }
+      else if (listed(targets.Text, product_code)) {
+        patches[i].dwOrder = order++;
+        patches[i].uStatus = ERROR_SUCCESS;
+      }
+
+      MimeMsiFree(targets.Text);
+    }
+    else if (patches[i].ePatchDataType == MSIPATCH_DATATYPE_XMLPATH) {
+      PWSTR xml = nullptr;
+      UINT xerr = read_xml_file(patches[i].szPatchData, &xml);
+      if (xerr) {
+        patches[i].uStatus = xerr;
+      }
+      else if (xml_contains_code(xml, product_code)) {
+        patches[i].dwOrder = order++;
+        patches[i].uStatus = ERROR_SUCCESS;
+      }
+
+      MimeMsiFree(xml);
+    }
+    else if (patches[i].ePatchDataType == MSIPATCH_DATATYPE_XMLBLOB) {
+      if (xml_contains_code(patches[i].szPatchData, product_code)) {
+        patches[i].dwOrder = order++;
+        patches[i].uStatus = ERROR_SUCCESS;
+      }
+    }
+    else {
+      patches[i].uStatus = ERROR_INVALID_PARAMETER;
+    }
+  }
+
+  return ERROR_SUCCESS;
+}
+
+static UINT append_file_record(
+  MSIHANDLE **list,
+  DWORD *count,
+  DWORD *capacity,
+  PCWSTR path
+)
+{
+  for (DWORD i = 0; i < *count; i++) {
+    WCHAR existing[MAX_PATH];
+    DWORD len = RTL_NUMBER_OF(existing);
+    if (!MsiRecordGetStringW((*list)[i], 1, existing, &len) &&
+        !_wcsicmp(existing, path)) {
+      return ERROR_SUCCESS;
+    }
+  }
+
+  if (*count == *capacity) {
+    DWORD next_cap = *capacity ? *capacity * 2 : 16;
+    MSIHANDLE *grown = GlobalAlloc(GPTR, (SIZE_T)next_cap * sizeof(MSIHANDLE));
+    if (!grown) {
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    if (*list) {
+      memcpy(grown, *list, (SIZE_T)(*count) * sizeof(MSIHANDLE));
+      GlobalFree(*list);
+    }
+
+    *list = grown;
+    *capacity = next_cap;
+  }
+
+  MSIHANDLE rec = MsiCreateRecord(1);
+  if (!rec) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  UINT error = MsiRecordSetStringW(rec, 1, path);
+  if (error) {
+    MsiCloseHandle(rec);
+    return error;
+  }
+
+  (*list)[(*count)++] = rec;
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiGetPatchFileListW(
+  LPCWSTR product,
+  LPCWSTR patch_packages,
+  LPDWORD count_out,
+  MSIHANDLE **records_out
+)
+{
+  WCHAR packed[33];
+  if (!product || !MimeMsiPackGuid(product, packed) || !patch_packages ||
+      !*patch_packages || !count_out || !records_out) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  *count_out = 0;
+  *records_out = nullptr;
+
+  MSIHANDLE session = 0;
+  UINT error = MsiOpenProductW(product, &session);
+  if (error) {
+    return error;
+  }
+
+  MSIHANDLE db = MsiGetActiveDatabase(session);
+  if (!db) {
+    MsiCloseHandle(session);
+    return ERROR_INSTALL_FAILURE;
+  }
+
+  error = MimeMsiApplyPatches(db, product, patch_packages);
+
+  MSIHANDLE *list = nullptr;
+  DWORD count = 0, capacity = 0;
+
+  if (!error) {
+    AcquireSRWLockShared(&MimeMsiLock);
+    MIME_MSI_PACKAGE *pkg =
+      (void *)MimeMsiGetHandle(session, MIME_MSI_KIND_PACKAGE);
+    MIME_MSI_DATABASE *raw =
+      (void *)MimeMsiGetHandle(db, MIME_MSI_KIND_DATABASE);
+
+    if (pkg && raw) {
+      MIME_MSI_TABLE *files = nullptr;
+      if (!MimeMsiLoadTable(raw, L"File", &files)) {
+        ULONG fcol = MimeMsiColumn(files, L"File", TRUE);
+        ULONG ncol = MimeMsiColumn(files, L"FileName", TRUE);
+
+        for (ULONG r = 0; !error && r < files->Rows; r++) {
+          PCWSTR key = fcol != UINT32_MAX ?
+            MimeMsiText(raw, files, r, fcol) : nullptr;
+          if (!key) {
+            continue;
+          }
+
+          PWSTR target = nullptr;
+          if (!MimeMsiFileTargetPath(pkg, key, &target) && target) {
+            error = append_file_record(&list, &count, &capacity, target);
+            MimeMsiFree(target);
+          }
+          else if (ncol != UINT32_MAX) {
+            PCWSTR fname = MimeMsiText(raw, files, r, ncol);
+            if (fname) {
+              PCWSTR sep = wcsrchr(fname, L'|');
+              error = append_file_record(
+                &list,
+                &count,
+                &capacity,
+                sep ? sep + 1 : fname
+              );
+            }
+          }
+        }
+      }
+    }
+
+    ReleaseSRWLockShared(&MimeMsiLock);
+  }
+
+  MsiCloseHandle(db);
+  MsiCloseHandle(session);
+
+  if (error) {
+    for (DWORD i = 0; i < count; i++) {
+      MsiCloseHandle(list[i]);
+    }
+
+    if (list) {
+      GlobalFree(list);
+    }
+
+    return error;
+  }
+
+  *count_out = count;
+  *records_out = list;
+  return ERROR_SUCCESS;
+}

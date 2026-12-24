@@ -839,3 +839,539 @@ SHSTDAPI LPWSTR *WINAPI CommandLineToArgvW(LPCWSTR command_line, int *count)
     *count = argc;
     return argv;
 }
+
+static HINSTANCE real_shell_exec_w(
+  HWND hwnd, LPCWSTR op, LPCWSTR file, LPCWSTR params, LPCWSTR dir,
+  LPWSTR result_buf, LPCWSTR title, WORD *reserved, WORD show_cmd,
+  HANDLE *proc_out)
+{
+  SHELLEXECUTEINFOW sei;
+  memset(&sei, 0, sizeof(sei));
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_FLAG_NO_UI | (proc_out ? SEE_MASK_NOCLOSEPROCESS : 0);
+  sei.hwnd = hwnd;
+  sei.lpVerb = op;
+  sei.lpFile = file;
+  sei.lpParameters = params;
+  sei.lpDirectory = dir;
+  sei.nShow = (int)show_cmd;
+
+  ShellExecuteExW(&sei);
+  if (proc_out) {
+    *proc_out = sei.hProcess;
+  }
+  if (result_buf && file) {
+    lstrcpynW(result_buf, file, MAX_PATH);
+  }
+  return sei.hInstApp;
+}
+
+SHSTDAPI HINSTANCE WINAPI RealShellExecuteExW(
+  HWND hwnd, LPCWSTR op, LPCWSTR file, LPCWSTR params, LPCWSTR dir,
+  LPWSTR result_buf, LPCWSTR title, WORD *reserved, WORD show_cmd,
+  HANDLE *proc_out, DWORD flags)
+{
+  return real_shell_exec_w(
+    hwnd, op, file, params, dir, result_buf, title, reserved, show_cmd,
+    proc_out);
+}
+
+SHSTDAPI HINSTANCE WINAPI RealShellExecuteW(
+  HWND hwnd, LPCWSTR op, LPCWSTR file, LPCWSTR params, LPCWSTR dir,
+  LPWSTR result_buf, LPCWSTR title, WORD *reserved, WORD show_cmd,
+  HANDLE *proc_out)
+{
+  return real_shell_exec_w(
+    hwnd, op, file, params, dir, result_buf, title, reserved, show_cmd,
+    proc_out);
+}
+
+SHSTDAPI HINSTANCE WINAPI RealShellExecuteExA(
+  HWND hwnd, LPCSTR op, LPCSTR file, LPCSTR params, LPCSTR dir,
+  LPSTR result_buf, LPCSTR title, WORD *reserved, WORD show_cmd,
+  HANDLE *proc_out, DWORD flags)
+{
+  LPWSTR w_op = ShWiden(op);
+  LPWSTR w_file = ShWiden(file);
+  LPWSTR w_params = ShWiden(params);
+  LPWSTR w_dir = ShWiden(dir);
+  LPWSTR w_title = ShWiden(title);
+  WCHAR w_res[MAX_PATH] = {0};
+
+  HINSTANCE inst = real_shell_exec_w(
+    hwnd, w_op, w_file, w_params, w_dir, result_buf ? w_res : nullptr,
+    w_title, reserved, show_cmd, proc_out);
+
+  if (result_buf && w_res[0]) {
+    WideCharToMultiByte(CP_ACP, 0, w_res, -1, result_buf, MAX_PATH, nullptr,
+                        nullptr);
+  }
+
+  ShFree(w_op);
+  ShFree(w_file);
+  ShFree(w_params);
+  ShFree(w_dir);
+  ShFree(w_title);
+  return inst;
+}
+
+SHSTDAPI HINSTANCE WINAPI RealShellExecuteA(
+  HWND hwnd, LPCSTR op, LPCSTR file, LPCSTR params, LPCSTR dir,
+  LPSTR result_buf, LPCSTR title, WORD *reserved, WORD show_cmd,
+  HANDLE *proc_out)
+{
+  return RealShellExecuteExA(
+    hwnd, op, file, params, dir, result_buf, title, reserved, show_cmd,
+    proc_out, 0);
+}
+
+SHSTDAPI HINSTANCE WINAPI WOWShellExecute(
+  HWND hwnd, LPCSTR op, LPCSTR file, LPCSTR params, LPCSTR dir, INT show_cmd,
+  void *callback)
+{
+  return ShellExecuteA(hwnd, op, file, params, dir, show_cmd);
+}
+
+SHSTDAPI void WINAPI ShellExec_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPWSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  WCHAR buf[1024];
+  lstrcpynW(buf, cmdline, RTL_NUMBER_OF(buf));
+  LPWSTR p = buf;
+  while (*p == L' ' || *p == L'\t') {
+    p++;
+  }
+  if (!*p) {
+    return;
+  }
+
+  LPWSTR file = p;
+  LPWSTR args = nullptr;
+  if (*p == L'"') {
+    file = ++p;
+    while (*p && *p != L'"') {
+      p++;
+    }
+    if (*p == L'"') {
+      *p++ = 0;
+    }
+  }
+  else {
+    while (*p && *p != L' ' && *p != L'\t') {
+      p++;
+    }
+    if (*p) {
+      *p++ = 0;
+    }
+  }
+
+  while (*p == L' ' || *p == L'\t') {
+    p++;
+  }
+  if (*p) {
+    args = p;
+  }
+
+  ShellExecuteW(hwnd, nullptr, file, args, nullptr, show_cmd);
+}
+
+SHSTDAPI void WINAPI ShellExec_RunDLLA(
+  HWND hwnd, HINSTANCE inst, LPSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  WCHAR wide[1024];
+  if (MultiByteToWideChar(CP_ACP, 0, cmdline, -1, wide, 1024) > 0) {
+    ShellExec_RunDLLW(hwnd, inst, wide, show_cmd);
+    return;
+  }
+
+  LPWSTR heap = ShWiden(cmdline);
+  if (heap) {
+    ShellExec_RunDLLW(hwnd, inst, heap, show_cmd);
+    ShFree(heap);
+  }
+}
+
+typedef struct _SH_CREATE_PROCESS_INFO_W {
+  DWORD cbSize;
+  ULONG fMask;
+  HWND hwnd;
+  LPCWSTR pszFile;
+  LPCWSTR pszParameters;
+  LPCWSTR pszCurrentDirectory;
+  HANDLE hUserToken;
+  LPSECURITY_ATTRIBUTES lpProcessAttributes;
+  LPSECURITY_ATTRIBUTES lpThreadAttributes;
+  BOOL bInheritHandles;
+  DWORD dwCreationFlags;
+  LPSTARTUPINFOW lpStartupInfo;
+  LPPROCESS_INFORMATION lpProcessInformation;
+} SH_CREATE_PROCESS_INFO_W;
+
+SHSTDAPI BOOL WINAPI SHCreateProcessAsUserW(SH_CREATE_PROCESS_INFO_W *pscpi)
+{
+  if (!pscpi || pscpi->cbSize != sizeof(*pscpi) || !pscpi->pszFile ||
+      !pscpi->lpStartupInfo || !pscpi->lpProcessInformation) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  WCHAR cmd[2048];
+  if (pscpi->pszParameters && pscpi->pszParameters[0]) {
+    _snwprintf(
+      cmd, RTL_NUMBER_OF(cmd), L"\"%ls\" %ls", pscpi->pszFile,
+      pscpi->pszParameters);
+  }
+  else {
+    _snwprintf(cmd, RTL_NUMBER_OF(cmd), L"\"%ls\"", pscpi->pszFile);
+  }
+  cmd[RTL_NUMBER_OF(cmd) - 1] = 0;
+
+  if (pscpi->hUserToken) {
+    typedef BOOL(WINAPI *CREATE_AS_USER_W)(
+      HANDLE, LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
+      BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+    HMODULE adv = LoadLibraryW(L"advapi32.dll");
+    CREATE_AS_USER_W fn =
+      adv ? (CREATE_AS_USER_W)(void *)GetProcAddress(
+              adv, "CreateProcessAsUserW")
+          : nullptr;
+    BOOL ok = FALSE;
+    if (fn) {
+      ok = fn(
+        pscpi->hUserToken, pscpi->pszFile, cmd, pscpi->lpProcessAttributes,
+        pscpi->lpThreadAttributes, pscpi->bInheritHandles,
+        pscpi->dwCreationFlags, nullptr, pscpi->pszCurrentDirectory,
+        pscpi->lpStartupInfo, pscpi->lpProcessInformation);
+    }
+    if (adv) {
+      FreeLibrary(adv);
+    }
+    if (ok) {
+      return TRUE;
+    }
+  }
+
+  return CreateProcessW(
+    pscpi->pszFile, cmd, pscpi->lpProcessAttributes,
+    pscpi->lpThreadAttributes, pscpi->bInheritHandles, pscpi->dwCreationFlags,
+    nullptr, pscpi->pszCurrentDirectory, pscpi->lpStartupInfo,
+    pscpi->lpProcessInformation);
+}
+
+SHSTDAPI HRESULT WINAPI SHEvaluateSystemCommandTemplate(
+  PCWSTR cmd_template, PWSTR *application, PWSTR *command_line,
+  PWSTR *parameters)
+{
+  if (application) {
+    *application = nullptr;
+  }
+  if (command_line) {
+    *command_line = nullptr;
+  }
+  if (parameters) {
+    *parameters = nullptr;
+  }
+  if (!cmd_template || !cmd_template[0] || !application) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR expanded[1024];
+  DWORD n = ExpandEnvironmentStringsW(
+    cmd_template, expanded, RTL_NUMBER_OF(expanded));
+  PCWSTR src = (n && n < RTL_NUMBER_OF(expanded)) ? expanded : cmd_template;
+
+  while (*src == L' ' || *src == L'\t') {
+    src++;
+  }
+  if (!*src) {
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+  }
+
+  WCHAR app[MAX_PATH];
+  PCWSTR rest = nullptr;
+  if (*src == L'"') {
+    src++;
+    PCWSTR end = wcschr(src, L'"');
+    if (!end) {
+      return E_INVALIDARG;
+    }
+    SIZE_T len = (SIZE_T)(end - src);
+    if (len >= MAX_PATH) {
+      len = MAX_PATH - 1;
+    }
+    memcpy(app, src, len * sizeof(WCHAR));
+    app[len] = 0;
+    rest = end + 1;
+  }
+  else {
+    PCWSTR p = src;
+    while (*p && *p != L' ' && *p != L'\t') {
+      p++;
+    }
+    SIZE_T len = (SIZE_T)(p - src);
+    if (len >= MAX_PATH) {
+      len = MAX_PATH - 1;
+    }
+    memcpy(app, src, len * sizeof(WCHAR));
+    app[len] = 0;
+    rest = p;
+  }
+
+  while (*rest == L' ' || *rest == L'\t') {
+    rest++;
+  }
+
+  WCHAR resolved[MAX_PATH];
+  if (SearchPathW(nullptr, app, L".exe", MAX_PATH, resolved, nullptr)) {
+    lstrcpynW(app, resolved, MAX_PATH);
+  }
+
+  *application = ShDuplicate(app);
+  if (!*application) {
+    return E_OUTOFMEMORY;
+  }
+
+  if (command_line) {
+    *command_line = ShDuplicate(src);
+  }
+  if (parameters) {
+    *parameters = ShDuplicate(rest);
+  }
+  return S_OK;
+}
+
+typedef LONG(CALLBACK *CPL_APPLET_PROC)(HWND, UINT, LPARAM, LPARAM);
+
+SHSTDAPI void WINAPI Control_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  WCHAR buf[1024];
+  lstrcpynW(buf, cmdline, RTL_NUMBER_OF(buf));
+  LPWSTR p = buf;
+  while (*p == L' ' || *p == L'\t') {
+    p++;
+  }
+
+  LPWSTR module = p;
+  LPWSTR comma = wcschr(p, L',');
+  LPWSTR extra = nullptr;
+  if (comma) {
+    *comma++ = 0;
+    extra = comma;
+  }
+
+  if (module[0] == L'"') {
+    module++;
+    LPWSTR q = wcschr(module, L'"');
+    if (q) {
+      *q = 0;
+    }
+  }
+
+  HMODULE cpl = LoadLibraryW(module);
+  if (!cpl) {
+    return;
+  }
+
+  CPL_APPLET_PROC proc =
+    (CPL_APPLET_PROC)(void *)GetProcAddress(cpl, "CPlApplet");
+  if (proc && proc(hwnd, 1, 0, 0)) {
+    LONG count = proc(hwnd, 2, 0, 0);
+    if (count > 0) {
+      if (extra && extra[0]) {
+        proc(hwnd, 9, 0, (LPARAM)extra);
+      }
+      else {
+        proc(hwnd, 5, 0, 0);
+      }
+    }
+    proc(hwnd, 6, 0, 0);
+    proc(hwnd, 7, 0, 0);
+  }
+
+  FreeLibrary(cpl);
+}
+
+SHSTDAPI void WINAPI Control_RunDLLA(
+  HWND hwnd, HINSTANCE inst, LPCSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  WCHAR wide[1024];
+  if (MultiByteToWideChar(CP_ACP, 0, cmdline, -1, wide, 1024) > 0) {
+    Control_RunDLLW(hwnd, inst, wide, show_cmd);
+    return;
+  }
+
+  LPWSTR heap = ShWiden(cmdline);
+  if (heap) {
+    Control_RunDLLW(hwnd, inst, heap, show_cmd);
+    ShFree(heap);
+  }
+}
+
+SHSTDAPI void WINAPI Control_RunDLLAsUserW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  Control_RunDLLW(hwnd, inst, cmdline, show_cmd);
+}
+
+SHSTDAPI void WINAPI OpenAs_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  OPENASINFO info;
+  memset(&info, 0, sizeof(info));
+  info.pcszFile = cmdline;
+  info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+  SHOpenWithDialog(hwnd, &info);
+}
+
+SHSTDAPI void WINAPI OpenAs_RunDLLA(
+  HWND hwnd, HINSTANCE inst, LPCSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (MultiByteToWideChar(CP_ACP, 0, cmdline, -1, wide, MAX_PATH) > 0) {
+    OpenAs_RunDLLW(hwnd, inst, wide, show_cmd);
+    return;
+  }
+
+  LPWSTR heap = ShWiden(cmdline);
+  if (heap) {
+    OpenAs_RunDLLW(hwnd, inst, heap, show_cmd);
+    ShFree(heap);
+  }
+}
+
+SHSTDAPI void WINAPI Options_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  SHELLSTATEW state;
+  memset(&state, 0, sizeof(state));
+  SHGetSetSettings(&state, SSF_SHOWALLOBJECTS | SSF_SHOWEXTENSIONS, FALSE);
+}
+
+SHSTDAPI void WINAPI Options_RunDLLA(
+  HWND hwnd, HINSTANCE inst, LPCSTR cmdline, int show_cmd)
+{
+  Options_RunDLLW(hwnd, inst, nullptr, show_cmd);
+}
+
+SHSTDAPI void WINAPI PrintersGetCommand_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  SHInvokePrinterCommandW(hwnd, 0, cmdline, nullptr, FALSE);
+}
+
+SHSTDAPI void WINAPI PrintersGetCommand_RunDLLA(
+  HWND hwnd, HINSTANCE inst, LPCSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (MultiByteToWideChar(CP_ACP, 0, cmdline, -1, wide, MAX_PATH) > 0) {
+    PrintersGetCommand_RunDLLW(hwnd, inst, wide, show_cmd);
+    return;
+  }
+
+  LPWSTR heap = ShWiden(cmdline);
+  if (heap) {
+    PrintersGetCommand_RunDLLW(hwnd, inst, heap, show_cmd);
+    ShFree(heap);
+  }
+}
+
+SHSTDAPI void WINAPI SHHelpShortcuts_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  if (_wcsicmp(cmdline, L"PrintersFolder") == 0) {
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(SHGetSpecialFolderLocation(hwnd, CSIDL_PRINTERS, &pidl))) {
+      SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+      ILFree(pidl);
+    }
+  }
+  else if (_wcsicmp(cmdline, L"FontsFolder") == 0) {
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(SHGetSpecialFolderLocation(hwnd, CSIDL_FONTS, &pidl))) {
+      SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+      ILFree(pidl);
+    }
+  }
+}
+
+SHSTDAPI void WINAPI SHHelpShortcuts_RunDLLA(
+  HWND hwnd, HINSTANCE inst, LPCSTR cmdline, int show_cmd)
+{
+  if (!cmdline || !cmdline[0]) {
+    return;
+  }
+
+  WCHAR wide[MAX_PATH];
+  if (MultiByteToWideChar(CP_ACP, 0, cmdline, -1, wide, MAX_PATH) > 0) {
+    SHHelpShortcuts_RunDLLW(hwnd, inst, wide, show_cmd);
+  }
+}
+
+SHSTDAPI void WINAPI AppCompat_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (cmdline && cmdline[0]) {
+    ShellExecuteW(hwnd, L"open", cmdline, nullptr, nullptr, show_cmd);
+  }
+}
+
+SHSTDAPI void WINAPI LaunchMSHelp_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (cmdline && cmdline[0]) {
+    ShellExecuteW(hwnd, L"open", cmdline, nullptr, nullptr, show_cmd);
+  }
+}
+
+SHSTDAPI void WINAPI RunAsNewUser_RunDLLW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (cmdline && cmdline[0]) {
+    ShellExecuteW(hwnd, L"runas", cmdline, nullptr, nullptr, show_cmd);
+  }
+}
+
+SHSTDAPI void WINAPI PrepareDiscForBurnRunDllW(
+  HWND hwnd, HINSTANCE inst, LPCWSTR cmdline, int show_cmd)
+{
+  if (cmdline && cmdline[0]) {
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, cmdline, nullptr);
+  }
+}

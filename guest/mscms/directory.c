@@ -832,16 +832,40 @@ BOOL WINAPI WcsGetUsePerUserProfiles(const WCHAR *device, DWORD device_class, BO
     return TRUE;
 }
 
-/*
- * InternalGetDeviceConfig, as gdi32full calls it when a dc turns color management on: a setting kept for a device,
- * of which there is none here, so the caller goes on with its default.
- */
-BOOL WINAPI InternalGetDeviceConfig(BOOL per_user_scope, const WCHAR *device, DWORD device_class, DWORD kind, void *value,
-                                    DWORD *size)
+BOOL WINAPI InternalGetDeviceConfig(
+  BOOL per_user_scope, const WCHAR *device, DWORD device_class, DWORD kind,
+  void *value, DWORD *size)
 {
-    (void)per_user_scope, (void)device, (void)device_class, (void)kind, (void)value, (void)size;
-    SetLastError(ERROR_FILE_NOT_FOUND);
+  (void)device_class;
+
+  if (!device || !size) {
+    SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
+  }
+
+  WCHAR path[512];
+  device_key(device, path, RTL_NUMBER_OF(path));
+  HKEY root = per_user_scope ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+  HKEY key = nullptr;
+  LSTATUS st = RegOpenKeyExW(root, path, 0, KEY_QUERY_VALUE, &key);
+
+  if (st != ERROR_SUCCESS) {
+    SetLastError((DWORD)st);
+    return FALSE;
+  }
+
+  WCHAR val_name[32];
+  _snwprintf(val_name, RTL_NUMBER_OF(val_name), L"Config_%lu", kind);
+  DWORD type = 0;
+  st = RegQueryValueExW(key, val_name, nullptr, &type, (BYTE *)value, size);
+  RegCloseKey(key);
+
+  if (st != ERROR_SUCCESS) {
+    SetLastError((DWORD)st);
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 BOOL WINAPI WcsSetUsePerUserProfiles(const WCHAR *device, DWORD device_class, BOOL use)

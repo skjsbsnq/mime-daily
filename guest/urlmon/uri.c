@@ -672,11 +672,22 @@ static URI *uri_of(IUri *iface)
     return (URI *)iface;
 }
 
+static const IID IID_IUriPriv = {
+  0x50295b0c, 0x6b79, 0x4935,
+  {0xae, 0xd8, 0x05, 0xd8, 0x0e, 0xc8, 0x6a, 0x60}
+};
+
+static const IID IID_IUriPriv2 = {
+  0xf0b4754a, 0x9498, 0x406d,
+  {0xb4, 0x11, 0xf9, 0xa9, 0x9c, 0x61, 0x06, 0xdb}
+};
+
 static HRESULT STDMETHODCALLTYPE u_QueryInterface(IUri *iface, REFIID riid, void **out)
 {
     if (!out)
         return E_POINTER;
-    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IUri)) {
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IUri) ||
+        IsEqualIID(riid, &IID_IUriPriv) || IsEqualIID(riid, &IID_IUriPriv2)) {
         *out = iface;
         iface->lpVtbl->AddRef(iface);
         return S_OK;
@@ -1051,4 +1062,334 @@ DECLSPEC_EXPORT HRESULT WINAPI CoInternetCombineIUri(IUri *base, IUri *relative,
     HRESULT hr = Create(joined, 0, result);
     UrlFree(joined);
     return hr;
+}
+
+static const LPCWSTR PropertyNames[19] = {
+  L"Uri_PROPERTY_ABSOLUTE_URI",
+  L"Uri_PROPERTY_AUTHORITY",
+  L"Uri_PROPERTY_DISPLAY_URI",
+  L"Uri_PROPERTY_DOMAIN",
+  L"Uri_PROPERTY_EXTENSION",
+  L"Uri_PROPERTY_FRAGMENT",
+  L"Uri_PROPERTY_HOST",
+  L"Uri_PROPERTY_PASSWORD",
+  L"Uri_PROPERTY_PATH",
+  L"Uri_PROPERTY_PATH_AND_QUERY",
+  L"Uri_PROPERTY_QUERY",
+  L"Uri_PROPERTY_RAW_URI",
+  L"Uri_PROPERTY_SCHEME_NAME",
+  L"Uri_PROPERTY_USER_INFO",
+  L"Uri_PROPERTY_USER_NAME",
+  L"Uri_PROPERTY_HOST_TYPE",
+  L"Uri_PROPERTY_PORT",
+  L"Uri_PROPERTY_SCHEME",
+  L"Uri_PROPERTY_ZONE",
+};
+
+BOOL UrlSchemeDefaultPort(DWORD scheme, DWORD *port)
+{
+  if (!port) {
+    return FALSE;
+  }
+
+  *port = 0;
+
+  for (DWORD i = 0; i < ARRAYSIZE(Schemes); i++) {
+    if (Schemes[i].Scheme == scheme) {
+      if (Schemes[i].Port) {
+        *port = Schemes[i].Port;
+        return TRUE;
+      }
+      return FALSE;
+    }
+  }
+
+  return FALSE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI GetPortFromUrlScheme(DWORD scheme, DWORD *port)
+{
+  return UrlSchemeDefaultPort(scheme, port);
+}
+
+DECLSPEC_EXPORT LPCWSTR WINAPI GetPropertyName(Uri_PROPERTY prop)
+{
+  if ((DWORD)prop >= ARRAYSIZE(PropertyNames)) {
+    return nullptr;
+  }
+
+  return PropertyNames[prop];
+}
+
+DECLSPEC_EXPORT BOOL WINAPI GetPropertyFromName(
+  LPCWSTR name, Uri_PROPERTY *prop)
+{
+  if (!prop) {
+    return FALSE;
+  }
+
+  *prop = Uri_PROPERTY_ABSOLUTE_URI;
+  if (!name) {
+    return FALSE;
+  }
+
+  for (DWORD i = 0; i < ARRAYSIZE(PropertyNames); i++) {
+    if (!lstrcmpiW(name, PropertyNames[i])) {
+      *prop = (Uri_PROPERTY)i;
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsDWORDProperty(Uri_PROPERTY prop)
+{
+  return prop >= Uri_PROPERTY_DWORD_START && prop <= Uri_PROPERTY_DWORD_LAST;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsStringProperty(Uri_PROPERTY prop)
+{
+  return (DWORD)prop <= Uri_PROPERTY_STRING_LAST;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateUriFromMultiByteString(
+  LPCSTR uri, DWORD encode_flags, DWORD code_page, DWORD create_flags,
+  DWORD_PTR reserved, IUri **result)
+{
+  if (!result) {
+    return E_INVALIDARG;
+  }
+
+  *result = nullptr;
+  if (!uri) {
+    return E_INVALIDARG;
+  }
+
+  UINT cp = code_page ? (UINT)code_page : CP_UTF8;
+  if (encode_flags & 0x00000001) {
+    cp = CP_UTF8;
+  }
+
+  WCHAR stack[260];
+  LPWSTR wide = stack;
+  int n = MultiByteToWideChar(cp, 0, uri, -1, stack, ARRAYSIZE(stack));
+  if (n <= 0) {
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+      return E_INVALIDARG;
+    }
+
+    int needed = MultiByteToWideChar(cp, 0, uri, -1, nullptr, 0);
+    if (needed <= 0) {
+      return E_INVALIDARG;
+    }
+
+    wide = UrlAlloc((SIZE_T)needed * sizeof(WCHAR));
+    if (!wide) {
+      return E_OUTOFMEMORY;
+    }
+
+    MultiByteToWideChar(cp, 0, uri, -1, wide, needed);
+  }
+
+  HRESULT hr = CreateUri(wide, create_flags, reserved, result);
+  url_widen_free(wide, stack);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateUriPriv(
+  LPCWSTR uri, LPCWSTR fragment, DWORD flags, DWORD ext_flags,
+  LPCWSTR scheme_override, DWORD code_page, DWORD_PTR reserved, IUri **result)
+{
+  (void)ext_flags;
+  (void)scheme_override;
+  (void)code_page;
+  return CreateUriWithFragment(uri, fragment, flags, reserved, result);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetIUriPriv(IUri *uri, void **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+
+  *out = nullptr;
+  if (!uri) {
+    return E_INVALIDARG;
+  }
+
+  return uri->lpVtbl->QueryInterface(uri, &IID_IUriPriv, out);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetIUriPriv2(IUri *uri, void **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+
+  *out = nullptr;
+  if (!uri) {
+    return E_INVALIDARG;
+  }
+
+  return uri->lpVtbl->QueryInterface(uri, &IID_IUriPriv2, out);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI IntlPercentEncodeNormalize(
+  LPCWSTR input, DWORD len, BSTR *out, DWORD flags)
+{
+  (void)flags;
+  if (!out) {
+    return E_INVALIDARG;
+  }
+
+  *out = nullptr;
+  if (!input) {
+    return E_POINTER;
+  }
+
+  DWORD actual = len ? len : (DWORD)lstrlenW(input);
+  TEXT text = {0};
+  for (DWORD i = 0; i < actual && input[i]; i++) {
+    WCHAR c = input[i];
+    if (c == '%' && i + 2 < actual) {
+      int hi = HexValue(input[i + 1]);
+      int lo = hi >= 0 ? HexValue(input[i + 2]) : -1;
+      if (lo >= 0) {
+        WCHAR val = (WCHAR)((hi << 4) | lo);
+        if (IsUnreserved(val)) {
+          AddChar(&text, val);
+        }
+        else {
+          WCHAR esc[4];
+          wsprintfW(esc, L"%%%02X", val);
+          AddString(&text, esc);
+        }
+        i += 2;
+        continue;
+      }
+    }
+
+    if (IsForbidden(c) || c >= 0x80) {
+      char utf8[4];
+      int bytes = WideCharToMultiByte(
+        CP_UTF8, 0, &c, 1, utf8, sizeof(utf8), nullptr, nullptr);
+      for (int b = 0; b < bytes; b++) {
+        WCHAR esc[4];
+        wsprintfW(esc, L"%%%02X", (BYTE)utf8[b]);
+        AddString(&text, esc);
+      }
+      continue;
+    }
+
+    AddChar(&text, c);
+  }
+
+  PWSTR norm = Finish(&text);
+  if (!norm) {
+    return E_OUTOFMEMORY;
+  }
+
+  *out = SysAllocString(norm);
+  UrlFree(norm);
+  return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+DECLSPEC_EXPORT DWORD WINAPI GetIDNFlagsForUri(IUri *uri)
+{
+  if (!uri) {
+    return 0;
+  }
+
+  DWORD zone = (DWORD)-1;
+  if (FAILED(uri->lpVtbl->GetZone(uri, &zone))) {
+    return 0;
+  }
+
+  if (zone == 0 || zone == 1 || zone == 2) {
+    return Uri_DISPLAY_IDN_HOST;
+  }
+
+  return 0;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI ShouldDisplayPunycodeForUri(IUri *uri)
+{
+  if (!uri) {
+    return FALSE;
+  }
+
+  BSTR host = nullptr;
+  if (FAILED(uri->lpVtbl->GetHost(uri, &host)) || !host) {
+    return FALSE;
+  }
+
+  BOOL non_ascii = FALSE;
+  for (LPCWSTR p = host; *p; p++) {
+    if (*p >= 0x80) {
+      non_ascii = TRUE;
+      break;
+    }
+  }
+
+  SysFreeString(host);
+  if (!non_ascii) {
+    return FALSE;
+  }
+
+  return (GetIDNFlagsForUri(uri) & Uri_DISPLAY_IDN_HOST) == 0;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetLabelsFromNamedHost(
+  LPCWSTR host, DWORD host_len, LPWSTR labels, DWORD *labels_len,
+  DWORD *count_out)
+{
+  if (!labels_len) {
+    return E_INVALIDARG;
+  }
+
+  if (count_out) {
+    *count_out = 0;
+  }
+
+  if (!host) {
+    *labels_len = 0;
+    return E_INVALIDARG;
+  }
+
+  DWORD len = host_len ? host_len : (DWORD)lstrlenW(host);
+  if (!len) {
+    *labels_len = 0;
+    return S_OK;
+  }
+
+  DWORD needed = len + 2;
+  if (!labels || *labels_len < needed) {
+    *labels_len = needed;
+    return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+  }
+
+  DWORD count = 0;
+  DWORD pos = 0;
+  DWORD seg_start = 0;
+  for (DWORD i = 0; i <= len; i++) {
+    if (i == len || host[i] == L'.') {
+      DWORD seg_len = i - seg_start;
+      if (seg_len) {
+        memcpy(labels + pos, host + seg_start, seg_len * sizeof(WCHAR));
+        pos += seg_len;
+        labels[pos++] = 0;
+        count++;
+      }
+      seg_start = i + 1;
+    }
+  }
+
+  labels[pos++] = 0;
+  *labels_len = pos;
+  if (count_out) {
+    *count_out = count;
+  }
+
+  return S_OK;
 }

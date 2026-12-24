@@ -25,3 +25,5 @@ EXPORTS
     RegisterGPNotification@8
     UnloadUserProfile@8
     UnregisterGPNotification@4
+    LoadProfileExtender@4
+    UnloadProfileExtender@4

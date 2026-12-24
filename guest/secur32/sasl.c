@@ -181,10 +181,36 @@ SECURITYAPI SECURITY_STATUS SEC_ENTRY SaslAcceptSecurityContext(PCredHandle cred
                                  expiry);
 }
 
-SECURITYAPI SECURITY_STATUS SEC_ENTRY SaslGetContextOption(PCtxtHandle context, ULONG option, PVOID value, ULONG size,
-                                                           PULONG needed)
+SECURITYAPI SECURITY_STATUS SEC_ENTRY SaslGetContextOption(
+  PCtxtHandle context, ULONG option, PVOID value, ULONG size, PULONG needed)
 {
+  ULONG current = 0;
+  switch (option) {
+  case SASL_OPTION_SEND_SIZE:
+    current = g_send_size;
+    break;
+  case SASL_OPTION_RECV_SIZE:
+    current = g_recv_size;
+    break;
+  case SASL_OPTION_AUTHZ_PROCESSING:
+    current = g_authz_processing;
+    break;
+  case SASL_OPTION_AUTHZ_STRING:
     return SEC_E_INVALID_HANDLE;
+  default:
+    return SEC_E_UNSUPPORTED_FUNCTION;
+  }
+  if (needed) {
+    *needed = sizeof(ULONG);
+  }
+  if (size < sizeof(ULONG)) {
+    return SEC_E_BUFFER_TOO_SMALL;
+  }
+  if (!value) {
+    return SEC_E_INVALID_PARAMETER;
+  }
+  *(ULONG *)value = current;
+  return SEC_E_OK;
 }
 
 /* there are never sasl contexts, so the sizes and authz processing only set the defaults. */

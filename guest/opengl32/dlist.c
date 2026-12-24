@@ -392,6 +392,14 @@ BOOL gl_dl_texcoord(GlContext *ctx, GLuint unit, GLfloat s, GLfloat t, GLfloat r
     return ctx->dl.mode == GL_COMPILE;
 }
 
+BOOL gl_dl_index(GlContext *ctx, GLfloat c)
+{
+  uint8_t *p = gl_dl_emit(ctx, GL_DL_OP_INDEX, 8);
+  if (p)
+    gl_dl_put_f(p, 0, c);
+  return ctx->dl.mode == GL_COMPILE;
+}
+
 BOOL gl_dl_rasterpos(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     if (ctx->dl.in_begin) {
@@ -1266,6 +1274,13 @@ static void run_list(GlContext *ctx, const GlList *l)
         case GL_DL_OP_POPATTRIB:
             glPopAttrib();
             break;
+        case GL_DL_OP_INDEX:
+            ctx->ff.current_index = gl_dl_get_f(payload, 0);
+            break;
+        case GL_DL_OP_TRANSLATE:
+            glTranslatef(gl_dl_get_f(payload, 0), gl_dl_get_f(payload, 1),
+                         gl_dl_get_f(payload, 2));
+            break;
         default:
             if (h.op >= GL_DL_FIRST_GENERATED && h.op - GL_DL_FIRST_GENERATED < gl_dl_run_count)
                 gl_dl_run[h.op - GL_DL_FIRST_GENERATED](payload);
@@ -1676,4 +1691,774 @@ BOOL gl_dl_font_bitmaps(GlContext *ctx, HDC dc, DWORD first, DWORD count, DWORD 
     ctx->unpack_lsb_first = saved[7] & 1;
     ctx->unpack_swap_bytes = (saved[7] & 2) != 0;
     return ok;
+}
+
+#ifndef WGL_FONT_LINES
+#define WGL_FONT_LINES 0
+#define WGL_FONT_POLYGONS 1
+#endif
+
+typedef struct FontPt {
+  float x, y;
+} FontPt;
+
+typedef struct FontContour {
+  FontPt *pts;
+  uint32_t count, cap;
+  int depth;
+  float area;
+} FontContour;
+
+typedef struct FontMesh {
+  FontContour *contours;
+  uint32_t count, cap;
+} FontMesh;
+
+static float dl_sqrtf(float x)
+{
+  if (!(x > 0.0f))
+    return 0.0f;
+  uint32_t bits;
+  memcpy(&bits, &x, sizeof(bits));
+  bits = (bits >> 1) + 0x1FC00000u;
+  float g;
+  memcpy(&g, &bits, sizeof(g));
+  for (int i = 0; i < 4; i++)
+    g = 0.5f * (g + x / g);
+  return g;
+}
+
+static inline float fx_to_f(FIXED f, float scale)
+{
+  return ((float)f.value + (float)f.fract * (1.0f / 65536.0f)) * scale;
+}
+
+static BOOL contour_push(FontContour *c, float x, float y)
+{
+  if (c->count > 0) {
+    float dx = x - c->pts[c->count - 1].x;
+    float dy = y - c->pts[c->count - 1].y;
+    if (dx * dx + dy * dy < 1e-12f)
+      return TRUE;
+  }
+
+  if (c->count == c->cap) {
+    uint32_t cap = c->cap ? c->cap * 2 : 32;
+    FontPt *p = gl_realloc(c->pts, (SIZE_T)cap * sizeof(FontPt));
+    if (!p)
+      return FALSE;
+    c->pts = p;
+    c->cap = cap;
+  }
+
+  c->pts[c->count].x = x;
+  c->pts[c->count].y = y;
+  c->count++;
+  return TRUE;
+}
+
+static BOOL contour_quad(FontContour *c, FontPt a, FontPt b, FontPt p,
+                         float dev)
+{
+  float dx = 0.25f * (a.x - 2.0f * b.x + p.x);
+  float dy = 0.25f * (a.y - 2.0f * b.y + p.y);
+  float dist = dl_sqrtf(dx * dx + dy * dy);
+  int steps = 1;
+  if (dist > dev) {
+    float r = dl_sqrtf(dist / dev);
+    steps = (int)r + 1;
+    if (steps > 16)
+      steps = 16;
+  }
+
+  for (int s = 1; s <= steps; s++) {
+    float t = (float)s / (float)steps;
+    float u = 1.0f - t;
+    float x = u * u * a.x + 2.0f * u * t * b.x + t * t * p.x;
+    float y = u * u * a.y + 2.0f * u * t * b.y + t * t * p.y;
+    if (!contour_push(c, x, y))
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static BOOL contour_cubic(FontContour *c, FontPt p0, FontPt p1, FontPt p2,
+                          FontPt p3, float dev)
+{
+  float dx1 = p1.x - (p0.x + (p3.x - p0.x) * (1.0f / 3.0f));
+  float dy1 = p1.y - (p0.y + (p3.y - p0.y) * (1.0f / 3.0f));
+  float dx2 = p2.x - (p0.x + (p3.x - p0.x) * (2.0f / 3.0f));
+  float dy2 = p2.y - (p0.y + (p3.y - p0.y) * (2.0f / 3.0f));
+  float d1 = dl_sqrtf(dx1 * dx1 + dy1 * dy1);
+  float d2 = dl_sqrtf(dx2 * dx2 + dy2 * dy2);
+  float dist = d1 > d2 ? d1 : d2;
+  int steps = 1;
+  if (dist > dev) {
+    float r = dl_sqrtf(dist / dev);
+    steps = (int)r + 1;
+    if (steps > 16)
+      steps = 16;
+  }
+
+  for (int s = 1; s <= steps; s++) {
+    float t = (float)s / (float)steps;
+    float u = 1.0f - t;
+    float x = u * u * u * p0.x + 3.0f * u * u * t * p1.x +
+              3.0f * u * t * t * p2.x + t * t * t * p3.x;
+    float y = u * u * u * p0.y + 3.0f * u * u * t * p1.y +
+              3.0f * u * t * t * p2.y + t * t * t * p3.y;
+    if (!contour_push(c, x, y))
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static void font_mesh_free(FontMesh *m)
+{
+  for (uint32_t i = 0; i < m->count; i++)
+    gl_free(m->contours[i].pts);
+  gl_free(m->contours);
+  memset(m, 0, sizeof(*m));
+}
+
+static float contour_area(const FontPt *pts, uint32_t n)
+{
+  float a = 0.0f;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t j = (i + 1) % n;
+    a += pts[i].x * pts[j].y - pts[j].x * pts[i].y;
+  }
+  return 0.5f * a;
+}
+
+static void contour_reverse(FontContour *c)
+{
+  for (uint32_t i = 0; i < c->count / 2; i++) {
+    FontPt t = c->pts[i];
+    c->pts[i] = c->pts[c->count - 1 - i];
+    c->pts[c->count - 1 - i] = t;
+  }
+  c->area = -c->area;
+}
+
+static BOOL point_in_poly(FontPt pt, const FontPt *poly, uint32_t n)
+{
+  BOOL inside = FALSE;
+  for (uint32_t i = 0, j = n - 1; i < n; j = i++) {
+    float yi = poly[i].y, yj = poly[j].y;
+    if ((yi > pt.y) != (yj > pt.y)) {
+      float xi = poly[i].x, xj = poly[j].x;
+      float x = xi + (pt.y - yi) * (xj - xi) / (yj - yi);
+      if (pt.x < x)
+        inside = !inside;
+    }
+  }
+  return inside;
+}
+
+static BOOL extract_contours(const uint8_t *buf, ULONG bytes, float scale,
+                             float dev, FontMesh *mesh)
+{
+  ULONG pos = 0;
+  while (pos + sizeof(TTPOLYGONHEADER) <= bytes) {
+    const TTPOLYGONHEADER *hdr = (const TTPOLYGONHEADER *)(buf + pos);
+    if (hdr->cb < sizeof(TTPOLYGONHEADER) || pos + hdr->cb > bytes)
+      break;
+
+    if (hdr->dwType == TT_POLYGON_TYPE) {
+      if (mesh->count == mesh->cap) {
+        uint32_t cap = mesh->cap ? mesh->cap * 2 : 8;
+        FontContour *arr = gl_realloc(mesh->contours,
+                                      (SIZE_T)cap * sizeof(FontContour));
+        if (!arr)
+          return FALSE;
+        mesh->contours = arr;
+        mesh->cap = cap;
+      }
+
+      FontContour *c = &mesh->contours[mesh->count];
+      memset(c, 0, sizeof(*c));
+      FontPt cur = {fx_to_f(hdr->pfxStart.x, scale),
+                    fx_to_f(hdr->pfxStart.y, scale)};
+      if (!contour_push(c, cur.x, cur.y))
+        return FALSE;
+
+      ULONG sub = sizeof(TTPOLYGONHEADER);
+      while (sub + offsetof(TTPOLYCURVE, apfx) <= hdr->cb) {
+        const TTPOLYCURVE *pc = (const TTPOLYCURVE *)(buf + pos + sub);
+        ULONG rec = (ULONG)offsetof(TTPOLYCURVE, apfx) +
+                    (ULONG)pc->cpfx * (ULONG)sizeof(POINTFX);
+        if (sub + rec > hdr->cb)
+          break;
+
+        if (pc->wType == TT_PRIM_LINE) {
+          for (WORD k = 0; k < pc->cpfx; k++) {
+            cur.x = fx_to_f(pc->apfx[k].x, scale);
+            cur.y = fx_to_f(pc->apfx[k].y, scale);
+            if (!contour_push(c, cur.x, cur.y)) {
+              gl_free(c->pts);
+              return FALSE;
+            }
+          }
+        }
+        else if (pc->wType == TT_PRIM_QSPLINE && pc->cpfx >= 2) {
+          for (WORD k = 0; k + 1 < pc->cpfx; k++) {
+            FontPt b = {fx_to_f(pc->apfx[k].x, scale),
+                        fx_to_f(pc->apfx[k].y, scale)};
+            FontPt next = {fx_to_f(pc->apfx[k + 1].x, scale),
+                           fx_to_f(pc->apfx[k + 1].y, scale)};
+            FontPt end = (k + 2 == pc->cpfx)
+                           ? next
+                           : (FontPt){0.5f * (b.x + next.x),
+                                      0.5f * (b.y + next.y)};
+            if (!contour_quad(c, cur, b, end, dev)) {
+              gl_free(c->pts);
+              return FALSE;
+            }
+            cur = end;
+          }
+        }
+        else if (pc->wType == TT_PRIM_CSPLINE && pc->cpfx >= 3) {
+          for (WORD k = 0; k + 2 < pc->cpfx; k += 3) {
+            FontPt p1 = {fx_to_f(pc->apfx[k].x, scale),
+                         fx_to_f(pc->apfx[k].y, scale)};
+            FontPt p2 = {fx_to_f(pc->apfx[k + 1].x, scale),
+                         fx_to_f(pc->apfx[k + 1].y, scale)};
+            FontPt p3 = {fx_to_f(pc->apfx[k + 2].x, scale),
+                         fx_to_f(pc->apfx[k + 2].y, scale)};
+            if (!contour_cubic(c, cur, p1, p2, p3, dev)) {
+              gl_free(c->pts);
+              return FALSE;
+            }
+            cur = p3;
+          }
+        }
+
+        sub += rec;
+      }
+
+      if (c->count > 1) {
+        float dx = c->pts[c->count - 1].x - c->pts[0].x;
+        float dy = c->pts[c->count - 1].y - c->pts[0].y;
+        if (dx * dx + dy * dy < 1e-12f)
+          c->count--;
+      }
+
+      if (c->count >= 3) {
+        c->area = contour_area(c->pts, c->count);
+        mesh->count++;
+      }
+      else {
+        gl_free(c->pts);
+      }
+    }
+
+    pos += hdr->cb;
+  }
+
+  for (uint32_t i = 0; i < mesh->count; i++) {
+    int depth = 0;
+    FontPt p = mesh->contours[i].pts[0];
+    for (uint32_t j = 0; j < mesh->count; j++) {
+      if (i != j && point_in_poly(p, mesh->contours[j].pts,
+                                  mesh->contours[j].count))
+        depth++;
+    }
+    mesh->contours[i].depth = depth;
+    BOOL want_ccw = (depth & 1) == 0;
+    if ((want_ccw && mesh->contours[i].area < 0.0f) ||
+        (!want_ccw && mesh->contours[i].area > 0.0f))
+      contour_reverse(&mesh->contours[i]);
+  }
+
+  return TRUE;
+}
+
+static inline float cross2(FontPt a, FontPt b, FontPt c)
+{
+  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+static BOOL pt_in_tri(FontPt p, FontPt a, FontPt b, FontPt c)
+{
+  float c1 = cross2(a, b, p);
+  float c2 = cross2(b, c, p);
+  float c3 = cross2(c, a, p);
+  return c1 >= -1e-7f && c2 >= -1e-7f && c3 >= -1e-7f;
+}
+
+static uint32_t find_bridge_vertex(const FontPt *outer, uint32_t n, FontPt m)
+{
+  float best_x = 1e30f;
+  uint32_t best_edge = 0;
+  BOOL found_edge = FALSE;
+
+  for (uint32_t i = 0; i < n; i++) {
+    FontPt a = outer[i];
+    FontPt b = outer[(i + 1) % n];
+    if ((a.y > m.y) == (b.y > m.y))
+      continue;
+    float x = a.x + (m.y - a.y) * (b.x - a.x) / (b.y - a.y);
+    if (x >= m.x - 1e-6f && x < best_x) {
+      best_x = x;
+      best_edge = i;
+      found_edge = TRUE;
+    }
+  }
+
+  if (!found_edge) {
+    float best_d = 1e30f;
+    uint32_t best_v = 0;
+    for (uint32_t i = 0; i < n; i++) {
+      float dx = outer[i].x - m.x;
+      float dy = outer[i].y - m.y;
+      float d = dx * dx + dy * dy;
+      if (d < best_d) {
+        best_d = d;
+        best_v = i;
+      }
+    }
+    return best_v;
+  }
+
+  uint32_t i0 = best_edge;
+  uint32_t i1 = (best_edge + 1) % n;
+  uint32_t cand = outer[i0].x >= outer[i1].x ? i0 : i1;
+  FontPt p = outer[cand];
+  FontPt hit = {best_x, m.y};
+  if (p.x == hit.x && p.y == hit.y)
+    return cand;
+
+  uint32_t best_v = cand;
+  float best_slope = 1e30f;
+  for (uint32_t i = 0; i < n; i++) {
+    if (i == cand)
+      continue;
+    FontPt prev = outer[(i + n - 1) % n];
+    FontPt curr = outer[i];
+    FontPt next = outer[(i + 1) % n];
+    if (cross2(prev, curr, next) >= 0.0f)
+      continue;
+    if (curr.x < m.x - 1e-6f)
+      continue;
+    BOOL in_t = p.y >= m.y ? pt_in_tri(curr, m, hit, p) :
+                             pt_in_tri(curr, m, p, hit);
+    if (!in_t)
+      continue;
+    float dx = curr.x - m.x;
+    float dy = curr.y - m.y;
+    if (dy < 0.0f)
+      dy = -dy;
+    float slope = dx > 1e-7f ? dy / dx : 1e20f;
+    if (slope < best_slope) {
+      best_slope = slope;
+      best_v = i;
+    }
+  }
+
+  return best_v;
+}
+
+typedef struct FontTri {
+  FontPt v[3];
+} FontTri;
+
+typedef struct FontTriBuf {
+  FontTri *tris;
+  uint32_t count, cap;
+} FontTriBuf;
+
+static BOOL tri_push(FontTriBuf *tb, FontPt a, FontPt b, FontPt c)
+{
+  if (tb->count == tb->cap) {
+    uint32_t cap = tb->cap ? tb->cap * 2 : 64;
+    FontTri *t = gl_realloc(tb->tris, (SIZE_T)cap * sizeof(FontTri));
+    if (!t)
+      return FALSE;
+    tb->tris = t;
+    tb->cap = cap;
+  }
+
+  tb->tris[tb->count].v[0] = a;
+  tb->tris[tb->count].v[1] = b;
+  tb->tris[tb->count].v[2] = c;
+  tb->count++;
+  return TRUE;
+}
+
+static BOOL triangulate_poly(const FontPt *pts, uint32_t n, FontTriBuf *tb)
+{
+  if (n < 3)
+    return TRUE;
+
+  uint32_t *idx = gl_alloc((SIZE_T)n * sizeof(uint32_t));
+  if (!idx)
+    return FALSE;
+  for (uint32_t i = 0; i < n; i++)
+    idx[i] = i;
+
+  uint32_t rem = n;
+  BOOL ok = TRUE;
+  while (rem > 3 && ok) {
+    BOOL clipped = FALSE;
+    for (uint32_t i = 0; i < rem; i++) {
+      uint32_t pi = idx[(i + rem - 1) % rem];
+      uint32_t ci = idx[i];
+      uint32_t ni = idx[(i + 1) % rem];
+      FontPt a = pts[pi], b = pts[ci], c = pts[ni];
+      if (cross2(a, b, c) <= 1e-8f)
+        continue;
+
+      BOOL has_inside = FALSE;
+      for (uint32_t k = 0; k < rem; k++) {
+        uint32_t ki = idx[k];
+        if (ki == pi || ki == ci || ki == ni)
+          continue;
+        FontPt p = pts[ki];
+        if ((p.x == a.x && p.y == a.y) || (p.x == b.x && p.y == b.y) ||
+            (p.x == c.x && p.y == c.y))
+          continue;
+        if (pt_in_tri(p, a, b, c)) {
+          has_inside = TRUE;
+          break;
+        }
+      }
+
+      if (!has_inside) {
+        ok = tri_push(tb, a, b, c);
+        memmove(&idx[i], &idx[i + 1], (SIZE_T)(rem - i - 1) * sizeof(uint32_t));
+        rem--;
+        clipped = TRUE;
+        break;
+      }
+    }
+
+    if (!clipped) {
+      uint32_t best = 0;
+      float best_c = -1e30f;
+      for (uint32_t i = 0; i < rem; i++) {
+        FontPt a = pts[idx[(i + rem - 1) % rem]];
+        FontPt b = pts[idx[i]];
+        FontPt c = pts[idx[(i + 1) % rem]];
+        float cr = cross2(a, b, c);
+        if (cr > best_c) {
+          best_c = cr;
+          best = i;
+        }
+      }
+      FontPt a = pts[idx[(best + rem - 1) % rem]];
+      FontPt b = pts[idx[best]];
+      FontPt c = pts[idx[(best + 1) % rem]];
+      if (best_c > 1e-10f)
+        ok = tri_push(tb, a, b, c);
+      memmove(&idx[best], &idx[best + 1],
+              (SIZE_T)(rem - best - 1) * sizeof(uint32_t));
+      rem--;
+    }
+  }
+
+  if (ok && rem == 3) {
+    FontPt a = pts[idx[0]], b = pts[idx[1]], c = pts[idx[2]];
+    if (cross2(a, b, c) > 1e-10f)
+      ok = tri_push(tb, a, b, c);
+  }
+
+  gl_free(idx);
+  return ok;
+}
+
+static BOOL triangulate_mesh(const FontMesh *mesh, FontTriBuf *tb)
+{
+  for (uint32_t oi = 0; oi < mesh->count; oi++) {
+    const FontContour *outer = &mesh->contours[oi];
+    if (outer->depth & 1)
+      continue;
+
+    uint32_t holes[64];
+    uint32_t hcount = 0;
+    for (uint32_t hi = 0; hi < mesh->count && hcount < 64; hi++) {
+      const FontContour *hc = &mesh->contours[hi];
+      if (hc->depth != outer->depth + 1)
+        continue;
+      if (point_in_poly(hc->pts[0], outer->pts, outer->count))
+        holes[hcount++] = hi;
+    }
+
+    uint32_t hmax[64];
+    for (uint32_t h = 0; h < hcount; h++) {
+      const FontContour *hc = &mesh->contours[holes[h]];
+      uint32_t best = 0;
+      for (uint32_t k = 1; k < hc->count; k++)
+        if (hc->pts[k].x > hc->pts[best].x)
+          best = k;
+      hmax[h] = best;
+    }
+
+    for (uint32_t a = 0; a < hcount; a++) {
+      for (uint32_t b = a + 1; b < hcount; b++) {
+        float xa = mesh->contours[holes[a]].pts[hmax[a]].x;
+        float xb = mesh->contours[holes[b]].pts[hmax[b]].x;
+        if (xb > xa) {
+          uint32_t t = holes[a];
+          holes[a] = holes[b];
+          holes[b] = t;
+          t = hmax[a];
+          hmax[a] = hmax[b];
+          hmax[b] = t;
+        }
+      }
+    }
+
+    uint32_t poly_n = outer->count;
+    uint32_t total_n = poly_n;
+    for (uint32_t h = 0; h < hcount; h++)
+      total_n += mesh->contours[holes[h]].count + 2;
+
+    FontPt *poly = gl_alloc((SIZE_T)total_n * sizeof(FontPt));
+    if (!poly)
+      return FALSE;
+    memcpy(poly, outer->pts, (SIZE_T)poly_n * sizeof(FontPt));
+
+    for (uint32_t h = 0; h < hcount; h++) {
+      const FontContour *hc = &mesh->contours[holes[h]];
+      uint32_t mi = hmax[h];
+      uint32_t vi = find_bridge_vertex(poly, poly_n, hc->pts[mi]);
+      uint32_t add = hc->count + 2;
+      memmove(&poly[vi + 1 + add], &poly[vi + 1],
+              (SIZE_T)(poly_n - vi - 1) * sizeof(FontPt));
+      uint32_t w = vi + 1;
+      for (uint32_t k = 0; k < hc->count; k++)
+        poly[w++] = hc->pts[(mi + k) % hc->count];
+      poly[w++] = hc->pts[mi];
+      poly[w++] = poly[vi];
+      poly_n += add;
+    }
+
+    BOOL ok = triangulate_poly(poly, poly_n, tb);
+    gl_free(poly);
+    if (!ok)
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static void dl_record_translate(GlContext *ctx, GLfloat x, GLfloat y,
+                                GLfloat z)
+{
+  uint8_t *p = gl_dl_emit(ctx, GL_DL_OP_TRANSLATE, 24);
+  if (p) {
+    gl_dl_put_f(p, 0, x);
+    gl_dl_put_f(p, 1, y);
+    gl_dl_put_f(p, 2, z);
+  }
+}
+
+static void emit_glyph_lines(GlContext *ctx, const FontMesh *mesh,
+                             FLOAT extrusion)
+{
+  for (uint32_t ci = 0; ci < mesh->count; ci++) {
+    const FontContour *c = &mesh->contours[ci];
+    if (c->count < 2)
+      continue;
+
+    gl_dl_custom_glBegin(ctx, GL_LINE_LOOP);
+    for (uint32_t i = 0; i < c->count; i++)
+      gl_dl_vertex(ctx, c->pts[i].x, c->pts[i].y, 0.0f, 1.0f);
+    gl_dl_custom_glEnd(ctx);
+
+    if (extrusion > 0.0f) {
+      gl_dl_custom_glBegin(ctx, GL_LINE_LOOP);
+      for (uint32_t i = 0; i < c->count; i++)
+        gl_dl_vertex(ctx, c->pts[i].x, c->pts[i].y, -extrusion, 1.0f);
+      gl_dl_custom_glEnd(ctx);
+
+      gl_dl_custom_glBegin(ctx, GL_LINES);
+      for (uint32_t i = 0; i < c->count; i++) {
+        gl_dl_vertex(ctx, c->pts[i].x, c->pts[i].y, 0.0f, 1.0f);
+        gl_dl_vertex(ctx, c->pts[i].x, c->pts[i].y, -extrusion, 1.0f);
+      }
+      gl_dl_custom_glEnd(ctx);
+    }
+  }
+}
+
+static BOOL emit_glyph_polygons(GlContext *ctx, const FontMesh *mesh,
+                                FLOAT extrusion)
+{
+  FontTriBuf tb = {};
+  if (!triangulate_mesh(mesh, &tb)) {
+    gl_free(tb.tris);
+    return FALSE;
+  }
+
+  if (tb.count > 0) {
+    gl_dl_custom_glBegin(ctx, GL_TRIANGLES);
+    gl_dl_normal(ctx, 0.0f, 0.0f, 1.0f);
+    for (uint32_t i = 0; i < tb.count; i++) {
+      for (int k = 0; k < 3; k++)
+        gl_dl_vertex(ctx, tb.tris[i].v[k].x, tb.tris[i].v[k].y, 0.0f, 1.0f);
+    }
+
+    if (extrusion > 0.0f) {
+      gl_dl_normal(ctx, 0.0f, 0.0f, -1.0f);
+      for (uint32_t i = 0; i < tb.count; i++) {
+        gl_dl_vertex(ctx, tb.tris[i].v[0].x, tb.tris[i].v[0].y,
+                     -extrusion, 1.0f);
+        gl_dl_vertex(ctx, tb.tris[i].v[2].x, tb.tris[i].v[2].y,
+                     -extrusion, 1.0f);
+        gl_dl_vertex(ctx, tb.tris[i].v[1].x, tb.tris[i].v[1].y,
+                     -extrusion, 1.0f);
+      }
+
+      for (uint32_t ci = 0; ci < mesh->count; ci++) {
+        const FontContour *c = &mesh->contours[ci];
+        for (uint32_t i = 0; i < c->count; i++) {
+          FontPt p0 = c->pts[i];
+          FontPt p1 = c->pts[(i + 1) % c->count];
+          float dx = p1.x - p0.x;
+          float dy = p1.y - p0.y;
+          float len = dl_sqrtf(dx * dx + dy * dy);
+          if (len < 1e-7f)
+            continue;
+          float nx = dy / len;
+          float ny = -dx / len;
+          gl_dl_normal(ctx, nx, ny, 0.0f);
+          gl_dl_vertex(ctx, p0.x, p0.y, 0.0f, 1.0f);
+          gl_dl_vertex(ctx, p0.x, p0.y, -extrusion, 1.0f);
+          gl_dl_vertex(ctx, p1.x, p1.y, -extrusion, 1.0f);
+          gl_dl_vertex(ctx, p0.x, p0.y, 0.0f, 1.0f);
+          gl_dl_vertex(ctx, p1.x, p1.y, -extrusion, 1.0f);
+          gl_dl_vertex(ctx, p1.x, p1.y, 0.0f, 1.0f);
+        }
+      }
+    }
+
+    gl_dl_custom_glEnd(ctx);
+  }
+
+  gl_free(tb.tris);
+  return TRUE;
+}
+
+BOOL gl_dl_font_outlines(GlContext *ctx, HDC dc, DWORD first, DWORD count,
+                         DWORD list_base, FLOAT deviation, FLOAT extrusion,
+                         int format, LPGLYPHMETRICSFLOAT metrics, BOOL ansi)
+{
+  if (ctx->dl.mode || ctx->ff.in_begin || !dc)
+    return FALSE;
+  if (format != WGL_FONT_LINES && format != WGL_FONT_POLYGONS)
+    return FALSE;
+  if (extrusion < 0.0f)
+    return FALSE;
+  if (!count)
+    return TRUE;
+  if (first > 0xFFFF || count > 0x10000 - first)
+    return FALSE;
+
+  struct {
+    TEXTMETRICW tm;
+    DWORD diff[2];
+  } tm_buf;
+  memset(&tm_buf, 0, sizeof(tm_buf));
+  if (!NtGdiGetTextMetricsW(dc, &tm_buf.tm, sizeof(tm_buf)))
+    return FALSE;
+
+  LONG em = tm_buf.tm.tmHeight - tm_buf.tm.tmInternalLeading;
+  if (em <= 0)
+    em = tm_buf.tm.tmHeight;
+  if (em <= 0)
+    return FALSE;
+
+  float scale = 1.0f / (float)em;
+  float dev = deviation > 0.0f ? deviation : scale;
+  if (dev < 0.0005f)
+    dev = 0.0005f;
+
+  static const MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+  uint8_t *buf = nullptr;
+  ULONG buf_cap = 0;
+  BOOL ok = TRUE;
+
+  for (DWORD i = 0; i < count && ok; i++) {
+    WCHAR ch = (WCHAR)(first + i);
+    if (ansi && (first + i) <= 0xFF) {
+      CHAR c8 = (CHAR)(first + i);
+      WCHAR wide = 0;
+      ULONG written = 0;
+      if (NT_SUCCESS(RtlMultiByteToUnicodeN(&wide, sizeof(wide), &written,
+                                            &c8, 1)) &&
+          written == sizeof(wide))
+        ch = wide;
+    }
+
+    GLYPHMETRICS gm;
+    memset(&gm, 0, sizeof(gm));
+    ULONG size = NtGdiGetGlyphOutline(dc, ch, GGO_NATIVE, &gm, 0, nullptr,
+                                      (LPMAT2)&identity, FALSE);
+    if (size == GDI_ERROR) {
+      ok = FALSE;
+      break;
+    }
+
+    if (size > buf_cap) {
+      uint8_t *nb = gl_realloc(buf, size);
+      if (!nb) {
+        ok = FALSE;
+        break;
+      }
+      buf = nb;
+      buf_cap = size;
+    }
+
+    if (size > 0 &&
+        NtGdiGetGlyphOutline(dc, ch, GGO_NATIVE, &gm, size, buf,
+                             (LPMAT2)&identity, FALSE) == GDI_ERROR) {
+      ok = FALSE;
+      break;
+    }
+
+    FontMesh mesh = {};
+    if (size > 0 && !extract_contours(buf, size, scale, dev, &mesh)) {
+      font_mesh_free(&mesh);
+      ok = FALSE;
+      break;
+    }
+
+    GLYPHMETRICSFLOAT gmf;
+    gmf.gmfBlackBoxX = (float)gm.gmBlackBoxX * scale;
+    gmf.gmfBlackBoxY = (float)gm.gmBlackBoxY * scale;
+    gmf.gmfptGlyphOrigin.x = (float)gm.gmptGlyphOrigin.x * scale;
+    gmf.gmfptGlyphOrigin.y = (float)gm.gmptGlyphOrigin.y * scale;
+    gmf.gmfCellIncX = (float)gm.gmCellIncX * scale;
+    gmf.gmfCellIncY = (float)gm.gmCellIncY * scale;
+
+    glNewList(list_base + i, GL_COMPILE);
+    if (!ctx->dl.mode) {
+      font_mesh_free(&mesh);
+      ok = FALSE;
+      break;
+    }
+
+    if (mesh.count > 0) {
+      if (format == WGL_FONT_LINES)
+        emit_glyph_lines(ctx, &mesh, extrusion);
+      else if (!emit_glyph_polygons(ctx, &mesh, extrusion))
+        ok = FALSE;
+    }
+
+    if (gmf.gmfCellIncX != 0.0f || gmf.gmfCellIncY != 0.0f)
+      dl_record_translate(ctx, gmf.gmfCellIncX, gmf.gmfCellIncY, 0.0f);
+
+    glEndList();
+    font_mesh_free(&mesh);
+
+    if (ok && metrics)
+      metrics[i] = gmf;
+  }
+
+  gl_free(buf);
+  return ok;
 }

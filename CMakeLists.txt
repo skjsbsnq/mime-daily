@@ -844,6 +844,7 @@ list(APPEND MIME_EXTRA_DLLS samlib:0x7FE9F0000000 netprofmsvc:0x7FE9E0000000 net
 list(APPEND MIME_EXTRA_DLLS windows.media.devices:0x7FEB60000000 windows.devices.enumeration:0x7FEB50000000
     windows.networking.connectivity:0x7FEB40000000 cryptowinrt:0x7FEB30000000)
 list(APPEND MIME_EXTRA_DLLS sapi:0x7FE960000000 windows.globalization:0x7FE970000000 graphicscapture:0x7FEAB0000000 icu:0x7FE940000000 capabilityaccessmanagerclient:0x7FE930000000)
+list(APPEND MIME_EXTRA_DLLS gpapi:0x7FE8F0000000 websocket:0x7FE8E0000000)
 function(mime_runtime_sources out name)
     set(items ${ARGN})
     if(name STREQUAL "combase")
@@ -1088,6 +1089,7 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     endforeach()
     list(APPEND libs_coremessaging ${MIME_LIB_${arch}}/ole32.lib ${MIME_LIB_${arch}}/combase.lib)
     set(libs_wlanapi ${MIME_LIB_${arch}}/iphlpapi.lib)
+    set(libs_netapi32 ${MIME_LIB_${arch}}/advapi32.lib)
     set(libs_wkscli ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/rpcrt4.lib)
     set(libs_wkssvc ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/rpcrt4.lib)
     set(libs_nsisvc ${MIME_LIB_${arch}}/advapi32.lib)
@@ -1546,11 +1548,12 @@ mime_dll(user32 x86 BASE 0x72000000 SOURCES ${sources} OBJECTS x86-chkstk x86-li
 mime_dll(imageres x86 BASE 0x71a00000 ENTRY /noentry NOIMPLIB DEF ${CMAKE_SOURCE_DIR}/guest/imageres/imageres.def)
 
 set(all_five ntdll kernel32 user32 gdi32 win32u)
+set(netapi32_imports ${all_five} advapi32)
 set(mswsock_imports ntdll kernel32 ws2_32)
 set(MIME_X86_DLLS
     shlwapi:0x71900000:all_five shell32:0x71780000:shell32_imports winmm:0x71680000:all_five version:0x71600000:all_five
     advapi32:0x71400000:all_five sechost:0x71380000:base ws2_32:0x71280000:all_five uxtheme:0x71180000:all_five
-    netapi32:0x71100000:all_five wtsapi32:0x71080000:all_five secur32:0x70f00000:secur32_imports
+    netapi32:0x71100000:netapi32_imports wtsapi32:0x71080000:all_five secur32:0x70f00000:secur32_imports
     crypt32:0x70d00000:crypt32_imports userenv:0x70c80000:all_five ole32:0x70b00000:ole32_imports oleaut32:0x70880000:oleaut32_imports
     rpcrt4:0x70780000:rpcrt4_imports imm32:0x70700000:all_five comctl32:0x70580000:comctl comdlg32:0x70480000:dialog_imports
     msi:0x70280000:msi_imports mpr:0x70200000:base wintrust:0x70080000:crypt odbc32:0x70000000:user
@@ -1610,6 +1613,7 @@ list(APPEND MIME_X86_DLLS cryptdll:0x6a100000:cryptdll_imports)
 set(objects_msdelta x86-lib-msdelta x86-lib-crypto:guest/lib/crypto/hash.c x86-div)
 set(includes_msdelta guest/lib)
 list(APPEND MIME_X86_DLLS msdelta:0x69980000:base qwave:0x69900000:base wintypes:0x69880000:base icu:0x69800000:base)
+list(APPEND MIME_X86_DLLS gpapi:0x69780000:base websocket:0x69700000:base)
 set(wlanapi_imports ntdll kernel32 iphlpapi)
 set(wkscli_imports ntdll kernel32 advapi32 rpcrt4 msvcrt)
 set(dnsapi_imports ntdll kernel32 ws2_32 rpcrt4 msvcrt)

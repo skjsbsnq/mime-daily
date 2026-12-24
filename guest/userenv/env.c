@@ -304,24 +304,26 @@ USERENV BOOL WINAPI DestroyEnvironmentBlock(LPVOID environment)
 
 /* ------------------------------------------------------------------ group policy */
 
-/*
- * a machine without a domain applies no group policy: the sections lock
- * nothing and no notification ever fires, so registering only checks the
- * event.
- */
+static SRWLOCK g_gp_machine_lock = SRWLOCK_INIT;
+static SRWLOCK g_gp_user_lock = SRWLOCK_INIT;
+
 USERENV HANDLE WINAPI EnterCriticalPolicySection(BOOL machine)
 {
-    static LONG g_section;
-    return (HANDLE)&g_section;
+  SRWLOCK *lock = machine ? &g_gp_machine_lock : &g_gp_user_lock;
+  AcquireSRWLockExclusive(lock);
+  return (HANDLE)lock;
 }
 
 USERENV BOOL WINAPI LeaveCriticalPolicySection(HANDLE section)
 {
-    if (!section) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    return TRUE;
+  if (section != (HANDLE)&g_gp_machine_lock &&
+      section != (HANDLE)&g_gp_user_lock) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ReleaseSRWLockExclusive((SRWLOCK *)section);
+  return TRUE;
 }
 
 USERENV BOOL WINAPI RegisterGPNotification(HANDLE event, BOOL machine)

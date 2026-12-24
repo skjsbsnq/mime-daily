@@ -243,11 +243,53 @@ DECLSPEC_EXPORT LONG WINAPI AdvancedDocumentPropertiesA(HWND window, HANDLE prin
     return result;
 }
 
-DECLSPEC_EXPORT LONG WINAPI AdvancedSetupDialog(HWND window, HANDLE instance, LPDEVMODEA input,
-                                                      LPDEVMODEA output)
-{
+DECLSPEC_EXPORT LONG WINAPI AdvancedSetupDialog(
+  HWND window,
+  HANDLE instance,
+  LPDEVMODEA input,
+  LPDEVMODEA output
+) {
+  (void)window;
+  (void)instance;
+  if (!output) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return -1;
+  }
+
+  int printer = SpoolDefaultPrinter();
+  if (printer < 0) {
     SetLastError(ERROR_INVALID_PRINTER_NAME);
     return -1;
+  }
+
+  DEVMODEW *dm = SpoolUserDevmode(printer);
+  if (!dm) {
+    dm = SpoolDefaultDevmode(printer);
+  }
+
+  if (!dm) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return -1;
+  }
+
+  if (input && SpoolValidDevmodeA(input)) {
+    DEVMODEW *in_w = SpoolDevmodeFromAnsi(input);
+    if (in_w) {
+      SpoolMergeDevmode(printer, dm, in_w);
+      SpoolFree(in_w);
+    }
+  }
+
+  DEVMODEA *out_a = SpoolDevmodeToAnsi(dm);
+  SpoolFree(dm);
+  if (!out_a) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return -1;
+  }
+
+  memcpy(output, out_a, sizeof(DEVMODEA));
+  SpoolFree(out_a);
+  return IDOK;
 }
 
 /* ------------------------------------------------------------------ device capabilities */
@@ -417,6 +459,20 @@ DECLSPEC_EXPORT LONG WINAPI ExtDeviceMode(HWND window, HANDLE instance, LPDEVMOD
     return DocumentPropertiesA(window, nullptr, device, output, input, mode);
 }
 
-DECLSPEC_EXPORT void WINAPI DeviceMode(HWND window, HANDLE instance, LPSTR device, LPSTR port)
-{
+DECLSPEC_EXPORT void WINAPI DeviceMode(
+  HWND window,
+  HANDLE instance,
+  LPSTR device,
+  LPSTR port
+) {
+  ExtDeviceMode(
+    window,
+    instance,
+    nullptr,
+    device,
+    port,
+    nullptr,
+    nullptr,
+    DM_IN_PROMPT | DM_OUT_DEFAULT
+  );
 }

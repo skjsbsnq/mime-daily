@@ -6,6 +6,8 @@
 
 WINBASEAPI BOOL WINAPI OpenProcessToken(HANDLE process, DWORD access, PHANDLE token);
 WINBASEAPI BOOL WINAPI GetTokenInformation(HANDLE token, DWORD klass, LPVOID info, DWORD length, PDWORD returned);
+WINBASEAPI BOOL WINAPI ImpersonateLoggedOnUser(HANDLE token);
+WINBASEAPI BOOL WINAPI RevertToSelf(void);
 WINBASEAPI HANDLE WINAPI RegisterEventSourceW(LPCWSTR server, LPCWSTR source);
 WINBASEAPI BOOL WINAPI DeregisterEventSource(HANDLE log);
 WINBASEAPI BOOL WINAPI ReportEventW(HANDLE log, WORD type, WORD category, DWORD id, PSID user, WORD strings,
@@ -55,42 +57,230 @@ static const IE_PROCESS *process_state(void)
     return &g_process;
 }
 
-/* IEConfiguration_GetDWORD: a program that is neither internet explorer nor a browser of the web platform. */
+#define IE_CFG_MAX_ENTRIES 32
+#define IE_CFG_STR_MAX 260
+
+typedef struct IE_CFG_DWORD {
+  DWORD Id;
+  DWORD Value;
+} IE_CFG_DWORD;
+
+typedef struct IE_CFG_BOOL {
+  DWORD Id;
+  BOOLEAN Value;
+} IE_CFG_BOOL;
+
+typedef struct IE_CFG_STR {
+  DWORD Id;
+  WCHAR Text[IE_CFG_STR_MAX];
+} IE_CFG_STR;
+
+static SRWLOCK g_cfg_lock = SRWLOCK_INIT;
+static IE_CFG_DWORD g_cfg_dwords[IE_CFG_MAX_ENTRIES];
+static DWORD g_cfg_dword_count;
+static IE_CFG_BOOL g_cfg_bools[IE_CFG_MAX_ENTRIES];
+static DWORD g_cfg_bool_count;
+static IE_CFG_STR g_cfg_strs[16];
+static DWORD g_cfg_str_count;
+static BOOLEAN g_cfg_initialized;
+static const GUID g_cfg_zero_clsid = {0};
+
+HRESULT WINAPI IeConfigInitialize(DWORD flags)
+{
+  (void)flags;
+  if (!g_cfg_initialized) {
+    process_state();
+    g_cfg_initialized = TRUE;
+  }
+  return S_OK;
+}
+
 DWORD WINAPI IeConfigDword(DWORD id)
 {
-    if (id == IE_CONFIG_PROCESS_KIND || (id & 0x10000000)) {
-        SetLastError(id == IE_CONFIG_PROCESS_KIND ? 0 : ERROR_INVALID_PARAMETER);
-        return 0;
+  AcquireSRWLockShared(&g_cfg_lock);
+  for (DWORD i = 0; i < g_cfg_dword_count; i++) {
+    if (g_cfg_dwords[i].Id == id) {
+      DWORD val = g_cfg_dwords[i].Value;
+      ReleaseSRWLockShared(&g_cfg_lock);
+      SetLastError(0);
+      return val;
     }
-    SetLastError(ERROR_INVALID_PARAMETER);
+  }
+  ReleaseSRWLockShared(&g_cfg_lock);
+
+  if (id == IE_CONFIG_PROCESS_KIND) {
+    SetLastError(0);
     return 0;
+  }
+
+  SetLastError(ERROR_INVALID_PARAMETER);
+  return 0;
+}
+
+HRESULT WINAPI IeConfigSetDword(DWORD id, DWORD value)
+{
+  if (!(id & 0x30000000)) {
+    return E_INVALIDARG;
+  }
+
+  AcquireSRWLockExclusive(&g_cfg_lock);
+  for (DWORD i = 0; i < g_cfg_dword_count; i++) {
+    if (g_cfg_dwords[i].Id == id) {
+      g_cfg_dwords[i].Value = value;
+      ReleaseSRWLockExclusive(&g_cfg_lock);
+      return S_OK;
+    }
+  }
+
+  if (g_cfg_dword_count >= IE_CFG_MAX_ENTRIES) {
+    ReleaseSRWLockExclusive(&g_cfg_lock);
+    return E_OUTOFMEMORY;
+  }
+
+  g_cfg_dwords[g_cfg_dword_count].Id = id;
+  g_cfg_dwords[g_cfg_dword_count].Value = value;
+  g_cfg_dword_count++;
+  ReleaseSRWLockExclusive(&g_cfg_lock);
+  return S_OK;
 }
 
 BOOLEAN WINAPI IeConfigBool(DWORD id)
 {
-    const IE_PROCESS *state = process_state();
-    BOOLEAN value = FALSE;
-    switch (id) {
-    case IE_CONFIG_APP_CONTAINER:
-        value = (BOOLEAN)state->AppContainer;
-        break;
-    case IE_CONFIG_LOW:
-        value = (BOOLEAN)state->Low;
-        break;
-    case IE_CONFIG_MEDIUM:
-        value = (BOOLEAN)state->Medium;
-        break;
-    case IE_CONFIG_HIGH:
-        value = (BOOLEAN)state->High;
-        break;
-    default:
-        if (!(id & 0x30000000)) {
-            SetLastError(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
+  AcquireSRWLockShared(&g_cfg_lock);
+  for (DWORD i = 0; i < g_cfg_bool_count; i++) {
+    if (g_cfg_bools[i].Id == id) {
+      BOOLEAN val = g_cfg_bools[i].Value;
+      ReleaseSRWLockShared(&g_cfg_lock);
+      SetLastError(0);
+      return val;
     }
+  }
+  ReleaseSRWLockShared(&g_cfg_lock);
+
+  const IE_PROCESS *state = process_state();
+  BOOLEAN value = FALSE;
+  switch (id) {
+  case IE_CONFIG_APP_CONTAINER:
+    value = (BOOLEAN)state->AppContainer;
+    break;
+  case IE_CONFIG_LOW:
+    value = (BOOLEAN)state->Low;
+    break;
+  case IE_CONFIG_MEDIUM:
+    value = (BOOLEAN)state->Medium;
+    break;
+  case IE_CONFIG_HIGH:
+    value = (BOOLEAN)state->High;
+    break;
+  default:
+    if (!(id & 0x30000000)) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return FALSE;
+    }
+    break;
+  }
+
+  SetLastError(0);
+  return value;
+}
+
+HRESULT WINAPI IeConfigSetBool(DWORD id, BOOLEAN value)
+{
+  if (!(id & 0x30000000)) {
+    return E_INVALIDARG;
+  }
+
+  AcquireSRWLockExclusive(&g_cfg_lock);
+  for (DWORD i = 0; i < g_cfg_bool_count; i++) {
+    if (g_cfg_bools[i].Id == id) {
+      g_cfg_bools[i].Value = value ? TRUE : FALSE;
+      ReleaseSRWLockExclusive(&g_cfg_lock);
+      return S_OK;
+    }
+  }
+
+  if (g_cfg_bool_count >= IE_CFG_MAX_ENTRIES) {
+    ReleaseSRWLockExclusive(&g_cfg_lock);
+    return E_OUTOFMEMORY;
+  }
+
+  g_cfg_bools[g_cfg_bool_count].Id = id;
+  g_cfg_bools[g_cfg_bool_count].Value = value ? TRUE : FALSE;
+  g_cfg_bool_count++;
+  ReleaseSRWLockExclusive(&g_cfg_lock);
+  return S_OK;
+}
+
+LPCWSTR WINAPI IeConfigGetString(DWORD id)
+{
+  if (!(id & 0x30000000)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+
+  AcquireSRWLockShared(&g_cfg_lock);
+  for (DWORD i = 0; i < g_cfg_str_count; i++) {
+    if (g_cfg_strs[i].Id == id) {
+      LPCWSTR text = g_cfg_strs[i].Text;
+      ReleaseSRWLockShared(&g_cfg_lock);
+      SetLastError(0);
+      return text;
+    }
+  }
+  ReleaseSRWLockShared(&g_cfg_lock);
+
+  if (id == 0x10000032u || id == 0x1000002Bu) {
     SetLastError(0);
-    return value;
+    return L"Internet Explorer";
+  }
+
+  SetLastError(ERROR_FILE_NOT_FOUND);
+  return L"";
+}
+
+HRESULT WINAPI IeConfigSetString(DWORD id, LPCWSTR value, DWORD len)
+{
+  if (!(id & 0x30000000) || !value) {
+    return E_INVALIDARG;
+  }
+
+  SIZE_T copy_len = len ? (SIZE_T)len : wcslen(value);
+  if (copy_len >= IE_CFG_STR_MAX) {
+    copy_len = IE_CFG_STR_MAX - 1;
+  }
+
+  AcquireSRWLockExclusive(&g_cfg_lock);
+  for (DWORD i = 0; i < g_cfg_str_count; i++) {
+    if (g_cfg_strs[i].Id == id) {
+      memcpy(g_cfg_strs[i].Text, value, copy_len * sizeof(WCHAR));
+      g_cfg_strs[i].Text[copy_len] = 0;
+      ReleaseSRWLockExclusive(&g_cfg_lock);
+      return S_OK;
+    }
+  }
+
+  if (g_cfg_str_count >= RTL_NUMBER_OF(g_cfg_strs)) {
+    ReleaseSRWLockExclusive(&g_cfg_lock);
+    return E_OUTOFMEMORY;
+  }
+
+  g_cfg_strs[g_cfg_str_count].Id = id;
+  memcpy(g_cfg_strs[g_cfg_str_count].Text, value, copy_len * sizeof(WCHAR));
+  g_cfg_strs[g_cfg_str_count].Text[copy_len] = 0;
+  g_cfg_str_count++;
+  ReleaseSRWLockExclusive(&g_cfg_lock);
+  return S_OK;
+}
+
+const GUID *WINAPI IeConfigGetClsid(DWORD id)
+{
+  if (!(id & 0x10000000)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return &g_cfg_zero_clsid;
+  }
+
+  SetLastError(ERROR_FILE_NOT_FOUND);
+  return &g_cfg_zero_clsid;
 }
 
 /* ------------------------------------------------------------------ the files of the browser profile */
@@ -665,20 +855,42 @@ HRESULT WINAPI IeCompatLogEvent(DWORD id, const WCHAR *code, const WCHAR *url, c
 
 /* ------------------------------------------------------------------ brokers and mime types */
 
-/* the broker of internet explorer's user is not registered on windows 11, which answers so. */
 HRESULT WINAPI IeCoCreateUserBroker(void **broker)
 {
-    (void)broker;
-    return HRESULT_FROM_WIN32(ERROR_BAD_CONFIGURATION_);
+  if (!broker) {
+    return E_POINTER;
+  }
+
+  *broker = nullptr;
+  static const GUID clsid_user_broker = {
+    0xE2F2C066, 0x8AC3, 0x4D40,
+    {0x88, 0xCC, 0x4D, 0xC2, 0xA9, 0x85, 0xE5, 0x46}
+  };
+  static const GUID iid_unknown = {
+    0x00000000, 0x0000, 0x0000,
+    {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+  };
+
+  HRESULT hr = CoCreateInstance(
+    &clsid_user_broker, nullptr, CLSCTX_LOCAL_SERVER, &iid_unknown, broker
+  );
+  if (SUCCEEDED(hr)) {
+    return hr;
+  }
+
+  return HRESULT_FROM_WIN32(ERROR_BAD_CONFIGURATION_);
 }
 
-HRESULT WINAPI IeGetBrowserElevationBroker(const GUID *clsid, const GUID *iid, void **out)
-{
-    (void)clsid;
-    (void)iid;
-    if (out)
-        *out = nullptr;
-    return E_FAIL;
+HRESULT WINAPI IeGetBrowserElevationBroker(
+  const GUID *clsid,
+  const GUID *iid,
+  void **out
+) {
+  (void)clsid;
+  (void)iid;
+  if (out)
+    *out = nullptr;
+  return E_FAIL;
 }
 
 /* FastMimeGetFileExtension: the extensions of the common types, matched as written up to a parameter. */
@@ -687,13 +899,438 @@ BOOL WINAPI FastMimeGetFileExtension(const char *type, DWORD length, char *exten
     DWORD used = 0;
     while (used < length && type[used] != ';')
         used++;
-    for (SIZE_T i = 0; i < sizeof(g_ie_mime) / sizeof(g_ie_mime[0]); i++) {
-        const IE_MIME *m = &g_ie_mime[i];
-        if (m->Length == used && !memcmp(type, m->Type, used) && size >= m->ExtensionSize) {
-            *flag = m->Flag;
-            memcpy(extension, m->Extension, m->ExtensionSize);
-            return TRUE;
-        }
+  for (SIZE_T i = 0; i < sizeof(g_ie_mime) / sizeof(g_ie_mime[0]); i++) {
+    const IE_MIME *m = &g_ie_mime[i];
+    if (m->Length == used && !memcmp(type, m->Type, used) &&
+        size >= m->ExtensionSize) {
+      *flag = m->Flag;
+      memcpy(extension, m->Extension, m->ExtensionSize);
+      return TRUE;
     }
+  }
+  return FALSE;
+}
+
+void IeResetFeatureCache(void)
+{
+  memset(g_feature_loaded, 0, sizeof(g_feature_loaded));
+  for (int i = 0; i < 4; i++) {
+    if (g_feature_roots[i]) {
+      RegCloseKey(g_feature_roots[i]);
+      g_feature_roots[i] = nullptr;
+    }
+  }
+  g_feature_roots_open = FALSE;
+}
+
+typedef struct IE_KNOWN_MIME {
+  LPCWSTR Type;
+  DWORD Length;
+} IE_KNOWN_MIME;
+
+static const IE_KNOWN_MIME g_fast_mime_known[15] = {
+  {L"image/gif", 9},
+  {L"image/jpeg", 10},
+  {L"image/png", 9},
+  {L"application/x-javascript", 24},
+  {L"application/javascript", 22},
+  {L"text/javascript", 15},
+  {L"text/html", 9},
+  {L"text/css", 8},
+  {L"text/xml", 8},
+  {L"text/plain", 10},
+  {L"application/x-shockwave-flash", 29},
+  {L"image/x-icon", 12},
+  {L"application/xml", 15},
+  {L"application/json", 16},
+  {L"application/zip", 15},
+};
+
+static volatile BYTE g_fast_mime_disabled[15];
+
+LPCWSTR WINAPI FastMimeLookupKnownType(LPCWSTR mime_type)
+{
+  if (!mime_type) {
+    return nullptr;
+  }
+
+  for (DWORD i = 0; i < RTL_NUMBER_OF(g_fast_mime_known); i++) {
+    if (g_fast_mime_known[i].Type == mime_type) {
+      return g_fast_mime_known[i].Type;
+    }
+  }
+
+  DWORD len = 0;
+  while (mime_type[len] && mime_type[len] != L';') {
+    len++;
+  }
+
+  for (DWORD i = 0; i < RTL_NUMBER_OF(g_fast_mime_known); i++) {
+    if (g_fast_mime_known[i].Length == len &&
+        !memcmp(mime_type, g_fast_mime_known[i].Type, len * sizeof(WCHAR))) {
+      return g_fast_mime_known[i].Type;
+    }
+  }
+
+  return nullptr;
+}
+
+BOOLEAN WINAPI FastMimeGetIsMimeFilterEnabled(LPCWSTR known_type)
+{
+  if (!known_type) {
+    return TRUE;
+  }
+
+  for (DWORD i = 0; i < RTL_NUMBER_OF(g_fast_mime_known); i++) {
+    if (g_fast_mime_known[i].Type == known_type) {
+      return g_fast_mime_disabled[i] == 0;
+    }
+  }
+
+  return TRUE;
+}
+
+void WINAPI FastMimeSetIsMimeFilterEnabled(LPCWSTR known_type, BOOLEAN enabled)
+{
+  if (!known_type) {
+    return;
+  }
+
+  for (DWORD i = 0; i < RTL_NUMBER_OF(g_fast_mime_known); i++) {
+    if (g_fast_mime_known[i].Type == known_type) {
+      g_fast_mime_disabled[i] = enabled ? 0 : 1;
+      return;
+    }
+  }
+}
+
+static SRWLOCK g_idn_lock = SRWLOCK_INIT;
+static DWORD g_idn_settings = (DWORD)-1;
+
+DWORD WINAPI GetIDNSettingsForIE(void)
+{
+  AcquireSRWLockShared(&g_idn_lock);
+  DWORD cached = g_idn_settings;
+  ReleaseSRWLockShared(&g_idn_lock);
+  if (cached != (DWORD)-1) {
+    return cached;
+  }
+
+  DWORD val = 1;
+  DWORD size = sizeof(val);
+  static const WCHAR key_path[] =
+    L"Software\\Microsoft\\Internet Explorer\\International";
+  if (RegGetValueW(
+        HKEY_CURRENT_USER, key_path, L"IDNDisplayMode",
+        RRF_RT_REG_DWORD, nullptr, &val, &size
+      ) != ERROR_SUCCESS) {
+    size = sizeof(val);
+    if (RegGetValueW(
+          HKEY_LOCAL_MACHINE, key_path, L"IDNDisplayMode",
+          RRF_RT_REG_DWORD, nullptr, &val, &size
+        ) != ERROR_SUCCESS) {
+      val = 1;
+    }
+  }
+
+  AcquireSRWLockExclusive(&g_idn_lock);
+  g_idn_settings = val;
+  ReleaseSRWLockExclusive(&g_idn_lock);
+  return val;
+}
+
+void WINAPI ResetIDNLanguageData(void)
+{
+  AcquireSRWLockExclusive(&g_idn_lock);
+  g_idn_settings = (DWORD)-1;
+  ReleaseSRWLockExclusive(&g_idn_lock);
+}
+
+static void *volatile g_frame_util_exports;
+static void *volatile g_tab_window_exports;
+static HMODULE volatile g_process_module;
+
+void *WINAPI IEGetFrameUtilExports(void)
+{
+  return g_frame_util_exports;
+}
+
+void *WINAPI IEGetTabWindowExports(void)
+{
+  return g_tab_window_exports;
+}
+
+HMODULE WINAPI IEGetProcessModule(void)
+{
+  HMODULE mod = g_process_module;
+  if (!mod) {
+    mod = GetModuleHandleW(nullptr);
+    InterlockedCompareExchangePointer(
+      (void *volatile *)&g_process_module, mod, nullptr
+    );
+  }
+  return mod;
+}
+
+HRESULT WINAPI ImpersonateUser(HANDLE token)
+{
+  if (!token) {
+    return E_INVALIDARG;
+  }
+
+  if (!ImpersonateLoggedOnUser(token)) {
+    return IeFromWin32((LONG)GetLastError());
+  }
+
+  return S_OK;
+}
+
+HRESULT WINAPI RevertImpersonate(void)
+{
+  if (!RevertToSelf()) {
+    return IeFromWin32((LONG)GetLastError());
+  }
+
+  return S_OK;
+}
+
+HRESULT WINAPI ResetIEExtensibility(void)
+{
+  LONG st = RegDeleteTreeW(
+    HKEY_CURRENT_USER,
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Ext\\Settings"
+  );
+  if (st != ERROR_SUCCESS && st != ERROR_FILE_NOT_FOUND) {
+    return IeFromWin32(st);
+  }
+
+  return S_OK;
+}
+
+HRESULT WINAPI ResetIERegistrySettings(
+  DWORD flags,
+  DWORD reserved1,
+  DWORD reserved2,
+  DWORD reserved3,
+  void *callback
+) {
+  (void)reserved1;
+  (void)reserved2;
+  (void)reserved3;
+  (void)callback;
+
+  IeRegReleaseKeys();
+  ResetIDNLanguageData();
+  IeResetFeatureCache();
+
+  if (flags & 1) {
+    ResetIEExtensibility();
+  }
+
+  return S_OK;
+}
+
+HRESULT WINAPI OutOfProcessExceptionEventCallback(
+  PVOID context,
+  const void *exc_info,
+  BOOL *claim_ownership,
+  PWSTR event_name,
+  PDWORD size,
+  PDWORD sig_count
+) {
+  (void)context;
+  (void)event_name;
+  (void)size;
+
+  if (!exc_info || !claim_ownership) {
+    return E_INVALIDARG;
+  }
+
+  *claim_ownership = FALSE;
+  if (sig_count) {
+    *sig_count = 0;
+  }
+  return S_OK;
+}
+
+HRESULT WINAPI OutOfProcessExceptionEventDebuggerLaunchCallback(
+  PVOID context,
+  const void *exc_info,
+  BOOL *is_custom_debugger,
+  PWSTR debugger_launch,
+  PDWORD size,
+  BOOL *is_autolaunch
+) {
+  (void)context;
+  (void)exc_info;
+  (void)debugger_launch;
+  (void)size;
+  (void)is_autolaunch;
+
+  if (!is_custom_debugger) {
+    return E_INVALIDARG;
+  }
+
+  *is_custom_debugger = FALSE;
+  return S_OK;
+}
+
+static HRESULT copy_wer_str(LPCWSTR src, PWSTR dst, PDWORD cch)
+{
+  if (!cch) {
+    return E_INVALIDARG;
+  }
+
+  DWORD need = (DWORD)wcslen(src) + 1;
+  if (!dst || *cch < need) {
+    *cch = need;
+    return SMALL_BUFFER;
+  }
+
+  memcpy(dst, src, need * sizeof(WCHAR));
+  *cch = need;
+  return S_OK;
+}
+
+HRESULT WINAPI OutOfProcessExceptionEventSignatureCallback(
+  PVOID context,
+  const void *exc_info,
+  DWORD index,
+  PWSTR name,
+  PDWORD name_size,
+  PWSTR value,
+  PDWORD value_size
+) {
+  (void)context;
+  (void)exc_info;
+
+  static const LPCWSTR names[6] = {
+    L"Package Full Name",
+    L"Application Name",
+    L"Application Version",
+    L"Application Timestamp",
+    L"Hang Signature",
+    L"Hang Type",
+  };
+
+  if (index >= RTL_NUMBER_OF(names)) {
+    return E_FAIL;
+  }
+
+  HRESULT hr = copy_wer_str(names[index], name, name_size);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  return copy_wer_str(L"", value, value_size);
+}
+
+HRESULT WINAPI RetiredOrdinal(void)
+{
+  return S_OK;
+}
+
+BOOL WINAPI IeIsPolicyKeyPresentW(LPCWSTR path, DWORD user, DWORD what)
+{
+  if (!path) {
     return FALSE;
+  }
+
+  return policy_present(path, user, what);
+}
+
+static LONG volatile g_policy_notified;
+
+DWORD WINAPI IeRegGetPolicyNotificationState(void)
+{
+  return (DWORD)g_policy_notified;
+}
+
+HRESULT WINAPI IeRegNotifyPolicyChange(void)
+{
+  InterlockedExchange(&g_policy_notified, 1);
+  return S_OK;
+}
+
+BOOL WINAPI IeIsProtectedModeProcess(void)
+{
+  const IE_PROCESS *state = process_state();
+  return state->Low || state->AppContainer;
+}
+
+HRESULT WINAPI IeRegGetDw(DWORD id, DWORD *out)
+{
+  if (!out) {
+    return E_INVALIDARG;
+  }
+
+  *out = 0;
+  if (id >= 0x53) {
+    return E_INVALIDARG;
+  }
+
+  return S_OK;
+}
+
+static DWORD volatile g_thread_tls_index = TLS_OUT_OF_INDEXES;
+
+void WINAPI IeSetThreadInstanceTlsIndex(DWORD index)
+{
+  g_thread_tls_index = index;
+}
+
+HRESULT WINAPI IeSetThreadInstance(IUnknown *obj)
+{
+  DWORD idx = g_thread_tls_index;
+  if (idx == TLS_OUT_OF_INDEXES) {
+    return E_FAIL;
+  }
+
+  return TlsSetValue(idx, obj) ? S_OK : E_FAIL;
+}
+
+HRESULT WINAPI IeGetThreadInstance(IUnknown **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+
+  *out = nullptr;
+  DWORD idx = g_thread_tls_index;
+  if (idx == TLS_OUT_OF_INDEXES) {
+    return E_NOINTERFACE;
+  }
+
+  IUnknown *obj = (IUnknown *)TlsGetValue(idx);
+  if (!obj) {
+    return E_NOINTERFACE;
+  }
+
+  obj->lpVtbl->AddRef(obj);
+  *out = obj;
+  return S_OK;
+}
+
+BOOLEAN WINAPI IeIsInPrivateProcess(void)
+{
+  if (IeConfigBool(0x10000019u)) {
+    return IeConfigBool(0x20000002u);
+  }
+
+  return IeConfigDword(IE_CONFIG_PROCESS_KIND) == 3;
+}
+
+BOOLEAN WINAPI IeIsProcessUsingPrivateComponents(void)
+{
+  return IeConfigDword(IE_CONFIG_PROCESS_KIND) != 2;
+}
+
+BOOLEAN WINAPI IeIsAppContainerProcess(void)
+{
+  return IeConfigBool(IE_CONFIG_APP_CONTAINER) || IeConfigBool(0x20000002u);
+}
+
+BOOLEAN WINAPI IeIsEdgeMode(void)
+{
+  return IeConfigBool(0x1000004Fu);
 }

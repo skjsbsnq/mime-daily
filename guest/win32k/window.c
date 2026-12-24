@@ -1228,11 +1228,12 @@ static void sync_paint(WND *w)
     if(w->SyncPaint) {w->SyncPaint=FALSE;PaintSync(w);}
     if(alive(w) && (w->Style&WS_CLIPCHILDREN)) {
         ULONG count=0;for(WND *c=w->FirstChild;c;c=c->Next) count++;
-        HWND *list=count?W32Alloc(count*sizeof(HWND)):nullptr;
+        HWND local[32];
+        HWND *list=count==0?nullptr:(count<=32?local:W32Alloc(count*sizeof(HWND)));
         if(list) {
             count=0;for(WND *c=w->FirstChild;c;c=c->Next)list[count++]=WndHandle(c);
             for(ULONG i=0;i<count&&alive(w);i++){WND*c=WndLookup(list[i]);if(c&&c->Parent==w)sync_paint(c);}
-            W32Free(list);
+            if(list!=local)W32Free(list);
         }
     }
     UserDereference(&w->Header);
@@ -2025,7 +2026,8 @@ void WndShowOwned(WND *owner, UINT cmd)
     ULONG count = 0;
     for (WND *c = g_desktop->FirstChild; c; c = c->Next)
         count++;
-    HWND *list = count ? W32Alloc(count * sizeof(HWND)) : nullptr;
+    HWND local[32];
+    HWND *list = count == 0 ? nullptr : (count <= 32 ? local : W32Alloc(count * sizeof(HWND)));
     if (!list)
         return;
     count = 0;
@@ -2051,7 +2053,8 @@ void WndShowOwned(WND *owner, UINT cmd)
             MsgSend(c, WM_SHOWWINDOW, show, cmd);
     }
     UserDereference(&owner->Header);
-    W32Free(list);
+    if (list != local)
+        W32Free(list);
 }
 
 static void activate_next_hidden(WND *w)
@@ -4699,9 +4702,12 @@ BOOL NTAPI NtUserRestoreWindowDpiChanges(HWND hwnd)
 /* the window decides its dpi in a later Windows, here nothing can be set. */
 BOOL NTAPI NtUserSetDpiForWindow(HWND hwnd, UINT dpi)
 {
+    (void)dpi;
     UserEnter();
     WND *w = WndLookup(hwnd);
-    if (w)
+    if (!w)
+        W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    else
         W32SetLastError(ERROR_NOT_SUPPORTED);
     UserLeave();
     return FALSE;

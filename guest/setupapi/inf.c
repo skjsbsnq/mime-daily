@@ -971,6 +971,7 @@ SETUPAPI BOOL WINAPI SetupQueryInfVersionInformationA(PSP_INF_INFORMATION info, 
     return ok;
 }
 
+
 SETUPAPI BOOL WINAPI SetupGetInfFileListW(PCWSTR directory, DWORD style, PWSTR buffer, DWORD size, PDWORD required)
 {
     WCHAR where[MAX_PATH], pattern[MAX_PATH];
@@ -1443,4 +1444,502 @@ SETUPAPI BOOL WINAPI SetupGetLineTextA(PINFCONTEXT context, HINF inf, PCSTR sect
         ok = give_ansi(text, buffer, size, required);
     SetupFree(text);
     return ok;
+}
+
+/* ---------------------------------------------- extended inf queries */
+
+typedef struct _SP_ORIGINAL_FILE_INFO_W_EX {
+  DWORD cbSize;
+  WCHAR OriginalInfName[MAX_PATH];
+  WCHAR OriginalCatalogName[MAX_PATH];
+} SP_ORIGINAL_FILE_INFO_W_EX;
+
+typedef struct _SP_ORIGINAL_FILE_INFO_A_EX {
+  DWORD cbSize;
+  CHAR OriginalInfName[MAX_PATH];
+  CHAR OriginalCatalogName[MAX_PATH];
+} SP_ORIGINAL_FILE_INFO_A_EX;
+
+SETUPAPI BOOL WINAPI SetupEnumInfSectionsW(
+  HINF inf,
+  UINT index,
+  PWSTR buffer,
+  UINT size,
+  UINT *required
+) {
+  INF_FILE *head = SetupInfOf(inf);
+  if (!head) {
+    return FALSE;
+  }
+
+  UINT cur = 0;
+  for (INF_FILE *f = head; f; f = f->Next) {
+    for (ULONG i = 0; i < f->SectionCount; i++) {
+      if (cur == index) {
+        DWORD req = 0;
+        BOOL ok = give_wide(f->Sections[i].Name, buffer, size, &req);
+        if (required) {
+          *required = req;
+        }
+
+        return ok;
+      }
+
+      cur++;
+    }
+  }
+
+  SetLastError(ERROR_NO_MORE_ITEMS);
+  return FALSE;
+}
+
+SETUPAPI BOOL WINAPI SetupEnumInfSectionsA(
+  HINF inf,
+  UINT index,
+  PSTR buffer,
+  UINT size,
+  UINT *required
+) {
+  INF_FILE *head = SetupInfOf(inf);
+  if (!head) {
+    return FALSE;
+  }
+
+  UINT cur = 0;
+  for (INF_FILE *f = head; f; f = f->Next) {
+    for (ULONG i = 0; i < f->SectionCount; i++) {
+      if (cur == index) {
+        DWORD req = 0;
+        BOOL ok = give_ansi(f->Sections[i].Name, buffer, size, &req);
+        if (required) {
+          *required = req;
+        }
+
+        return ok;
+      }
+
+      cur++;
+    }
+  }
+
+  SetLastError(ERROR_NO_MORE_ITEMS);
+  return FALSE;
+}
+
+SETUPAPI BOOL WINAPI SetupGetInfSections(
+  HINF inf,
+  PWSTR buffer,
+  UINT size,
+  UINT *required
+) {
+  INF_FILE *head = SetupInfOf(inf);
+  if (!head) {
+    return FALSE;
+  }
+
+  UINT need = 1;
+  for (INF_FILE *f = head; f; f = f->Next) {
+    for (ULONG i = 0; i < f->SectionCount; i++) {
+      need += (UINT)wcslen(f->Sections[i].Name) + 1;
+    }
+  }
+
+  if (required) {
+    *required = need;
+  }
+
+  if (buffer) {
+    if (size < need) {
+      SetLastError(ERROR_INSUFFICIENT_BUFFER);
+      return FALSE;
+    }
+
+    PWSTR out = buffer;
+    for (INF_FILE *f = head; f; f = f->Next) {
+      for (ULONG i = 0; i < f->SectionCount; i++) {
+        SIZE_T len = wcslen(f->Sections[i].Name) + 1;
+        memcpy(out, f->Sections[i].Name, len * sizeof(WCHAR));
+        out += len;
+      }
+    }
+
+    *out = 0;
+  }
+
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI pSetupGetInfSections(
+  HINF inf,
+  PWSTR buffer,
+  UINT size,
+  UINT *required
+) {
+  return SetupGetInfSections(inf, buffer, size, required);
+}
+
+SETUPAPI BOOL WINAPI SetupGetSourceFileSizeW(
+  HINF inf,
+  PINFCONTEXT context,
+  PCWSTR file_name,
+  PCWSTR section,
+  PUINT file_size,
+  UINT rounding_factor
+) {
+  if (!file_size) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  INF_FILE *head = SetupInfOf(inf);
+  if (!head) {
+    return FALSE;
+  }
+
+  WCHAR name_buf[MAX_PATH] = {0};
+  PCWSTR target = file_name;
+  if (!target && context) {
+    if (SetupGetStringFieldW(
+          context, 1, name_buf, RTL_NUMBER_OF(name_buf), nullptr
+        )) {
+      target = name_buf;
+    }
+  }
+
+  if (!target || !*target) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UINT sz = 0;
+  BOOL found = FALSE;
+  static const PCWSTR sections[] = {
+    L"SourceDisksFiles.amd64",
+    L"SourceDisksFiles.x86",
+    L"SourceDisksFiles",
+  };
+
+  for (DWORD i = 0; i < RTL_NUMBER_OF(sections) && !found; i++) {
+    PCWSTR sec = (section && *section && i == 0) ? section : sections[i];
+    INFCONTEXT ctx;
+    if (SetupFirstLine(inf, sec, target, &ctx)) {
+      int val = 0;
+      if (SetupGetIntField(&ctx, 3, &val) && val >= 0) {
+        sz = (UINT)val;
+        found = TRUE;
+      }
+      else {
+        found = TRUE;
+      }
+    }
+  }
+
+  if (!found) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (GetFileAttributesExW(target, GetFileExInfoStandard, &data)) {
+      sz = data.nFileSizeLow;
+      found = TRUE;
+    }
+  }
+
+  if (!found) {
+    SetLastError(ERROR_LINE_NOT_FOUND);
+    return FALSE;
+  }
+
+  if (rounding_factor > 1) {
+    sz = ((sz + rounding_factor - 1) / rounding_factor) * rounding_factor;
+  }
+
+  *file_size = sz;
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupGetSourceFileSizeA(
+  HINF inf,
+  PINFCONTEXT context,
+  PCSTR file_name,
+  PCSTR section,
+  PUINT file_size,
+  UINT rounding_factor
+) {
+  WCHAR fbuf[260], sbuf[260];
+  PWSTR fn_w = SetupAnsiToWideBuf(file_name, fbuf, RTL_NUMBER_OF(fbuf));
+  PWSTR sec_w = SetupAnsiToWideBuf(section, sbuf, RTL_NUMBER_OF(sbuf));
+  BOOL ok = SetupGetSourceFileSizeW(
+    inf, context, fn_w, sec_w, file_size, rounding_factor
+  );
+  SetupFreeWideBuf(fn_w, fbuf);
+  SetupFreeWideBuf(sec_w, sbuf);
+  return ok;
+}
+
+SETUPAPI BOOL WINAPI SetupSetDirectoryIdExW(
+  HINF inf,
+  DWORD id,
+  PCWSTR directory,
+  DWORD flags,
+  DWORD reserved1,
+  PVOID reserved2
+) {
+  if (flags & ~1u) {
+    SetLastError(ERROR_INVALID_FLAGS);
+    return FALSE;
+  }
+
+  (void)reserved1;
+  (void)reserved2;
+  return SetupSetDirectoryIdW(inf, id, directory);
+}
+
+SETUPAPI BOOL WINAPI SetupSetDirectoryIdExA(
+  HINF inf,
+  DWORD id,
+  PCSTR directory,
+  DWORD flags,
+  DWORD reserved1,
+  PVOID reserved2
+) {
+  WCHAR buf[260];
+  PWSTR wide = SetupAnsiToWideBuf(directory, buf, RTL_NUMBER_OF(buf));
+  BOOL ok = SetupSetDirectoryIdExW(
+    inf, id, wide, flags, reserved1, reserved2
+  );
+  SetupFreeWideBuf(wide, buf);
+  return ok;
+}
+
+SETUPAPI BOOL WINAPI SetupQueryInfOriginalFileInformationW(
+  PSP_INF_INFORMATION inf_info,
+  UINT inf_index,
+  PVOID alt_platform,
+  SP_ORIGINAL_FILE_INFO_W_EX *orig_info
+) {
+  (void)alt_platform;
+  if (!inf_info || !orig_info || orig_info->cbSize != sizeof(*orig_info)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  WCHAR path[MAX_PATH] = {0};
+  if (!SetupQueryInfFileInformationW(
+        inf_info, inf_index, path, RTL_NUMBER_OF(path), nullptr
+      )) {
+    return FALSE;
+  }
+
+  PCWSTR base = wcsrchr(path, L'\\');
+  SetupCopyText(
+    orig_info->OriginalInfName, base ? base + 1 : path,
+    RTL_NUMBER_OF(orig_info->OriginalInfName)
+  );
+  orig_info->OriginalCatalogName[0] = 0;
+
+  HINF inf = SetupOpenInfFileW(path, nullptr, INF_STYLE_WIN4, nullptr);
+  if (inf != INVALID_HANDLE_VALUE) {
+    INFCONTEXT ctx;
+    if (SetupFirstLine(inf, L"Version", L"CatalogFile", &ctx) ||
+        SetupFirstLine(inf, L"Version", L"CatalogFile.NT", &ctx) ||
+        SetupFirstLine(inf, L"Version", L"CatalogFile.NTamd64", &ctx)) {
+      SetupGetStringFieldW(
+        &ctx, 1, orig_info->OriginalCatalogName,
+        RTL_NUMBER_OF(orig_info->OriginalCatalogName), nullptr
+      );
+    }
+
+    SetupCloseInfFile(inf);
+  }
+
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI SetupQueryInfOriginalFileInformationA(
+  PSP_INF_INFORMATION inf_info,
+  UINT inf_index,
+  PVOID alt_platform,
+  SP_ORIGINAL_FILE_INFO_A_EX *orig_info
+) {
+  if (!orig_info || orig_info->cbSize != sizeof(*orig_info)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  SP_ORIGINAL_FILE_INFO_W_EX wide = {0};
+  wide.cbSize = sizeof(wide);
+  if (!SetupQueryInfOriginalFileInformationW(
+        inf_info, inf_index, alt_platform, &wide
+      )) {
+    return FALSE;
+  }
+
+  WideCharToMultiByte(
+    CP_ACP, 0, wide.OriginalInfName, -1,
+    orig_info->OriginalInfName, MAX_PATH, nullptr, nullptr
+  );
+  WideCharToMultiByte(
+    CP_ACP, 0, wide.OriginalCatalogName, -1,
+    orig_info->OriginalCatalogName, MAX_PATH, nullptr, nullptr
+  );
+  return TRUE;
+}
+
+SETUPAPI PCWSTR WINAPI pSetupGetField(PINFCONTEXT context, DWORD index)
+{
+  INF_FILE *f = nullptr;
+  const INF_LINE *line = context ? SetupContextLine(context, &f) : nullptr;
+  if (!line || !f) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+
+  if (index == 0) {
+    return line->HasKey ? SetupInfRawField(f, line, 0) : nullptr;
+  }
+
+  ULONG pos = line->HasKey ? index : index - 1;
+  return SetupInfRawField(f, line, pos);
+}
+
+SETUPAPI PCWSTR WINAPI pSetupGetSourceInfFilename(HINF inf)
+{
+  INF_FILE *file = SetupInfOf(inf);
+  if (!file) {
+    return nullptr;
+  }
+
+  return file->Path;
+}
+
+SETUPAPI BOOL WINAPI pSetupInfIsInbox(PCWSTR inf_path, PBOOL is_inbox)
+{
+  if (!inf_path || !*inf_path || !is_inbox) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  *is_inbox = FALSE;
+  WCHAR windir[MAX_PATH];
+  UINT n = GetWindowsDirectoryW(windir, RTL_NUMBER_OF(windir));
+  if (!n || n + 6 >= RTL_NUMBER_OF(windir)) {
+    return TRUE;
+  }
+
+  wcscat(windir, L"\\INF\\");
+  SIZE_T prefix = wcslen(windir);
+  if (_wcsnicmp(inf_path, windir, prefix) == 0) {
+    PCWSTR name = inf_path + prefix;
+    if (_wcsnicmp(name, L"oem", 3) != 0) {
+      *is_inbox = TRUE;
+    }
+  }
+
+  return TRUE;
+}
+
+SETUPAPI BOOL WINAPI pSetupGetDriverDate(
+  HINF inf,
+  PCWSTR section,
+  PFILETIME driver_date
+) {
+  if (!driver_date) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  INFCONTEXT ctx;
+  PCWSTR sec = (section && *section) ? section : L"Version";
+  if (!SetupFirstLine(inf, sec, L"DriverVer", &ctx)) {
+    SetLastError(ERROR_LINE_NOT_FOUND);
+    return FALSE;
+  }
+
+  WCHAR date_str[64] = {0};
+  if (!SetupGetStringFieldW(
+          &ctx, 1, date_str, RTL_NUMBER_OF(date_str), nullptr)) {
+    return FALSE;
+  }
+
+  UINT m = 0, d = 0, y = 0;
+  PCWSTR p = date_str;
+  while (*p >= L'0' && *p <= L'9') {
+    m = m * 10 + (UINT)(*p++ - L'0');
+  }
+
+  if (*p != L'/' && *p != L'-') {
+    SetLastError(ERROR_INVALID_DATA);
+    return FALSE;
+  }
+
+  p++;
+  while (*p >= L'0' && *p <= L'9') {
+    d = d * 10 + (UINT)(*p++ - L'0');
+  }
+
+  if (*p != L'/' && *p != L'-') {
+    SetLastError(ERROR_INVALID_DATA);
+    return FALSE;
+  }
+
+  p++;
+  while (*p >= L'0' && *p <= L'9') {
+    y = y * 10 + (UINT)(*p++ - L'0');
+  }
+
+  if (y < 100) {
+    y += 2000;
+  }
+
+  SYSTEMTIME st = {0};
+  st.wYear = (WORD)y;
+  st.wMonth = (WORD)m;
+  st.wDay = (WORD)d;
+  return SystemTimeToFileTime(&st, driver_date);
+}
+
+SETUPAPI BOOL WINAPI pSetupGetDriverVersion(
+  HINF inf,
+  PCWSTR section,
+  DWORDLONG *driver_version
+) {
+  if (!driver_version) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  INFCONTEXT ctx;
+  PCWSTR sec = (section && *section) ? section : L"Version";
+  if (!SetupFirstLine(inf, sec, L"DriverVer", &ctx)) {
+    SetLastError(ERROR_LINE_NOT_FOUND);
+    return FALSE;
+  }
+
+  WCHAR ver_str[64] = {0};
+  if (!SetupGetStringFieldW(
+          &ctx, 2, ver_str, RTL_NUMBER_OF(ver_str), nullptr)) {
+    *driver_version = 0;
+    return TRUE;
+  }
+
+  WORD parts[4] = {0, 0, 0, 0};
+  PCWSTR p = ver_str;
+  for (int i = 0; i < 4 && *p; i++) {
+    ULONG v = 0;
+    while (*p >= L'0' && *p <= L'9') {
+      v = v * 10 + (ULONG)(*p++ - L'0');
+    }
+
+    parts[i] = (WORD)v;
+    if (*p == L'.') {
+      p++;
+    }
+    else {
+      break;
+    }
+  }
+
+  *driver_version = ((DWORDLONG)parts[0] << 48) |
+                    ((DWORDLONG)parts[1] << 32) |
+                    ((DWORDLONG)parts[2] << 16) |
+                    (DWORDLONG)parts[3];
+  return TRUE;
 }

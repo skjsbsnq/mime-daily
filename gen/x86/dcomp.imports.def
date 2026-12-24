@@ -18,3 +18,7 @@ EXPORTS
     DwmEnableMMCSS@4 @1027
     DwmFlush@0 @1029
     DwmpEnableDDASupport@0 @1030
+    DCompositionCreateInputSink@12 @1019
+    DCompOpenSharedSurfaceHandle@8 @1038
+    DCompCreateSharedResourceFromHwnd@12 @1039
+    DCompSetProcessFlag@4 @1042

@@ -43,6 +43,9 @@ void gl_ff_init(GlContext *ctx)
     set4(f->current[1], 0, 0, 1, 0);
     set4(f->current[2], 0, 0, 0, 1);
     f->edge_flag = GL_TRUE;
+    f->current_index = 1.0f;
+    f->clear_index = 0.0f;
+    f->index_mask = ~0u;
     f->shade_model = GL_SMOOTH;
     f->alpha_func = GL_ALWAYS;
     f->color_material_face = GL_FRONT_AND_BACK;
@@ -73,6 +76,7 @@ void gl_ff_init(GlContext *ctx)
 void gl_ff_destroy(GlContext *ctx)
 {
     GlFixed *f = &ctx->ff;
+    gl_eval_destroy(ctx);
     gl_free(f->vertices);
     f->vertices = nullptr;
     gl_free(ctx->attrib_stack);
@@ -1530,6 +1534,18 @@ int gl_ff_get(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
         for (int i = 0; i < 3; i++)
             v[i] = f->current[1][i];
         return 3;
+    case GL_CURRENT_INDEX:
+        v[0] = f->current_index;
+        return 1;
+    case GL_INDEX_CLEAR_VALUE:
+        v[0] = f->clear_index;
+        return 1;
+    case GL_INDEX_WRITEMASK:
+        v[0] = f->index_mask;
+        return 1;
+    case GL_CURRENT_RASTER_INDEX:
+        v[0] = 1.0;
+        return 1;
     case GL_CURRENT_TEXTURE_COORDS: {
         GLint c = f->client_unit < FF_UNITS ? (GLint)f->client_unit : 0;
         const GLfloat *t = c == 0 ? f->current[2] : f->texcoord[c];
@@ -1698,8 +1714,12 @@ int gl_ff_get(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
     case GL_TEXTURE_COORD_ARRAY_STRIDE:
         return array_query(ctx, 3 + (f->client_unit < FF_UNITS ? (int)f->client_unit : 0),
                            pname - GL_TEXTURE_COORD_ARRAY_SIZE, v);
-    default:
+    default: {
+        int en = gl_eval_get(ctx, pname, v);
+        if (en)
+          return en;
         break;
+    }
     }
     if (!m) {
         BOOL known;

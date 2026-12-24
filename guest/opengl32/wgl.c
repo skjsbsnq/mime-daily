@@ -10,6 +10,10 @@
 
 #include <mime/pixelformat.h>
 
+#ifndef ERROR_DC_NOT_FOUND
+#define ERROR_DC_NOT_FOUND 1425L
+#endif
+
 #define MAX_FRAMES_IN_FLIGHT 2
 
 /* the highest version a context has. */
@@ -462,6 +466,8 @@ GLAPI HGLRC WINAPI wglCreateContextAttribsARB(HDC dc, HGLRC share, const int *at
                          ((flags & WGL_CONTEXT_DEBUG_BIT_ARB) ? GL_CONTEXT_FLAG_DEBUG_BIT : 0) |
                          ((flags & WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB) ? GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT : 0);
         created->reset_strategy = reset == WGL_LOSE_CONTEXT_ON_RESET_ARB ? GL_LOSE_CONTEXT_ON_RESET : GL_NO_RESET_NOTIFICATION;
+        if (flags & WGL_CONTEXT_DEBUG_BIT_ARB)
+          gl_ff_capability(created, GL_DEBUG_OUTPUT, TRUE);
     }
     return rc;
 }
@@ -562,6 +568,7 @@ GLAPI BOOL WINAPI wglDeleteContext(HGLRC rc)
     gl_stage_context_destroy(ctx);
     gl_pipeline_context_destroy(ctx);
     gl_ff_destroy(ctx);
+    gl_debug_destroy(ctx);
     /* the host keeps the state of the last context that sent commands, which the next one must not look at. */
     gl_device_lock();
     if (GlDev.owner == ctx)
@@ -709,12 +716,23 @@ static constexpr char g_wgl_extensions[] = "WGL_ARB_extensions_string WGL_EXT_ex
 
 GLAPI const char *WINAPI wglGetExtensionsStringARB(HDC dc)
 {
-    return g_wgl_extensions;
+  DWORD dummy = 0;
+  if (!dc || !NtGdiGetDCDword(dc, 0, &dummy)) {
+    set_last_error(ERROR_DC_NOT_FOUND);
+    return nullptr;
+  }
+
+  return g_wgl_extensions;
 }
 
 GLAPI const char *WINAPI wglGetExtensionsStringEXT(void)
 {
-    return g_wgl_extensions;
+  if (!gl_current()) {
+    set_last_error(ERROR_INVALID_FUNCTION);
+    return nullptr;
+  }
+
+  return g_wgl_extensions;
 }
 
 GLAPI PROC WINAPI wglGetProcAddress(LPCSTR name)
@@ -746,34 +764,147 @@ GLAPI BOOL WINAPI wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD lis
     return wglUseFontBitmapsA(dc, first, count, list_base);
 }
 
-GLAPI BOOL WINAPI wglUseFontOutlinesA(HDC dc, DWORD first, DWORD count, DWORD list_base, FLOAT deviation,
-                                       FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT metrics)
+GLAPI BOOL WINAPI wglUseFontOutlinesA(HDC dc, DWORD first, DWORD count,
+                                       DWORD list_base, FLOAT deviation,
+                                       FLOAT extrusion, int format,
+                                       LPGLYPHMETRICSFLOAT metrics)
 {
+  GlContext *ctx = gl_current();
+  if (!ctx) {
+    set_last_error(ERROR_INVALID_FUNCTION);
     return FALSE;
+  }
+
+  if (!gl_dl_font_outlines(ctx, dc, first, count, list_base, deviation,
+                           extrusion, format, metrics, TRUE)) {
+    set_last_error(dc ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
-GLAPI BOOL WINAPI wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count, DWORD list_base, FLOAT deviation,
-                                       FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT metrics)
+GLAPI BOOL WINAPI wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count,
+                                       DWORD list_base, FLOAT deviation,
+                                       FLOAT extrusion, int format,
+                                       LPGLYPHMETRICSFLOAT metrics)
 {
+  GlContext *ctx = gl_current();
+  if (!ctx) {
+    set_last_error(ERROR_INVALID_FUNCTION);
     return FALSE;
+  }
+
+  if (!gl_dl_font_outlines(ctx, dc, first, count, list_base, deviation,
+                           extrusion, format, metrics, FALSE)) {
+    set_last_error(dc ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
-GLAPI BOOL WINAPI wglDescribeLayerPlane(HDC dc, int format, int layer, UINT size, LPLAYERPLANEDESCRIPTOR desc)
+static BOOL validate_layer_plane(HDC dc, int format, int layer)
 {
+  DWORD dummy = 0;
+  if (!dc || !NtGdiGetDCDword(dc, 0, &dummy)) {
+    set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;
+  }
+
+  if (format < 1 || format > MIME_PIXEL_FORMAT_COUNT) {
+    set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+    return FALSE;
+  }
+
+  PIXELFORMATDESCRIPTOR pfd;
+  MimeDescribePixelFormat(format, &pfd);
+  int overlays = pfd.bReserved & 0x0F;
+  int underlays = (pfd.bReserved >> 4) & 0x0F;
+  if (layer == 0 || layer > overlays || layer < -underlays) {
+    set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
-GLAPI int WINAPI wglSetLayerPaletteEntries(HDC dc, int layer, int start, int count, const COLORREF *entries)
+static BOOL validate_dc_layer(HDC dc, int layer)
 {
+  DWORD fmt = 0;
+  if (!dc || !NtGdiGetDCDword(dc, MIME_DCDW_PIXELFORMAT, &fmt)) {
+    set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  if (fmt < 1 || fmt > (DWORD)MIME_PIXEL_FORMAT_COUNT) {
+    set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+    return FALSE;
+  }
+
+  PIXELFORMATDESCRIPTOR pfd;
+  MimeDescribePixelFormat((int)fmt, &pfd);
+  int overlays = pfd.bReserved & 0x0F;
+  int underlays = (pfd.bReserved >> 4) & 0x0F;
+  if (layer == 0 || layer > overlays || layer < -underlays) {
+    set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+GLAPI BOOL WINAPI wglDescribeLayerPlane(HDC dc, int format, int layer,
+                                        UINT size,
+                                        LPLAYERPLANEDESCRIPTOR desc)
+{
+  if (!desc || size < sizeof(LAYERPLANEDESCRIPTOR)) {
+    set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  if (!validate_layer_plane(dc, format, layer))
+    return FALSE;
+
+  memset(desc, 0, sizeof(LAYERPLANEDESCRIPTOR));
+  desc->nSize = sizeof(LAYERPLANEDESCRIPTOR);
+  desc->nVersion = 1;
+  return TRUE;
+}
+
+GLAPI int WINAPI wglSetLayerPaletteEntries(HDC dc, int layer, int start,
+                                           int count, const COLORREF *entries)
+{
+  if (start < 0 || count < 0 || (count > 0 && !entries)) {
+    set_last_error(ERROR_INVALID_PARAMETER);
     return 0;
+  }
+
+  if (!validate_dc_layer(dc, layer))
+    return 0;
+
+  return 0;
 }
 
-GLAPI int WINAPI wglGetLayerPaletteEntries(HDC dc, int layer, int start, int count, COLORREF *entries)
+GLAPI int WINAPI wglGetLayerPaletteEntries(HDC dc, int layer, int start,
+                                           int count, COLORREF *entries)
 {
+  if (start < 0 || count < 0 || (count > 0 && !entries)) {
+    set_last_error(ERROR_INVALID_PARAMETER);
     return 0;
+  }
+
+  if (!validate_dc_layer(dc, layer))
+    return 0;
+
+  return 0;
 }
 
 GLAPI BOOL WINAPI wglRealizeLayerPalette(HDC dc, int layer, BOOL realize)
 {
+  (void)realize;
+  if (!validate_dc_layer(dc, layer))
     return FALSE;
+
+  return TRUE;
 }

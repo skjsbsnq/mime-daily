@@ -128,4 +128,7 @@ PCWSTR SpoolNativeEnvironment(void);
 /* maps an environment name to its spool subdirectory, NULL when unknown. */
 PCWSTR SpoolEnvironmentDirectory(LPCWSTR environment);
 
+DWORD SpoolDynamicAddPort(PCWSTR port, PCWSTR monitor);
+DWORD SpoolDynamicDeletePort(PCWSTR port);
+
 #endif

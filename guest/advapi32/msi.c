@@ -76,3 +76,162 @@ ADVAPI DWORD WINAPI CommandLineFromMsiDescriptor(LPWSTR descriptor, LPWSTR comma
     set_ui(level, nullptr);
     return error;
 }
+
+typedef struct INSTALLDATA_RAW {
+  DWORD Type;
+  union {
+    struct {
+      LPWSTR Name;
+      GUID GPOId;
+    } AppName;
+    GUID COMClass;
+    LPWSTR FileExt;
+    LPWSTR ProgId;
+  } Spec;
+} INSTALLDATA_RAW;
+
+ADVAPI DWORD WINAPI InstallApplication(PVOID install_info)
+{
+  if (!install_info) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  const INSTALLDATA_RAW *info = (const INSTALLDATA_RAW *)install_info;
+  if (info->Type < 1 || info->Type > 4) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\Appmgmt",
+        0, KEY_READ, &key) == ERROR_SUCCESS) {
+    RegCloseKey(key);
+  }
+  return ERROR_NOT_FOUND;
+}
+
+typedef struct APPCATEGORYINFOLIST_RAW {
+  DWORD CategoryCount;
+  PVOID CategoryInfo;
+} APPCATEGORYINFOLIST_RAW;
+
+ADVAPI DWORD WINAPI GetLocalManagedApplicationData(
+  LPWSTR product_code, LPWSTR *display_name, LPWSTR *support_url)
+{
+  if (!product_code || !*product_code || !display_name || !support_url) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *display_name = nullptr;
+  *support_url = nullptr;
+
+  WCHAR path[260];
+  static const WCHAR prefix[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\Appmgmt\\";
+  SIZE_T plen = wcslen(prefix);
+  SIZE_T clen = wcslen(product_code);
+  if (plen + clen >= RTL_NUMBER_OF(path)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  memcpy(path, prefix, plen * sizeof(WCHAR));
+  memcpy(path + plen, product_code, (clen + 1) * sizeof(WCHAR));
+
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &key) !=
+      ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) !=
+        ERROR_SUCCESS) {
+      return ERROR_NOT_FOUND;
+    }
+  }
+
+  WCHAR name_buf[260] = {};
+  DWORD nb = sizeof(name_buf);
+  if (RegQueryValueExW(
+        key, L"DisplayName", nullptr, nullptr, (BYTE *)name_buf, &nb) ==
+      ERROR_SUCCESS) {
+    SIZE_T sz = (wcslen(name_buf) + 1) * sizeof(WCHAR);
+    *display_name = LocalAlloc(LMEM_FIXED, sz);
+    if (*display_name) {
+      memcpy(*display_name, name_buf, sz);
+    }
+  }
+  WCHAR url_buf[260] = {};
+  DWORD ub = sizeof(url_buf);
+  if (RegQueryValueExW(
+        key, L"SupportUrl", nullptr, nullptr, (BYTE *)url_buf, &ub) ==
+      ERROR_SUCCESS) {
+    SIZE_T sz = (wcslen(url_buf) + 1) * sizeof(WCHAR);
+    *support_url = LocalAlloc(LMEM_FIXED, sz);
+    if (*support_url) {
+      memcpy(*support_url, url_buf, sz);
+    }
+  }
+  RegCloseKey(key);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI GetLocalManagedApplications(
+  BOOL user_apps, LPDWORD apps_count, PVOID *local_apps)
+{
+  if (!apps_count || !local_apps) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *apps_count = 0;
+  *local_apps = nullptr;
+
+  HKEY root = user_apps ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+        root,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\Appmgmt",
+        0, KEY_READ, &key) == ERROR_SUCCESS) {
+    RegCloseKey(key);
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI GetManagedApplicationCategories(
+  DWORD reserved, APPCATEGORYINFOLIST_RAW *categories)
+{
+  if (reserved || !categories) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  categories->CategoryCount = 0;
+  categories->CategoryInfo = nullptr;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI DWORD WINAPI GetManagedApplications(
+  GUID *category, DWORD query_flags, DWORD info_level, LPDWORD apps_count,
+  PVOID *apps)
+{
+  (void)category;
+  (void)query_flags;
+  if (!apps_count || !apps || info_level != 1) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *apps_count = 0;
+  *apps = nullptr;
+  return ERROR_SUCCESS;
+}
+
+typedef UINT(WINAPI *MSI_CONFIGURE_PRODUCTW)(
+  LPCWSTR product, int install_level, int install_state);
+
+ADVAPI DWORD WINAPI UninstallApplication(LPWSTR product_code, DWORD status)
+{
+  (void)status;
+  if (!product_code || !*product_code) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  HMODULE msi = LoadLibraryW(L"msi.dll");
+  if (msi) {
+    MSI_CONFIGURE_PRODUCTW cfg = (MSI_CONFIGURE_PRODUCTW)(void *)GetProcAddress(
+      msi, "MsiConfigureProductW");
+    if (cfg) {
+      return (DWORD)cfg(product_code, 0, 2 /* INSTALLSTATE_ABSENT */);
+    }
+  }
+  return ERROR_NOT_FOUND;
+}

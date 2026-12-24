@@ -444,3 +444,181 @@ THEMEAPI GetThemeSysInt(HTHEME handle, int int_id, int *value)
     *value = v;
     return S_OK;
 }
+
+typedef struct UX_TA_TRANSFORM_HEADER {
+  DWORD eTransformType;
+  DWORD dwTimingFunctionId;
+  DWORD dwStartTime;
+  DWORD dwDurationTime;
+  DWORD eFlags;
+} UX_TA_TRANSFORM_HEADER;
+
+typedef struct UX_TA_TRANSFORM_OPACITY {
+  UX_TA_TRANSFORM_HEADER header;
+  float rOpacity;
+  float rInitialOpacity;
+} UX_TA_TRANSFORM_OPACITY;
+
+typedef struct UX_TA_CUBIC_BEZIER {
+  DWORD eTimingFunctionType;
+  float rX0;
+  float rY0;
+  float rX1;
+  float rY1;
+} UX_TA_CUBIC_BEZIER;
+
+THEMEAPI GetThemeAnimationProperty(
+  HTHEME handle, int storyboard_id, int target_id, int property,
+  void *out_val, DWORD size, DWORD *out_size)
+{
+  (void)storyboard_id;
+  (void)target_id;
+
+  if (!out_size) {
+    return E_POINTER;
+  }
+
+  *out_size = 0;
+
+  HRESULT hr;
+  UX_THEME *theme = UxAcquire(handle, &hr);
+
+  if (!theme) {
+    return hr;
+  }
+
+  UxRelease(theme);
+
+  DWORD needed = sizeof(DWORD);
+  DWORD dword_val = 0;
+  float float_val = 0.0f;
+  BOOL is_float = FALSE;
+
+  switch (property) {
+    case 1:
+      dword_val = 0;
+      break;
+    case 2:
+      dword_val = 1;
+      break;
+    case 3:
+    case 4:
+    case 6:
+    case 7:
+    case 8:
+      dword_val = 0;
+      break;
+    case 5:
+    case 9:
+      float_val = 1.0f;
+      is_float = TRUE;
+      break;
+    default:
+      return UX_E_NOTFOUND;
+  }
+
+  *out_size = needed;
+
+  if (!out_val) {
+    return S_OK;
+  }
+
+  if (size < needed) {
+    return HRESULT_FROM_WIN32(ERROR_MORE_DATA);
+  }
+
+  if (is_float) {
+    memcpy(out_val, &float_val, sizeof(float_val));
+  }
+  else {
+    memcpy(out_val, &dword_val, sizeof(dword_val));
+  }
+
+  return S_OK;
+}
+
+THEMEAPI GetThemeAnimationTransform(
+  HTHEME handle, int storyboard_id, int target_id, DWORD index,
+  void *transform, DWORD size, DWORD *out_size)
+{
+  (void)storyboard_id;
+  (void)target_id;
+
+  if (!out_size) {
+    return E_POINTER;
+  }
+
+  *out_size = 0;
+
+  HRESULT hr;
+  UX_THEME *theme = UxAcquire(handle, &hr);
+
+  if (!theme) {
+    return hr;
+  }
+
+  UxRelease(theme);
+
+  if (index > 0) {
+    return UX_E_NOTFOUND;
+  }
+
+  UX_TA_TRANSFORM_OPACITY op = {0};
+  op.header.eTransformType = 4;
+  op.header.dwTimingFunctionId = 1;
+  op.header.dwStartTime = 0;
+  op.header.dwDurationTime = 167;
+  op.header.eFlags = 0;
+  op.rOpacity = 1.0f;
+  op.rInitialOpacity = 0.0f;
+
+  *out_size = sizeof(op);
+
+  if (!transform) {
+    return S_OK;
+  }
+
+  if (size < sizeof(op)) {
+    return HRESULT_FROM_WIN32(ERROR_MORE_DATA);
+  }
+
+  memcpy(transform, &op, sizeof(op));
+  return S_OK;
+}
+
+THEMEAPI GetThemeTimingFunction(
+  HTHEME handle, int timing_id, void *timing_fn, DWORD size, DWORD *out_size)
+{
+  if (!out_size) {
+    return E_POINTER;
+  }
+
+  *out_size = 0;
+
+  HRESULT hr;
+  UX_THEME *theme = UxAcquire(handle, &hr);
+
+  if (!theme) {
+    return hr;
+  }
+
+  UxRelease(theme);
+
+  if (timing_id < 0) {
+    return UX_E_NOTFOUND;
+  }
+
+  UX_TA_CUBIC_BEZIER cb = {1, 0.1f, 0.9f, 0.2f, 1.0f};
+  *out_size = sizeof(cb);
+
+  if (!timing_fn) {
+    return S_OK;
+  }
+
+  if (size < sizeof(cb)) {
+    return HRESULT_FROM_WIN32(ERROR_MORE_DATA);
+  }
+
+  memcpy(timing_fn, &cb, sizeof(cb));
+  return S_OK;
+}

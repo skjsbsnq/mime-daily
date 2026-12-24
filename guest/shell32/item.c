@@ -3,6 +3,7 @@
  * allocator, association handler enumeration and folder browsing.
  */
 #include "shell32_private.h"
+#include <mime/win32/shobjidl_ui.h>
 
 #ifndef MK_E_NOOBJECT
 #define MK_E_NOOBJECT ((HRESULT)0x800401E5L)
@@ -1089,6 +1090,139 @@ SHSTDAPI HRESULT WINAPI SHCreateShellItemArrayFromShellItem(IShellItem *item, RE
     return hr;
 }
 
+typedef struct SH_CIDA {
+  UINT cidl;
+  UINT aoffset[1];
+} SH_CIDA;
+
+static HRESULT array_from_cida(
+  const SH_CIDA *cida, REFIID riid, void **array)
+{
+  if (!cida || !cida->cidl) {
+    return E_INVALIDARG;
+  }
+
+  PCIDLIST_ABSOLUTE parent =
+    (PCIDLIST_ABSOLUTE)((const BYTE *)cida + cida->aoffset[0]);
+  PIDLIST_ABSOLUTE *lists = ShAllocZero(cida->cidl * sizeof(*lists));
+  if (!lists) {
+    return E_OUTOFMEMORY;
+  }
+
+  HRESULT hr = S_OK;
+  for (UINT i = 0; i < cida->cidl && SUCCEEDED(hr); i++) {
+    PCUIDLIST_RELATIVE child =
+      (PCUIDLIST_RELATIVE)((const BYTE *)cida + cida->aoffset[i + 1]);
+    lists[i] = ILCombine(parent, child);
+    if (!lists[i]) {
+      hr = E_OUTOFMEMORY;
+    }
+  }
+
+  IShellItemArray *made = nullptr;
+  if (SUCCEEDED(hr)) {
+    hr = ShArrayFromLists(cida->cidl, (PCIDLIST_ABSOLUTE *)lists, &made);
+  }
+  for (UINT i = 0; i < cida->cidl; i++) {
+    ShFree(lists[i]);
+  }
+  ShFree(lists);
+
+  if (SUCCEEDED(hr)) {
+    hr = made->lpVtbl->QueryInterface(made, riid, array);
+    made->lpVtbl->Release(made);
+  }
+  return hr;
+}
+
+static HRESULT array_from_hdrop(HDROP drop, REFIID riid, void **array)
+{
+  UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+  if (!count) {
+    return E_INVALIDARG;
+  }
+
+  PIDLIST_ABSOLUTE *lists = ShAllocZero(count * sizeof(*lists));
+  if (!lists) {
+    return E_OUTOFMEMORY;
+  }
+
+  HRESULT hr = S_OK;
+  for (UINT i = 0; i < count && SUCCEEDED(hr); i++) {
+    UINT chars = DragQueryFileW(drop, i, nullptr, 0);
+    LPWSTR path = ShAllocZero((chars + 1) * sizeof(WCHAR));
+    if (!path) {
+      hr = E_OUTOFMEMORY;
+      break;
+    }
+    DragQueryFileW(drop, i, path, chars + 1);
+    lists[i] = ILCreateFromPathW(path);
+    ShFree(path);
+    if (!lists[i]) {
+      hr = E_FAIL;
+    }
+  }
+
+  IShellItemArray *made = nullptr;
+  if (SUCCEEDED(hr)) {
+    hr = ShArrayFromLists(count, (PCIDLIST_ABSOLUTE *)lists, &made);
+  }
+  for (UINT i = 0; i < count; i++) {
+    ShFree(lists[i]);
+  }
+  ShFree(lists);
+
+  if (SUCCEEDED(hr)) {
+    hr = made->lpVtbl->QueryInterface(made, riid, array);
+    made->lpVtbl->Release(made);
+  }
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHCreateShellItemArrayFromDataObject(
+  IDataObject *data, REFIID riid, void **array)
+{
+  if (!array) {
+    return E_INVALIDARG;
+  }
+  *array = nullptr;
+  if (!data || !riid) {
+    return E_INVALIDARG;
+  }
+
+  UINT cida_fmt = RegisterClipboardFormatW(L"Shell IDList Array");
+  FORMATETC fmt = {
+    (CLIPFORMAT)cida_fmt, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+  STGMEDIUM med = {};
+  if (cida_fmt && SUCCEEDED(data->lpVtbl->GetData(data, &fmt, &med))) {
+    HRESULT hr = E_FAIL;
+    if (med.tymed == TYMED_HGLOBAL && med.hGlobal) {
+      const SH_CIDA *cida = GlobalLock(med.hGlobal);
+      if (cida) {
+        hr = array_from_cida(cida, riid, array);
+        GlobalUnlock(med.hGlobal);
+      }
+    }
+    ReleaseStgMedium(&med);
+    if (SUCCEEDED(hr)) {
+      return hr;
+    }
+  }
+
+  fmt.cfFormat = CF_HDROP;
+  memset(&med, 0, sizeof(med));
+  if (SUCCEEDED(data->lpVtbl->GetData(data, &fmt, &med))) {
+    HRESULT hr = E_FAIL;
+    if (med.tymed == TYMED_HGLOBAL && med.hGlobal) {
+      hr = array_from_hdrop((HDROP)med.hGlobal, riid, array);
+    }
+    ReleaseStgMedium(&med);
+    return hr;
+  }
+
+  return E_FAIL;
+}
+
 /* ------------------------------------------------------------------ the task allocator */
 
 static HRESULT STDMETHODCALLTYPE malloc_query_interface(IMalloc *This, REFIID riid, void **object)
@@ -1228,8 +1362,65 @@ SHSTDAPI HRESULT WINAPI SHAssocEnumHandlers(PCWSTR extension, ASSOC_FILTER filte
     return S_OK;
 }
 
-/* ------------------------------------------------------------------ notifications */
-
-SHSTDAPI void WINAPI SHChangeNotify(LONG event, UINT flags, LPCVOID item1, LPCVOID item2)
+SHSTDAPI HRESULT WINAPI SHCreateItemFromRelativeName(
+  IShellItem *parent, PCWSTR name, IBindCtx *context, REFIID riid,
+  void **object)
 {
+  if (!object) {
+    return E_INVALIDARG;
+  }
+
+  *object = nullptr;
+  if (!parent || !name || !riid) {
+    return E_INVALIDARG;
+  }
+
+  LPWSTR base = nullptr;
+  HRESULT hr = parent->lpVtbl->GetDisplayName(parent, SIGDN_FILESYSPATH, &base);
+  if (FAILED(hr) || !base) {
+    return FAILED(hr) ? hr : E_FAIL;
+  }
+
+  SIZE_T base_len = wcslen(base);
+  SIZE_T name_len = wcslen(name);
+  LPWSTR combined = ShAlloc((base_len + name_len + 2) * sizeof(WCHAR));
+  if (!combined) {
+    CoTaskMemFree(base);
+    return E_OUTOFMEMORY;
+  }
+
+  memcpy(combined, base, base_len * sizeof(WCHAR));
+  SIZE_T pos = base_len;
+  if (pos > 0 && combined[pos - 1] != L'\\' && name[0] != L'\\') {
+    combined[pos++] = L'\\';
+  }
+  memcpy(combined + pos, name, (name_len + 1) * sizeof(WCHAR));
+  CoTaskMemFree(base);
+
+  hr = SHCreateItemFromParsingName(combined, context, riid, object);
+  ShFree(combined);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHGetPropertyStoreFromParsingName(
+  PCWSTR path, IBindCtx *context, DWORD flags, REFIID riid, void **object);
+
+SHSTDAPI HRESULT WINAPI SHGetPropertyStoreFromIDList(
+  PCIDLIST_ABSOLUTE pidl, DWORD flags, REFIID riid, void **object)
+{
+  if (!object) {
+    return E_INVALIDARG;
+  }
+
+  *object = nullptr;
+  if (!pidl || !riid) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR path[MAX_PATH];
+  if (!ShPathFromIdList(pidl, path, MAX_PATH)) {
+    return E_FAIL;
+  }
+
+  return SHGetPropertyStoreFromParsingName(path, nullptr, flags, riid, object);
 }

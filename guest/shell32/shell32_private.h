@@ -153,4 +153,46 @@ int ShSystemIconIndex(const SH_ICON_SOURCE *source, UINT small);
 /* thumbnail.c */
 HRESULT ShItemImage(LPCWSTR path, int virtual_kind, SIZE size, int flags, HBITMAP *bitmap);
 
+#ifndef SHCNE_DELETE
+#define SHCNE_DELETE 0x00000004L
+#endif
+#ifndef SHCNE_MKDIR
+#define SHCNE_MKDIR 0x00000008L
+#endif
+#ifndef SHCNE_RMDIR
+#define SHCNE_RMDIR 0x00000010L
+#endif
+#ifndef SHCNE_UPDATEDIR
+#define SHCNE_UPDATEDIR 0x00001000L
+#endif
+#ifndef SHCNE_UPDATEITEM
+#define SHCNE_UPDATEITEM 0x00002000L
+#endif
+#ifndef SHCNE_UPDATEIMAGE
+#define SHCNE_UPDATEIMAGE 0x00008000L
+#endif
+#ifndef SHCNE_ASSOCCHANGED
+#define SHCNE_ASSOCCHANGED 0x08000000L
+#endif
+#ifndef SHCNF_IDLIST
+#define SHCNF_IDLIST 0x0000
+#endif
+#ifndef SHCNF_DWORD
+#define SHCNF_DWORD 0x0003
+#endif
+#ifndef SHCNF_PATHW
+#define SHCNF_PATHW 0x0005
+#endif
+
+struct IDataObject;
+SHSTDAPI int WINAPI PathCleanupSpec(PCWSTR dir, PWSTR spec);
+SHSTDAPI HRESULT WINAPI SHCreateShellItemArrayFromDataObject(
+  struct IDataObject *data, REFIID riid, void **ppv);
+SHSTDAPI BOOL WINAPI SHInvokePrinterCommandW(
+  HWND hwnd, UINT action, LPCWSTR buf1, LPCWSTR buf2, BOOL modal);
+SHSTDAPI HRESULT WINAPI SHOpenFolderAndSelectItems(
+  PCIDLIST_ABSOLUTE folder, UINT count, PCUITEMID_CHILD *items, DWORD flags);
+SHSTDAPI BOOL WINAPI PathYetAnotherMakeUniqueName(
+  PWSTR unique_name, PCWSTR path, PCWSTR short_name, PCWSTR file_spec);
+
 #endif

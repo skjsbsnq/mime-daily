@@ -382,3 +382,99 @@ UINT MimeMsiAssemblyAction(MIME_MSI_PACKAGE *package, PCWSTR action)
         return ERROR_CALL_NOT_IMPLEMENTED;
     return publish_assemblies(package, *all_users ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, publish);
 }
+
+UINT WINAPI MsiProvideAssemblyW(
+  LPCWSTR assembly_name,
+  LPCWSTR app_context,
+  DWORD install_mode,
+  DWORD assembly_info,
+  LPWSTR path,
+  LPDWORD size
+)
+{
+  if (!assembly_name || !*assembly_name || (path && !size) ||
+      assembly_info > MSIASSEMBLYINFO_WIN32ASSEMBLY) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  PWSTR subkey = nullptr;
+  if (app_context && *app_context) {
+    subkey = MimeMsiDuplicate(app_context);
+    if (!subkey) {
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    for (PWSTR p = subkey; *p; p++) {
+      if (*p == L'\\') {
+        *p = L'|';
+      }
+    }
+  }
+  else {
+    subkey = MimeMsiDuplicate(L"Global");
+    if (!subkey) {
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+  }
+
+  PCWSTR kind = assembly_info == MSIASSEMBLYINFO_WIN32ASSEMBLY ?
+    L"Win32Assemblies" : L"Assemblies";
+  SIZE_T cap = wcslen(subkey) + 96;
+  PWSTR reg_path = MimeMsiAllocate(cap * sizeof(WCHAR));
+  if (!reg_path) {
+    MimeMsiFree(subkey);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  HKEY roots[2] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+  PCWSTR prefixes[2] = {
+    L"Software\\Microsoft\\Installer",
+    L"Software\\Classes\\Installer"
+  };
+
+  PWSTR descriptor = nullptr;
+  for (ULONG i = 0; i < 2 && !descriptor; i++) {
+    _snwprintf(reg_path, cap, L"%s\\%s\\%s", prefixes[i], kind, subkey);
+    HKEY key = nullptr;
+    if (!RegOpenKeyExW(roots[i], reg_path, 0, KEY_QUERY_VALUE, &key)) {
+      if (MimeMsiRegistryText(key, assembly_name, &descriptor)) {
+        descriptor = nullptr;
+      }
+
+      RegCloseKey(key);
+    }
+  }
+
+  MimeMsiFree(reg_path);
+  MimeMsiFree(subkey);
+
+  if (!descriptor) {
+    return ERROR_UNKNOWN_COMPONENT;
+  }
+
+  WCHAR product[39], feature[MAX_FEATURE_CHARS + 1], component[39];
+  BOOL valid = MimeMsiDecompose(
+    descriptor,
+    TRUE,
+    product,
+    feature,
+    component,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  MimeMsiFree(descriptor);
+
+  if (!valid) {
+    return ERROR_BAD_CONFIGURATION;
+  }
+
+  return MimeMsiProvideComponent(
+    product,
+    feature,
+    component,
+    install_mode,
+    path,
+    size
+  );
+}

@@ -152,11 +152,54 @@ BOOLEAN WINAPI IsPwrShutdownAllowed(void)
     return GetPwrCapabilities(&caps) && caps.SystemS5;
 }
 
-/* no sleep state to enter. */
-BOOLEAN WINAPI SetSuspendState(BOOLEAN hibernate, BOOLEAN force, BOOLEAN wake_events_disabled)
-{
+BOOLEAN WINAPI SetSuspendState(
+  BOOLEAN hibernate,
+  BOOLEAN force,
+  BOOLEAN wake_events_disabled
+) {
+  typedef NTSTATUS (NTAPI *PFN_NT_INITIATE_POWER_ACTION)(
+    ULONG action,
+    ULONG min_state,
+    ULONG flags,
+    BOOLEAN async
+  );
+  typedef ULONG (NTAPI *PFN_RTL_NTSTATUS_TO_DOS_ERROR)(NTSTATUS status);
+
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  PFN_NT_INITIATE_POWER_ACTION initiate = ntdll
+    ? (PFN_NT_INITIATE_POWER_ACTION)(void *)GetProcAddress(
+        ntdll,
+        "NtInitiatePowerAction"
+      )
+    : nullptr;
+  if (!initiate) {
     SetLastError(ERROR_NOT_SUPPORTED);
     return FALSE;
+  }
+
+  ULONG action = hibernate ? 3u : 2u;
+  ULONG state = hibernate ? 5u : 2u;
+  ULONG flags = 0;
+  if (force) {
+    flags |= 0x80000000u;
+  }
+
+  if (wake_events_disabled) {
+    flags |= 0x40000000u;
+  }
+
+  NTSTATUS st = initiate(action, state, flags, FALSE);
+  if (st < 0) {
+    PFN_RTL_NTSTATUS_TO_DOS_ERROR to_dos =
+      (PFN_RTL_NTSTATUS_TO_DOS_ERROR)(void *)GetProcAddress(
+        ntdll,
+        "RtlNtStatusToDosError"
+      );
+    SetLastError(to_dos ? to_dos(st) : ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 /* a slate counts as mobile to callers of the first version. */

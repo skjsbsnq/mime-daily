@@ -331,29 +331,6 @@ DECLSPEC_EXPORT HRESULT WINAPI CreateURLMonikerEx2(LPMONIKER context, IUri *uri,
     return hr;
 }
 
-DECLSPEC_EXPORT HRESULT WINAPI MkParseDisplayNameEx(IBindCtx *context, LPCWSTR display_name, ULONG *eaten,
-                                                    LPMONIKER *moniker)
-{
-    if (!context || !display_name || !eaten || !moniker)
-        return E_INVALIDARG;
-    *eaten = 0;
-    *moniker = nullptr;
-    /* URL schemes are parsed into URL monikers; everything else falls through to ole32's MkParseDisplayName. */
-    const WCHAR *colon = display_name;
-    while ((*colon >= L'a' && *colon <= L'z') || (*colon >= L'A' && *colon <= L'Z') ||
-           (*colon >= L'0' && *colon <= L'9') || *colon == L'+' || *colon == L'-' || *colon == L'.')
-        colon++;
-    if (colon > display_name + 1 && colon[0] == L':' &&
-        (colon[1] == L'/' || (colon - display_name == 5 && _wcsnicmp(display_name, L"about", 5) == 0))) {
-        HRESULT hr = CreateURLMonikerEx(nullptr, display_name, moniker, URL_MK_UNIFORM);
-        if (SUCCEEDED(hr)) {
-            *eaten = (ULONG)wcslen(display_name);
-            return S_OK;
-        }
-    }
-    return MkParseDisplayName(context, display_name, eaten, moniker);
-}
-
 /* ------------------------------------------------------------------ bind contexts */
 
 IBindStatusCallback *UrlBoundCallback(IBindCtx *context)
@@ -442,4 +419,81 @@ DECLSPEC_EXPORT HRESULT WINAPI CreateAsyncBindCtxEx(IBindCtx *original, DWORD op
         }
     }
     return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI BindAsyncMoniker(
+  LPMONIKER moniker, DWORD opt, IBindStatusCallback *callback, REFIID iid,
+  LPVOID *result)
+{
+  if (!result) {
+    return E_INVALIDARG;
+  }
+
+  *result = nullptr;
+  if (!moniker || !iid) {
+    return E_INVALIDARG;
+  }
+
+  IBindCtx *ctx = nullptr;
+  HRESULT hr = CreateAsyncBindCtxEx(
+    nullptr, opt, callback, nullptr, &ctx, 0);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  if (IsEqualIID(iid, &IID_IStream)) {
+    hr = moniker->lpVtbl->BindToStorage(moniker, ctx, nullptr, iid, result);
+  }
+  else {
+    hr = moniker->lpVtbl->BindToObject(moniker, ctx, nullptr, iid, result);
+    if (hr == E_NOTIMPL) {
+      hr = moniker->lpVtbl->BindToStorage(moniker, ctx, nullptr, iid, result);
+    }
+  }
+
+  ctx->lpVtbl->Release(ctx);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI MkParseDisplayNameEx(
+  IBindCtx *context, LPCWSTR name, ULONG *eaten, LPMONIKER *moniker)
+{
+  if (eaten) {
+    *eaten = 0;
+  }
+  if (moniker) {
+    *moniker = nullptr;
+  }
+
+  if (!context || !name || !eaten || !moniker) {
+    return E_INVALIDARG;
+  }
+
+  if (!*name) {
+    return MK_E_SYNTAX;
+  }
+
+  LPCWSTR colon = wcschr(name, L':');
+  BOOL has_scheme = colon && (colon - name >= 2);
+  if (has_scheme) {
+    for (LPCWSTR p = name; p < colon; p++) {
+      WCHAR c = *p;
+      BOOL ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+        (c >= L'0' && c <= L'9') || c == L'+' || c == L'-' || c == L'.';
+      if (!ok) {
+        has_scheme = FALSE;
+        break;
+      }
+    }
+  }
+
+  if (has_scheme) {
+    HRESULT hr = CreateURLMoniker(nullptr, name, moniker);
+    if (SUCCEEDED(hr)) {
+      *eaten = (ULONG)lstrlenW(name);
+    }
+    return hr;
+  }
+
+  return MkParseDisplayName(context, name, eaten, moniker);
 }

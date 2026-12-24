@@ -456,19 +456,248 @@ DECLSPEC_EXPORT HANDLE WINAPI AddPrinterA(LPSTR name, DWORD level, LPBYTE printe
     return SpoolAddPrinter(level, printer);
 }
 
+typedef struct SPOOL_CONN {
+  struct SPOOL_CONN *Next;
+  WCHAR Name[256];
+} SPOOL_CONN;
+
+typedef struct SPOOL_DYN_PORT {
+  struct SPOOL_DYN_PORT *Next;
+  WCHAR Name[128];
+  WCHAR Monitor[128];
+  DWORD Status;
+  DWORD Severity;
+  WCHAR StatusText[128];
+} SPOOL_DYN_PORT;
+
+typedef struct SPOOL_DYN_MONITOR {
+  struct SPOOL_DYN_MONITOR *Next;
+  WCHAR Name[128];
+  WCHAR Environment[64];
+  WCHAR DllName[260];
+} SPOOL_DYN_MONITOR;
+
+typedef struct SPOOL_DYN_PROVIDER {
+  struct SPOOL_DYN_PROVIDER *Next;
+  WCHAR Name[128];
+  WCHAR Environment[64];
+  WCHAR DllName[260];
+} SPOOL_DYN_PROVIDER;
+
+typedef struct SPOOL_PORT_INFO_1A {
+  LPSTR pName;
+} SPOOL_PORT_INFO_1A;
+
+typedef struct SPOOL_PORT_INFO_3W {
+  DWORD dwStatus;
+  LPWSTR pszStatus;
+  DWORD dwSeverity;
+} SPOOL_PORT_INFO_3W;
+
+typedef struct SPOOL_PORT_INFO_3A {
+  DWORD dwStatus;
+  LPSTR pszStatus;
+  DWORD dwSeverity;
+} SPOOL_PORT_INFO_3A;
+
+typedef struct SPOOL_MONITOR_INFO_2W {
+  LPWSTR pName;
+  LPWSTR pEnvironment;
+  LPWSTR pDLLName;
+} SPOOL_MONITOR_INFO_2W;
+
+typedef struct SPOOL_MONITOR_INFO_2A {
+  LPSTR pName;
+  LPSTR pEnvironment;
+  LPSTR pDLLName;
+} SPOOL_MONITOR_INFO_2A;
+
+typedef struct SPOOL_PROVIDOR_INFO_1W {
+  LPWSTR pName;
+  LPWSTR pEnvironment;
+  LPWSTR pDLLName;
+} SPOOL_PROVIDOR_INFO_1W;
+
+typedef struct SPOOL_PROVIDOR_INFO_1A {
+  LPSTR pName;
+  LPSTR pEnvironment;
+  LPSTR pDLLName;
+} SPOOL_PROVIDOR_INFO_1A;
+
+static RTL_CRITICAL_SECTION g_spool_dyn_lock = RTL_CRITICAL_SECTION_INIT;
+static SPOOL_CONN *g_spool_conns;
+static SPOOL_DYN_PORT *g_spool_ports;
+static SPOOL_DYN_MONITOR *g_spool_monitors;
+static SPOOL_DYN_PROVIDER *g_spool_providers;
+
+static BOOL spool_is_builtin_port(LPCWSTR port)
+{
+  return !_wcsicmp(port, L"PORTPROMPT:") ||
+         !_wcsicmp(port, L"nul:") ||
+         !_wcsicmp(port, L"FILE:") ||
+         !_wcsicmp(port, L"LPT1:") ||
+         !_wcsicmp(port, L"COM1:");
+}
+
+static BOOL spool_is_known_monitor(LPCWSTR monitor)
+{
+  if (!monitor || !*monitor) {
+    return FALSE;
+  }
+
+  if (!_wcsicmp(monitor, L"Local Port") ||
+      !_wcsicmp(monitor, L"Standard TCP/IP Port")) {
+    return TRUE;
+  }
+
+  BOOL found = FALSE;
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_MONITOR *m = g_spool_monitors; m; m = m->Next) {
+    if (!_wcsicmp(m->Name, monitor)) {
+      found = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+  return found;
+}
+
+static BOOL spool_add_connection(LPCWSTR name)
+{
+  if (!name || !*name) {
+    return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  }
+
+  if (SpoolFindPrinter(name) < 0 && !(name[0] == L'\\' && name[1] == L'\\')) {
+    return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  }
+
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_CONN *c = g_spool_conns; c; c = c->Next) {
+    if (!_wcsicmp(c->Name, name)) {
+      RtlLeaveCriticalSection(&g_spool_dyn_lock);
+      return TRUE;
+    }
+  }
+
+  SPOOL_CONN *node = SpoolAlloc(sizeof(*node));
+  if (!node) {
+    RtlLeaveCriticalSection(&g_spool_dyn_lock);
+    return SpoolFail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  lstrcpynW(node->Name, name, RTL_NUMBER_OF(node->Name));
+  node->Next = g_spool_conns;
+  g_spool_conns = node;
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+  return TRUE;
+}
+
 DECLSPEC_EXPORT BOOL WINAPI AddPrinterConnectionW(LPWSTR name)
 {
-    return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  return spool_add_connection(name);
 }
 
 DECLSPEC_EXPORT BOOL WINAPI AddPrinterConnectionA(LPSTR name)
 {
+  if (!name || !*name) {
     return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  }
+
+  PWSTR wide = SpoolToWide(name);
+  if (!wide) {
+    return SpoolFail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  BOOL ok = AddPrinterConnectionW(wide);
+  DWORD err = GetLastError();
+  SpoolFree(wide);
+  SetLastError(err);
+  return ok;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI AddPrinterConnection2W(HWND window, LPCWSTR name, DWORD level, PVOID info)
+DWORD SpoolDynamicAddPort(PCWSTR port, PCWSTR monitor)
 {
+  if (!port || !*port) {
+    return ERROR_INVALID_NAME;
+  }
+
+  if (spool_is_builtin_port(port)) {
+    return ERROR_ALREADY_EXISTS;
+  }
+
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_PORT *p = g_spool_ports; p; p = p->Next) {
+    if (!_wcsicmp(p->Name, port)) {
+      RtlLeaveCriticalSection(&g_spool_dyn_lock);
+      return ERROR_ALREADY_EXISTS;
+    }
+  }
+
+  SPOOL_DYN_PORT *node = SpoolAlloc(sizeof(*node));
+  if (!node) {
+    RtlLeaveCriticalSection(&g_spool_dyn_lock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  lstrcpynW(node->Name, port, RTL_NUMBER_OF(node->Name));
+  lstrcpynW(
+    node->Monitor,
+    monitor && *monitor ? monitor : L"Local Port",
+    RTL_NUMBER_OF(node->Monitor)
+  );
+  node->Next = g_spool_ports;
+  g_spool_ports = node;
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+  return ERROR_SUCCESS;
+}
+
+DWORD SpoolDynamicDeletePort(PCWSTR port)
+{
+  if (!port || !*port) {
+    return ERROR_UNKNOWN_PORT;
+  }
+
+  if (spool_is_builtin_port(port)) {
+    return ERROR_BUSY;
+  }
+
+  BOOL removed = FALSE;
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_PORT **pp = &g_spool_ports; *pp; pp = &(*pp)->Next) {
+    if (!_wcsicmp((*pp)->Name, port)) {
+      SPOOL_DYN_PORT *victim = *pp;
+      *pp = victim->Next;
+      SpoolFree(victim);
+      removed = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+
+  return removed ? ERROR_SUCCESS : ERROR_UNKNOWN_PORT;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI AddPrinterConnection2W(
+  HWND window,
+  LPCWSTR name,
+  DWORD level,
+  PVOID info
+) {
+  (void)window;
+  if (!name || !*name) {
     return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  }
+
+  if (level != 1) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!info) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  return spool_add_connection(name);
 }
 
 /* the ANSI form is not implemented by windows either. */
@@ -479,17 +708,70 @@ DECLSPEC_EXPORT BOOL WINAPI AddPrinterConnection2A(HWND window, LPCSTR name, DWO
 
 DECLSPEC_EXPORT BOOL WINAPI DeletePrinterConnectionW(LPWSTR name)
 {
+  if (!name || !*name) {
     return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  }
+
+  BOOL removed = FALSE;
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_CONN **pp = &g_spool_conns; *pp; pp = &(*pp)->Next) {
+    if (!_wcsicmp((*pp)->Name, name)) {
+      SPOOL_CONN *victim = *pp;
+      *pp = victim->Next;
+      SpoolFree(victim);
+      removed = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+
+  if (!removed) {
+    return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  }
+
+  return TRUE;
 }
 
 DECLSPEC_EXPORT BOOL WINAPI DeletePrinterConnectionA(LPSTR name)
 {
+  if (!name || !*name) {
     return SpoolFail(ERROR_INVALID_PRINTER_NAME);
+  }
+
+  PWSTR wide = SpoolToWide(name);
+  if (!wide) {
+    return SpoolFail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  BOOL ok = DeletePrinterConnectionW(wide);
+  DWORD err = GetLastError();
+  SpoolFree(wide);
+  SetLastError(err);
+  return ok;
 }
 
 DECLSPEC_EXPORT HANDLE WINAPI ConnectToPrinterDlg(HWND window, DWORD flags)
 {
+  (void)window;
+  if (flags != 0) {
+    SetLastError(ERROR_INVALID_FLAGS);
     return nullptr;
+  }
+
+  int def = SpoolDefaultPrinter();
+  if (def < 0) {
+    SetLastError(ERROR_CANCELLED);
+    return nullptr;
+  }
+
+  const SpoolPrinter *pr = SpoolPrinterAt(def);
+  HANDLE printer = nullptr;
+  if (!pr || !OpenPrinterW((LPWSTR)pr->Name, &printer, nullptr)) {
+    SetLastError(ERROR_CANCELLED);
+    return nullptr;
+  }
+
+  return printer;
 }
 
 /* ------------------------------------------------------------------ drivers */
@@ -548,75 +830,371 @@ DECLSPEC_EXPORT BOOL WINAPI DeletePrinterDriverExA(LPSTR name, LPSTR environment
 
 /* ------------------------------------------------------------------ ports, monitors, processors, providers */
 
-DECLSPEC_EXPORT BOOL WINAPI AddPortW(LPWSTR name, HWND window, LPWSTR monitor)
-{
+DECLSPEC_EXPORT BOOL WINAPI AddPortW(
+  LPWSTR name,
+  HWND window,
+  LPWSTR monitor
+) {
+  (void)name;
+  (void)window;
+  if (!spool_is_known_monitor(monitor)) {
     return SpoolFail(ERROR_UNKNOWN_PRINT_MONITOR);
+  }
+
+  return SpoolFail(ERROR_CANCELLED);
 }
 
-DECLSPEC_EXPORT BOOL WINAPI AddPortA(LPSTR name, HWND window, LPSTR monitor)
-{
+DECLSPEC_EXPORT BOOL WINAPI AddPortA(
+  LPSTR name,
+  HWND window,
+  LPSTR monitor
+) {
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wmon = monitor ? SpoolToWide(monitor) : nullptr;
+  BOOL ok = AddPortW(wname, window, wmon);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wmon);
+  SetLastError(err);
+  return ok;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI AddPortExW(
+  LPWSTR name,
+  DWORD level,
+  LPBYTE buffer,
+  LPWSTR monitor
+) {
+  (void)name;
+  if (level != 1) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!buffer) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  if (!spool_is_known_monitor(monitor)) {
     return SpoolFail(ERROR_UNKNOWN_PRINT_MONITOR);
+  }
+
+  const PORT_INFO_1W *pi = (const PORT_INFO_1W *)buffer;
+  DWORD err = SpoolDynamicAddPort(pi->pName, monitor);
+  if (err != ERROR_SUCCESS) {
+    return SpoolFail(err);
+  }
+
+  return TRUE;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI AddPortExW(LPWSTR name, DWORD level, LPBYTE buffer, LPWSTR monitor)
-{
+DECLSPEC_EXPORT BOOL WINAPI AddPortExA(
+  LPSTR name,
+  DWORD level,
+  LPBYTE buffer,
+  LPSTR monitor
+) {
+  if (level != 1) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!buffer) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  const SPOOL_PORT_INFO_1A *pia = (const SPOOL_PORT_INFO_1A *)buffer;
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wport = pia->pName ? SpoolToWide(pia->pName) : nullptr;
+  PWSTR wmon = monitor ? SpoolToWide(monitor) : nullptr;
+  PORT_INFO_1W piw = {wport};
+  BOOL ok = AddPortExW(wname, level, (LPBYTE)&piw, wmon);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wport);
+  SpoolFree(wmon);
+  SetLastError(err);
+  return ok;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI ConfigurePortW(
+  LPWSTR name,
+  HWND window,
+  LPWSTR port
+) {
+  (void)name;
+  (void)window;
+  if (!port || !*port) {
+    return SpoolFail(ERROR_UNKNOWN_PORT);
+  }
+
+  if (spool_is_builtin_port(port)) {
+    return TRUE;
+  }
+
+  BOOL found = FALSE;
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_PORT *p = g_spool_ports; p; p = p->Next) {
+    if (!_wcsicmp(p->Name, port)) {
+      found = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+
+  if (!found) {
+    return SpoolFail(ERROR_UNKNOWN_PORT);
+  }
+
+  return TRUE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI ConfigurePortA(
+  LPSTR name,
+  HWND window,
+  LPSTR port
+) {
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wport = port ? SpoolToWide(port) : nullptr;
+  BOOL ok = ConfigurePortW(wname, window, wport);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wport);
+  SetLastError(err);
+  return ok;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI DeletePortW(
+  LPWSTR name,
+  HWND window,
+  LPWSTR port
+) {
+  (void)name;
+  (void)window;
+  DWORD err = SpoolDynamicDeletePort(port);
+  if (err != ERROR_SUCCESS) {
+    return SpoolFail(err);
+  }
+
+  return TRUE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI DeletePortA(
+  LPSTR name,
+  HWND window,
+  LPSTR port
+) {
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wport = port ? SpoolToWide(port) : nullptr;
+  BOOL ok = DeletePortW(wname, window, wport);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wport);
+  SetLastError(err);
+  return ok;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI SetPortW(
+  LPWSTR name,
+  LPWSTR port,
+  DWORD level,
+  LPBYTE info
+) {
+  (void)name;
+  if (level != 3) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!info || !port || !*port) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  const SPOOL_PORT_INFO_3W *pi = (const SPOOL_PORT_INFO_3W *)info;
+  if (spool_is_builtin_port(port)) {
+    return TRUE;
+  }
+
+  BOOL found = FALSE;
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_PORT *p = g_spool_ports; p; p = p->Next) {
+    if (!_wcsicmp(p->Name, port)) {
+      p->Status = pi->dwStatus;
+      p->Severity = pi->dwSeverity;
+      if (pi->pszStatus) {
+        lstrcpynW(p->StatusText, pi->pszStatus, RTL_NUMBER_OF(p->StatusText));
+      }
+      else {
+        p->StatusText[0] = 0;
+      }
+
+      found = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+
+  if (!found) {
+    return SpoolFail(ERROR_UNKNOWN_PORT);
+  }
+
+  return TRUE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI SetPortA(
+  LPSTR name,
+  LPSTR port,
+  DWORD level,
+  LPBYTE info
+) {
+  if (level != 3) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!info || !port || !*port) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  const SPOOL_PORT_INFO_3A *pia = (const SPOOL_PORT_INFO_3A *)info;
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wport = SpoolToWide(port);
+  PWSTR wstatus = pia->pszStatus ? SpoolToWide(pia->pszStatus) : nullptr;
+  SPOOL_PORT_INFO_3W piw = {pia->dwStatus, wstatus, pia->dwSeverity};
+  BOOL ok = SetPortW(wname, wport, level, (LPBYTE)&piw);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wport);
+  SpoolFree(wstatus);
+  SetLastError(err);
+  return ok;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI AddMonitorW(
+  LPWSTR name,
+  DWORD level,
+  LPBYTE info
+) {
+  (void)name;
+  if (level != 2) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!info) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  const SPOOL_MONITOR_INFO_2W *mi = (const SPOOL_MONITOR_INFO_2W *)info;
+  if (!mi->pName || !*mi->pName || !mi->pDLLName || !*mi->pDLLName) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  if (!SpoolCheckEnvironmentW(mi->pEnvironment)) {
+    return FALSE;
+  }
+
+  if (spool_is_known_monitor(mi->pName)) {
+    return SpoolFail(3006u);
+  }
+
+  SPOOL_DYN_MONITOR *node = SpoolAlloc(sizeof(*node));
+  if (!node) {
+    return SpoolFail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  lstrcpynW(node->Name, mi->pName, RTL_NUMBER_OF(node->Name));
+  lstrcpynW(
+    node->Environment,
+    mi->pEnvironment ? mi->pEnvironment : SpoolNativeEnvironment(),
+    RTL_NUMBER_OF(node->Environment)
+  );
+  lstrcpynW(node->DllName, mi->pDLLName, RTL_NUMBER_OF(node->DllName));
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  node->Next = g_spool_monitors;
+  g_spool_monitors = node;
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+  return TRUE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI AddMonitorA(
+  LPSTR name,
+  DWORD level,
+  LPBYTE info
+) {
+  if (level != 2) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!info) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  const SPOOL_MONITOR_INFO_2A *mia = (const SPOOL_MONITOR_INFO_2A *)info;
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wmon = mia->pName ? SpoolToWide(mia->pName) : nullptr;
+  PWSTR wenv = mia->pEnvironment ? SpoolToWide(mia->pEnvironment) : nullptr;
+  PWSTR wdll = mia->pDLLName ? SpoolToWide(mia->pDLLName) : nullptr;
+  SPOOL_MONITOR_INFO_2W miw = {wmon, wenv, wdll};
+  BOOL ok = AddMonitorW(wname, level, (LPBYTE)&miw);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wmon);
+  SpoolFree(wenv);
+  SpoolFree(wdll);
+  SetLastError(err);
+  return ok;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI DeleteMonitorW(
+  LPWSTR name,
+  LPWSTR environment,
+  LPWSTR monitor
+) {
+  (void)name;
+  if (!SpoolCheckEnvironmentW(environment)) {
+    return FALSE;
+  }
+
+  if (!monitor || !*monitor) {
     return SpoolFail(ERROR_UNKNOWN_PRINT_MONITOR);
-}
+  }
 
-DECLSPEC_EXPORT BOOL WINAPI AddPortExA(LPSTR name, DWORD level, LPBYTE buffer, LPSTR monitor)
-{
+  if (!_wcsicmp(monitor, L"Local Port") ||
+      !_wcsicmp(monitor, L"Standard TCP/IP Port")) {
+    return SpoolFail(ERROR_BUSY);
+  }
+
+  BOOL removed = FALSE;
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_MONITOR **pp = &g_spool_monitors; *pp; pp = &(*pp)->Next) {
+    if (!_wcsicmp((*pp)->Name, monitor)) {
+      SPOOL_DYN_MONITOR *victim = *pp;
+      *pp = victim->Next;
+      SpoolFree(victim);
+      removed = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+
+  if (!removed) {
     return SpoolFail(ERROR_UNKNOWN_PRINT_MONITOR);
+  }
+
+  return TRUE;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI ConfigurePortW(LPWSTR name, HWND window, LPWSTR port)
-{
-    return SpoolFail(ERROR_UNKNOWN_PORT);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI ConfigurePortA(LPSTR name, HWND window, LPSTR port)
-{
-    return SpoolFail(ERROR_UNKNOWN_PORT);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI DeletePortW(LPWSTR name, HWND window, LPWSTR port)
-{
-    return SpoolFail(ERROR_UNKNOWN_PORT);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI DeletePortA(LPSTR name, HWND window, LPSTR port)
-{
-    return SpoolFail(ERROR_UNKNOWN_PORT);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI SetPortW(LPWSTR name, LPWSTR port, DWORD level, LPBYTE info)
-{
-    return SpoolFail(ERROR_UNKNOWN_PORT);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI SetPortA(LPSTR name, LPSTR port, DWORD level, LPBYTE info)
-{
-    return SpoolFail(ERROR_UNKNOWN_PORT);
-}
-
-/* monitors, processors and providers name a DLL that would have to be in a spool directory. */
-DECLSPEC_EXPORT BOOL WINAPI AddMonitorW(LPWSTR name, DWORD level, LPBYTE info)
-{
-    return SpoolFail(level == 2 ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_LEVEL);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI AddMonitorA(LPSTR name, DWORD level, LPBYTE info)
-{
-    return SpoolFail(level == 2 ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_LEVEL);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI DeleteMonitorW(LPWSTR name, LPWSTR environment, LPWSTR monitor)
-{
-    return SpoolFail(ERROR_UNKNOWN_PRINT_MONITOR);
-}
-
-DECLSPEC_EXPORT BOOL WINAPI DeleteMonitorA(LPSTR name, LPSTR environment, LPSTR monitor)
-{
-    return SpoolFail(ERROR_UNKNOWN_PRINT_MONITOR);
+DECLSPEC_EXPORT BOOL WINAPI DeleteMonitorA(
+  LPSTR name,
+  LPSTR environment,
+  LPSTR monitor
+) {
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wenv = environment ? SpoolToWide(environment) : nullptr;
+  PWSTR wmon = monitor ? SpoolToWide(monitor) : nullptr;
+  BOOL ok = DeleteMonitorW(wname, wenv, wmon);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wenv);
+  SpoolFree(wmon);
+  SetLastError(err);
+  return ok;
 }
 
 DECLSPEC_EXPORT BOOL WINAPI AddPrintProcessorW(LPWSTR name, LPWSTR environment, LPWSTR path,
@@ -640,24 +1218,134 @@ DECLSPEC_EXPORT BOOL WINAPI DeletePrintProcessorA(LPSTR name, LPSTR environment,
     return SpoolCheckEnvironmentA(environment) && SpoolFail(ERROR_UNKNOWN_PRINTPROCESSOR);
 }
 
-DECLSPEC_EXPORT BOOL WINAPI AddPrintProvidorW(LPWSTR name, DWORD level, LPBYTE info)
-{
-    return SpoolFail(ERROR_FILE_NOT_FOUND);
+DECLSPEC_EXPORT BOOL WINAPI AddPrintProvidorW(
+  LPWSTR name,
+  DWORD level,
+  LPBYTE info
+) {
+  (void)name;
+  if (level != 1 && level != 2) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!info) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  const SPOOL_PROVIDOR_INFO_1W *pi = (const SPOOL_PROVIDOR_INFO_1W *)info;
+  if (!pi->pName || !*pi->pName || !pi->pDLLName || !*pi->pDLLName) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  if (!SpoolCheckEnvironmentW(pi->pEnvironment)) {
+    return FALSE;
+  }
+
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_PROVIDER *p = g_spool_providers; p; p = p->Next) {
+    if (!_wcsicmp(p->Name, pi->pName)) {
+      RtlLeaveCriticalSection(&g_spool_dyn_lock);
+      return SpoolFail(ERROR_ALREADY_EXISTS);
+    }
+  }
+
+  SPOOL_DYN_PROVIDER *node = SpoolAlloc(sizeof(*node));
+  if (!node) {
+    RtlLeaveCriticalSection(&g_spool_dyn_lock);
+    return SpoolFail(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  lstrcpynW(node->Name, pi->pName, RTL_NUMBER_OF(node->Name));
+  lstrcpynW(
+    node->Environment,
+    pi->pEnvironment ? pi->pEnvironment : SpoolNativeEnvironment(),
+    RTL_NUMBER_OF(node->Environment)
+  );
+  lstrcpynW(node->DllName, pi->pDLLName, RTL_NUMBER_OF(node->DllName));
+  node->Next = g_spool_providers;
+  g_spool_providers = node;
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+  return TRUE;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI AddPrintProvidorA(LPSTR name, DWORD level, LPBYTE info)
-{
-    return SpoolFail(ERROR_FILE_NOT_FOUND);
+DECLSPEC_EXPORT BOOL WINAPI AddPrintProvidorA(
+  LPSTR name,
+  DWORD level,
+  LPBYTE info
+) {
+  if (level != 1 && level != 2) {
+    return SpoolFail(ERROR_INVALID_LEVEL);
+  }
+
+  if (!info) {
+    return SpoolFail(ERROR_INVALID_PARAMETER);
+  }
+
+  const SPOOL_PROVIDOR_INFO_1A *pia = (const SPOOL_PROVIDOR_INFO_1A *)info;
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wprov = pia->pName ? SpoolToWide(pia->pName) : nullptr;
+  PWSTR wenv = pia->pEnvironment ? SpoolToWide(pia->pEnvironment) : nullptr;
+  PWSTR wdll = pia->pDLLName ? SpoolToWide(pia->pDLLName) : nullptr;
+  SPOOL_PROVIDOR_INFO_1W piw = {wprov, wenv, wdll};
+  BOOL ok = AddPrintProvidorW(wname, level, (LPBYTE)&piw);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wprov);
+  SpoolFree(wenv);
+  SpoolFree(wdll);
+  SetLastError(err);
+  return ok;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI DeletePrintProvidorW(LPWSTR name, LPWSTR environment, LPWSTR provider)
-{
+DECLSPEC_EXPORT BOOL WINAPI DeletePrintProvidorW(
+  LPWSTR name,
+  LPWSTR environment,
+  LPWSTR provider
+) {
+  (void)name;
+  if (!SpoolCheckEnvironmentW(environment)) {
+    return FALSE;
+  }
+
+  if (!provider || !*provider) {
+    return SpoolFail(ERROR_INVALID_NAME);
+  }
+
+  BOOL removed = FALSE;
+  RtlEnterCriticalSection(&g_spool_dyn_lock);
+  for (SPOOL_DYN_PROVIDER **pp = &g_spool_providers; *pp; pp = &(*pp)->Next) {
+    if (!_wcsicmp((*pp)->Name, provider)) {
+      SPOOL_DYN_PROVIDER *victim = *pp;
+      *pp = victim->Next;
+      SpoolFree(victim);
+      removed = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_spool_dyn_lock);
+
+  if (!removed) {
     return SpoolFail(ERROR_FILE_NOT_FOUND);
+  }
+
+  return TRUE;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI DeletePrintProvidorA(LPSTR name, LPSTR environment, LPSTR provider)
-{
-    return SpoolFail(ERROR_FILE_NOT_FOUND);
+DECLSPEC_EXPORT BOOL WINAPI DeletePrintProvidorA(
+  LPSTR name,
+  LPSTR environment,
+  LPSTR provider
+) {
+  PWSTR wname = name ? SpoolToWide(name) : nullptr;
+  PWSTR wenv = environment ? SpoolToWide(environment) : nullptr;
+  PWSTR wprov = provider ? SpoolToWide(provider) : nullptr;
+  BOOL ok = DeletePrintProvidorW(wname, wenv, wprov);
+  DWORD err = GetLastError();
+  SpoolFree(wname);
+  SpoolFree(wenv);
+  SpoolFree(wprov);
+  SetLastError(err);
+  return ok;
 }
 
 /* ------------------------------------------------------------------ execution context */

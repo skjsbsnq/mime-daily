@@ -27,3 +27,17 @@ EXPORTS
     DsUnBindW @117
     DsWriteAccountSpnA @121
     DsWriteAccountSpnW @122
+    DsBindWithSpnExWWorker @15
+    DsCrackNamesWWorker @22
+    DsFreeDomainControllerInfoWWorker @35
+    DsFreeNameResultWWorker @38
+    DsFreeNgcKeyWorker @40
+    DsFreePasswordCredentials @41
+    DsFreePasswordCredentialsWorker @42
+    DsGetDomainControllerInfoWWorker @52
+    DsMakePasswordCredentialsW @77
+    DsMakePasswordCredentialsWWorker @78
+    DsReadNgcKeyWWorker @90
+    DsUnBindWWorker @118
+    DsWriteNgcKeyW @124
+    DsWriteNgcKeyWWorker @125

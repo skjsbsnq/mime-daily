@@ -109,9 +109,26 @@ DDRAWAPI HRESULT WINAPI DirectDrawEnumerateW(LPDDENUMCALLBACKW callback, LPVOID 
     return callback ? DDERR_UNSUPPORTED : DDERR_INVALIDPARAMS;
 }
 
-DDRAWAPI HRESULT WINAPI DirectDrawEnumerateExW(LPDDENUMCALLBACKEXW callback, LPVOID context, DWORD flags)
+DDRAWAPI HRESULT WINAPI DirectDrawEnumerateExW(
+  LPDDENUMCALLBACKEXW callback,
+  LPVOID context,
+  DWORD flags
+)
 {
-    return DDERR_UNSUPPORTED;
+  if (
+    !callback ||
+    (flags & ~(
+      DDENUM_ATTACHEDSECONDARYDEVICES |
+      DDENUM_DETACHEDSECONDARYDEVICES |
+      DDENUM_NONDISPLAYDEVICES
+    ))
+  )
+    return DDERR_INVALIDPARAMS;
+
+  WCHAR description[] = L"Primary Display Driver";
+  WCHAR name[] = L"display";
+  callback(nullptr, description, name, context, nullptr);
+  return DD_OK;
 }
 
 /* ------------------------------------------------------------------ class objects */
@@ -238,45 +255,330 @@ void WINAPI ReleaseDDThreadLock(void)
     RtlLeaveCriticalSection(&DdLock);
 }
 
-/* setup and driver hooks for other system components, which mime's do not use. */
+typedef struct DSOUND_HOOK {
+  HWND window;
+  void *proc;
+  DWORD pid;
+} DSOUND_HOOK;
+
+typedef struct SPECIAL_CASE {
+  DDPIXELFORMAT src;
+  DDPIXELFORMAT dst;
+  void *fn;
+  DWORD flags;
+} SPECIAL_CASE;
+
+static DSOUND_HOOK g_dsound_hooks[16];
+static SPECIAL_CASE g_special_cases[32];
+static UINT g_special_case_count;
+static HANDLE g_ole_thunk_handle;
+
+static DDRAW *find_ddraw_locked(void *ptr)
+{
+  if (!ptr)
+    return nullptr;
+
+  for (LIST_ENTRY *o = DdObjects.Flink; o != &DdObjects; o = o->Flink) {
+    DDRAW *dd = CONTAINING_RECORD(o, DDRAW, links);
+    if (
+      ptr == dd ||
+      ptr == &dd->iface1 ||
+      ptr == &dd->iface2 ||
+      ptr == &dd->iface4 ||
+      ptr == &dd->iface7
+    )
+      return dd;
+  }
+  return nullptr;
+}
+
+static DDSURF *find_surface_locked(void *ptr)
+{
+  if (!ptr)
+    return nullptr;
+
+  for (LIST_ENTRY *o = DdObjects.Flink; o != &DdObjects; o = o->Flink) {
+    DDRAW *dd = CONTAINING_RECORD(o, DDRAW, links);
+    for (LIST_ENTRY *e = dd->surfaces.Flink; e != &dd->surfaces; e = e->Flink) {
+      DDSURF *s = CONTAINING_RECORD(e, DDSURF, links);
+      if (
+        ptr == s ||
+        ptr == &s->iface1 ||
+        ptr == &s->iface2 ||
+        ptr == &s->iface3 ||
+        ptr == &s->iface4 ||
+        ptr == &s->iface7
+      )
+        return s;
+    }
+  }
+  return nullptr;
+}
+
 HRESULT WINAPI CompleteCreateSysmemSurface(void *surface)
 {
-    return DDERR_UNSUPPORTED;
+  if (!surface)
+    return DDERR_INVALIDPARAMS;
+
+  DdEnter();
+  DDSURF *s = find_surface_locked(surface);
+  if (!s)
+    return DdLeave(DDERR_INVALIDOBJECT);
+
+  if (s->memory) {
+    s->sysmem_requested = TRUE;
+    return DdLeave(DD_OK);
+  }
+
+  if (!s->bytes)
+    return DdLeave(DDERR_INVALIDPARAMS);
+
+  DDMEM *mem = HeapAlloc(GetProcessHeap(), 0, sizeof(*mem));
+  if (!mem)
+    return DdLeave(DDERR_OUTOFMEMORY);
+
+  BYTE *base = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, s->bytes);
+  if (!base) {
+    HeapFree(GetProcessHeap(), 0, mem);
+    return DdLeave(DDERR_OUTOFMEMORY);
+  }
+
+  mem->ref = 1;
+  mem->base = base;
+  s->mem = mem;
+  s->memory = base;
+  s->sysmem_requested = TRUE;
+  return DdLeave(DD_OK);
 }
 
+/* dp2 opcodes and payload sizes match Windows ddraw.dll. */
 HRESULT WINAPI D3DParseUnknownCommand(void *command, void **next)
 {
-    return DDERR_UNSUPPORTED;
+  if (!command || !next)
+    return DDERR_INVALIDPARAMS;
+
+  *next = command;
+  const BYTE *p = (const BYTE *)command;
+  BYTE op = p[0];
+  WORD count = *(const WORD *)(p + 2);
+
+  switch (op) {
+    case 4:
+    case 5:
+    case 6:
+    case 7:
+    case 9:
+    case 10:
+    case 11:
+    case 12:
+    case 14:
+      return (HRESULT)0x88760BB8;
+
+    case 13:
+      *next = (void *)(p + 4 + (SIZE_T)count * p[1]);
+      return DD_OK;
+
+    case 28:
+      *next = (void *)(p + 4 + (SIZE_T)count * 16);
+      return DD_OK;
+
+    case 29:
+      *next = (void *)(p + 4 + (SIZE_T)count * 8);
+      return DD_OK;
+
+    default:
+      return E_FAIL;
+  }
 }
 
-HRESULT WINAPI DDGetAttachedSurfaceLcl(void *surface, void *caps, void **attached)
+HRESULT WINAPI DDGetAttachedSurfaceLcl(
+  void *surface,
+  void *caps_in,
+  void **attached
+)
 {
-    return DDERR_UNSUPPORTED;
+  if (!surface || !caps_in || !attached)
+    return DDERR_INVALIDPARAMS;
+  *attached = nullptr;
+
+  DdEnter();
+  DDSURF *s = find_surface_locked(surface);
+  if (!s)
+    return DdLeave(DDERR_INVALIDOBJECT);
+  if (s->lost)
+    return DdLeave(DDERR_SURFACELOST);
+
+  DDSCAPS2 want = *(const DDSCAPS2 *)caps_in;
+  for (LIST_ENTRY *e = s->attached.Flink; e != &s->attached; e = e->Flink) {
+    DDSURF *a = CONTAINING_RECORD(e, DDATTACH, links)->surface;
+    const DDSCAPS2 *c = &a->desc.ddsCaps;
+    BOOL any =
+      (want.dwCaps & c->dwCaps) ||
+      (want.dwCaps2 & c->dwCaps2) ||
+      (want.dwCaps3 & c->dwCaps3) ||
+      (want.dwCaps4 & c->dwCaps4);
+    BOOL all =
+      (want.dwCaps & c->dwCaps) == want.dwCaps &&
+      (want.dwCaps2 & c->dwCaps2) == want.dwCaps2 &&
+      (want.dwCaps3 & c->dwCaps3) == want.dwCaps3 &&
+      (want.dwCaps4 & c->dwCaps4) == want.dwCaps4;
+    if (any && all) {
+      *attached = a;
+      return DdLeave(DD_OK);
+    }
+  }
+  return DdLeave(DDERR_NOTFOUND);
 }
 
 HRESULT WINAPI DDInternalLock(void *surface, void **bits)
 {
-    return DDERR_UNSUPPORTED;
+  if (bits)
+    *bits = nullptr;
+  if (!surface)
+    return DDERR_INVALIDPARAMS;
+
+  DdEnter();
+  DDSURF *s = find_surface_locked(surface);
+  if (!s)
+    return DdLeave(DDERR_INVALIDOBJECT);
+  if (s->lost || !s->memory)
+    return DdLeave(DDERR_SURFACELOST);
+  if (s->usage)
+    return DdLeave(DDERR_SURFACEBUSY);
+
+  DdSurfSync(s);
+  s->usage++;
+  if (bits)
+    *bits = s->memory;
+  return DdLeave(DD_OK);
 }
 
 HRESULT WINAPI DDInternalUnlock(void *surface)
 {
-    return DDERR_UNSUPPORTED;
+  if (!surface)
+    return DDERR_INVALIDPARAMS;
+
+  DdEnter();
+  DDSURF *s = find_surface_locked(surface);
+  if (!s)
+    return DdLeave(DDERR_INVALIDOBJECT);
+  if (!s->usage)
+    return DdLeave(DDERR_NOTLOCKED);
+
+  s->usage--;
+  if (s->uniqueness) {
+    s->uniqueness++;
+    if (!s->uniqueness)
+      s->uniqueness = 1;
+  }
+
+  RECT full = {0, 0, (LONG)s->desc.dwWidth, (LONG)s->desc.dwHeight};
+  DdSurfWritten(s, &full);
+  return DdLeave(s->lost ? DDERR_SURFACELOST : DD_OK);
 }
 
 HRESULT WINAPI DSoundHelp(HWND window, void *proc, DWORD pid)
 {
-    return DD_OK;
+  if (!window)
+    return DDERR_INVALIDPARAMS;
+  if (!pid)
+    pid = GetCurrentProcessId();
+
+  DdEnter();
+  UINT free_slot = RTL_NUMBER_OF(g_dsound_hooks);
+  for (UINT i = 0; i < RTL_NUMBER_OF(g_dsound_hooks); i++) {
+    DSOUND_HOOK *h = &g_dsound_hooks[i];
+    if (h->window == window && h->pid == pid) {
+      if (!proc) {
+        h->window = nullptr;
+        h->proc = nullptr;
+        h->pid = 0;
+      }
+      else {
+        h->proc = proc;
+      }
+      return DdLeave(DD_OK);
+    }
+    if (!h->window && free_slot == RTL_NUMBER_OF(g_dsound_hooks))
+      free_slot = i;
+  }
+
+  if (!proc)
+    return DdLeave(DD_OK);
+
+  if (free_slot == RTL_NUMBER_OF(g_dsound_hooks))
+    return DdLeave(DDERR_OUTOFMEMORY);
+
+  g_dsound_hooks[free_slot] = (DSOUND_HOOK){window, proc, pid};
+  return DdLeave(DD_OK);
 }
 
-void *WINAPI GetDDSurfaceLocal(void *ddraw, DWORD handle, void *unused)
+void *WINAPI GetDDSurfaceLocal(void *ddraw, DWORD handle, void *is_new)
 {
+  if (is_new)
+    *(BOOL *)is_new = FALSE;
+  if (!ddraw || !handle)
     return nullptr;
+
+  DdEnter();
+  DDRAW *dd = find_ddraw_locked(ddraw);
+  DDSURF *found = nullptr;
+  if (dd) {
+    DWORD idx = 1;
+    for (
+      LIST_ENTRY *e = dd->surfaces.Flink;
+      e != &dd->surfaces;
+      e = e->Flink, idx++
+    ) {
+      DDSURF *s = CONTAINING_RECORD(e, DDSURF, links);
+      if (idx == handle || (DWORD)(ULONG_PTR)s == handle) {
+        found = s;
+        break;
+      }
+    }
+  }
+  DdLeave(DD_OK);
+  return found;
 }
 
 ULONG_PTR WINAPI GetOLEThunkData(int index)
 {
-    return 0;
+  switch (index) {
+    case 1:
+      return (ULONG_PTR)__atomic_load_n(&g_locks, __ATOMIC_ACQUIRE);
+
+    case 2: {
+      DdEnter();
+      ULONG_PTR first = IsListEmpty(&DdObjects)
+        ? 0
+        : (ULONG_PTR)CONTAINING_RECORD(DdObjects.Flink, DDRAW, links);
+      DdLeave(DD_OK);
+      return first;
+    }
+
+    case 3:
+      return (ULONG_PTR)DdModule;
+
+    case 4:
+      return 0;
+
+    case 5:
+      return (ULONG_PTR)(void *)AcquireDDThreadLock;
+
+    case 6: {
+      HANDLE h = __atomic_exchange_n(
+        &g_ole_thunk_handle,
+        nullptr,
+        __ATOMIC_ACQ_REL
+      );
+      if (h)
+        CloseHandle(h);
+      return 0;
+    }
+
+    default:
+      return 0;
+  }
 }
 
 /* the surface an IDirectDrawSurface dc belongs to, as IDirectDraw4::GetSurfaceFromDC finds it. */
@@ -302,9 +604,40 @@ HRESULT WINAPI GetSurfaceFromDC(HDC dc, LPDIRECTDRAWSURFACE *surface, HDC *devic
     return DdLeave(DDERR_NOTFOUND);
 }
 
-HRESULT WINAPI RegisterSpecialCase(DWORD a, DWORD b, DWORD c, DWORD d)
+HRESULT WINAPI RegisterSpecialCase(
+  const DDPIXELFORMAT *src,
+  const DDPIXELFORMAT *dst,
+  void *fn,
+  DWORD flags
+)
 {
-    return DD_OK;
+  if (!src || !dst || !fn)
+    return DDERR_INVALIDPARAMS;
+  if (
+    src->dwSize != sizeof(DDPIXELFORMAT) ||
+    dst->dwSize != sizeof(DDPIXELFORMAT)
+  )
+    return DDERR_INVALIDPIXELFORMAT;
+
+  DdEnter();
+  for (UINT i = 0; i < g_special_case_count; i++) {
+    SPECIAL_CASE *sc = &g_special_cases[i];
+    if (
+      !memcmp(&sc->src, src, sizeof(*src)) &&
+      !memcmp(&sc->dst, dst, sizeof(*dst))
+    ) {
+      sc->fn = fn;
+      sc->flags = flags;
+      return DdLeave(DD_OK);
+    }
+  }
+
+  if (g_special_case_count >= RTL_NUMBER_OF(g_special_cases))
+    return DdLeave(DDERR_OUTOFMEMORY);
+
+  g_special_cases[g_special_case_count++] =
+    (SPECIAL_CASE){*src, *dst, fn, flags};
+  return DdLeave(DD_OK);
 }
 
 /* shims from the Windows application compatibility database, which mime has none of. */

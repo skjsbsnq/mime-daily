@@ -75,3 +75,4 @@ EXPORTS
     MFUnlockDXGIDeviceManager
     MFUnlockPlatform
     MFUnlockWorkQueue
+    MFGetCallStackTracingWeakReference

@@ -466,14 +466,438 @@ DECLSPEC_EXPORT HRESULT WINAPI SHEmptyRecycleBinA(HWND owner, LPCSTR root, DWORD
     return flags & ~7u ? E_INVALIDARG : E_NOTIMPL;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI SHGetDiskFreeSpaceExW(LPCWSTR directory, ULARGE_INTEGER *free_available,
-                                                  ULARGE_INTEGER *total_bytes, ULARGE_INTEGER *total_free)
+/* shellapi.h packs it to a byte on x86. */
+#ifndef _WIN64
+#pragma pack(push, 1)
+#endif
+typedef struct _SHQUERYRBINFO {
+    DWORD cbSize;
+    __int64 i64Size;
+    __int64 i64NumItems;
+} SHQUERYRBINFO;
+#ifndef _WIN64
+#pragma pack(pop)
+#endif
+
+SHSTDAPI HRESULT WINAPI SHQueryRecycleBinW(LPCWSTR root, SHQUERYRBINFO *info)
 {
-    return GetDiskFreeSpaceExW(directory, free_available, total_bytes, total_free);
+    if (!info || info->cbSize != sizeof(*info))
+        return E_INVALIDARG;
+    info->i64Size = 0;
+    info->i64NumItems = 0;
+    return S_OK;
 }
 
-DECLSPEC_EXPORT BOOL WINAPI SHGetDiskFreeSpaceExA(LPCSTR directory, ULARGE_INTEGER *free_available,
-                                                  ULARGE_INTEGER *total_bytes, ULARGE_INTEGER *total_free)
+SHSTDAPI HRESULT WINAPI SHQueryRecycleBinA(LPCSTR root, SHQUERYRBINFO *info)
 {
-    return GetDiskFreeSpaceExA(directory, free_available, total_bytes, total_free);
+    return SHQueryRecycleBinW(nullptr, info);
+}
+
+SHSTDAPI BOOL WINAPI SHGetDiskFreeSpaceExW(
+  LPCWSTR dir, PULARGE_INTEGER avail, PULARGE_INTEGER total,
+  PULARGE_INTEGER free_bytes)
+{
+  return GetDiskFreeSpaceExW(dir, avail, total, free_bytes);
+}
+
+SHSTDAPI BOOL WINAPI SHGetDiskFreeSpaceExA(
+  LPCSTR dir, PULARGE_INTEGER avail, PULARGE_INTEGER total,
+  PULARGE_INTEGER free_bytes)
+{
+  return GetDiskFreeSpaceExA(dir, avail, total, free_bytes);
+}
+
+SHSTDAPI BOOL WINAPI SHGetDiskFreeSpaceA(
+  LPCSTR dir, PULARGE_INTEGER avail, PULARGE_INTEGER total,
+  PULARGE_INTEGER free_bytes)
+{
+  return GetDiskFreeSpaceExA(dir, avail, total, free_bytes);
+}
+
+SHSTDAPI DWORD WINAPI DoEnvironmentSubstW(LPWSTR src, UINT chars)
+{
+  if (!src || !chars) {
+    return MAKELONG(chars, FALSE);
+  }
+
+  LPWSTR tmp = ShAlloc(chars * sizeof(WCHAR));
+  if (!tmp) {
+    return MAKELONG(chars, FALSE);
+  }
+
+  DWORD need = ExpandEnvironmentStringsW(src, tmp, chars);
+  if (!need || need > chars) {
+    ShFree(tmp);
+    return MAKELONG(chars, FALSE);
+  }
+
+  memcpy(src, tmp, need * sizeof(WCHAR));
+  ShFree(tmp);
+  return MAKELONG(need, TRUE);
+}
+
+SHSTDAPI DWORD WINAPI DoEnvironmentSubstA(LPSTR src, UINT chars)
+{
+  if (!src || !chars) {
+    return MAKELONG(chars, FALSE);
+  }
+
+  LPSTR tmp = ShAlloc(chars);
+  if (!tmp) {
+    return MAKELONG(chars, FALSE);
+  }
+
+  DWORD need = ExpandEnvironmentStringsA(src, tmp, chars);
+  if (!need || need > chars) {
+    ShFree(tmp);
+    return MAKELONG(chars, FALSE);
+  }
+
+  memcpy(src, tmp, need);
+  ShFree(tmp);
+  return MAKELONG(need, TRUE);
+}
+
+SHSTDAPI int WINAPI DriveType(int drive)
+{
+  if (drive < 0 || drive > 25) {
+    return DRIVE_NO_ROOT_DIR;
+  }
+
+  WCHAR root[4] = {(WCHAR)(L'A' + drive), L':', L'\\', 0};
+  return (int)GetDriveTypeW(root);
+}
+
+SHSTDAPI int WINAPI RealDriveType(int drive, BOOL hit_net)
+{
+  return DriveType(drive);
+}
+
+SHSTDAPI HRESULT WINAPI SHGetDriveMedia(PCWSTR drive, DWORD *content)
+{
+  if (!drive || !content) {
+    return E_INVALIDARG;
+  }
+
+  UINT type = GetDriveTypeW(drive);
+  switch (type) {
+    case DRIVE_FIXED:
+    case DRIVE_REMOVABLE:
+    case DRIVE_RAMDISK:
+      *content = 0x00000001u;
+      return S_OK;
+    case DRIVE_CDROM:
+      *content = 0x00000004u;
+      return S_OK;
+    case DRIVE_REMOTE:
+      *content = 0x00000001u;
+      return S_OK;
+    default:
+      *content = 0;
+      return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+  }
+}
+
+SHSTDAPI HRESULT WINAPI SHPathPrepareForWriteW(
+  HWND hwnd, IUnknown *enable_modeless, LPCWSTR path, DWORD flags)
+{
+  if (!path || !path[0]) {
+    return E_INVALIDARG;
+  }
+
+  DWORD attr = GetFileAttributesW(path);
+  if (attr != INVALID_FILE_ATTRIBUTES) {
+    return S_OK;
+  }
+
+  if (flags & 0x00000001u) {
+    int err = SHCreateDirectoryExW(hwnd, path, nullptr);
+    if (err == ERROR_SUCCESS || err == ERROR_ALREADY_EXISTS) {
+      return S_OK;
+    }
+    return HRESULT_FROM_WIN32((DWORD)err);
+  }
+
+  return HRESULT_FROM_WIN32(GetLastError());
+}
+
+SHSTDAPI HRESULT WINAPI SHPathPrepareForWriteA(
+  HWND hwnd, IUnknown *enable_modeless, LPCSTR path, DWORD flags)
+{
+  LPWSTR wide = ShWiden(path);
+  if (path && !wide) {
+    return E_OUTOFMEMORY;
+  }
+
+  HRESULT hr = SHPathPrepareForWriteW(hwnd, enable_modeless, wide, flags);
+  ShFree(wide);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHIsFileAvailableOffline(
+  PCWSTR path, DWORD *status)
+{
+  if (!path) {
+    return E_INVALIDARG;
+  }
+
+  if (status) {
+    *status = 0;
+  }
+
+  DWORD attr = GetFileAttributesW(path);
+  if (attr == INVALID_FILE_ATTRIBUTES) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  return S_OK;
+}
+
+SHSTDAPI BOOL WINAPI Win32DeleteFile(PCWSTR path)
+{
+  if (!path || !path[0]) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  BOOL ok = DeleteFileW(path);
+  if (ok) {
+    SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, path, nullptr);
+  }
+  return ok;
+}
+
+SHSTDAPI BOOL WINAPI Win32CreateDirectory(
+  PCWSTR path, LPSECURITY_ATTRIBUTES sa)
+{
+  if (!path || !path[0]) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  BOOL ok = CreateDirectoryW(path, sa);
+  if (ok) {
+    SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, path, nullptr);
+  }
+  return ok;
+}
+
+SHSTDAPI HRESULT WINAPI StgMakeUniqueName(
+  IStorage *parent, PCWSTR file_spec, DWORD grf_mode, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!parent || !file_spec || !file_spec[0] || !riid) {
+    return E_INVALIDARG;
+  }
+
+  BOOL want_stream = IsEqualIID(riid, &IID_IStream);
+  BOOL want_storage = IsEqualIID(riid, &IID_IStorage);
+  if (!want_stream && !want_storage) {
+    return E_NOINTERFACE;
+  }
+
+  WCHAR name[64];
+  lstrcpynW(name, file_spec, 32);
+  for (UINT i = 0; i < 1000; i++) {
+    WCHAR cand[64];
+    if (i == 0) {
+      lstrcpynW(cand, name, 32);
+    }
+    else {
+      _snwprintf(cand, 32, L"%ls (%u)", name, i + 1);
+      cand[31] = 0;
+    }
+
+    HRESULT hr;
+    if (want_stream) {
+      IStream *stm = nullptr;
+      hr = parent->lpVtbl->CreateStream(parent, cand, grf_mode, 0, 0, &stm);
+      if (SUCCEEDED(hr)) {
+        *ppv = stm;
+        return S_OK;
+      }
+    }
+    else {
+      IStorage *stg = nullptr;
+      hr = parent->lpVtbl->CreateStorage(parent, cand, grf_mode, 0, 0, &stg);
+      if (SUCCEEDED(hr)) {
+        *ppv = stg;
+        return S_OK;
+      }
+    }
+
+    if (hr != STG_E_FILEALREADYEXISTS) {
+      return hr;
+    }
+  }
+
+  return STG_E_FILEALREADYEXISTS;
+}
+
+SHSTDAPI DWORD WINAPI SheChangeDirA(LPSTR path)
+{
+  if (!path || !path[0]) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  return SetCurrentDirectoryA(path) ? ERROR_SUCCESS : GetLastError();
+}
+
+SHSTDAPI DWORD WINAPI SheChangeDirExW(LPWSTR path)
+{
+  if (!path || !path[0]) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (!SetCurrentDirectoryW(path)) {
+    return GetLastError();
+  }
+
+  WCHAR full[MAX_PATH];
+  DWORD n = GetCurrentDirectoryW(MAX_PATH, full);
+  if (n >= 2 && full[1] == L':') {
+    WCHAR env_name[4] = {L'=', full[0], L':', 0};
+    SetEnvironmentVariableW(env_name, full);
+  }
+  return ERROR_SUCCESS;
+}
+
+SHSTDAPI DWORD WINAPI SheGetDirA(DWORD drive, LPSTR buffer)
+{
+  if (!buffer) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (drive == 0) {
+    return GetCurrentDirectoryA(MAX_PATH, buffer) ? ERROR_SUCCESS
+                                                  : GetLastError();
+  }
+
+  if (drive > 26) {
+    return ERROR_INVALID_DRIVE;
+  }
+
+  CHAR env_name[4] = {'=', (CHAR)('A' + drive - 1), ':', 0};
+  DWORD n = GetEnvironmentVariableA(env_name, buffer, MAX_PATH);
+  if (n && n < MAX_PATH) {
+    return ERROR_SUCCESS;
+  }
+
+  buffer[0] = (CHAR)('A' + drive - 1);
+  buffer[1] = ':';
+  buffer[2] = '\\';
+  buffer[3] = 0;
+  return ERROR_SUCCESS;
+}
+
+SHSTDAPI DWORD WINAPI SheSetCurDrive(DWORD drive)
+{
+  if (drive > 25) {
+    return ERROR_INVALID_DRIVE;
+  }
+
+  WCHAR dir[MAX_PATH];
+  WCHAR env_name[4] = {L'=', (WCHAR)(L'A' + drive), L':', 0};
+  DWORD n = GetEnvironmentVariableW(env_name, dir, MAX_PATH);
+  if (!n || n >= MAX_PATH) {
+    dir[0] = (WCHAR)(L'A' + drive);
+    dir[1] = L':';
+    dir[2] = L'\\';
+    dir[3] = 0;
+  }
+
+  return SetCurrentDirectoryW(dir) ? ERROR_SUCCESS : GetLastError();
+}
+
+SHSTDAPI HRESULT WINAPI SHUpdateRecycleBinIcon(void)
+{
+  PIDLIST_ABSOLUTE pidl = nullptr;
+  if (SUCCEEDED(SHGetSpecialFolderLocation(nullptr, CSIDL_BITBUCKET, &pidl)) &&
+      pidl) {
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_IDLIST, pidl, nullptr);
+    ILFree(pidl);
+  }
+  return S_OK;
+}
+
+SHSTDAPI UINT WINAPI CallFileCopyHook(
+  HWND hwnd, UINT func, UINT flags, PCWSTR src_file, DWORD src_att,
+  PCWSTR dst_file, DWORD dst_att, DWORD reserved)
+{
+  if (!src_file || !src_file[0]) {
+    return IDYES;
+  }
+
+  HKEY handlers = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_CLASSES_ROOT, L"Directory\\shellex\\CopyHookHandlers", 0,
+        KEY_ENUMERATE_SUB_KEYS, &handlers) != ERROR_SUCCESS) {
+    return IDYES;
+  }
+
+  WCHAR sub[128];
+  DWORD idx = 0;
+  UINT verdict = IDYES;
+  while (verdict == IDYES) {
+    DWORD sub_len = RTL_NUMBER_OF(sub);
+    if (RegEnumKeyExW(
+          handlers, idx++, sub, &sub_len, nullptr, nullptr, nullptr, nullptr) !=
+        ERROR_SUCCESS) {
+      break;
+    }
+
+    WCHAR clsid_str[64];
+    DWORD bytes = sizeof(clsid_str);
+    if (RegGetValueW(
+          handlers, sub, nullptr, RRF_RT_REG_SZ, nullptr, clsid_str, &bytes) !=
+        ERROR_SUCCESS) {
+      continue;
+    }
+
+    CLSID clsid;
+    if (FAILED(CLSIDFromString(clsid_str, &clsid))) {
+      continue;
+    }
+
+    static const GUID iid_copy_hook_w = {
+      0x000214fc, 0x0000, 0x0000,
+      {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    typedef struct _COPY_HOOK_VTBL {
+      HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+      ULONG(STDMETHODCALLTYPE *AddRef)(void *);
+      ULONG(STDMETHODCALLTYPE *Release)(void *);
+      UINT(STDMETHODCALLTYPE *CopyCallback)(
+        void *, HWND, UINT, UINT, PCWSTR, DWORD, PCWSTR, DWORD);
+    } COPY_HOOK_VTBL;
+    typedef struct _COPY_HOOK_OBJ {
+      const COPY_HOOK_VTBL *lpVtbl;
+    } COPY_HOOK_OBJ;
+
+    COPY_HOOK_OBJ *hook = nullptr;
+    if (SUCCEEDED(CoCreateInstance(
+          &clsid, nullptr, CLSCTX_INPROC_SERVER, &iid_copy_hook_w,
+          (void **)&hook)) &&
+        hook) {
+      UINT res = hook->lpVtbl->CopyCallback(
+        hook, hwnd, func, flags, src_file, src_att, dst_file, dst_att);
+      hook->lpVtbl->Release(hook);
+      if (res != IDYES) {
+        verdict = res;
+      }
+    }
+  }
+
+  RegCloseKey(handlers);
+  return verdict;
+}
+
+SHSTDAPI UINT WINAPI SHELL32_CallFileCopyHooks(
+  HWND hwnd, UINT func, UINT flags, PCWSTR src_file, DWORD src_att,
+  PCWSTR dst_file, DWORD dst_att)
+{
+  return CallFileCopyHook(
+    hwnd, func, flags, src_file, src_att, dst_file, dst_att, 0);
 }

@@ -198,3 +198,182 @@ DECLSPEC_EXPORT HRESULT WINAPI HlinkSimpleNavigateToMoniker(IMoniker *target, LP
     CoTaskMemFree(name);
     return hr;
 }
+
+static const IID IID_IHlinkFrame_ = {
+  0x79eac9c5, 0xbaf9, 0x11ce,
+  {0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b}
+};
+
+typedef struct IHlinkFrameObj IHlinkFrameObj;
+typedef struct IHlinkFrameVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(
+    IHlinkFrameObj *, REFIID, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(IHlinkFrameObj *);
+  ULONG(STDMETHODCALLTYPE *Release)(IHlinkFrameObj *);
+  HRESULT(STDMETHODCALLTYPE *SetBrowseContext)(IHlinkFrameObj *, void *);
+  HRESULT(STDMETHODCALLTYPE *GetBrowseContext)(IHlinkFrameObj *, void **);
+  HRESULT(STDMETHODCALLTYPE *Navigate)(
+    IHlinkFrameObj *, DWORD, LPBC, IBindStatusCallback *, void *);
+  HRESULT(STDMETHODCALLTYPE *OnNavigate)(
+    IHlinkFrameObj *, DWORD, IMoniker *, LPCWSTR, LPCWSTR, ULONG);
+  HRESULT(STDMETHODCALLTYPE *UpdateHlink)(
+    IHlinkFrameObj *, ULONG, IMoniker *, LPCWSTR, LPCWSTR);
+} IHlinkFrameVtbl;
+
+struct IHlinkFrameObj {
+  const IHlinkFrameVtbl *lpVtbl;
+};
+
+static HRESULT hlink_go_dir(IUnknown *unknown, DWORD nav_flag)
+{
+  if (!unknown) {
+    return E_INVALIDARG;
+  }
+
+  IHlinkFrameObj *frame = nullptr;
+  HRESULT hr = unknown->lpVtbl->QueryInterface(
+    unknown, &IID_IHlinkFrame_, (void **)&frame);
+  if (FAILED(hr) || !frame) {
+    return hr;
+  }
+
+  hr = frame->lpVtbl->Navigate(frame, nav_flag, nullptr, nullptr, nullptr);
+  frame->lpVtbl->Release(frame);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI HlinkGoBack(IUnknown *unknown)
+{
+  return hlink_go_dir(unknown, 0x00000001);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI HlinkGoForward(IUnknown *unknown)
+{
+  return hlink_go_dir(unknown, 0x00000002);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI HlinkNavigateMoniker(
+  IUnknown *unknown, IMoniker *moniker)
+{
+  return HlinkSimpleNavigateToMoniker(
+    moniker, nullptr, nullptr, unknown, nullptr, nullptr, 0, 0);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI HlinkNavigateString(
+  IUnknown *unknown, LPCWSTR url)
+{
+  return HlinkSimpleNavigateToString(
+    url, nullptr, nullptr, unknown, nullptr, nullptr, 0, 0);
+}
+
+typedef struct {
+  DWORD dwStructSize;
+  LPSTR lpszLoggedUrlName;
+  SYSTEMTIME StartTime;
+  SYSTEMTIME EndTime;
+  LPSTR lpszExtendedInfo;
+} HIT_LOGGING_INFO_A;
+
+static volatile LONG g_hit_log_count;
+
+DECLSPEC_EXPORT BOOL WINAPI IsLoggingEnabledW(LPCWSTR url)
+{
+  if (!url || !*url) {
+    return FALSE;
+  }
+
+  DWORD enabled = 0;
+  DWORD size = sizeof(enabled);
+  if (!RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        L"EnableHitLogging", RRF_RT_REG_DWORD, nullptr, &enabled, &size)) {
+    return enabled != 0;
+  }
+
+  return FALSE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsLoggingEnabledA(LPCSTR url)
+{
+  if (!url || !*url) {
+    return FALSE;
+  }
+
+  WCHAR buf[260];
+  LPWSTR wide = url_widen_stack(url, buf, ARRAYSIZE(buf));
+  if (!wide) {
+    return FALSE;
+  }
+
+  BOOL res = IsLoggingEnabledW(wide);
+  url_widen_free(wide, buf);
+  return res;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI WriteHitLogging(LPVOID logging_info)
+{
+  HIT_LOGGING_INFO_A *info = (HIT_LOGGING_INFO_A *)logging_info;
+  if (!info || !info->lpszLoggedUrlName || !*info->lpszLoggedUrlName) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  InterlockedIncrement(&g_hit_log_count);
+  return TRUE;
+}
+
+static volatile LONG g_restrict_http2;
+static SRWLOCK g_mobile_lock = SRWLOCK_INIT;
+static DWORD g_mobile_compat_mode;
+static BOOL g_mobile_force_desktop;
+
+DECLSPEC_EXPORT HRESULT WINAPI RestrictHTTP2(BOOL restrict_h2)
+{
+  InterlockedExchange(&g_restrict_http2, restrict_h2 ? 1 : 0);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CoInternetGetMobileBrowserAppCompatMode(
+  DWORD *mode)
+{
+  if (!mode) {
+    return E_INVALIDARG;
+  }
+
+  AcquireSRWLockShared(&g_mobile_lock);
+  *mode = g_mobile_compat_mode;
+  ReleaseSRWLockShared(&g_mobile_lock);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CoInternetSetMobileBrowserAppCompatMode(
+  DWORD mode)
+{
+  AcquireSRWLockExclusive(&g_mobile_lock);
+  g_mobile_compat_mode = mode;
+  ReleaseSRWLockExclusive(&g_mobile_lock);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CoInternetGetMobileBrowserForceDesktopMode(
+  BOOL *force)
+{
+  if (!force) {
+    return E_INVALIDARG;
+  }
+
+  AcquireSRWLockShared(&g_mobile_lock);
+  *force = g_mobile_force_desktop;
+  ReleaseSRWLockShared(&g_mobile_lock);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CoInternetSetMobileBrowserForceDesktopMode(
+  BOOL force)
+{
+  AcquireSRWLockExclusive(&g_mobile_lock);
+  g_mobile_force_desktop = force != 0;
+  ReleaseSRWLockExclusive(&g_mobile_lock);
+  return S_OK;
+}

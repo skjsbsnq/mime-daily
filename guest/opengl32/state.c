@@ -7,11 +7,16 @@
 #include <mime/gpu_identity.h>
 
 static int hint_index(GLenum target);
+static void debug_report_error(GlContext *ctx, GLenum error);
+static GLint debug_get_int(GlContext *ctx, GLenum pname);
+static void *debug_get_pointer(GlContext *ctx, GLenum pname);
 
 void gl_error(GlContext *ctx, GLenum error)
 {
-    if (!ctx->error)
-        ctx->error = error;
+  if (!ctx->error)
+    ctx->error = error;
+  if (ctx->debug && gl_ff_stored(ctx, GL_DEBUG_OUTPUT))
+    debug_report_error(ctx, error);
 }
 
 GLAPI GLenum APIENTRY glGetError(void)
@@ -1403,6 +1408,17 @@ static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
     case GL_MAX_DEBUG_MESSAGE_LENGTH:
         v[0] = 1024;
         return 1;
+    case GL_MAX_DEBUG_LOGGED_MESSAGES:
+        v[0] = 32;
+        return 1;
+    case GL_MAX_DEBUG_GROUP_STACK_DEPTH:
+        v[0] = 64;
+        return 1;
+    case GL_DEBUG_LOGGED_MESSAGES:
+    case GL_DEBUG_NEXT_LOGGED_MESSAGE_LENGTH:
+    case GL_DEBUG_GROUP_STACK_DEPTH:
+        v[0] = debug_get_int(ctx, pname);
+        return 1;
     case GL_MAX_LABEL_LENGTH:
         v[0] = 256;
         return 1;
@@ -1576,43 +1592,513 @@ GLAPI void APIENTRY glGetBooleani_v(GLenum target, GLuint index, GLboolean *data
 
 GLAPI void APIENTRY glGetPointerv(GLenum pname, void **params)
 {
-    GL_CONTEXT_OR_RETURN();
-    *params = nullptr;
-    int array = pname == GL_VERTEX_ARRAY_POINTER ? 0 : pname == GL_COLOR_ARRAY_POINTER ? 1
-                : pname == GL_NORMAL_ARRAY_POINTER ? 2 : pname == GL_TEXTURE_COORD_ARRAY_POINTER ? 3 : -1;
-    if (array == 3)
-        array += ctx->ff.client_unit < FF_UNITS ? (int)ctx->ff.client_unit : 0;
-    if (array >= 0)
-        *params = (void *)ctx->vao->legacy[array].pointer;
+  GL_CONTEXT_OR_RETURN();
+  if (!params)
+    return;
+
+  if (pname == GL_DEBUG_CALLBACK_FUNCTION ||
+      pname == GL_DEBUG_CALLBACK_USER_PARAM) {
+    *params = debug_get_pointer(ctx, pname);
+    return;
+  }
+
+  *params = nullptr;
+  int array = pname == GL_VERTEX_ARRAY_POINTER ? 0 :
+              pname == GL_COLOR_ARRAY_POINTER ? 1 :
+              pname == GL_NORMAL_ARRAY_POINTER ? 2 :
+              pname == GL_TEXTURE_COORD_ARRAY_POINTER ? 3 : -1;
+  if (array == 3)
+    array += ctx->ff.client_unit < FF_UNITS ? (int)ctx->ff.client_unit : 0;
+  if (array >= 0)
+    *params = (void *)ctx->vao->legacy[array].pointer;
 }
 
-/* ---------------------------------------------------------------- debug */
+#define GL_DEBUG_MSG_MAX 1024
+#define GL_DEBUG_LOG_CAP 32
+#define GL_DEBUG_GROUP_MAX 64
+#define GL_DEBUG_OVERRIDE_MAX 64
+#define GL_DEBUG_DEFAULT_MASK 0x0Bu
 
-GLAPI void APIENTRY glDebugMessageCallback(GLDEBUGPROC callback, const void *user)
+typedef struct GlDebugOverride {
+  GLuint id;
+  uint8_t source;
+  uint8_t type;
+  uint8_t enabled;
+  uint8_t pad;
+} GlDebugOverride;
+
+typedef struct GlDebugGroup {
+  GLenum source;
+  GLuint id;
+  GLsizei length;
+  uint16_t override_count;
+  uint8_t cat_mask[6][9];
+  GlDebugOverride overrides[GL_DEBUG_OVERRIDE_MAX];
+  char message[GL_DEBUG_MSG_MAX];
+} GlDebugGroup;
+
+typedef struct GlDebugMsg {
+  GLenum source, type, severity;
+  GLuint id;
+  GLsizei length;
+  char text[GL_DEBUG_MSG_MAX];
+} GlDebugMsg;
+
+typedef struct GlDebugState {
+  GLDEBUGPROC callback;
+  const void *user_param;
+  BOOL in_callback;
+  uint32_t log_head, log_count;
+  uint32_t group_depth;
+  GlDebugMsg log[GL_DEBUG_LOG_CAP];
+  GlDebugGroup groups[GL_DEBUG_GROUP_MAX];
+} GlDebugState;
+
+static GlDebugState *debug_ensure(GlContext *ctx)
 {
+  if (ctx->debug)
+    return ctx->debug;
+
+  GlDebugState *d = gl_alloc(sizeof(GlDebugState));
+  if (!d)
+    return nullptr;
+
+  d->group_depth = 1;
+  memset(d->groups[0].cat_mask, GL_DEBUG_DEFAULT_MASK,
+         sizeof(d->groups[0].cat_mask));
+  ctx->debug = d;
+  return d;
 }
 
-GLAPI void APIENTRY glDebugMessageControl(GLenum source, GLenum type, GLenum severity, GLsizei count,
+void gl_debug_destroy(GlContext *ctx)
+{
+  gl_free(ctx->debug);
+  ctx->debug = nullptr;
+}
+
+static GLint debug_get_int(GlContext *ctx, GLenum pname)
+{
+  GlDebugState *d = ctx->debug;
+  switch (pname) {
+    case GL_DEBUG_LOGGED_MESSAGES:
+      return d ? (GLint)d->log_count : 0;
+    case GL_DEBUG_NEXT_LOGGED_MESSAGE_LENGTH:
+      return d && d->log_count ? d->log[d->log_head].length + 1 : 0;
+    case GL_DEBUG_GROUP_STACK_DEPTH:
+      return d ? (GLint)d->group_depth : 1;
+    default:
+      return 0;
+  }
+}
+
+static void *debug_get_pointer(GlContext *ctx, GLenum pname)
+{
+  GlDebugState *d = ctx->debug;
+  if (!d)
+    return nullptr;
+  if (pname == GL_DEBUG_CALLBACK_FUNCTION)
+    return (void *)(ULONG_PTR)d->callback;
+  return (void *)d->user_param;
+}
+
+static int debug_source_index(GLenum source)
+{
+  switch (source) {
+    case GL_DEBUG_SOURCE_API:
+      return 0;
+    case GL_DEBUG_SOURCE_WINDOW_SYSTEM:
+      return 1;
+    case GL_DEBUG_SOURCE_SHADER_COMPILER:
+      return 2;
+    case GL_DEBUG_SOURCE_THIRD_PARTY:
+      return 3;
+    case GL_DEBUG_SOURCE_APPLICATION:
+      return 4;
+    case GL_DEBUG_SOURCE_OTHER:
+      return 5;
+    default:
+      return -1;
+  }
+}
+
+static int debug_type_index(GLenum type)
+{
+  switch (type) {
+    case GL_DEBUG_TYPE_ERROR:
+      return 0;
+    case GL_DEBUG_TYPE_DEPRECATED_BEHAVIOR:
+      return 1;
+    case GL_DEBUG_TYPE_UNDEFINED_BEHAVIOR:
+      return 2;
+    case GL_DEBUG_TYPE_PORTABILITY:
+      return 3;
+    case GL_DEBUG_TYPE_PERFORMANCE:
+      return 4;
+    case GL_DEBUG_TYPE_OTHER:
+      return 5;
+    case GL_DEBUG_TYPE_MARKER:
+      return 6;
+    case GL_DEBUG_TYPE_PUSH_GROUP:
+      return 7;
+    case GL_DEBUG_TYPE_POP_GROUP:
+      return 8;
+    default:
+      return -1;
+  }
+}
+
+static int debug_severity_index(GLenum severity)
+{
+  switch (severity) {
+    case GL_DEBUG_SEVERITY_HIGH:
+      return 0;
+    case GL_DEBUG_SEVERITY_MEDIUM:
+      return 1;
+    case GL_DEBUG_SEVERITY_LOW:
+      return 2;
+    case GL_DEBUG_SEVERITY_NOTIFICATION:
+      return 3;
+    default:
+      return -1;
+  }
+}
+
+static BOOL debug_allowed(const GlDebugGroup *g, int si, int ti,
+                          GLuint id, int sevi)
+{
+  for (uint16_t i = 0; i < g->override_count; i++) {
+    const GlDebugOverride *o = &g->overrides[i];
+    if (o->source == (uint8_t)si && o->type == (uint8_t)ti && o->id == id)
+      return o->enabled != 0;
+  }
+
+  return (g->cat_mask[si][ti] & (1u << sevi)) != 0;
+}
+
+static void debug_emit(GlContext *ctx, const GlDebugGroup *filter,
+                       GLenum source, GLenum type, GLuint id,
+                       GLenum severity, const GLchar *text, GLsizei len)
+{
+  GlDebugState *d = ctx->debug;
+  if (!d || d->in_callback || !gl_ff_stored(ctx, GL_DEBUG_OUTPUT))
+    return;
+
+  int si = debug_source_index(source);
+  int ti = debug_type_index(type);
+  int sevi = debug_severity_index(severity);
+  if (si < 0 || ti < 0 || sevi < 0)
+    return;
+
+  if (!debug_allowed(filter, si, ti, id, sevi))
+    return;
+
+  if (len >= GL_DEBUG_MSG_MAX)
+    len = GL_DEBUG_MSG_MAX - 1;
+
+  if (d->callback) {
+    char copy[GL_DEBUG_MSG_MAX];
+    if (len > 0)
+      memcpy(copy, text, (size_t)len);
+    copy[len] = 0;
+    d->in_callback = TRUE;
+    d->callback(source, type, id, severity, len, copy, d->user_param);
+    d->in_callback = FALSE;
+    return;
+  }
+
+  if (d->log_count >= GL_DEBUG_LOG_CAP)
+    return;
+
+  uint32_t slot = (d->log_head + d->log_count) % GL_DEBUG_LOG_CAP;
+  GlDebugMsg *m = &d->log[slot];
+  m->source = source;
+  m->type = type;
+  m->severity = severity;
+  m->id = id;
+  m->length = len;
+  if (len > 0)
+    memcpy(m->text, text, (size_t)len);
+  m->text[len] = 0;
+  d->log_count++;
+}
+
+static void debug_report_error(GlContext *ctx, GLenum error)
+{
+  GlDebugState *d = ctx->debug;
+  if (!d || !d->group_depth)
+    return;
+
+  const char *msg = "GL error";
+  switch (error) {
+    case GL_INVALID_ENUM:
+      msg = "GL_INVALID_ENUM";
+      break;
+    case GL_INVALID_VALUE:
+      msg = "GL_INVALID_VALUE";
+      break;
+    case GL_INVALID_OPERATION:
+      msg = "GL_INVALID_OPERATION";
+      break;
+    case GL_STACK_OVERFLOW:
+      msg = "GL_STACK_OVERFLOW";
+      break;
+    case GL_STACK_UNDERFLOW:
+      msg = "GL_STACK_UNDERFLOW";
+      break;
+    case GL_OUT_OF_MEMORY:
+      msg = "GL_OUT_OF_MEMORY";
+      break;
+    case GL_INVALID_FRAMEBUFFER_OPERATION:
+      msg = "GL_INVALID_FRAMEBUFFER_OPERATION";
+      break;
+    default:
+      break;
+  }
+
+  const GlDebugGroup *g = &d->groups[d->group_depth - 1];
+  debug_emit(ctx, g, GL_DEBUG_SOURCE_API, GL_DEBUG_TYPE_ERROR,
+             (GLuint)error, GL_DEBUG_SEVERITY_HIGH, msg, (GLsizei)strlen(msg));
+}
+
+GLAPI void APIENTRY glDebugMessageCallback(GLDEBUGPROC callback,
+                                           const void *user)
+{
+  GL_CONTEXT_OR_RETURN();
+  GlDebugState *d = debug_ensure(ctx);
+  if (!d)
+    return;
+
+  d->callback = callback;
+  d->user_param = user;
+}
+
+GLAPI void APIENTRY glDebugMessageControl(GLenum source, GLenum type,
+                                          GLenum severity, GLsizei count,
                                           const GLuint *ids, GLboolean enabled)
 {
+  GL_CONTEXT_OR_RETURN();
+  if (count < 0) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+
+  int si = source == GL_DONT_CARE ? -2 : debug_source_index(source);
+  int ti = type == GL_DONT_CARE ? -2 : debug_type_index(type);
+  int sevi = severity == GL_DONT_CARE ? -2 : debug_severity_index(severity);
+  if (si == -1 || ti == -1 || sevi == -1) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+
+  if (count > 0) {
+    if (si < 0 || ti < 0 || sevi != -2) {
+      gl_error(ctx, GL_INVALID_OPERATION);
+      return;
+    }
+    if (!ids) {
+      gl_error(ctx, GL_INVALID_VALUE);
+      return;
+    }
+  }
+
+  GlDebugState *d = debug_ensure(ctx);
+  if (!d)
+    return;
+
+  GlDebugGroup *g = &d->groups[d->group_depth - 1];
+  uint8_t on = enabled != GL_FALSE ? 1 : 0;
+
+  if (count > 0) {
+    for (GLsizei i = 0; i < count; i++) {
+      GLuint id = ids[i];
+      BOOL found = FALSE;
+      for (uint16_t k = 0; k < g->override_count; k++) {
+        GlDebugOverride *o = &g->overrides[k];
+        if (o->source == (uint8_t)si && o->type == (uint8_t)ti &&
+            o->id == id) {
+          o->enabled = on;
+          found = TRUE;
+          break;
+        }
+      }
+      if (!found && g->override_count < GL_DEBUG_OVERRIDE_MAX) {
+        GlDebugOverride *o = &g->overrides[g->override_count++];
+        o->source = (uint8_t)si;
+        o->type = (uint8_t)ti;
+        o->enabled = on;
+        o->id = id;
+      }
+    }
+    return;
+  }
+
+  uint8_t bits = sevi == -2 ? 0x0Fu : (uint8_t)(1u << sevi);
+  int s0 = si == -2 ? 0 : si, s1 = si == -2 ? 5 : si;
+  int t0 = ti == -2 ? 0 : ti, t1 = ti == -2 ? 8 : ti;
+  for (int s = s0; s <= s1; s++) {
+    for (int t = t0; t <= t1; t++) {
+      if (on)
+        g->cat_mask[s][t] |= bits;
+      else
+        g->cat_mask[s][t] &= (uint8_t)~bits;
+    }
+  }
+
+  uint16_t dst = 0;
+  for (uint16_t k = 0; k < g->override_count; k++) {
+    GlDebugOverride o = g->overrides[k];
+    BOOL match_s = si == -2 || o.source == (uint8_t)si;
+    BOOL match_t = ti == -2 || o.type == (uint8_t)ti;
+    if (match_s && match_t && sevi == -2)
+      continue;
+    g->overrides[dst++] = o;
+  }
+  g->override_count = dst;
 }
 
-GLAPI void APIENTRY glDebugMessageInsert(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length,
+GLAPI void APIENTRY glDebugMessageInsert(GLenum source, GLenum type, GLuint id,
+                                         GLenum severity, GLsizei length,
                                          const GLchar *buf)
 {
+  GL_CONTEXT_OR_RETURN();
+  if (source != GL_DEBUG_SOURCE_APPLICATION &&
+      source != GL_DEBUG_SOURCE_THIRD_PARTY) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+
+  if (debug_type_index(type) < 0 || debug_severity_index(severity) < 0) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+
+  if (!buf) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+
+  size_t len = length < 0 ? strlen(buf) : (size_t)length;
+  if (len >= GL_DEBUG_MSG_MAX) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+
+  GlDebugState *d = debug_ensure(ctx);
+  if (!d)
+    return;
+
+  const GlDebugGroup *g = &d->groups[d->group_depth - 1];
+  debug_emit(ctx, g, source, type, id, severity, buf, (GLsizei)len);
 }
 
-GLAPI GLuint APIENTRY glGetDebugMessageLog(GLuint count, GLsizei size, GLenum *sources, GLenum *types, GLuint *ids,
-                                           GLenum *severities, GLsizei *lengths, GLchar *log)
+GLAPI GLuint APIENTRY glGetDebugMessageLog(GLuint count, GLsizei size,
+                                           GLenum *sources, GLenum *types,
+                                           GLuint *ids, GLenum *severities,
+                                           GLsizei *lengths, GLchar *log)
 {
+  GL_CONTEXT_OR_RETURN(0);
+  if (log && size < 0) {
+    gl_error(ctx, GL_INVALID_VALUE);
     return 0;
+  }
+
+  GlDebugState *d = ctx->debug;
+  if (!d || !count || !d->log_count)
+    return 0;
+
+  GLuint returned = 0;
+  size_t written = 0;
+  while (returned < count && d->log_count > 0) {
+    const GlDebugMsg *m = &d->log[d->log_head];
+    size_t need = (size_t)m->length + 1;
+    if (log && written + need > (size_t)size)
+      break;
+
+    if (sources)
+      sources[returned] = m->source;
+    if (types)
+      types[returned] = m->type;
+    if (ids)
+      ids[returned] = m->id;
+    if (severities)
+      severities[returned] = m->severity;
+    if (lengths)
+      lengths[returned] = (GLsizei)need;
+    if (log) {
+      memcpy(log + written, m->text, need);
+      written += need;
+    }
+
+    d->log_head = (d->log_head + 1) % GL_DEBUG_LOG_CAP;
+    d->log_count--;
+    returned++;
+  }
+
+  return returned;
 }
 
-GLAPI void APIENTRY glPushDebugGroup(GLenum source, GLuint id, GLsizei length, const GLchar *message)
+GLAPI void APIENTRY glPushDebugGroup(GLenum source, GLuint id, GLsizei length,
+                                     const GLchar *message)
 {
+  GL_CONTEXT_OR_RETURN();
+  if (source != GL_DEBUG_SOURCE_APPLICATION &&
+      source != GL_DEBUG_SOURCE_THIRD_PARTY) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+
+  if (!message) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+
+  size_t len = length < 0 ? strlen(message) : (size_t)length;
+  if (len >= GL_DEBUG_MSG_MAX) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+
+  GlDebugState *d = debug_ensure(ctx);
+  if (!d)
+    return;
+
+  if (d->group_depth >= GL_DEBUG_GROUP_MAX) {
+    gl_error(ctx, GL_STACK_OVERFLOW);
+    return;
+  }
+
+  const GlDebugGroup *parent = &d->groups[d->group_depth - 1];
+  debug_emit(ctx, parent, source, GL_DEBUG_TYPE_PUSH_GROUP, id,
+             GL_DEBUG_SEVERITY_NOTIFICATION, message, (GLsizei)len);
+
+  GlDebugGroup *next = &d->groups[d->group_depth];
+  memcpy(next->cat_mask, parent->cat_mask, sizeof(next->cat_mask));
+  next->override_count = parent->override_count;
+  if (parent->override_count) {
+    memcpy(next->overrides, parent->overrides,
+           (size_t)parent->override_count * sizeof(GlDebugOverride));
+  }
+  next->source = source;
+  next->id = id;
+  next->length = (GLsizei)len;
+  if (len > 0)
+    memcpy(next->message, message, len);
+  next->message[len] = 0;
+  d->group_depth++;
 }
 
 GLAPI void APIENTRY glPopDebugGroup(void)
 {
+  GL_CONTEXT_OR_RETURN();
+  GlDebugState *d = ctx->debug;
+  if (!d || d->group_depth <= 1) {
+    gl_error(ctx, GL_STACK_UNDERFLOW);
+    return;
+  }
+
+  d->group_depth--;
+  const GlDebugGroup *popped = &d->groups[d->group_depth];
+  debug_emit(ctx, popped, popped->source, GL_DEBUG_TYPE_POP_GROUP, popped->id,
+             GL_DEBUG_SEVERITY_NOTIFICATION, popped->message, popped->length);
 }
 

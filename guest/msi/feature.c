@@ -552,3 +552,366 @@ UINT WINAPI MsiEnumComponentCostsW(MSIHANDLE handle, LPCWSTR name, DWORD index, 
     ReleaseSRWLockExclusive(&MimeMsiLock);
     return error;
 }
+
+static volatile LONG feature_cache_generation;
+
+UINT WINAPI MsiInvalidateFeatureCache(void)
+{
+  InterlockedIncrement(&feature_cache_generation);
+  return ERROR_SUCCESS;
+}
+
+static WORD pack_dos_date(void)
+{
+  SYSTEMTIME now;
+  GetLocalTime(&now);
+
+  ULONG year = now.wYear >= 1980 ? (ULONG)(now.wYear - 1980) : 0;
+  if (year > 127) {
+    year = 127;
+  }
+
+  return (WORD)((year << 9) | ((ULONG)(now.wMonth & 0xF) << 5) |
+                (ULONG)(now.wDay & 0x1F));
+}
+
+static void record_feature_usage(PCWSTR product, PCWSTR feature)
+{
+  WCHAR path[128];
+  if (MimeMsiCatalogPath(product, path)) {
+    return;
+  }
+
+  BOOL machine = FALSE;
+  HKEY prod_key = nullptr;
+  if (MimeMsiOpenProductKey(product, &prod_key, &machine)) {
+    return;
+  }
+
+  RegCloseKey(prod_key);
+  wcscat(path, L"\\Usage");
+
+  HKEY root = machine ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+  HKEY usage = nullptr;
+  if (RegCreateKeyExW(
+        root,
+        path,
+        0,
+        nullptr,
+        0,
+        KEY_READ | KEY_WRITE,
+        nullptr,
+        &usage,
+        nullptr
+      )) {
+    return;
+  }
+
+  DWORD current = 0, type = 0, bytes = sizeof(current);
+  DWORD count = 0;
+  if (!RegQueryValueExW(
+        usage,
+        feature,
+        nullptr,
+        &type,
+        (BYTE *)&current,
+        &bytes
+      ) &&
+      type == REG_DWORD && bytes == sizeof(current)) {
+    count = current >> 16;
+  }
+
+  if (count < 0xFFFF) {
+    count++;
+  }
+
+  DWORD next = (count << 16) | (DWORD)pack_dos_date();
+  RegSetValueExW(
+    usage,
+    feature,
+    0,
+    REG_DWORD,
+    (const BYTE *)&next,
+    sizeof(next)
+  );
+  RegCloseKey(usage);
+}
+
+INSTALLSTATE WINAPI MsiUseFeatureExW(
+  LPCWSTR product,
+  LPCWSTR feature,
+  DWORD mode,
+  DWORD reserved
+)
+{
+  WCHAR packed[33];
+  if (!product || !feature || !*feature ||
+      wcslen(feature) > MAX_FEATURE_CHARS || reserved ||
+      !MimeMsiPackGuid(product, packed)) {
+    return INSTALLSTATE_INVALIDARG;
+  }
+
+  INSTALLSTATE state = MsiQueryFeatureStateW(product, feature);
+  if (state == INSTALLSTATE_UNKNOWN || state == INSTALLSTATE_INVALIDARG ||
+      state == INSTALLSTATE_BADCONFIG) {
+    return state;
+  }
+
+  if (mode != (DWORD)INSTALLMODE_NODETECTION &&
+      mode != (DWORD)INSTALLMODE_NODETECTION_ANY) {
+    UINT err = MimeMsiProvideComponent(
+      product,
+      feature,
+      nullptr,
+      mode,
+      nullptr,
+      nullptr
+    );
+    if (err == ERROR_INSTALL_SOURCE_ABSENT) {
+      return INSTALLSTATE_SOURCEABSENT;
+    }
+
+    if (err && err != ERROR_UNKNOWN_COMPONENT) {
+      return state == INSTALLSTATE_LOCAL ? INSTALLSTATE_BROKEN : state;
+    }
+
+    state = MsiQueryFeatureStateW(product, feature);
+  }
+
+  if (state == INSTALLSTATE_LOCAL || state == INSTALLSTATE_SOURCE ||
+      state == INSTALLSTATE_DEFAULT) {
+    record_feature_usage(product, feature);
+  }
+
+  return state;
+}
+
+INSTALLSTATE WINAPI MsiUseFeatureW(LPCWSTR product, LPCWSTR feature)
+{
+  return MsiUseFeatureExW(product, feature, INSTALLMODE_DEFAULT, 0);
+}
+
+UINT WINAPI MsiGetFeatureUsageW(
+  LPCWSTR product,
+  LPCWSTR feature,
+  LPDWORD use_count,
+  LPWORD date_used
+)
+{
+  WCHAR packed[33];
+  if (!product || !feature || !*feature ||
+      wcslen(feature) > MAX_FEATURE_CHARS ||
+      !MimeMsiPackGuid(product, packed)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  HKEY prod_key = nullptr;
+  UINT error = MimeMsiOpenProductKey(product, &prod_key, nullptr);
+  if (error) {
+    return error;
+  }
+
+  INSTALLSTATE state = MsiQueryFeatureStateW(product, feature);
+  if (state == INSTALLSTATE_UNKNOWN) {
+    RegCloseKey(prod_key);
+    return ERROR_UNKNOWN_FEATURE;
+  }
+
+  DWORD value = 0;
+  HKEY usage = nullptr;
+  if (!RegOpenKeyExW(prod_key, L"Usage", 0, KEY_READ, &usage)) {
+    DWORD type = 0, bytes = sizeof(value);
+    if (RegQueryValueExW(
+          usage,
+          feature,
+          nullptr,
+          &type,
+          (BYTE *)&value,
+          &bytes
+        ) ||
+        type != REG_DWORD || bytes != sizeof(value)) {
+      value = 0;
+    }
+
+    RegCloseKey(usage);
+  }
+
+  RegCloseKey(prod_key);
+
+  if (use_count) {
+    *use_count = value >> 16;
+  }
+
+  if (date_used) {
+    *date_used = (WORD)(value & 0xFFFF);
+  }
+
+  return ERROR_SUCCESS;
+}
+
+INSTALLSTATE WINAPI MsiQueryFeatureStateFromDescriptorW(LPCWSTR descriptor)
+{
+  WCHAR product[39], feature[MAX_FEATURE_CHARS + 1], component[39];
+  if (!descriptor ||
+      !MimeMsiDecompose(
+        descriptor,
+        TRUE,
+        product,
+        feature,
+        component,
+        nullptr,
+        nullptr,
+        nullptr
+      )) {
+    return INSTALLSTATE_INVALIDARG;
+  }
+
+  return MsiQueryFeatureStateW(product, feature);
+}
+
+UINT WINAPI MsiConfigureFeatureFromDescriptorW(
+  LPCWSTR descriptor,
+  INSTALLSTATE state
+)
+{
+  WCHAR product[39], feature[MAX_FEATURE_CHARS + 1], component[39];
+  if (!descriptor ||
+      !MimeMsiDecompose(
+        descriptor,
+        TRUE,
+        product,
+        feature,
+        component,
+        nullptr,
+        nullptr,
+        nullptr
+      )) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  return MsiConfigureFeatureW(product, feature, state);
+}
+
+UINT WINAPI MsiReinstallFeatureFromDescriptorW(
+  LPCWSTR descriptor,
+  DWORD mode
+)
+{
+  WCHAR product[39], feature[MAX_FEATURE_CHARS + 1], component[39];
+  if (!descriptor ||
+      !MimeMsiDecompose(
+        descriptor,
+        TRUE,
+        product,
+        feature,
+        component,
+        nullptr,
+        nullptr,
+        nullptr
+      )) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  return MsiReinstallFeatureW(product, feature, mode);
+}
+
+UINT WINAPI MsiInstallMissingFileW(LPCWSTR product, LPCWSTR file)
+{
+  WCHAR packed[33];
+  if (!product || !file || !*file || !MimeMsiPackGuid(product, packed)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  MSIHANDLE session = 0;
+  UINT error = MsiOpenProductW(product, &session);
+  if (error) {
+    return error;
+  }
+
+  MSIHANDLE db_handle = MsiGetActiveDatabase(session);
+  if (!db_handle) {
+    MsiCloseHandle(session);
+    return ERROR_INSTALL_FAILURE;
+  }
+
+  WCHAR comp_id[39] = {};
+  WCHAR feat_name[MAX_FEATURE_CHARS + 1] = {};
+  BOOL found_comp = FALSE;
+  BOOL found_feat = FALSE;
+
+  AcquireSRWLockShared(&MimeMsiLock);
+  MIME_MSI_DATABASE *db =
+    (void *)MimeMsiGetHandle(db_handle, MIME_MSI_KIND_DATABASE);
+
+  if (db) {
+    MIME_MSI_TABLE *files = nullptr;
+    MIME_MSI_TABLE *comps = nullptr;
+    MIME_MSI_TABLE *fcomps = nullptr;
+
+    if (!MimeMsiLoadTable(db, L"File", &files)) {
+      ULONG fkey = MimeMsiColumn(files, L"File", TRUE);
+      ULONG ccol = MimeMsiColumn(files, L"Component_", TRUE);
+      PCWSTR comp_name = nullptr;
+
+      if (fkey != UINT32_MAX && ccol != UINT32_MAX) {
+        for (ULONG r = 0; r < files->Rows; r++) {
+          PCWSTR candidate = MimeMsiText(db, files, r, fkey);
+          if (candidate && !wcscmp(candidate, file)) {
+            comp_name = MimeMsiText(db, files, r, ccol);
+            break;
+          }
+        }
+      }
+
+      if (comp_name && !MimeMsiLoadTable(db, L"Component", &comps)) {
+        ULONG cname = MimeMsiColumn(comps, L"Component", TRUE);
+        ULONG cid = MimeMsiColumn(comps, L"ComponentId", TRUE);
+
+        if (cname != UINT32_MAX && cid != UINT32_MAX) {
+          for (ULONG r = 0; r < comps->Rows; r++) {
+            PCWSTR c = MimeMsiText(db, comps, r, cname);
+            PCWSTR g = MimeMsiText(db, comps, r, cid);
+            if (c && !wcscmp(c, comp_name) && g && wcslen(g) == 38) {
+              wcscpy(comp_id, g);
+              found_comp = TRUE;
+              break;
+            }
+          }
+        }
+      }
+
+      if (comp_name && !found_comp &&
+          !MimeMsiLoadTable(db, L"FeatureComponents", &fcomps)) {
+        ULONG fc_feat = MimeMsiColumn(fcomps, L"Feature_", TRUE);
+        ULONG fc_comp = MimeMsiColumn(fcomps, L"Component_", TRUE);
+
+        if (fc_feat != UINT32_MAX && fc_comp != UINT32_MAX) {
+          for (ULONG r = 0; r < fcomps->Rows; r++) {
+            PCWSTR c = MimeMsiText(db, fcomps, r, fc_comp);
+            PCWSTR f = MimeMsiText(db, fcomps, r, fc_feat);
+            if (c && !wcscmp(c, comp_name) && f &&
+                wcslen(f) <= MAX_FEATURE_CHARS) {
+              wcscpy(feat_name, f);
+              found_feat = TRUE;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ReleaseSRWLockShared(&MimeMsiLock);
+  MsiCloseHandle(db_handle);
+  MsiCloseHandle(session);
+
+  if (found_comp) {
+    return MsiInstallMissingComponentW(product, comp_id, INSTALLSTATE_LOCAL);
+  }
+
+  if (found_feat) {
+    return MsiReinstallFeatureW(product, feat_name, REINSTALLMODE_FILEMISSING);
+  }
+
+  return ERROR_FILE_NOT_FOUND;
+}

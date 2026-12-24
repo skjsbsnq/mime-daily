@@ -559,3 +559,262 @@ SHSTDAPI HRESULT WINAPI SHGetPropertyStoreFromParsingName(PCWSTR path, IBindCtx 
     store->Interface.lpVtbl->Release(&store->Interface);
     return hr;
 }
+
+typedef struct _TEMP_PROP_ENTRY {
+  struct _TEMP_PROP_ENTRY *Next;
+  LPWSTR Path;
+  PROPERTYKEY Key;
+  PROPVARIANT Value;
+} TEMP_PROP_ENTRY;
+
+static SRWLOCK g_temp_prop_lock = SRWLOCK_INIT;
+static TEMP_PROP_ENTRY *g_temp_props;
+
+static HRESULT temp_prop_copy_in(PROPVARIANT *dst, const PROPVARIANT *src)
+{
+  memset(dst, 0, sizeof(*dst));
+  dst->vt = src->vt;
+  switch (src->vt) {
+    case VT_EMPTY:
+    case VT_NULL:
+      return S_OK;
+    case VT_LPWSTR:
+      dst->pwszVal = src->pwszVal ? ShDuplicate(src->pwszVal) : nullptr;
+      return (!src->pwszVal || dst->pwszVal) ? S_OK : E_OUTOFMEMORY;
+    case VT_BSTR:
+      dst->bstrVal = src->bstrVal ? SysAllocString(src->bstrVal) : nullptr;
+      return (!src->bstrVal || dst->bstrVal) ? S_OK : E_OUTOFMEMORY;
+    default:
+      *dst = *src;
+      return S_OK;
+  }
+}
+
+static void temp_prop_clear(PROPVARIANT *pv)
+{
+  if (pv->vt == VT_LPWSTR && pv->pwszVal) {
+    CoTaskMemFree(pv->pwszVal);
+  }
+  else if (pv->vt == VT_BSTR && pv->bstrVal) {
+    SysFreeString(pv->bstrVal);
+  }
+  memset(pv, 0, sizeof(*pv));
+}
+
+SHSTDAPI HRESULT WINAPI SHSetTemporaryPropertyForItem(
+  IShellItem *psi, REFPROPERTYKEY propkey, const PROPVARIANT *pv)
+{
+  if (!psi || !propkey || !pv) {
+    return E_INVALIDARG;
+  }
+
+  LPWSTR path = nullptr;
+  HRESULT hr = psi->lpVtbl->GetDisplayName(psi, SIGDN_DESKTOPABSOLUTEPARSING,
+                                           &path);
+  if (FAILED(hr) || !path) {
+    return FAILED(hr) ? hr : E_FAIL;
+  }
+
+  AcquireSRWLockExclusive(&g_temp_prop_lock);
+  TEMP_PROP_ENTRY *found = nullptr;
+  for (TEMP_PROP_ENTRY *e = g_temp_props; e; e = e->Next) {
+    if (e->Key.pid == propkey->pid &&
+        IsEqualGUID(&e->Key.fmtid, &propkey->fmtid) &&
+        _wcsicmp(e->Path, path) == 0) {
+      found = e;
+      break;
+    }
+  }
+
+  if (found) {
+    temp_prop_clear(&found->Value);
+    hr = temp_prop_copy_in(&found->Value, pv);
+    ReleaseSRWLockExclusive(&g_temp_prop_lock);
+    CoTaskMemFree(path);
+    return hr;
+  }
+
+  TEMP_PROP_ENTRY *node = ShAllocZero(sizeof(*node));
+  if (!node) {
+    ReleaseSRWLockExclusive(&g_temp_prop_lock);
+    CoTaskMemFree(path);
+    return E_OUTOFMEMORY;
+  }
+
+  node->Path = path;
+  node->Key = *propkey;
+  hr = temp_prop_copy_in(&node->Value, pv);
+  if (SUCCEEDED(hr)) {
+    node->Next = g_temp_props;
+    g_temp_props = node;
+  }
+  else {
+    CoTaskMemFree(path);
+    ShFree(node);
+  }
+  ReleaseSRWLockExclusive(&g_temp_prop_lock);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHGetTemporaryPropertyForItem(
+  IShellItem *psi, REFPROPERTYKEY propkey, PROPVARIANT *pv)
+{
+  if (!psi || !propkey || !pv) {
+    return E_INVALIDARG;
+  }
+  memset(pv, 0, sizeof(*pv));
+
+  LPWSTR path = nullptr;
+  HRESULT hr = psi->lpVtbl->GetDisplayName(psi, SIGDN_DESKTOPABSOLUTEPARSING,
+                                           &path);
+  if (FAILED(hr) || !path) {
+    return FAILED(hr) ? hr : E_FAIL;
+  }
+
+  AcquireSRWLockShared(&g_temp_prop_lock);
+  hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+  for (TEMP_PROP_ENTRY *e = g_temp_props; e; e = e->Next) {
+    if (e->Key.pid == propkey->pid &&
+        IsEqualGUID(&e->Key.fmtid, &propkey->fmtid) &&
+        _wcsicmp(e->Path, path) == 0) {
+      hr = temp_prop_copy_in(pv, &e->Value);
+      break;
+    }
+  }
+  ReleaseSRWLockShared(&g_temp_prop_lock);
+  CoTaskMemFree(path);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHAddDefaultPropertiesByExt(
+  PCWSTR ext, IPropertyStore *store)
+{
+  if (!ext || !ext[0] || !store) {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+SHSTDAPI HRESULT WINAPI SHSetDefaultProperties(
+  HWND hwnd, IShellItem *psi, DWORD flags, IUnknown *sink)
+{
+  if (!psi) {
+    return E_INVALIDARG;
+  }
+
+  LPWSTR path = nullptr;
+  HRESULT hr = psi->lpVtbl->GetDisplayName(psi, SIGDN_FILESYSPATH, &path);
+  if (FAILED(hr)) {
+    return S_OK;
+  }
+
+  IPropertyStore *store = nullptr;
+  hr = SHGetPropertyStoreFromParsingName(
+    path, nullptr, GPS_READWRITE_FLAG, &IID_IPropertyStore, (void **)&store);
+  if (SUCCEEDED(hr) && store) {
+    PCWSTR ext = wcsrchr(path, L'.');
+    if (ext) {
+      SHAddDefaultPropertiesByExt(ext, store);
+    }
+    store->lpVtbl->Commit(store);
+    store->lpVtbl->Release(store);
+  }
+  CoTaskMemFree(path);
+  return S_OK;
+}
+
+SHSTDAPI HRESULT WINAPI SHCreateDefaultPropertiesOp(
+  IShellItem *psi, IUnknown **pp_op)
+{
+  if (!pp_op) {
+    return E_POINTER;
+  }
+  *pp_op = nullptr;
+  if (!psi) {
+    return E_INVALIDARG;
+  }
+
+  static const GUID clsid_file_op = {
+    0x3ad05575, 0x8857, 0x4850,
+    {0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09}};
+  static const GUID iid_ifile_op = {
+    0x947aab5f, 0x0a5c, 0x4c13,
+    {0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8}};
+  return CoCreateInstance(
+    &clsid_file_op, nullptr, CLSCTX_INPROC_SERVER, &iid_ifile_op,
+    (void **)pp_op);
+}
+
+typedef struct _SH_PROPSETSTG_VTBL {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *);
+  ULONG(STDMETHODCALLTYPE *Release)(void *);
+  HRESULT(STDMETHODCALLTYPE *Create)(
+    void *, const GUID *, const CLSID *, DWORD, DWORD, void **);
+  HRESULT(STDMETHODCALLTYPE *Open)(void *, const GUID *, DWORD, void **);
+} SH_PROPSETSTG_VTBL;
+
+typedef struct _SH_PROPSETSTG {
+  const SH_PROPSETSTG_VTBL *lpVtbl;
+} SH_PROPSETSTG;
+
+typedef struct _SH_PROPSTG_VTBL {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *);
+  ULONG(STDMETHODCALLTYPE *Release)(void *);
+  HRESULT(STDMETHODCALLTYPE *ReadMultiple)(
+    void *, ULONG, const void *, PROPVARIANT *);
+  HRESULT(STDMETHODCALLTYPE *WriteMultiple)(
+    void *, ULONG, const void *, const PROPVARIANT *, DWORD);
+} SH_PROPSTG_VTBL;
+
+typedef struct _SH_PROPSTG {
+  const SH_PROPSTG_VTBL *lpVtbl;
+} SH_PROPSTG;
+
+SHSTDAPI HRESULT WINAPI SHPropStgCreate(
+  SH_PROPSETSTG *psstg, const GUID *fmtid, const CLSID *pclsid, DWORD grf_flags,
+  DWORD grf_mode, DWORD disposition, SH_PROPSTG **ppstg, UINT *codepage)
+{
+  if (!ppstg) {
+    return E_POINTER;
+  }
+  *ppstg = nullptr;
+  if (!psstg || !fmtid) {
+    return E_INVALIDARG;
+  }
+  if (codepage) {
+    *codepage = CP_ACP;
+  }
+
+  HRESULT hr = E_FAIL;
+  if (disposition == OPEN_EXISTING || disposition == OPEN_ALWAYS) {
+    hr = psstg->lpVtbl->Open(psstg, fmtid, grf_mode, (void **)ppstg);
+    if (SUCCEEDED(hr) || disposition == OPEN_EXISTING) {
+      return hr;
+    }
+  }
+  return psstg->lpVtbl->Create(
+    psstg, fmtid, pclsid, grf_flags, grf_mode, (void **)ppstg);
+}
+
+SHSTDAPI HRESULT WINAPI SHPropStgReadMultiple(
+  SH_PROPSTG *pps, UINT codepage, ULONG cpspec, const void *rgpspec,
+  PROPVARIANT *rgvar)
+{
+  if (!pps || !rgpspec || !rgvar) {
+    return E_INVALIDARG;
+  }
+  return pps->lpVtbl->ReadMultiple(pps, cpspec, rgpspec, rgvar);
+}
+
+SHSTDAPI HRESULT WINAPI SHPropStgWriteMultiple(
+  SH_PROPSTG *pps, UINT *codepage, ULONG cpspec, const void *rgpspec,
+  const PROPVARIANT *rgvar, DWORD propid_first)
+{
+  if (!pps || !rgpspec || !rgvar) {
+    return E_INVALIDARG;
+  }
+  return pps->lpVtbl->WriteMultiple(
+    pps, cpspec, rgpspec, rgvar, propid_first);
+}

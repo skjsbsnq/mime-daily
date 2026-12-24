@@ -518,3 +518,15 @@ DECLSPEC_EXPORT HRESULT WINAPI CoInternetCreateZoneManager(IUnknown *provider, I
     *out = &zm->Interface;
     return S_OK;
 }
+
+void UrlFeatureNotifyChange(void);
+
+static volatile LONG g_zones_generation;
+
+DECLSPEC_EXPORT HRESULT WINAPI ZonesReInit(DWORD reserved)
+{
+  (void)reserved;
+  InterlockedIncrement(&g_zones_generation);
+  UrlFeatureNotifyChange();
+  return S_OK;
+}

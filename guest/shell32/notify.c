@@ -1,64 +1,156 @@
 /* shell change notifications, the user notification state, revealing items and IApplicationAssociationRegistration. */
 #include "shell32_private.h"
 
-/* with no shell to relay them, events never leave this process and SHChangeNotify posts nothing. */
 typedef struct SH_REGISTRATION {
-    ULONG Id;
-    HWND Window;
-    UINT Message;
+  ULONG Id;
+  HWND Window;
+  UINT Message;
+  LONG Events;
 } SH_REGISTRATION;
+
+typedef struct SH_CHANGE_EVENT {
+  ULONG Magic;
+  LONG Event;
+  PIDLIST_ABSOLUTE Items[2];
+} SH_CHANGE_EVENT;
+
+#define SH_CHANGE_MAGIC 0x5348434Eu
 
 static SH_REGISTRATION g_registrations[64];
 static ULONG g_next_registration = 1;
 static SRWLOCK g_registration_lock = SRWLOCK_INIT;
+static volatile LONG g_change_notify_seq;
 
-SHSTDAPI ULONG WINAPI SHChangeNotifyRegister(HWND hwnd, int sources, LONG events, UINT message, int count,
-                                             const void *entries)
+SHSTDAPI ULONG WINAPI SHChangeNotifyRegister(
+  HWND hwnd, int sources, LONG events, UINT message, int count,
+  const void *entries)
 {
-    if (!hwnd || count < 1 || !entries)
-        return 0;
-    ULONG id = 0;
-    AcquireSRWLockExclusive(&g_registration_lock);
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_registrations); i++) {
-        if (!g_registrations[i].Id) {
-            id = g_next_registration++;
-            g_registrations[i] = (SH_REGISTRATION){id, hwnd, message};
-            break;
-        }
+  if (!hwnd || count < 1 || !entries) {
+    return 0;
+  }
+
+  ULONG id = 0;
+  AcquireSRWLockExclusive(&g_registration_lock);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_registrations); i++) {
+    if (!g_registrations[i].Id) {
+      id = g_next_registration++;
+      g_registrations[i] = (SH_REGISTRATION){id, hwnd, message, events};
+      break;
     }
-    ReleaseSRWLockExclusive(&g_registration_lock);
-    return id;
+  }
+  ReleaseSRWLockExclusive(&g_registration_lock);
+  return id;
 }
 
 SHSTDAPI BOOL WINAPI SHChangeNotifyDeregister(ULONG id)
 {
-    BOOL found = FALSE;
-    AcquireSRWLockExclusive(&g_registration_lock);
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_registrations) && id; i++) {
-        if (g_registrations[i].Id == id) {
-            g_registrations[i].Id = 0;
-            found = TRUE;
-        }
+  BOOL found = FALSE;
+  AcquireSRWLockExclusive(&g_registration_lock);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_registrations) && id; i++) {
+    if (g_registrations[i].Id == id) {
+      g_registrations[i].Id = 0;
+      found = TRUE;
     }
-    ReleaseSRWLockExclusive(&g_registration_lock);
-    return found;
+  }
+  ReleaseSRWLockExclusive(&g_registration_lock);
+  return found;
 }
 
-/* no shell relays events, so no message ever carries an event handle to lock. exported by ordinal. */
-SHSTDAPI HANDLE WINAPI SHChangeNotification_Lock(HANDLE change, DWORD process, PIDLIST_ABSOLUTE **pidls, LONG *event)
+static PIDLIST_ABSOLUTE notify_item_to_pidl(UINT flags, LPCVOID item)
 {
-    if (pidls)
-        *pidls = nullptr;
-    if (event)
-        *event = 0;
+  if (!item) {
+    return nullptr;
+  }
+
+  UINT type = flags & 0x00FFu;
+  if (type == 0x0000u) {
+    return ILClone((PCIDLIST_ABSOLUTE)item);
+  }
+  if (type == 0x0005u) {
+    return ShIdListFromPath((LPCWSTR)item);
+  }
+  if (type == 0x0001u) {
+    LPWSTR wide = ShWiden((LPCSTR)item);
+    PIDLIST_ABSOLUTE pidl = wide ? ShIdListFromPath(wide) : nullptr;
+    ShFree(wide);
+    return pidl;
+  }
+
+  return nullptr;
+}
+
+SHSTDAPI void WINAPI SHChangeNotify(
+  LONG event, UINT flags, LPCVOID item1, LPCVOID item2)
+{
+  InterlockedIncrement(&g_change_notify_seq);
+
+  SH_REGISTRATION targets[64];
+  ULONG count = 0;
+  AcquireSRWLockShared(&g_registration_lock);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_registrations); i++) {
+    if (g_registrations[i].Id && (g_registrations[i].Events & event)) {
+      targets[count++] = g_registrations[i];
+    }
+  }
+  ReleaseSRWLockShared(&g_registration_lock);
+
+  DWORD pid = GetCurrentProcessId();
+  for (ULONG i = 0; i < count; i++) {
+    SH_CHANGE_EVENT *ev = ShAllocZero(sizeof(*ev));
+    if (!ev) {
+      break;
+    }
+    ev->Magic = SH_CHANGE_MAGIC;
+    ev->Event = event;
+    ev->Items[0] = notify_item_to_pidl(flags, item1);
+    ev->Items[1] = notify_item_to_pidl(flags, item2);
+    if (!PostMessageW(targets[i].Window, targets[i].Message, (WPARAM)ev,
+                      (LPARAM)pid)) {
+      ILFree(ev->Items[0]);
+      ILFree(ev->Items[1]);
+      ShFree(ev);
+    }
+  }
+}
+
+SHSTDAPI HANDLE WINAPI SHChangeNotification_Lock(
+  HANDLE change, DWORD process, PIDLIST_ABSOLUTE **pidls, LONG *event)
+{
+  if (pidls) {
+    *pidls = nullptr;
+  }
+  if (event) {
+    *event = 0;
+  }
+
+  SH_CHANGE_EVENT *ev = (SH_CHANGE_EVENT *)change;
+  if (!ev || ev->Magic != SH_CHANGE_MAGIC) {
     SetLastError(ERROR_INVALID_HANDLE);
     return nullptr;
+  }
+
+  if (pidls) {
+    *pidls = ev->Items;
+  }
+  if (event) {
+    *event = ev->Event;
+  }
+  return change;
 }
 
 SHSTDAPI BOOL WINAPI SHChangeNotification_Unlock(HANDLE lock)
 {
+  SH_CHANGE_EVENT *ev = (SH_CHANGE_EVENT *)lock;
+  if (!ev || ev->Magic != SH_CHANGE_MAGIC) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
+  }
+
+  ev->Magic = 0;
+  ILFree(ev->Items[0]);
+  ILFree(ev->Items[1]);
+  ShFree(ev);
+  return TRUE;
 }
 
 #define QUNS_BUSY 1
@@ -309,4 +401,43 @@ SHSTDAPI HRESULT WINAPI SHCreateAssociationRegistration(REFIID iid, void **out)
     HRESULT hr = aar_query_interface(&reg->Interface, iid, out);
     aar_release(&reg->Interface);
     return hr;
+}
+
+static volatile LONG g_notify_thread_refs;
+static volatile LONG g_notify_suspend_count;
+
+SHSTDAPI void WINAPI SHChangeNotifyRegisterThread(int status)
+{
+  if (status == 1) {
+    InterlockedIncrement(&g_notify_thread_refs);
+  }
+  else if (status == 3) {
+    InterlockedDecrement(&g_notify_thread_refs);
+  }
+}
+
+SHSTDAPI BOOL WINAPI SHChangeNotifySuspendResume(
+  BOOL suspend, PCIDLIST_ABSOLUTE pidl, BOOL recursive, DWORD reserved)
+{
+  if (suspend) {
+    InterlockedIncrement(&g_notify_suspend_count);
+  }
+  else {
+    if (InterlockedDecrement(&g_notify_suspend_count) < 0) {
+      InterlockedExchange(&g_notify_suspend_count, 0);
+    }
+    if (pidl) {
+      SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, pidl, nullptr);
+    }
+  }
+  return TRUE;
+}
+
+SHSTDAPI BOOL WINAPI SignalFileOpen(PCIDLIST_ABSOLUTE pidl)
+{
+  if (!pidl) {
+    return FALSE;
+  }
+  SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_IDLIST, pidl, nullptr);
+  return TRUE;
 }

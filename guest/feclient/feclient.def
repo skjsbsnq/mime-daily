@@ -61,3 +61,4 @@ EXPORTS
     GetLockSessionUnwrappedKey @58
     GetLockSessionWrappedKey @59
     OefsCheckSupport @60
+    EfsUtilGetCurrentKey @52

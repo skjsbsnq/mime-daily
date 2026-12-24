@@ -117,23 +117,38 @@ static const IE_DEFAULT *hive_default(const IE_VALUE *v, int hive, BOOL every_pa
 
 static HRESULT expand_in_place(WCHAR *text, DWORD bytes, DWORD *needed)
 {
-    if (bytes < 2)
-        return E_UNEXPECTED;
-    WCHAR *copy = HeapAlloc(GetProcessHeap(), 0, bytes);
-    if (!copy)
-        return E_OUTOFMEMORY;
-    HRESULT hr = S_OK;
-    DWORD length = ExpandEnvironmentStringsW(text, copy, bytes / 2);
-    if (!length)
-        hr = IeFromWin32((LONG)GetLastError());
-    else if (length > bytes / 2) {
-        if (needed)
-            *needed = length * 2;
-        hr = SMALL_BUFFER;
-    } else
-        memcpy(text, copy, bytes);
+  if (bytes < 2) {
+    return E_UNEXPECTED;
+  }
+
+  WCHAR stack_copy[VALUE_CCH];
+  WCHAR *copy = stack_copy;
+  if (bytes > sizeof(stack_copy)) {
+    copy = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (!copy) {
+      return E_OUTOFMEMORY;
+    }
+  }
+
+  HRESULT hr = S_OK;
+  DWORD length = ExpandEnvironmentStringsW(text, copy, bytes / 2);
+  if (!length) {
+    hr = IeFromWin32((LONG)GetLastError());
+  }
+  else if (length > bytes / 2) {
+    if (needed) {
+      *needed = length * 2;
+    }
+    hr = SMALL_BUFFER;
+  }
+  else {
+    memcpy(text, copy, length * sizeof(WCHAR));
+  }
+
+  if (copy != stack_copy) {
     HeapFree(GetProcessHeap(), 0, copy);
-    return hr;
+  }
+  return hr;
 }
 
 static WCHAR *utf8_to_wide(const char *text, DWORD *bytes)
@@ -266,10 +281,18 @@ static HRESULT format_path(const char *format, WCHAR *key, WCHAR *value, DWORD a
         {L"%IEProfile%", L"Internet Explorer"},
         {L"%IEProfile_InternetSettings%", L"Windows\\CurrentVersion\\Internet Settings"},
     };
+  WCHAR stack_text[VALUE_CCH];
+  WCHAR *text = stack_text;
+  int converted = MultiByteToWideChar(
+    CP_UTF8, 0, format, -1, stack_text, VALUE_CCH
+  );
+  if (!converted) {
     DWORD length = 0;
-    WCHAR *text = utf8_to_wide(format, &length);
-    if (!text)
-        return E_OUTOFMEMORY;
+    text = utf8_to_wide(format, &length);
+    if (!text) {
+      return E_OUTOFMEMORY;
+    }
+  }
     HRESULT hr = S_OK;
     WCHAR *out = key;
     SIZE_T at = 0, used = 0;
@@ -312,10 +335,13 @@ static HRESULT format_path(const char *format, WCHAR *key, WCHAR *value, DWORD a
             c += wcslen(macros[m].Name) - 1;
         }
     }
+  if (text != stack_text) {
     HeapFree(GetProcessHeap(), 0, text);
-    if (hr < 0)
-        key[0] = 0;
-    return hr;
+  }
+  if (hr < 0) {
+    key[0] = 0;
+  }
+  return hr;
 }
 
 /* the key a path is under: below Software\Microsoft or its policies for a logical path, else named from its root. */
@@ -707,6 +733,201 @@ HRESULT WINAPI IeGetKeyPath(const GUID *id, DWORD hive, WCHAR *out, DWORD cch)
             }
             out[at++] = *c;
         }
-    out[at] = 0;
-    return S_OK;
+  out[at] = 0;
+  return S_OK;
+}
+
+static HRESULT get_value_in_hive(
+  const GUID *id,
+  DWORD hive,
+  int type,
+  BOOL expand,
+  void *buffer,
+  DWORD size,
+  BYTE **alloc,
+  DWORD *bytes,
+  DWORD argc,
+  const WCHAR *const *argv,
+  BOOL ext
+) {
+  if (!id) {
+    return E_INVALIDARG;
+  }
+
+  if (hive == 4) {
+    return get_value(
+      id, type, expand, buffer, size, alloc, bytes, argc, argv, ext
+    );
+  }
+
+  if (hive > 3) {
+    return NOT_FOUND;
+  }
+
+  const IE_VALUE *v = find_value(id);
+  if (!v) {
+    return NOT_FOUND;
+  }
+
+  HRESULT hr = hive_value(
+    v, (int)hive, type, expand, buffer, size, alloc, bytes, argc, argv
+  );
+  if (hr == NOT_FOUND) {
+    hr = in_hive_default(v, expand, (int)hive, buffer, size, alloc, bytes);
+  }
+  return hr;
+}
+
+HRESULT WINAPI IeGetValueInHive(
+  const GUID *id,
+  DWORD hive,
+  DWORD type,
+  DWORD expand,
+  void *buffer,
+  DWORD size,
+  BYTE **alloc,
+  DWORD *bytes
+) {
+  return get_value_in_hive(
+    id, hive, (int)type, expand != 0, buffer, size, alloc, bytes,
+    0, nullptr, FALSE
+  );
+}
+
+HRESULT WINAPIV IeGetExtValueInHive(
+  const GUID *id,
+  DWORD hive,
+  DWORD type,
+  DWORD expand,
+  void *buffer,
+  DWORD size,
+  BYTE **alloc,
+  DWORD *bytes,
+  DWORD argc,
+  ...
+) {
+  const WCHAR *argv[5] = {0};
+  if (argc > 5) {
+    return E_INVALIDARG;
+  }
+
+  va_list args;
+  va_start(args, argc);
+  for (DWORD i = 0; i < argc; i++) {
+    argv[i] = va_arg(args, const WCHAR *);
+  }
+  va_end(args);
+
+  return get_value_in_hive(
+    id, hive, (int)type, expand != 0, buffer, size, alloc, bytes,
+    argc, argv, TRUE
+  );
+}
+
+HRESULT WINAPIV IeDeleteExtValue(
+  const GUID *id,
+  DWORD hive,
+  DWORD argc,
+  ...
+) {
+  if (!id || argc > 5) {
+    return E_INVALIDARG;
+  }
+
+  const WCHAR *argv[5] = {0};
+  va_list args;
+  va_start(args, argc);
+  for (DWORD i = 0; i < argc; i++) {
+    argv[i] = va_arg(args, const WCHAR *);
+  }
+  va_end(args);
+
+  const IE_VALUE *v = find_value(id);
+  if (!v) {
+    return NOT_FOUND;
+  }
+
+  HKEY key;
+  WCHAR value_name[VALUE_CCH];
+  HRESULT hr = write_path(v, (int)hive, argc, argv, &key, value_name, FALSE);
+  if (hr < 0) {
+    return hr;
+  }
+
+  hr = IeFromWin32(RegDeleteValueW(key, value_name));
+  RegCloseKey(key);
+  return hr;
+}
+
+BOOL WINAPI IeIsPolicyValueSet(const GUID *id)
+{
+  if (!id) {
+    return FALSE;
+  }
+
+  const IE_VALUE *v = find_value(id);
+  if (!v) {
+    return FALSE;
+  }
+
+  DWORD bytes = 0;
+  HRESULT hr = hive_value(
+    v, 1, entry_type(v), FALSE, nullptr, 0, nullptr, &bytes, 0, nullptr
+  );
+  if (hr >= 0) {
+    return TRUE;
+  }
+
+  hr = hive_value(
+    v, 0, entry_type(v), FALSE, nullptr, 0, nullptr, &bytes, 0, nullptr
+  );
+  return hr >= 0;
+}
+
+HRESULT WINAPI IeIsValueSetInHive(const GUID *id, DWORD hive, BOOL *exists)
+{
+  if (!exists) {
+    return E_POINTER;
+  }
+
+  *exists = FALSE;
+  if (!id || hive > 3) {
+    return E_INVALIDARG;
+  }
+
+  const IE_VALUE *v = find_value(id);
+  if (!v) {
+    return NOT_FOUND;
+  }
+
+  DWORD bytes = 0;
+  HRESULT hr = hive_value(
+    v, (int)hive, entry_type(v), FALSE, nullptr, 0, nullptr, &bytes,
+    0, nullptr
+  );
+  *exists = hr >= 0;
+  return S_OK;
+}
+
+HRESULT WINAPI IeGetTimestamp(const GUID *id)
+{
+  if (!id) {
+    return E_INVALIDARG;
+  }
+
+  FILETIME ft = {0};
+  return get_value_in_hive(
+    id, 2, 6, TRUE, &ft, sizeof(ft), nullptr, nullptr, 0, nullptr, FALSE
+  );
+}
+
+HRESULT WINAPI IeSetTimestamp(const GUID *id)
+{
+  if (!id) {
+    return E_INVALIDARG;
+  }
+
+  FILETIME now = {0};
+  GetSystemTimeAsFileTime(&now);
+  return set_value(id, 2, 6, (const BYTE *)&now, sizeof(now), 0, nullptr);
 }

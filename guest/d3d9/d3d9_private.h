@@ -373,6 +373,9 @@ struct D9Device {
 };
 
 D9Device *D9DeviceFrom(IDirect3DDevice9 *iface);
+void D9DeviceTrack(D9Device *device);
+void D9DeviceUntrack(D9Device *device);
+BOOL D9MaximizedWindowedModeShim(void);
 HRESULT D9CreateDevice(IDirect3D9Ex *d3d, BOOL ex, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                        D3DPRESENT_PARAMETERS *params, D3DDISPLAYMODEEX *mode, D9Device **out);
 void D9Lock(D9Device *device);

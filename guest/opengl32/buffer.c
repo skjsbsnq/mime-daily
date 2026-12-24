@@ -556,8 +556,46 @@ GLAPI GLboolean APIENTRY glUnmapBuffer(GLenum target)
     return GL_TRUE;
 }
 
-GLAPI void APIENTRY glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length)
+void gl_buffer_flush_range(GlContext *ctx, GlBuffer *b, GLintptr offset,
+                           GLsizeiptr length)
 {
+  if (!b->mapped || !(b->map_access & GL_MAP_FLUSH_EXPLICIT_BIT)) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return;
+  }
+
+  if (offset < 0 || length < 0 ||
+      (uint64_t)offset > b->map_length ||
+      (uint64_t)length > b->map_length - (uint64_t)offset) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+
+  if (!length)
+    return;
+
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  gl_buffer_changed(b);
+  ctx->dirty |= DIRTY_VERTEX;
+}
+
+GLAPI void APIENTRY glFlushMappedBufferRange(GLenum target, GLintptr offset,
+                                             GLsizeiptr length)
+{
+  GL_CONTEXT_OR_RETURN();
+  GLuint *slot = binding_of(ctx, target);
+  if (!slot) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+
+  GlBuffer *b = gl_buffer(ctx, *slot);
+  if (!b) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return;
+  }
+
+  gl_buffer_flush_range(ctx, b, offset, length);
 }
 
 GLAPI void APIENTRY glGetBufferParameteriv(GLenum target, GLenum pname, GLint *params)

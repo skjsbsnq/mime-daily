@@ -2,7 +2,7 @@ LIBRARY dwmapi.dll
 EXPORTS
     DwmDefWindowProc@20
     DwmEnableBlurBehindWindow@8
-    DwmEnableComposition@4
+    DwmEnableComposition@4 @102
     DwmEnableMMCSS@4
     DwmExtendFrameIntoClientArea@8
     DwmFlush@0
@@ -18,3 +18,32 @@ EXPORTS
     DwmSetWindowAttribute@16
     DwmUnregisterThumbnail@4
     DwmUpdateThumbnailProperties@8
+    DllCanUnloadNow@0 @111
+    DllGetClassObject@12 @115
+    DwmAttachMilContent@4 @116
+    DwmDetachMilContent@4 @118
+    DwmGetGraphicsStreamClient@8 @126
+    DwmGetGraphicsStreamTransformHint@8 @129
+    DwmGetTransportAttributes@12 @130
+    DwmGetUnmetTabRequirements@8 @133
+    DwmModifyPreviousDxFrameDuration@12 @205
+    DwmRenderGesture@16 @208
+    DwmSetDxFrameDuration@8 @209
+    DwmSetPresentParameters@8 @212
+    DwmShowContact@8 @214
+    DwmTetherContact@16 @215
+    DwmTetherTextContact@20 @156
+    DwmTransitionOwnedWindow@8 @216
+    DwmpAllocateSecurityDescriptor@8 @136
+    DwmpDxGetWindowSharedSurface@32 @100
+    DwmpDxUpdateWindowSharedSurface@24 @101
+    DwmpDxgiIsThreadDesktopComposited@4 @128
+    DwmpEnableDDASupport@0 @143
+    DwmpFreeSecurityDescriptor@4 @137
+    DwmpGetColorizationParameters@4 @127
+    DwmpIsCompositionCapable@8 @106
+    DwmpRenderFlick@12 @135
+    DwmpSetColorizationParameters@8 @131
+    DwmpResetColorizationParameters@0 @168
+    DwmpSetBlurredWallpaperSurface@8 @186
+    DwmpUpdateProxyWindowForCapture@8 @183

@@ -1,26 +1,88 @@
 LIBRARY iertutil.dll
 EXPORTS
-    IeCompatLogEvent@28 @16 NONAME
-    IeCompatLoggingEnabled@0 @17 NONAME
-    IeCoCreateUserBroker@4 @58 NONAME
+    IeCompatLogEvent@28 @16
+    IeCompatLoggingEnabled@0 @17
+    IeCoCreateUserBroker@4 @58
     DllCanUnloadNow@0 @120
     DllGetActivationFactory@8 @121
     DllGetClassObject@12 @131
     FastMimeGetFileExtension@20 @132
-    IeRegReleaseKeys@0 @169 NONAME
-    IeIsPolicyKeyPresentA@12 @173 NONAME
-    IeGetValue@28 @650 NONAME
-    IeGetExtValue @651 NONAME
-    IeSetValue@20 @654 NONAME
-    IeSetExtValue @655 NONAME
-    IeDeleteValue@8 @656 NONAME
-    IeGetKeyPath@16 @690 NONAME
-    IeFeatureValue@8 @700 NONAME
-    IeIsFeatureEnabled@4 @701 NONAME
-    IeIsFeatureEnabledEx@8 @702 NONAME
-    IeQueryFeatureDword@12 @703 NONAME
-    IeInternetIsSuffixTld@8 @706 NONAME
-    IeConfigBool@4 @791 NONAME
-    IeConfigDword@4 @793 NONAME
-    IeGetBrowserProfileDataFilePath@16 @820 NONAME
-    IeGetBrowserElevationBroker@12 @855 NONAME
+    IeRegReleaseKeys@0 @169
+    IeIsPolicyKeyPresentA@12 @173
+    IeGetValue@28 @650
+    IeGetExtValue @651
+    IeSetValue@20 @654
+    IeSetExtValue @655
+    IeDeleteValue@8 @656
+    IeGetKeyPath@16 @690
+    IeFeatureValue@8 @700
+    IeIsFeatureEnabled@4 @701
+    IeIsFeatureEnabledEx@8 @702
+    IeQueryFeatureDword@12 @703
+    IeInternetIsSuffixTld@8 @706
+    IeConfigBool@4 @791
+    IeConfigDword@4 @793
+    IeGetBrowserProfileDataFilePath@16 @820
+    IeGetBrowserElevationBroker@12 @855
+    CreateStringHashN@8 @22
+    GetIDNSettingsForIE@0 @23
+    IEGetFrameUtilExports@0 @27
+    IEGetProcessModule@0 @31
+    IeIsProtectedModeProcess@0 @32
+    IEGetTabWindowExports@0 @47
+    IUriBuilderInternalCreateDomain@28 @103
+    IsDriveAndNotIPv6@4 @104
+    OutOfProcessExceptionEventCallback@24 @105
+    OutOfProcessExceptionEventDebuggerLaunchCallback@24 @106
+    OutOfProcessExceptionEventSignatureCallback@28 @107
+    ResetIDNLanguageData@0 @108
+    ResetIEExtensibility@0 @109
+    ResetIERegistrySettings@20 @113
+    UriFromHostAndScheme@32 @114
+    CreateIUriBuilder@16 @115
+    CreateUri@16 @116
+    CreateUriFromMultiByteString@24 @117
+    CreateUriPriv@32 @118
+    CreateUriWithFragment@20 @119
+    FastMimeGetIsMimeFilterEnabled@4 @133
+    FastMimeLookupKnownType@4 @136
+    FastMimeSetIsMimeFilterEnabled@8 @145
+    IeRegGetDw@8 @166
+    IeIsPolicyKeyPresentW@12 @172
+    IeRegGetPolicyNotificationState@0 @174
+    IeRegNotifyPolicyChange@0 @175
+    GetIUriPriv2@8 @179
+    GetIUriPriv@8 @180
+    GetPortFromUrlScheme@8 @181
+    GetPropertyFromName@8 @182
+    GetPropertyName@4 @183
+    ImpersonateUser@4 @184
+    IntlPercentEncodeNormalize@16 @185
+    IsDWORDProperty@4 @186
+    IsStringProperty@4 @187
+    PrivateCoInternetCanonicalizeIUri@20 @188
+    PrivateCoInternetCombineIUri@32 @189
+    PrivateCoInternetParseIUri@36 @190
+    RevertImpersonate@0 @191
+    IeGetThreadInstance@4 @230
+    IeSetThreadInstance@4 @231
+    IeSetThreadInstanceTlsIndex@4 @232
+    IeIsInPrivateProcess@0 @398
+    IeIsProcessUsingPrivateComponents@0 @594
+    IeIsAppContainerProcess@0 @597
+    IeGetValueInHive@32 @652
+    IeGetExtValueInHive @653
+    IeDeleteExtValue @657
+    IeIsPolicyValueSet@4 @658
+    IeIsValueSetInHive@12 @670
+    IeGetTimestamp@4 @672
+    IeSetTimestamp@4 @675
+    IeInternetIsPublicSuffix@8 @708
+    IeConfigInitialize@4 @790
+    IeConfigSetBool@8 @792
+    IeConfigSetDword@8 @794
+    IeConfigGetString@4 @795
+    IeConfigGetClsid@4 @796
+    IeConfigSetString@12 @799
+    RetiredOrdinal@0 @900
+    IeIsEdgeMode@0 @916

@@ -743,3 +743,76 @@ NTSTATUS NTAPI NtReleaseKeyedEvent(HANDLE handle, PVOID key, BOOLEAN alertable, 
 {
     return keyed_event_call(handle, key, alertable, timeout, FALSE);
 }
+
+
+/* B8: missing common NT syscalls sharing the local timer, event and wait implementations. */
+
+NTSTATUS NTAPI NtQueryTimer(HANDLE handle, ULONG klass, PVOID info, ULONG length, PULONG returned)
+{
+    if (klass != 0)
+        return STATUS_INVALID_INFO_CLASS;
+    if (length != 16 /* sizeof(TIMER_BASIC_INFORMATION) */)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    NTSTATUS status = KiProbeQueryBuffer(info, length, sizeof(ULONG), TRUE);
+    if (NT_SUCCESS(status) && returned)
+        status = KiProbeReturnLength(returned);
+    if (!NT_SUCCESS(status))
+        return status;
+    ETIMER *t = nullptr;
+    status = ObReferenceHandleFor(handle, 0x0001 /* TIMER_QUERY_STATE */, ExTimerType, KeGetPreviousMode(), (PVOID *)&t);
+    if (!NT_SUCCESS(status))
+        return status;
+    LARGE_INTEGER remaining = {0};
+    BOOLEAN state = KeReadStateTimer(&t->Timer);
+    if (state)
+    {
+        ULONG64 s = KiAcquireDispatcherLock();
+        if (t->Timer.TimerListEntry.Flink)
+        {
+            ULONG64 now = KiQueryInterruptTime();
+            ULONG64 due = t->Timer.DueTime.QuadPart;
+            remaining.QuadPart = due > now ? (LONGLONG)(due - now) : 0;
+        }
+        KiReleaseDispatcherLock(s);
+    }
+    ObDereferenceObject(t);
+    struct
+    {
+        LARGE_INTEGER RemainingTime;
+        BOOLEAN TimerState;
+        UCHAR pad[7];
+    } basic = {remaining, state, {0}};
+    status = KiCopyToUser(info, &basic, sizeof(basic));
+    if (NT_SUCCESS(status) && returned)
+        status = KiCopyToUser(returned, &length, sizeof(length));
+    return status;
+}
+
+NTSTATUS NTAPI NtWaitForMultipleObjects32(ULONG count, LONG *handles, WAIT_TYPE type, BOOLEAN alertable,
+                                         PLARGE_INTEGER timeout)
+{
+    LONG narrow[MAXIMUM_WAIT_OBJECTS];
+    HANDLE copy[MAXIMUM_WAIT_OBJECTS];
+    LARGE_INTEGER t;
+    if (count == 0 || count > MAXIMUM_WAIT_OBJECTS)
+        return STATUS_INVALID_PARAMETER_1;
+    if (type != WaitAny && type != WaitAll)
+        return STATUS_INVALID_PARAMETER_2;
+    if (!NT_SUCCESS(KiCopyFromUser(narrow, handles, count * sizeof(LONG))) ||
+        (timeout && !NT_SUCCESS(KiCopyFromUser(&t, timeout, sizeof(t)))))
+        return STATUS_ACCESS_VIOLATION;
+    for (ULONG i = 0; i < count; i++)
+        copy[i] = (HANDLE)(LONG_PTR)narrow[i];
+    return ExWaitHandles(count, copy, type == WaitAll ? WaitAll : WaitAny, alertable, timeout ? &t : nullptr, UserMode);
+}
+
+NTSTATUS NTAPI NtSetEventEx(HANDLE handle, PLONG previous, PVOID extra)
+{
+    (void)extra;
+    return event_op(handle, previous, 0);
+}
+
+NTSTATUS NTAPI NtSetEventBoostPriority(HANDLE handle)
+{
+    return event_op(handle, nullptr, 0);
+}

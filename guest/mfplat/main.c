@@ -764,3 +764,67 @@ HRESULT WINAPI MFCreateVideoSampleAllocatorEx(REFIID iid, void **allocator)
   vsa_release(&a->iface);
   return hr;
 }
+
+typedef struct MF_CALLSTACK_TRACING_WEAK_REF MF_CALLSTACK_TRACING_WEAK_REF;
+
+typedef struct MF_CALLSTACK_TRACING_VTBL {
+  void (WINAPI *ClearState)(MF_CALLSTACK_TRACING_WEAK_REF *self);
+  BOOL (WINAPI *CheckVersion)(
+    MF_CALLSTACK_TRACING_WEAK_REF *self, ULONG size);
+  void (WINAPI *ClearMark)(MF_CALLSTACK_TRACING_WEAK_REF *self);
+  BOOL (WINAPI *IsEnabled)(MF_CALLSTACK_TRACING_WEAK_REF *self);
+} MF_CALLSTACK_TRACING_VTBL;
+
+struct MF_CALLSTACK_TRACING_WEAK_REF {
+  const MF_CALLSTACK_TRACING_VTBL *vtbl;
+  BYTE enabled;
+  BYTE reserved[7];
+  LONG ref_count;
+};
+
+static void WINAPI mf_cst_clear_state(MF_CALLSTACK_TRACING_WEAK_REF *self)
+{
+  if (self) {
+    self->enabled = 0;
+  }
+}
+
+static BOOL WINAPI mf_cst_check_version(
+  MF_CALLSTACK_TRACING_WEAK_REF *self, ULONG size)
+{
+  if (!self) {
+    return FALSE;
+  }
+
+  ULONG expected = sizeof(void *) == 8 ? 0x7f0u : 0x7f4u;
+  return size == expected;
+}
+
+static void WINAPI mf_cst_clear_mark(MF_CALLSTACK_TRACING_WEAK_REF *self)
+{
+  (void)self;
+}
+
+static BOOL WINAPI mf_cst_is_enabled(MF_CALLSTACK_TRACING_WEAK_REF *self)
+{
+  return self ? (self->enabled != 0) : FALSE;
+}
+
+static const MF_CALLSTACK_TRACING_VTBL g_mf_cst_vtbl = {
+  mf_cst_clear_state,
+  mf_cst_check_version,
+  mf_cst_clear_mark,
+  mf_cst_is_enabled,
+};
+
+static MF_CALLSTACK_TRACING_WEAK_REF g_mf_cst_weak_ref;
+
+void *WINAPI MFGetCallStackTracingWeakReference(void)
+{
+  if (!g_mf_cst_weak_ref.vtbl) {
+    g_mf_cst_weak_ref.vtbl = &g_mf_cst_vtbl;
+    g_mf_cst_weak_ref.enabled = 0;
+  }
+
+  return &g_mf_cst_weak_ref;
+}

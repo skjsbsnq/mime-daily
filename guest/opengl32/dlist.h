@@ -22,6 +22,8 @@ enum {
     GL_DL_OP_RASTERPOS,
     GL_DL_OP_IMAGE,      /* a command with pixels, copied when it was issued. */
     GL_DL_OP_POPATTRIB,
+    GL_DL_OP_INDEX,
+    GL_DL_OP_TRANSLATE,
     GL_DL_FIRST_GENERATED = 64,
 };
 
@@ -94,10 +96,13 @@ int gl_dl_tex_parameter_count(GLenum pname);
  * the vertex commands while a list is compiled. each returns TRUE when the command is not to run now, that is in GL_COMPILE
  * mode; in GL_COMPILE_AND_EXECUTE it records and returns FALSE.
  */
+BOOL gl_dl_custom_glBegin(GlContext *ctx, GLenum mode);
+BOOL gl_dl_custom_glEnd(GlContext *ctx);
 BOOL gl_dl_vertex(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
 BOOL gl_dl_color(GlContext *ctx, GLfloat r, GLfloat g, GLfloat b, GLfloat a);
 BOOL gl_dl_normal(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z);
 BOOL gl_dl_texcoord(GlContext *ctx, GLuint unit, GLfloat s, GLfloat t, GLfloat r, GLfloat q);
+BOOL gl_dl_index(GlContext *ctx, GLfloat c);
 BOOL gl_dl_rasterpos(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
 
 /* runs the vertex commands the list recorded; the commands of immediate.h, which do not record. */
@@ -132,6 +137,9 @@ typedef struct GlDlBatch {
 void gl_draw_batch(GlContext *ctx, GlDlBatch *b);
 void gl_batch_free(GlDlBatch *b);
 BOOL gl_dl_font_bitmaps(GlContext *ctx, HDC dc, DWORD first, DWORD count, DWORD list_base);
+BOOL gl_dl_font_outlines(GlContext *ctx, HDC dc, DWORD first, DWORD count,
+                         DWORD list_base, FLOAT deviation, FLOAT extrusion,
+                         int format, LPGLYPHMETRICSFLOAT metrics, BOOL ansi);
 uint32_t gl_whole_primitives(GLenum mode, uint32_t count);
 
 

@@ -82,3 +82,207 @@ UINT MimeMsiCommitDatabase(MIME_MSI_DATABASE *database)
     MimeMsiFree(image);
     return error;
 }
+
+typedef struct MIME_MSI_TRANSACTION {
+  MIME_MSI_OBJECT Object;
+  PWSTR Name;
+  DWORD Attributes;
+  DWORD OwnerThread;
+  HANDLE OwnerEvent;
+  BOOL Active;
+  BOOL Committed;
+  BOOL RolledBack;
+} MIME_MSI_TRANSACTION;
+
+static MIME_MSI_TRANSACTION *active_transaction;
+
+static void destroy_transaction(MIME_MSI_OBJECT *object)
+{
+  MIME_MSI_TRANSACTION *tx = (void *)object;
+
+  if (active_transaction == tx) {
+    active_transaction = nullptr;
+  }
+
+  if (tx->OwnerEvent) {
+    SetEvent(tx->OwnerEvent);
+    CloseHandle(tx->OwnerEvent);
+  }
+
+  MimeMsiFree(tx->Name);
+  MimeMsiFree(tx);
+}
+
+static UINT create_owner_event(HANDLE *internal, HANDLE *external)
+{
+  *internal = nullptr;
+  *external = nullptr;
+
+  HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!event) {
+    return GetLastError();
+  }
+
+  HANDLE process = GetCurrentProcess();
+  if (!DuplicateHandle(
+        process,
+        event,
+        process,
+        external,
+        0,
+        FALSE,
+        DUPLICATE_SAME_ACCESS
+      )) {
+    DWORD error = GetLastError();
+    CloseHandle(event);
+    return error;
+  }
+
+  *internal = event;
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiBeginTransactionW(
+  LPCWSTR name,
+  DWORD attributes,
+  MSIHANDLE *handle,
+  HANDLE *change_event
+)
+{
+  if (!name || !*name || !handle || (attributes & ~3u)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  *handle = 0;
+  if (change_event) {
+    *change_event = nullptr;
+  }
+
+  AcquireSRWLockExclusive(&MimeMsiLock);
+
+  if (active_transaction && active_transaction->Active) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INSTALL_ALREADY_RUNNING;
+  }
+
+  MIME_MSI_TRANSACTION *tx = MimeMsiAllocate(sizeof(*tx));
+  if (!tx) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  tx->Object.Kind = MIME_MSI_KIND_TRANSACTION;
+  tx->Object.Destroy = destroy_transaction;
+  tx->Name = MimeMsiDuplicate(name);
+  tx->Attributes = attributes;
+  tx->OwnerThread = GetCurrentThreadId();
+  tx->Active = TRUE;
+
+  UINT error = tx->Name ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
+
+  if (!error && change_event) {
+    error = create_owner_event(&tx->OwnerEvent, change_event);
+  }
+
+  if (!error) {
+    *handle = MimeMsiAddHandle(&tx->Object);
+    if (!*handle) {
+      error = ERROR_NOT_ENOUGH_MEMORY;
+    }
+  }
+
+  if (error) {
+    if (change_event && *change_event) {
+      CloseHandle(*change_event);
+      *change_event = nullptr;
+    }
+
+    destroy_transaction(&tx->Object);
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return error;
+  }
+
+  tx->Object.References++;
+  active_transaction = tx;
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiJoinTransaction(
+  MSIHANDLE handle,
+  DWORD attributes,
+  HANDLE *change_event
+)
+{
+  if (attributes & ~3u) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (change_event) {
+    *change_event = nullptr;
+  }
+
+  AcquireSRWLockExclusive(&MimeMsiLock);
+
+  MIME_MSI_TRANSACTION *tx =
+    (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_TRANSACTION);
+
+  if (!tx) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INVALID_HANDLE;
+  }
+
+  if (!tx->Active || active_transaction != tx) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INVALID_HANDLE_STATE;
+  }
+
+  HANDLE next_event = nullptr;
+  if (change_event) {
+    UINT error = create_owner_event(&next_event, change_event);
+    if (error) {
+      ReleaseSRWLockExclusive(&MimeMsiLock);
+      return error;
+    }
+  }
+
+  if (tx->OwnerEvent) {
+    SetEvent(tx->OwnerEvent);
+    CloseHandle(tx->OwnerEvent);
+  }
+
+  tx->OwnerEvent = next_event;
+  tx->OwnerThread = GetCurrentThreadId();
+  tx->Attributes = attributes;
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return ERROR_SUCCESS;
+}
+
+UINT WINAPI MsiEndTransaction(DWORD state)
+{
+  if (state != MSITRANSACTIONSTATE_ROLLBACK &&
+      state != MSITRANSACTIONSTATE_COMMIT) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  AcquireSRWLockExclusive(&MimeMsiLock);
+
+  MIME_MSI_TRANSACTION *tx = active_transaction;
+  if (!tx || !tx->Active) {
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    return ERROR_INVALID_HANDLE_STATE;
+  }
+
+  tx->Active = FALSE;
+  tx->Committed = state == MSITRANSACTIONSTATE_COMMIT;
+  tx->RolledBack = state == MSITRANSACTIONSTATE_ROLLBACK;
+
+  if (tx->OwnerEvent) {
+    SetEvent(tx->OwnerEvent);
+  }
+
+  active_transaction = nullptr;
+  MimeMsiRelease(&tx->Object);
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return ERROR_SUCCESS;
+}

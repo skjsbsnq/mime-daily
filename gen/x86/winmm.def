@@ -180,3 +180,4 @@ EXPORTS
     waveOutSetVolume=_waveOutSetVolume@8
     waveOutUnprepareHeader=_waveOutUnprepareHeader@12
     waveOutWrite=_waveOutWrite@12
+    sndOpenSound=_sndOpenSound@16

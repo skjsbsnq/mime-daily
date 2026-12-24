@@ -6,7 +6,7 @@ EXPORTS
     DllUnregisterServer@0 @34
     SetInputScope@8 @40
     SetInputScopeXML@8 @41
-    SetInputScopes@28 @42
+    SetInputScopes@28 @43
     TF_CreateCategoryMgr@4 @47
     TF_CreateDisplayAttributeMgr@4 @50
     TF_CreateInputProcessorProfiles@4 @51
@@ -18,3 +18,63 @@ EXPORTS
     TF_IsCtfmonRunning@0 @65
     TF_IsLanguageBarEnabled@0 @66
     TF_UninitSystem@0 @76
+    TF_RunInputCPL@0 @1
+    CtfImeAssociateFocus@12 @2
+    CtfImeConfigure@16 @3
+    CtfImeConversionList@20 @4
+    CtfImeCreateInputContext@4 @5
+    CtfImeCreateThreadMgr@8 @6
+    CtfImeDestroy@4 @7
+    CtfImeDestroyInputContext@4 @8
+    CtfImeDestroyThreadMgr@0 @9
+    CtfImeDispatchDefImeMessage@16 @10
+    CtfImeEnumRegisterWord@20 @11
+    CtfImeEscape@12 @12
+    CtfImeEscapeEx@16 @13
+    CtfImeGetGuidAtom@12 @14
+    CtfImeGetRegisterWordStyle@8 @15
+    CtfImeInquire@12 @16
+    CtfImeInquireExW@16 @17
+    CtfImeIsGuidMapEnable@4 @18
+    CtfImeIsIME@4 @19
+    CtfImeProcessCicHotkey@12 @20
+    CtfImeProcessKey@16 @21
+    CtfImeRegisterWord@12 @22
+    CtfImeSelect@8 @23
+    CtfImeSelectEx@12 @24
+    CtfImeSetActiveContext@8 @25
+    CtfImeSetCompositionString@24 @26
+    CtfImeSetFocus@8 @27
+    CtfImeToAsciiEx@24 @28
+    CtfImeUnregisterWord@12 @29
+    CtfNotifyIME@16 @30
+    GetHandwritingStrokeIdForPointer@8 @35
+    GetLogonUserSid@0 @36
+    HasDeferredInputForCoreDispatcher@0 @37
+    InputFocusMonitorCreate@8 @38
+    RegisterHandwritingInputRoutingCallback@4 @39
+    SetInputScopes2@24 @42
+    TF_CUASAppFix@4 @44
+    TF_CanUninitialize@0 @45
+    TF_CleanUpPrivateMessages@4 @46
+    TF_CreateCicLoadMutex@0 @48
+    TF_CreateCicLoadWinStaMutex@0 @49
+    TF_GetAppCompatFlags@0 @55
+    TF_GetCompatibleKeyboardLayout@4 @56
+    TF_GetGlobalCompartment@4 @57
+    TF_GetInitSystemFlags@0 @58
+    TF_GetInputScope@8 @59
+    TF_GetShowFloatingStatus@4 @60
+    TF_GetThreadFlags@16 @61
+    TF_InvalidAssemblyListCacheIfExist@0 @64
+    TF_IsThreadWithFlags@4 @67
+    TF_MapCompatibleHKL@12 @68
+    TF_MapCompatibleKeyboardTip@12 @69
+    TF_Notify@12 @70
+    TF_PostAllThreadMsg@8 @71
+    TF_SendLangBandMsg@8 @72
+    TF_SetDefaultRemoteKeyboardLayout@8 @73
+    TF_SetShowFloatingStatus@8 @74
+    TF_SetThreadFlags@8 @75
+    TF_WaitForInitialized@4 @77
+    TextInputClientWrapperCreate@8 @78

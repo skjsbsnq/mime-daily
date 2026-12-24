@@ -858,3 +858,715 @@ SHSTDAPI HRESULT WINAPI SHCreateStdEnumFmtEtc(UINT count, const FORMATETC format
         return E_INVALIDARG;
     return enum_create(formats, count, 0, out);
 }
+
+SHSTDAPI UINT WINAPI DragQueryFileAorW(
+  HDROP drop, UINT index, PVOID file, UINT chars, BOOL unicode, BOOL shorten)
+{
+  if (unicode) {
+    UINT n = DragQueryFileW(drop, index, (LPWSTR)file, chars);
+    if (shorten && file && n > 0 && index != 0xFFFFFFFFu) {
+      WCHAR tmp[MAX_PATH];
+      DWORD sn = GetShortPathNameW((LPWSTR)file, tmp, MAX_PATH);
+      if (sn && sn < chars) {
+        memcpy(file, tmp, (sn + 1) * sizeof(WCHAR));
+        return sn;
+      }
+    }
+    return n;
+  }
+
+  UINT n = DragQueryFileA(drop, index, (LPSTR)file, chars);
+  if (shorten && file && n > 0 && index != 0xFFFFFFFFu) {
+    CHAR tmp[MAX_PATH];
+    DWORD sn = GetShortPathNameA((LPSTR)file, tmp, MAX_PATH);
+    if (sn && sn < chars) {
+      memcpy(file, tmp, sn + 1);
+      return sn;
+    }
+  }
+  return n;
+}
+
+typedef struct _DAD_STATE {
+  SRWLOCK Lock;
+  struct _IMAGELIST *ImageList;
+  HWND Target;
+  POINT Hotspot;
+  POINT Pos;
+  BOOL Active;
+  BOOL Visible;
+} DAD_STATE;
+
+static DAD_STATE g_dad = {SRWLOCK_INIT};
+
+typedef BOOL(WINAPI *IL_BEGIN_DRAG)(struct _IMAGELIST *, int, int, int);
+typedef void(WINAPI *IL_END_DRAG)(void);
+typedef BOOL(WINAPI *IL_DRAG_ENTER)(HWND, int, int);
+typedef BOOL(WINAPI *IL_DRAG_LEAVE)(HWND);
+typedef BOOL(WINAPI *IL_DRAG_MOVE)(int, int);
+typedef BOOL(WINAPI *IL_DRAG_SHOW)(BOOL);
+
+static FARPROC comctl_proc(const char *name)
+{
+  HMODULE mod = LoadLibraryW(L"comctl32.dll");
+  return mod ? GetProcAddress(mod, name) : nullptr;
+}
+
+SHSTDAPI BOOL WINAPI DAD_SetDragImage(
+  struct _IMAGELIST *him, POINT *ppt_offset)
+{
+  AcquireSRWLockExclusive(&g_dad.Lock);
+  g_dad.ImageList = him;
+  if (ppt_offset) {
+    g_dad.Hotspot = *ppt_offset;
+  }
+  else {
+    g_dad.Hotspot.x = 0;
+    g_dad.Hotspot.y = 0;
+  }
+  ReleaseSRWLockExclusive(&g_dad.Lock);
+
+  if (him) {
+    IL_BEGIN_DRAG fn =
+      (IL_BEGIN_DRAG)(void *)comctl_proc("ImageList_BeginDrag");
+    if (fn) {
+      return fn(him, 0, g_dad.Hotspot.x, g_dad.Hotspot.y);
+    }
+  }
+  else {
+    IL_END_DRAG fn = (IL_END_DRAG)(void *)comctl_proc("ImageList_EndDrag");
+    if (fn) {
+      fn();
+    }
+  }
+  return TRUE;
+}
+
+SHSTDAPI BOOL WINAPI DAD_DragEnterEx2(
+  HWND target, const POINT pt, IDataObject *data)
+{
+  AcquireSRWLockExclusive(&g_dad.Lock);
+  g_dad.Target = target;
+  g_dad.Pos = pt;
+  g_dad.Active = TRUE;
+  g_dad.Visible = TRUE;
+  ReleaseSRWLockExclusive(&g_dad.Lock);
+
+  IL_DRAG_ENTER fn =
+    (IL_DRAG_ENTER)(void *)comctl_proc("ImageList_DragEnter");
+  if (fn) {
+    return fn(target, pt.x, pt.y);
+  }
+  return TRUE;
+}
+
+SHSTDAPI BOOL WINAPI DAD_DragEnterEx(HWND target, const POINT pt)
+{
+  return DAD_DragEnterEx2(target, pt, nullptr);
+}
+
+SHSTDAPI BOOL WINAPI DAD_DragMove(POINT pt)
+{
+  AcquireSRWLockExclusive(&g_dad.Lock);
+  g_dad.Pos = pt;
+  ReleaseSRWLockExclusive(&g_dad.Lock);
+
+  IL_DRAG_MOVE fn = (IL_DRAG_MOVE)(void *)comctl_proc("ImageList_DragMove");
+  if (fn) {
+    return fn(pt.x, pt.y);
+  }
+  return TRUE;
+}
+
+SHSTDAPI BOOL WINAPI DAD_DragLeave(void)
+{
+  AcquireSRWLockExclusive(&g_dad.Lock);
+  HWND target = g_dad.Target;
+  g_dad.Target = nullptr;
+  g_dad.Active = FALSE;
+  g_dad.Visible = FALSE;
+  ReleaseSRWLockExclusive(&g_dad.Lock);
+
+  IL_DRAG_LEAVE fn =
+    (IL_DRAG_LEAVE)(void *)comctl_proc("ImageList_DragLeave");
+  if (fn) {
+    return fn(target);
+  }
+  return TRUE;
+}
+
+SHSTDAPI BOOL WINAPI DAD_ShowDragImage(BOOL show)
+{
+  AcquireSRWLockExclusive(&g_dad.Lock);
+  g_dad.Visible = show;
+  ReleaseSRWLockExclusive(&g_dad.Lock);
+
+  IL_DRAG_SHOW fn =
+    (IL_DRAG_SHOW)(void *)comctl_proc("ImageList_DragShowNolock");
+  if (fn) {
+    return fn(show);
+  }
+  return TRUE;
+}
+
+typedef struct _AUTO_SCROLL_DATA {
+  int NextSample;
+  DWORD LastScroll;
+  BOOL Full;
+  POINT Samples[3];
+  DWORD Times[3];
+} AUTO_SCROLL_DATA;
+
+SHSTDAPI BOOL WINAPI DAD_AutoScroll(
+  HWND hwnd, AUTO_SCROLL_DATA *pad, const POINT *ppt_now)
+{
+  if (!hwnd || !pad || !ppt_now) {
+    return FALSE;
+  }
+
+  DWORD now = GetTickCount();
+  int idx = pad->NextSample % 3;
+  pad->Samples[idx] = *ppt_now;
+  pad->Times[idx] = now;
+  pad->NextSample = (idx + 1) % 3;
+  if (pad->NextSample == 0) {
+    pad->Full = TRUE;
+  }
+
+  RECT rc;
+  if (!GetClientRect(hwnd, &rc)) {
+    return FALSE;
+  }
+
+  int margin = GetSystemMetrics(SM_CXVSCROLL);
+  if (margin < 16) {
+    margin = 16;
+  }
+
+  BOOL scrolled = FALSE;
+  if (ppt_now->y < rc.top + margin) {
+    SendMessageW(hwnd, WM_VSCROLL, SB_LINEUP, 0);
+    scrolled = TRUE;
+  }
+  else if (ppt_now->y > rc.bottom - margin) {
+    SendMessageW(hwnd, WM_VSCROLL, SB_LINEDOWN, 0);
+    scrolled = TRUE;
+  }
+
+  if (ppt_now->x < rc.left + margin) {
+    SendMessageW(hwnd, WM_HSCROLL, SB_LINELEFT, 0);
+    scrolled = TRUE;
+  }
+  else if (ppt_now->x > rc.right - margin) {
+    SendMessageW(hwnd, WM_HSCROLL, SB_LINERIGHT, 0);
+    scrolled = TRUE;
+  }
+
+  if (scrolled) {
+    pad->LastScroll = now;
+  }
+  return scrolled;
+}
+
+typedef struct _CIDL_EXTRA_ENTRY {
+  FORMATETC Format;
+  STGMEDIUM Medium;
+} CIDL_EXTRA_ENTRY;
+
+typedef struct _CIDL_DATA {
+  IDataObject Interface;
+  LONG Refs;
+  PIDLIST_ABSOLUTE Folder;
+  UINT Count;
+  PITEMID_CHILD *Items;
+  IDataObject *Inner;
+  CIDL_EXTRA_ENTRY *Extras;
+  UINT ExtraCount;
+  UINT ExtraCap;
+} CIDL_DATA;
+
+static UINT cida_format(void)
+{
+  static UINT fmt;
+  return register_format(&fmt, L"Shell IDList Array");
+}
+
+static HGLOBAL cidl_build_hida(const CIDL_DATA *d)
+{
+  UINT folder_sz = d->Folder ? ILGetSize(d->Folder) : 2;
+  SIZE_T hdr_sz = sizeof(UINT) + (SIZE_T)(d->Count + 1) * sizeof(UINT);
+  SIZE_T total = hdr_sz + folder_sz;
+  for (UINT i = 0; i < d->Count; i++) {
+    total += d->Items[i] ? ILGetSize(d->Items[i]) : 2;
+  }
+
+  HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total);
+  if (!hg) {
+    return nullptr;
+  }
+
+  BYTE *base = (BYTE *)GlobalLock(hg);
+  if (!base) {
+    GlobalFree(hg);
+    return nullptr;
+  }
+
+  UINT *hdr = (UINT *)base;
+  hdr[0] = d->Count;
+  SIZE_T off = hdr_sz;
+  hdr[1] = (UINT)off;
+  if (d->Folder) {
+    memcpy(base + off, d->Folder, folder_sz);
+  }
+  off += folder_sz;
+
+  for (UINT i = 0; i < d->Count; i++) {
+    UINT sz = d->Items[i] ? ILGetSize(d->Items[i]) : 2;
+    hdr[2 + i] = (UINT)off;
+    if (d->Items[i]) {
+      memcpy(base + off, d->Items[i], sz);
+    }
+    off += sz;
+  }
+
+  GlobalUnlock(hg);
+  return hg;
+}
+
+static HGLOBAL cidl_build_hdrop(const CIDL_DATA *d)
+{
+  SIZE_T chars = 1;
+  for (UINT i = 0; i < d->Count; i++) {
+    PIDLIST_ABSOLUTE full = ILCombine(d->Folder, d->Items[i]);
+    WCHAR path[MAX_PATH];
+    if (full && ShPathFromIdList(full, path, MAX_PATH)) {
+      chars += wcslen(path) + 1;
+    }
+    ILFree(full);
+  }
+
+  if (chars <= 1) {
+    return nullptr;
+  }
+
+  typedef struct _SH_DROPFILES {
+    DWORD pFiles;
+    POINT pt;
+    BOOL fNC;
+    BOOL fWide;
+  } SH_DROPFILES;
+
+  SIZE_T total = sizeof(SH_DROPFILES) + chars * sizeof(WCHAR);
+  HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total);
+  if (!hg) {
+    return nullptr;
+  }
+
+  BYTE *base = (BYTE *)GlobalLock(hg);
+  if (!base) {
+    GlobalFree(hg);
+    return nullptr;
+  }
+
+  SH_DROPFILES *df = (SH_DROPFILES *)base;
+  df->pFiles = sizeof(SH_DROPFILES);
+  df->fWide = TRUE;
+  WCHAR *dst = (WCHAR *)(base + sizeof(SH_DROPFILES));
+
+  for (UINT i = 0; i < d->Count; i++) {
+    PIDLIST_ABSOLUTE full = ILCombine(d->Folder, d->Items[i]);
+    WCHAR path[MAX_PATH];
+    if (full && ShPathFromIdList(full, path, MAX_PATH)) {
+      SIZE_T len = wcslen(path) + 1;
+      memcpy(dst, path, len * sizeof(WCHAR));
+      dst += len;
+    }
+    ILFree(full);
+  }
+  *dst = 0;
+
+  GlobalUnlock(hg);
+  return hg;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_qi(
+  IDataObject *This, REFIID riid, void **object)
+{
+  if (!object) {
+    return E_POINTER;
+  }
+  *object = nullptr;
+  if (!IsEqualIID(riid, &IID_IUnknown) && !IsEqualIID(riid, &IID_IDataObject)) {
+    return E_NOINTERFACE;
+  }
+  *object = This;
+  InterlockedIncrement(&((CIDL_DATA *)This)->Refs);
+  return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE cidl_addref(IDataObject *This)
+{
+  return (ULONG)InterlockedIncrement(&((CIDL_DATA *)This)->Refs);
+}
+
+static ULONG STDMETHODCALLTYPE cidl_release(IDataObject *This)
+{
+  CIDL_DATA *d = (CIDL_DATA *)This;
+  LONG refs = InterlockedDecrement(&d->Refs);
+  if (!refs) {
+    ILFree(d->Folder);
+    for (UINT i = 0; i < d->Count; i++) {
+      ILFree(d->Items[i]);
+    }
+    ShFree(d->Items);
+    if (d->Inner) {
+      d->Inner->lpVtbl->Release(d->Inner);
+    }
+    for (UINT i = 0; i < d->ExtraCount; i++) {
+      release_medium(&d->Extras[i].Medium);
+    }
+    ShFree(d->Extras);
+    ShFree(d);
+  }
+  return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_getdata(
+  IDataObject *This, FORMATETC *fmt, STGMEDIUM *med)
+{
+  CIDL_DATA *d = (CIDL_DATA *)This;
+  if (!fmt || !med) {
+    return E_INVALIDARG;
+  }
+  memset(med, 0, sizeof(*med));
+
+  for (UINT i = 0; i < d->ExtraCount; i++) {
+    if (d->Extras[i].Format.cfFormat == fmt->cfFormat &&
+        (d->Extras[i].Format.tymed & fmt->tymed)) {
+      if (d->Extras[i].Medium.tymed == TYMED_HGLOBAL &&
+          d->Extras[i].Medium.hGlobal) {
+        SIZE_T sz = GlobalSize(d->Extras[i].Medium.hGlobal);
+        HGLOBAL copy = GlobalAlloc(GMEM_MOVEABLE, sz);
+        if (!copy) {
+          return E_OUTOFMEMORY;
+        }
+        void *src = GlobalLock(d->Extras[i].Medium.hGlobal);
+        void *dst = GlobalLock(copy);
+        if (src && dst) {
+          memcpy(dst, src, sz);
+        }
+        GlobalUnlock(copy);
+        GlobalUnlock(d->Extras[i].Medium.hGlobal);
+        med->tymed = TYMED_HGLOBAL;
+        med->hGlobal = copy;
+        return S_OK;
+      }
+    }
+  }
+
+  if (fmt->cfFormat == cida_format() && (fmt->tymed & TYMED_HGLOBAL)) {
+    HGLOBAL hg = cidl_build_hida(d);
+    if (!hg) {
+      return E_OUTOFMEMORY;
+    }
+    med->tymed = TYMED_HGLOBAL;
+    med->hGlobal = hg;
+    return S_OK;
+  }
+
+  if (fmt->cfFormat == CF_HDROP && (fmt->tymed & TYMED_HGLOBAL)) {
+    HGLOBAL hg = cidl_build_hdrop(d);
+    if (!hg) {
+      return DV_E_FORMATETC;
+    }
+    med->tymed = TYMED_HGLOBAL;
+    med->hGlobal = hg;
+    return S_OK;
+  }
+
+  if (d->Inner) {
+    return d->Inner->lpVtbl->GetData(d->Inner, fmt, med);
+  }
+  return DV_E_FORMATETC;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_getdatahere(
+  IDataObject *This, FORMATETC *fmt, STGMEDIUM *med)
+{
+  return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_querygetdata(
+  IDataObject *This, FORMATETC *fmt)
+{
+  CIDL_DATA *d = (CIDL_DATA *)This;
+  if (!fmt) {
+    return E_INVALIDARG;
+  }
+  for (UINT i = 0; i < d->ExtraCount; i++) {
+    if (d->Extras[i].Format.cfFormat == fmt->cfFormat &&
+        (d->Extras[i].Format.tymed & fmt->tymed)) {
+      return S_OK;
+    }
+  }
+  if ((fmt->cfFormat == cida_format() || fmt->cfFormat == CF_HDROP) &&
+      (fmt->tymed & TYMED_HGLOBAL)) {
+    return S_OK;
+  }
+  if (d->Inner) {
+    return d->Inner->lpVtbl->QueryGetData(d->Inner, fmt);
+  }
+  return DV_E_FORMATETC;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_canonical(
+  IDataObject *This, FORMATETC *in_fmt, FORMATETC *out_fmt)
+{
+  if (!out_fmt) {
+    return E_POINTER;
+  }
+  out_fmt->ptd = nullptr;
+  return DATA_S_SAMEFORMATETC;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_setdata(
+  IDataObject *This, FORMATETC *fmt, STGMEDIUM *med, BOOL release)
+{
+  CIDL_DATA *d = (CIDL_DATA *)This;
+  if (!fmt || !med) {
+    return E_INVALIDARG;
+  }
+  if (med->tymed != TYMED_HGLOBAL) {
+    return DV_E_TYMED;
+  }
+
+  HGLOBAL stored = nullptr;
+  if (release) {
+    stored = med->hGlobal;
+  }
+  else if (med->hGlobal) {
+    SIZE_T sz = GlobalSize(med->hGlobal);
+    stored = GlobalAlloc(GMEM_MOVEABLE, sz);
+    if (!stored) {
+      return E_OUTOFMEMORY;
+    }
+    void *src = GlobalLock(med->hGlobal);
+    void *dst = GlobalLock(stored);
+    if (src && dst) {
+      memcpy(dst, src, sz);
+    }
+    GlobalUnlock(stored);
+    GlobalUnlock(med->hGlobal);
+  }
+
+  for (UINT i = 0; i < d->ExtraCount; i++) {
+    if (d->Extras[i].Format.cfFormat == fmt->cfFormat) {
+      release_medium(&d->Extras[i].Medium);
+      d->Extras[i].Format = *fmt;
+      d->Extras[i].Format.ptd = nullptr;
+      memset(&d->Extras[i].Medium, 0, sizeof(STGMEDIUM));
+      d->Extras[i].Medium.tymed = TYMED_HGLOBAL;
+      d->Extras[i].Medium.hGlobal = stored;
+      return S_OK;
+    }
+  }
+
+  if (d->ExtraCount == d->ExtraCap) {
+    UINT ncap = d->ExtraCap ? d->ExtraCap * 2 : 4;
+    CIDL_EXTRA_ENTRY *arr = ShAllocZero(ncap * sizeof(*arr));
+    if (!arr) {
+      if (stored && !release) {
+        GlobalFree(stored);
+      }
+      return E_OUTOFMEMORY;
+    }
+    if (d->Extras) {
+      memcpy(arr, d->Extras, d->ExtraCount * sizeof(*arr));
+      ShFree(d->Extras);
+    }
+    d->Extras = arr;
+    d->ExtraCap = ncap;
+  }
+
+  CIDL_EXTRA_ENTRY *e = &d->Extras[d->ExtraCount++];
+  e->Format = *fmt;
+  e->Format.ptd = nullptr;
+  e->Medium.tymed = TYMED_HGLOBAL;
+  e->Medium.hGlobal = stored;
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_enumfmt(
+  IDataObject *This, DWORD dir, IEnumFORMATETC **out)
+{
+  (void)This;
+  if (!out) {
+    return E_POINTER;
+  }
+  *out = nullptr;
+  if (dir != DATADIR_GET) {
+    return E_NOTIMPL;
+  }
+
+  FORMATETC base_fmts[2] = {
+    {(CLIPFORMAT)cida_format(), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
+    {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
+  };
+  return SHCreateStdEnumFmtEtc(2, base_fmts, out);
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_dadvise(
+  IDataObject *This, FORMATETC *fmt, DWORD advf, IAdviseSink *sink, DWORD *conn)
+{
+  return OLE_E_ADVISENOTSUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_dunadvise(IDataObject *This, DWORD conn)
+{
+  return OLE_E_ADVISENOTSUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE cidl_enumadvise(
+  IDataObject *This, IEnumSTATDATA **out)
+{
+  return OLE_E_ADVISENOTSUPPORTED;
+}
+
+static const IDataObjectVtbl g_cidl_vtbl = {
+  cidl_qi,
+  cidl_addref,
+  cidl_release,
+  cidl_getdata,
+  cidl_getdatahere,
+  cidl_querygetdata,
+  cidl_canonical,
+  cidl_setdata,
+  cidl_enumfmt,
+  cidl_dadvise,
+  cidl_dunadvise,
+  cidl_enumadvise,
+};
+
+SHSTDAPI HRESULT WINAPI SHCreateDataObject(
+  PCIDLIST_ABSOLUTE pidl_folder, UINT cidl, const PCUITEMID_CHILD *apidl,
+  IDataObject *inner, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!riid || (cidl && !apidl)) {
+    return E_INVALIDARG;
+  }
+
+  CIDL_DATA *d = ShAllocZero(sizeof(*d));
+  if (!d) {
+    return E_OUTOFMEMORY;
+  }
+
+  d->Interface.lpVtbl = &g_cidl_vtbl;
+  d->Refs = 1;
+  if (pidl_folder) {
+    d->Folder = ILClone(pidl_folder);
+  }
+  if (cidl) {
+    d->Items = ShAllocZero(cidl * sizeof(PITEMID_CHILD));
+    if (!d->Items) {
+      cidl_release(&d->Interface);
+      return E_OUTOFMEMORY;
+    }
+    d->Count = cidl;
+    for (UINT i = 0; i < cidl; i++) {
+      d->Items[i] = ILCloneFirst(apidl[i]);
+    }
+  }
+  if (inner) {
+    d->Inner = inner;
+    inner->lpVtbl->AddRef(inner);
+  }
+
+  HRESULT hr = cidl_qi(&d->Interface, riid, ppv);
+  cidl_release(&d->Interface);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI CIDLData_CreateFromIDArray(
+  PCIDLIST_ABSOLUTE pidl_folder, UINT cidl, PCUITEMID_CHILD *apidl,
+  IDataObject **out)
+{
+  return SHCreateDataObject(
+    pidl_folder, cidl, apidl, nullptr, &IID_IDataObject, (void **)out);
+}
+
+SHSTDAPI HRESULT WINAPI SHGetItemFromDataObject(
+  IDataObject *data, DWORD flags, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!data || !riid) {
+    return E_INVALIDARG;
+  }
+
+  IShellItemArray *arr = nullptr;
+  HRESULT hr = SHCreateShellItemArrayFromDataObject(
+    data, &IID_IShellItemArray, (void **)&arr);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  DWORD count = 0;
+  arr->lpVtbl->GetCount(arr, &count);
+  if (count == 0 || ((flags & 0x0001u) && count != 1)) {
+    arr->lpVtbl->Release(arr);
+    return E_FAIL;
+  }
+
+  IShellItem *item = nullptr;
+  hr = arr->lpVtbl->GetItemAt(arr, 0, &item);
+  arr->lpVtbl->Release(arr);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  hr = item->lpVtbl->QueryInterface(item, riid, ppv);
+  item->lpVtbl->Release(item);
+  return hr;
+}
+
+SHSTDAPI HRESULT WINAPI SHGetAttributesFromDataObject(
+  IDataObject *data, DWORD mask, DWORD *attrs, UINT *items_out)
+{
+  if (attrs) {
+    *attrs = 0;
+  }
+  if (items_out) {
+    *items_out = 0;
+  }
+  if (!data) {
+    return E_INVALIDARG;
+  }
+
+  IShellItemArray *arr = nullptr;
+  HRESULT hr = SHCreateShellItemArrayFromDataObject(
+    data, &IID_IShellItemArray, (void **)&arr);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  DWORD count = 0;
+  arr->lpVtbl->GetCount(arr, &count);
+  if (items_out) {
+    *items_out = count;
+  }
+
+  if (attrs && count > 0) {
+    SFGAOF res = 0;
+    hr = arr->lpVtbl->GetAttributes(arr, SIATTRIBFLAGS_AND, mask, &res);
+    *attrs = res;
+  }
+
+  arr->lpVtbl->Release(arr);
+  return hr;
+}

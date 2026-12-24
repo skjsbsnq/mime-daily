@@ -18,3 +18,7 @@ EXPORTS
     DwmEnableMMCSS=_DwmEnableMMCSS@4 @1027
     DwmFlush=_DwmFlush@0 @1029
     DwmpEnableDDASupport=_DwmpEnableDDASupport@0 @1030
+    DCompositionCreateInputSink=win32u.NtCreateCompositionInputSink @1019 NONAME
+    DCompOpenSharedSurfaceHandle=_DCompOpenSharedSurfaceHandle@8 @1038 NONAME
+    DCompCreateSharedResourceFromHwnd=_DCompCreateSharedResourceFromHwnd@12 @1039 NONAME
+    DCompSetProcessFlag=_DCompSetProcessFlag@4 @1042 NONAME

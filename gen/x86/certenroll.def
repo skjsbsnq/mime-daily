@@ -3,3 +3,7 @@ EXPORTS
     DllCanUnloadNow=_DllCanUnloadNow@0 @17 PRIVATE
     DllGetActivationFactory=_DllGetActivationFactory@8 @55 PRIVATE
     DllGetClassObject=_DllGetClassObject@12 @56 PRIVATE
+    CeEnrollTpmCertificate=_CeEnrollTpmCertificate@24 @43 NONAME
+    CeFreeTpmCertInfo=_CeFreeTpmCertInfo@4 @44 NONAME
+    IsLogonCertificateTemplateAvailable=_IsLogonCertificateTemplateAvailable@4 @49
+    CeEnrollTpmCertificateEx=_CeEnrollTpmCertificateEx@24 @54 NONAME

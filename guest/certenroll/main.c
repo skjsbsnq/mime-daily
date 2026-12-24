@@ -30,9 +30,13 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING class_id, IActivationFactory **fa
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
+static volatile LONG g_ce_active_objects;
+
 HRESULT WINAPI DllCanUnloadNow(void)
 {
-    return S_FALSE;
+  return InterlockedCompareExchange(&g_ce_active_objects, 0, 0) == 0
+    ? S_OK
+    : S_FALSE;
 }
 
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **object)
@@ -145,4 +149,88 @@ HRESULT CeBuffer(const BYTE *data, UINT32 size, IUnknown **out)
     WrtAgileInit(&b->Object, &g_buffer_class, vtables);
     *out = (IUnknown *)WrtAgileIface(&b->Object);
     return S_OK;
+}
+
+typedef struct CE_TPM_CERT_INFO {
+  DWORD cbSize;
+  DWORD dwFlags;
+  PVOID ptrs[9];
+  PCCERT_CONTEXT pCert;
+} CE_TPM_CERT_INFO;
+
+HRESULT WINAPI CeEnrollTpmCertificate(
+  ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4,
+  ULONG_PTR a5, PVOID *out_info)
+{
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+
+  if (!out_info) {
+    return E_POINTER;
+  }
+
+  *out_info = nullptr;
+  HCERTSTORE store = CertOpenSystemStoreW(0, L"MY");
+
+  if (!store) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+
+  CertCloseStore(store, 0);
+  return (HRESULT)0x8009000DL;
+}
+
+HRESULT WINAPI CeFreeTpmCertInfo(void *info_ptr)
+{
+  if (!info_ptr) {
+    return S_OK;
+  }
+
+  CE_TPM_CERT_INFO *info = (CE_TPM_CERT_INFO *)info_ptr;
+  DWORD expected = sizeof(void *) == 8 ? 0x98u : 0x64u;
+
+  if (info->cbSize != expected) {
+    return E_INVALIDARG;
+  }
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(info->ptrs); i++) {
+    if (info->ptrs[i]) {
+      LocalFree(info->ptrs[i]);
+      info->ptrs[i] = nullptr;
+    }
+  }
+
+  if (info->pCert) {
+    CertFreeCertificateContext(info->pCert);
+    info->pCert = nullptr;
+  }
+
+  LocalFree(info);
+  return S_OK;
+}
+
+HRESULT WINAPI IsLogonCertificateTemplateAvailable(BOOL *available)
+{
+  if (!available) {
+    return E_POINTER;
+  }
+
+  *available = FALSE;
+  HCERTSTORE store = CertOpenSystemStoreW(0, L"MY");
+
+  if (store) {
+    CertCloseStore(store, 0);
+  }
+
+  return S_OK;
+}
+
+HRESULT WINAPI CeEnrollTpmCertificateEx(
+  ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4,
+  ULONG_PTR a5, PVOID *out_info)
+{
+  return CeEnrollTpmCertificate(a1, a2, a3, a4, a5, out_info);
 }

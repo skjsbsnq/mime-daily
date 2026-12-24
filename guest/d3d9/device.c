@@ -201,6 +201,7 @@ static void unbind_resources(D9Device *d)
 
 static void destroy_device(D9Device *d)
 {
+    D9DeviceUntrack(d);
     if (d->recording)
         D9ResourceRelease(&d->recording->base);
     d->recording = nullptr;
@@ -324,6 +325,7 @@ HRESULT D9CreateDevice(IDirect3D9Ex *d3d, BOOL ex, UINT adapter, D3DDEVTYPE type
     for (UINT i = 0; i < D9_MAX_STREAMS; i++)
         d->stream_freq[i] = 1;
     default_state(d);
+    D9DeviceTrack(d);
     *out = d;
     return D3D_OK;
 }

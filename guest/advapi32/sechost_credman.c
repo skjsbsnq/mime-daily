@@ -2691,23 +2691,59 @@ ADVAPI BOOL WINAPI CredRestoreCredentials(HANDLE token, PCWSTR path, PVOID key, 
     return TRUE;
 }
 
-/* the manager does not rename a credential. */
-ADVAPI BOOL WINAPI CredRenameW(PCWSTR old_name, PCWSTR new_name, DWORD type, DWORD flags)
+ADVAPI void WINAPI CredFree(PVOID buffer);
+
+ADVAPI BOOL WINAPI CredRenameW(
+  PCWSTR old_name, PCWSTR new_name, DWORD type, DWORD flags)
 {
-    (void)old_name;
-    (void)new_name;
-    (void)type;
-    (void)flags;
-    SetLastError(ERROR_NOT_SUPPORTED);
+  if (!old_name || !*old_name || !new_name || !*new_name || flags) {
+    SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
+  }
+
+  CREDENTIALW_ *cred = nullptr;
+  if (!CredReadW(old_name, type, 0, &cred)) {
+    return FALSE;
+  }
+
+  PWSTR saved_target = cred->TargetName;
+  cred->TargetName = (PWSTR)new_name;
+  BOOL wrote = CredWriteW(cred, 0);
+  DWORD err = wrote ? ERROR_SUCCESS : GetLastError();
+  cred->TargetName = saved_target;
+  CredFree(cred);
+  if (!wrote) {
+    SetLastError(err);
+    return FALSE;
+  }
+
+  if (_wcsicmp(old_name, new_name) != 0) {
+    CredDeleteW(old_name, type, 0);
+  }
+  return TRUE;
 }
 
-ADVAPI BOOL WINAPI CredRenameA(PCSTR old_name, PCSTR new_name, DWORD type, DWORD flags)
+ADVAPI BOOL WINAPI CredRenameA(
+  PCSTR old_name, PCSTR new_name, DWORD type, DWORD flags)
 {
-    (void)old_name;
-    (void)new_name;
-    (void)type;
-    (void)flags;
-    SetLastError(ERROR_NOT_SUPPORTED);
+  if (!old_name || !*old_name || !new_name || !*new_name || flags) {
+    SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
+  }
+  PWSTR wold = AdvAnsiToWide(old_name);
+  PWSTR wnew = AdvAnsiToWide(new_name);
+  if (!wold || !wnew) {
+    AdvFree(wold);
+    AdvFree(wnew);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+  BOOL ok = CredRenameW(wold, wnew, type, flags);
+  DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+  AdvFree(wold);
+  AdvFree(wnew);
+  if (!ok) {
+    SetLastError(err);
+  }
+  return ok;
 }

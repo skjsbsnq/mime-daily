@@ -2,6 +2,7 @@ LIBRARY msrpc.sys
 EXPORTS
     DllInitialize PRIVATE
     DllUnload PRIVATE
+    MesBufferHandleReset
     MesDecodeBufferHandleCreate
     MesEncodeIncrementalHandleCreate
     MesHandleFree

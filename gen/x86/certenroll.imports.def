@@ -3,3 +3,7 @@ EXPORTS
     DllCanUnloadNow@0 @17
     DllGetActivationFactory@8 @55
     DllGetClassObject@12 @56
+    CeEnrollTpmCertificate@24 @43
+    CeFreeTpmCertInfo@4 @44
+    IsLogonCertificateTemplateAvailable@4 @49
+    CeEnrollTpmCertificateEx@24 @54

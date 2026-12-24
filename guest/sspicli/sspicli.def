@@ -95,3 +95,13 @@ EXPORTS
     TranslateNameW=SECUR32.TranslateNameW
     UnsealMessage=SECUR32.UnsealMessage
     VerifySignature=SECUR32.VerifySignature
+    SecCacheSspiPackages
+    SspiUnmarshalAuthIdentityInternal
+    LogonUserExExW
+    QueryContextAttributesExA=SECUR32.QueryContextAttributesExA
+    QueryContextAttributesExW=SECUR32.QueryContextAttributesExW
+    SeciAllocateAndSetCallFlags=SECUR32.SeciAllocateAndSetCallFlags
+    SeciAllocateAndSetCallTarget=SECUR32.SeciAllocateAndSetCallTarget
+    SeciAllocateAndSetIPAddress=SECUR32.SeciAllocateAndSetIPAddress
+    SeciFreeCallContext=SECUR32.SeciFreeCallContext
+    SspiGetComputerNameForSPN

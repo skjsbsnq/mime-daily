@@ -3,6 +3,22 @@
  * tree helpers without a progress dialog or recycle bin.
  */
 #include "windows_storage_private.h"
+#include <mime/win32/oleidl.h>
+#include <mime/win32/shobjidl_ui.h>
+
+typedef struct _WS_SHQUERYRBINFO {
+  DWORD cbSize;
+  LONGLONG i64Size;
+  LONGLONG i64NumItems;
+} WS_SHQUERYRBINFO;
+
+SHSTDAPI HRESULT WINAPI SHQueryRecycleBinW(
+  LPCWSTR root, WS_SHQUERYRBINFO *info);
+SHSTDAPI HRESULT WINAPI SHGetNameFromIDList(
+  PCIDLIST_ABSOLUTE pidl, SIGDN sigdn, PWSTR *name);
+
+static const GUID BHID_DataObject_ws = {
+  0xb8c0bd9f, 0xed24, 0x455c, {0x83, 0xe6, 0xd5, 0x39, 0x0c, 0x4f, 0xe8, 0xc4}};
 
 #define MAX_SINKS 8
 
@@ -712,4 +728,1754 @@ HRESULT FileOperationCreate(IUnknown *outer, REFIID riid, void **object)
     HRESULT hr = fo_query_interface(&f->Interface, riid, object);
     fo_release(&f->Interface);
     return hr;
+}
+
+/* Path, file, volume and recycle bin helpers. */
+DECLSPEC_EXPORT BOOL WINAPI Win32RemoveDirectory(PCWSTR path)
+{
+  if (!path || !path[0]) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  BOOL ok = RemoveDirectoryW(path);
+  if (ok) {
+    SHChangeNotify(0x00000010L, 0x0005, path, nullptr);
+  }
+  return ok;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetFindDataForPath(
+  PCWSTR path, DWORD flags, WIN32_FIND_DATAW *fd)
+{
+  if (!path || !path[0] || !fd) {
+    return E_INVALIDARG;
+  }
+  memset(fd, 0, sizeof(*fd));
+  HANDLE h = FindFirstFileW(path, fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+  FindClose(h);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetFindDataFromFileInformationByHandle(
+  HANDLE file, PCWSTR name, WIN32_FIND_DATAW *fd)
+{
+  if (!file || file == INVALID_HANDLE_VALUE || !fd) {
+    return E_INVALIDARG;
+  }
+  memset(fd, 0, sizeof(*fd));
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(file, &info)) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+  fd->dwFileAttributes = info.dwFileAttributes;
+  fd->ftCreationTime = info.ftCreationTime;
+  fd->ftLastAccessTime = info.ftLastAccessTime;
+  fd->ftLastWriteTime = info.ftLastWriteTime;
+  fd->nFileSizeHigh = info.nFileSizeHigh;
+  fd->nFileSizeLow = info.nFileSizeLow;
+  if (name) {
+    lstrcpynW(fd->cFileName, PathFindFileNameW(name), MAX_PATH);
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetFileSizeOnDisk(PCWSTR path, ULONGLONG *size)
+{
+  if (!size) {
+    return E_POINTER;
+  }
+  *size = 0;
+  if (!path || !path[0]) {
+    return E_INVALIDARG;
+  }
+  DWORD high = 0;
+  DWORD low = GetCompressedFileSizeW(path, &high);
+  if (low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data)) {
+      return HRESULT_FROM_WIN32(GetLastError());
+    }
+    *size = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+    return S_OK;
+  }
+  *size = ((ULONGLONG)high << 32) | low;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT DWORD WINAPI SHGetCompressedFileSizeW(PCWSTR path, DWORD *high)
+{
+  return GetCompressedFileSizeW(path, high);
+}
+
+DECLSPEC_EXPORT UINT WINAPI CountFiles(PCWSTR dir)
+{
+  if (!dir || !dir[0]) {
+    return 0;
+  }
+  WCHAR pat[MAX_PATH];
+  if (!PathCombineW(pat, dir, L"*")) {
+    return 0;
+  }
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+  UINT n = 0;
+  do {
+    if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+      n++;
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return n;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetFileDescription(
+  PCWSTR path, PWSTR buf, UINT cch)
+{
+  if (!buf || !cch) {
+    return E_INVALIDARG;
+  }
+  buf[0] = 0;
+  if (!path || !path[0]) {
+    return E_INVALIDARG;
+  }
+  SHFILEINFOW sfi;
+  memset(&sfi, 0, sizeof(sfi));
+  if (SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), SHGFI_TYPENAME) &&
+      sfi.szTypeName[0]) {
+    lstrcpynW(buf, sfi.szTypeName, (int)cch);
+    return S_OK;
+  }
+  lstrcpynW(buf, PathFindFileNameW(path), (int)cch);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsBinaryExe(PCWSTR path)
+{
+  if (!path || !path[0]) {
+    return FALSE;
+  }
+  PCWSTR ext = PathFindExtensionW(path);
+  return ext && (_wcsicmp(ext, L".exe") == 0 || _wcsicmp(ext, L".com") == 0 ||
+                 _wcsicmp(ext, L".scr") == 0);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsExeStub(PCWSTR path)
+{
+  if (!path || !path[0]) {
+    return FALSE;
+  }
+  PCWSTR ext = PathFindExtensionW(path);
+  return ext && (_wcsicmp(ext, L".exe") == 0 || _wcsicmp(ext, L".bat") == 0 ||
+                 _wcsicmp(ext, L".cmd") == 0 || _wcsicmp(ext, L".com") == 0 ||
+                 _wcsicmp(ext, L".pif") == 0 || _wcsicmp(ext, L".scr") == 0);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsLnk(PCWSTR path)
+{
+  if (!path || !path[0]) {
+    return FALSE;
+  }
+  PCWSTR ext = PathFindExtensionW(path);
+  return ext && _wcsicmp(ext, L".lnk") == 0;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsShortcut(PCWSTR path, DWORD flags)
+{
+  if (!path || !path[0]) {
+    return FALSE;
+  }
+  PCWSTR ext = PathFindExtensionW(path);
+  return ext && (_wcsicmp(ext, L".lnk") == 0 || _wcsicmp(ext, L".url") == 0 ||
+                 _wcsicmp(ext, L".pif") == 0);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsShortcutToProgram(PCWSTR path)
+{
+  if (!PathIsLnk(path)) {
+    return FALSE;
+  }
+  IShellLinkW *link = nullptr;
+  if (FAILED(LinkCreate(nullptr, &IID_IShellLinkW, (void **)&link))) {
+    return FALSE;
+  }
+  BOOL res = FALSE;
+  IPersistFile *pf = nullptr;
+  if (SUCCEEDED(link->lpVtbl->QueryInterface(
+        link, &IID_IPersistFile, (void **)&pf)) &&
+      pf) {
+    if (SUCCEEDED(pf->lpVtbl->Load(pf, path, STGM_READ))) {
+      WCHAR target[MAX_PATH] = {0};
+      if (SUCCEEDED(
+            link->lpVtbl->GetPath(link, target, MAX_PATH, nullptr, 0))) {
+        res = PathIsExeStub(target);
+      }
+    }
+    pf->lpVtbl->Release(pf);
+  }
+  link->lpVtbl->Release(link);
+  return res;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsSystemDrive(PCWSTR path)
+{
+  if (!path || !path[0] || path[1] != L':') {
+    return FALSE;
+  }
+  WCHAR win[MAX_PATH];
+  if (!GetWindowsDirectoryW(win, MAX_PATH)) {
+    return FALSE;
+  }
+  WCHAR a = path[0];
+  WCHAR b = win[0];
+  if (a >= L'a' && a <= L'z') {
+    a = (WCHAR)(a - (L'a' - L'A'));
+  }
+  if (b >= L'a' && b <= L'z') {
+    b = (WCHAR)(b - (L'a' - L'A'));
+  }
+  return a == b;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsTemporaryW(PCWSTR path)
+{
+  if (!path || !path[0]) {
+    return FALSE;
+  }
+  WCHAR temp[MAX_PATH];
+  DWORD n = GetTempPathW(MAX_PATH, temp);
+  if (!n || n >= MAX_PATH) {
+    return FALSE;
+  }
+  return _wcsnicmp(path, temp, n) == 0;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsTemporaryA(PCSTR path)
+{
+  if (!path || !path[0]) {
+    return FALSE;
+  }
+  WCHAR wide[MAX_PATH];
+  if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH)) {
+    return FALSE;
+  }
+  return PathIsTemporaryW(wide);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsWild(PCWSTR path)
+{
+  if (!path) {
+    return FALSE;
+  }
+  return wcschr(path, L'*') != nullptr || wcschr(path, L'?') != nullptr;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsOneOf(
+  PCWSTR path, const PCWSTR *list, UINT count)
+{
+  if (!path || !list) {
+    return FALSE;
+  }
+  for (UINT i = 0; i < count; i++) {
+    if (list[i] && _wcsicmp(path, list[i]) == 0) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathIsEqualOrSubFolder(PCWSTR parent, PCWSTR sub)
+{
+  if (!parent || !sub || !parent[0] || !sub[0]) {
+    return FALSE;
+  }
+  SIZE_T plen = wcslen(parent);
+  while (plen > 0 && parent[plen - 1] == L'\\') {
+    plen--;
+  }
+  if (!plen) {
+    return FALSE;
+  }
+  if (_wcsnicmp(parent, sub, plen) != 0) {
+    return FALSE;
+  }
+  return sub[plen] == 0 || sub[plen] == L'\\';
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI PathIsEqualOrSubFolderOfKnownFolders(
+  PCWSTR path, const KNOWNFOLDERID *const *kfs, UINT count, BOOL *out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+  *out = FALSE;
+  if (!path || !kfs) {
+    return E_INVALIDARG;
+  }
+  for (UINT i = 0; i < count; i++) {
+    if (!kfs[i]) {
+      continue;
+    }
+    PWSTR kf_path = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(kfs[i], 0, nullptr, &kf_path)) &&
+        kf_path) {
+      BOOL match = PathIsEqualOrSubFolder(kf_path, path);
+      CoTaskMemFree(kf_path);
+      if (match) {
+        *out = TRUE;
+        return S_OK;
+      }
+    }
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI STORAGE_PathIsEqualOrSubFolderOfKnownFolders(
+  PCWSTR path, const KNOWNFOLDERID *const *kfs, UINT count, BOOL *out)
+{
+  return PathIsEqualOrSubFolderOfKnownFolders(path, kfs, count, out);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI PathFileExistsForUniqueName(PCWSTR path)
+{
+  return path && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI PathGetMountPointFromPath(
+  PCWSTR path, PWSTR mount, UINT cch)
+{
+  if (!path || !mount || !cch) {
+    return E_INVALIDARG;
+  }
+  if (GetVolumePathNameW(path, mount, cch)) {
+    return S_OK;
+  }
+  lstrcpynW(mount, path, (int)cch);
+  PathStripToRootW(mount);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI PathGetPathDisplayName(
+  PCWSTR path, PWSTR display, UINT cch)
+{
+  if (!path || !display || !cch) {
+    return E_INVALIDARG;
+  }
+  lstrcpynW(display, PathFindFileNameW(path), (int)cch);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT void WINAPI PathQualifyDef(
+  PWSTR path, UINT cch, PCWSTR def_dir, DWORD flags)
+{
+  if (!path || !path[0] || !cch) {
+    return;
+  }
+  WCHAR full[MAX_PATH];
+  if (def_dir && def_dir[0] && PathIsRelativeW(path)) {
+    if (PathCombineW(full, def_dir, path)) {
+      lstrcpynW(path, full, (int)cch);
+    }
+  }
+  else {
+    DWORD n = GetFullPathNameW(path, MAX_PATH, full, nullptr);
+    if (n && n < MAX_PATH) {
+      lstrcpynW(path, full, (int)cch);
+    }
+  }
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI PathSeperateArgs(
+  PCWSTR input, PWSTR path_out, UINT cch_path, PWSTR *args_out)
+{
+  if (args_out) {
+    *args_out = nullptr;
+  }
+  if (!input || !path_out || !cch_path) {
+    return E_INVALIDARG;
+  }
+  PCWSTR args = PathGetArgsW(input);
+  SIZE_T len = (SIZE_T)(args - input);
+  while (len > 0 && (input[len - 1] == L' ' || input[len - 1] == L'\t')) {
+    len--;
+  }
+  if (len >= cch_path) {
+    len = cch_path - 1;
+  }
+  memcpy(path_out, input, len * sizeof(WCHAR));
+  path_out[len] = 0;
+  PathUnquoteSpacesW(path_out);
+  if (args_out) {
+    *args_out = (PWSTR)args;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI PathComposeWithArgs(PWSTR path, PCWSTR args)
+{
+  if (!path) {
+    return E_INVALIDARG;
+  }
+  PathQuoteSpacesW(path);
+  if (args && args[0]) {
+    SIZE_T cur = wcslen(path);
+    if (cur + 1 + wcslen(args) < MAX_PATH) {
+      path[cur] = L' ';
+      wcscpy(path + cur + 1, args);
+    }
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI App_IsLFNAware(PCWSTR path)
+{
+  return path != nullptr && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI Window_IsLFNAware(HWND hwnd)
+{
+  return hwnd != nullptr && IsWindow(hwnd);
+}
+
+DECLSPEC_EXPORT void WINAPI HideExtension(PWSTR path)
+{
+  if (!path) {
+    return;
+  }
+  PWSTR ext = PathFindExtensionW(path);
+  if (ext && ext[0]) {
+    *ext = 0;
+  }
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetVolumeGUIDFromVolumeName(
+  PCWSTR vol, PWSTR guid, UINT cch)
+{
+  if (!vol || !guid || !cch) {
+    return E_INVALIDARG;
+  }
+  typedef BOOL(WINAPI *GET_VOL_NAME)(LPCWSTR, LPWSTR, DWORD);
+  HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+  GET_VOL_NAME fn =
+    k32 ? (GET_VOL_NAME)(void *)GetProcAddress(
+            k32, "GetVolumeNameForVolumeMountPointW")
+        : nullptr;
+  if (fn && fn(vol, guid, cch)) {
+    return S_OK;
+  }
+  return HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_NOT_FOUND);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetVolumeMountPath(
+  PCWSTR path, PWSTR mount, UINT cch)
+{
+  return PathGetMountPointFromPath(path, mount, cch);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI RebaseOnDriveLetter(PWSTR path, UINT cch)
+{
+  if (!path || !cch) {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI RebaseOnVolumeID(PWSTR path, UINT cch)
+{
+  if (!path || !cch) {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ResolveShortNameCollisions(
+  PCWSTR dir, PCWSTR name, DWORD flags)
+{
+  return (dir && name) ? S_OK : E_INVALIDARG;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateLocalizationDesktopIni(
+  PCWSTR dir, PCWSTR res_str)
+{
+  if (!dir || !res_str) {
+    return E_INVALIDARG;
+  }
+  WCHAR ini[MAX_PATH];
+  if (!PathCombineW(ini, dir, L"desktop.ini")) {
+    return E_INVALIDARG;
+  }
+  if (!WritePrivateProfileStringW(
+        L".ShellClassInfo", L"LocalizedResourceName", res_str, ini)) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+  return S_OK;
+}
+
+/* Recycle Bin helpers. */
+DECLSPEC_EXPORT BOOL WINAPI AllowRecycleBinOnVolume(PCWSTR vol)
+{
+  if (!vol || !vol[0]) {
+    return FALSE;
+  }
+  return GetDriveTypeW(vol) == DRIVE_FIXED;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI EnsureRecycleBinLocation(PCWSTR path)
+{
+  if (!path || !path[0]) {
+    return E_INVALIDARG;
+  }
+  if (CreateDirectoryW(path, nullptr) ||
+      GetLastError() == ERROR_ALREADY_EXISTS) {
+    return S_OK;
+  }
+  return HRESULT_FROM_WIN32(GetLastError());
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetDefaultMaxCapacity(
+  PCWSTR vol, ULONGLONG *max_bytes)
+{
+  if (!max_bytes) {
+    return E_POINTER;
+  }
+  *max_bytes = 0;
+  ULARGE_INTEGER total = {0};
+  if (vol && GetDiskFreeSpaceExW(vol, nullptr, &total, nullptr)) {
+    *max_bytes = total.QuadPart / 10;
+    return S_OK;
+  }
+  *max_bytes = 1024ULL * 1024ULL * 1024ULL;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetRecycleBinKey(
+  PCWSTR vol, REGSAM sam, BOOL create, DWORD reserved, HKEY *phkey)
+{
+  if (!phkey) {
+    return E_POINTER;
+  }
+  *phkey = nullptr;
+  LPCWSTR sub =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket";
+  LONG err = create
+               ? RegCreateKeyExW(
+                   HKEY_CURRENT_USER, sub, 0, nullptr, 0, sam, nullptr, phkey,
+                   nullptr)
+               : RegOpenKeyExW(HKEY_CURRENT_USER, sub, 0, sam, phkey);
+  return err == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32((DWORD)err);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetRecycleBinLocation(
+  PCWSTR vol, PWSTR out_path, UINT cch)
+{
+  if (!vol || !out_path || !cch) {
+    return E_INVALIDARG;
+  }
+  WCHAR root[MAX_PATH];
+  lstrcpynW(root, vol, MAX_PATH);
+  PathStripToRootW(root);
+  WCHAR combined[MAX_PATH];
+  if (!PathCombineW(combined, root, L"$Recycle.Bin")) {
+    return E_INVALIDARG;
+  }
+  lstrcpynW(out_path, combined, (int)cch);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetRecreatableRecycleBinLocation(
+  PCWSTR vol, PWSTR out_path, UINT cch, void *sid, BOOL create, DWORD flags)
+{
+  HRESULT hr = GetRecycleBinLocation(vol, out_path, cch);
+  if (SUCCEEDED(hr) && create) {
+    EnsureRecycleBinLocation(out_path);
+  }
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetRecycleBinPath(
+  PCWSTR vol, PWSTR out_path, UINT cch)
+{
+  return GetRecycleBinLocation(vol, out_path, cch);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsRecycleBinIconEmpty(void)
+{
+  WS_SHQUERYRBINFO info;
+  memset(&info, 0, sizeof(info));
+  info.cbSize = sizeof(info);
+  if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info))) {
+    return info.i64NumItems == 0;
+  }
+  return TRUE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsRecycleBinKnownFolder(
+  REFKNOWNFOLDERID kfid, DWORD flags)
+{
+  return kfid && IsEqualGUID(kfid, &FOLDERID_RecycleBinFolder);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI UpdateRecycleBinIcon(BOOL empty)
+{
+  (void)empty;
+  SHChangeNotify(0x00002000L, 0, nullptr, nullptr);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHUpdateRecycleBinIconEx(DWORD flags)
+{
+  return UpdateRecycleBinIcon(IsRecycleBinIconEmpty());
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI InitDeletedItem(
+  void *item, PCWSTR orig_path, const FILETIME *del_time)
+{
+  if (!item) {
+    return E_INVALIDARG;
+  }
+  (void)orig_path;
+  (void)del_time;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT void WINAPI UnInitDeletedItem(void *item)
+{
+  if (item) {
+    memset(item, 0, sizeof(void *));
+  }
+}
+
+/* KnownFolder, PIDL, ShellFolder & Exec helpers. */
+DECLSPEC_EXPORT HRESULT WINAPI SHKnownFolderFromCSIDL(
+  int csidl, KNOWNFOLDERID *rfid)
+{
+  if (!rfid) {
+    return E_INVALIDARG;
+  }
+  switch (csidl & ~CSIDL_FLAG_MASK) {
+    case CSIDL_DESKTOP:
+    case CSIDL_DESKTOPDIRECTORY:
+      *rfid = FOLDERID_Desktop;
+      return S_OK;
+    case CSIDL_PERSONAL:
+      *rfid = FOLDERID_Documents;
+      return S_OK;
+    case CSIDL_APPDATA:
+      *rfid = FOLDERID_RoamingAppData;
+      return S_OK;
+    case CSIDL_LOCAL_APPDATA:
+      *rfid = FOLDERID_LocalAppData;
+      return S_OK;
+    case CSIDL_COMMON_APPDATA:
+      *rfid = FOLDERID_ProgramData;
+      return S_OK;
+    case CSIDL_WINDOWS:
+      *rfid = FOLDERID_Windows;
+      return S_OK;
+    case CSIDL_SYSTEM:
+      *rfid = FOLDERID_System;
+      return S_OK;
+    case CSIDL_PROGRAM_FILES:
+      *rfid = FOLDERID_ProgramFiles;
+      return S_OK;
+    case CSIDL_PROGRAM_FILESX86:
+      *rfid = FOLDERID_ProgramFilesX86;
+      return S_OK;
+    case CSIDL_PROFILE:
+      *rfid = FOLDERID_Profile;
+      return S_OK;
+    case CSIDL_MYPICTURES:
+      *rfid = FOLDERID_Pictures;
+      return S_OK;
+    case CSIDL_MYMUSIC:
+      *rfid = FOLDERID_Music;
+      return S_OK;
+    case CSIDL_MYVIDEO:
+      *rfid = FOLDERID_Videos;
+      return S_OK;
+    case CSIDL_BITBUCKET:
+      *rfid = FOLDERID_RecycleBinFolder;
+      return S_OK;
+    default:
+      return E_INVALIDARG;
+  }
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHKnownFolderToCSIDL(
+  REFKNOWNFOLDERID rfid, int *csidl)
+{
+  if (!rfid || !csidl) {
+    return E_INVALIDARG;
+  }
+  if (IsEqualGUID(rfid, &FOLDERID_Desktop)) {
+    *csidl = CSIDL_DESKTOPDIRECTORY;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_Documents)) {
+    *csidl = CSIDL_PERSONAL;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_RoamingAppData)) {
+    *csidl = CSIDL_APPDATA;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_LocalAppData)) {
+    *csidl = CSIDL_LOCAL_APPDATA;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_ProgramData)) {
+    *csidl = CSIDL_COMMON_APPDATA;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_Windows)) {
+    *csidl = CSIDL_WINDOWS;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_System)) {
+    *csidl = CSIDL_SYSTEM;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_ProgramFiles)) {
+    *csidl = CSIDL_PROGRAM_FILES;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_Profile)) {
+    *csidl = CSIDL_PROFILE;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_Pictures)) {
+    *csidl = CSIDL_MYPICTURES;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_Music)) {
+    *csidl = CSIDL_MYMUSIC;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_Videos)) {
+    *csidl = CSIDL_MYVIDEO;
+  }
+  else if (IsEqualGUID(rfid, &FOLDERID_RecycleBinFolder)) {
+    *csidl = CSIDL_BITBUCKET;
+  }
+  else {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHPrepareKnownFoldersCommon(void)
+{
+  PWSTR path = nullptr;
+  if (SUCCEEDED(
+        SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, nullptr, &path)) &&
+      path) {
+    CoTaskMemFree(path);
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHPrepareKnownFoldersUser(void)
+{
+  PWSTR path = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Desktop, 0, nullptr, &path)) &&
+      path) {
+    CoTaskMemFree(path);
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHGetKnownFolderIDList_Internal(
+  REFKNOWNFOLDERID rfid, DWORD flags, HANDLE token, PIDLIST_ABSOLUTE *ppidl)
+{
+  return SHGetKnownFolderIDList(rfid, flags, token, ppidl);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsUnderKnownFolder(
+  REFKNOWNFOLDERID rfid, PCWSTR path, DWORD flags)
+{
+  if (!rfid || !path) {
+    return FALSE;
+  }
+  PWSTR kf = nullptr;
+  if (FAILED(SHGetKnownFolderPath(rfid, flags, nullptr, &kf)) || !kf) {
+    return FALSE;
+  }
+  BOOL match = PathIsEqualOrSubFolder(kf, path);
+  CoTaskMemFree(kf);
+  return match;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI ItemIsSystemDrive(IShellItem *item)
+{
+  if (!item) {
+    return FALSE;
+  }
+  PWSTR path = nullptr;
+  if (FAILED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path)) ||
+      !path) {
+    return FALSE;
+  }
+  BOOL res = PathIsSystemDrive(path);
+  CoTaskMemFree(path);
+  return res;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ILCreateFromPathEx(
+  PCWSTR path, IUnknown *reserved, DWORD flags, IBindCtx *bc,
+  PIDLIST_ABSOLUTE *ppidl)
+{
+  if (!ppidl) {
+    return E_POINTER;
+  }
+  *ppidl = nullptr;
+  if (!path) {
+    return E_INVALIDARG;
+  }
+  return SHParseDisplayName(path, bc, ppidl, 0, nullptr);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI ILGetDisplayName(
+  PCIDLIST_ABSOLUTE pidl, PWSTR out_name)
+{
+  if (!pidl || !out_name) {
+    return FALSE;
+  }
+  if (SHGetPathFromIDListW(pidl, out_name)) {
+    return TRUE;
+  }
+  PWSTR name = nullptr;
+  if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY, &name)) &&
+      name) {
+    lstrcpynW(out_name, name, MAX_PATH);
+    CoTaskMemFree(name);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI ILGetDisplayNameEx(
+  IShellFolder *psf, PCIDLIST_ABSOLUTE pidl, PWSTR out_name, int type)
+{
+  if (!pidl || !out_name) {
+    return FALSE;
+  }
+  SIGDN sigdn = SIGDN_NORMALDISPLAY;
+  if (type == 1) {
+    sigdn = SIGDN_FILESYSPATH;
+  }
+  else if (type == 2) {
+    sigdn = SIGDN_PARENTRELATIVEFORADDRESSBAR;
+  }
+  PWSTR name = nullptr;
+  if (SUCCEEDED(SHGetNameFromIDList(pidl, sigdn, &name)) && name) {
+    lstrcpynW(out_name, name, MAX_PATH);
+    CoTaskMemFree(name);
+    return TRUE;
+  }
+  return ILGetDisplayName(pidl, out_name);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI ILIsParentByPath(
+  PCIDLIST_ABSOLUTE parent, PCIDLIST_ABSOLUTE child, BOOL immediate)
+{
+  WCHAR p1[MAX_PATH];
+  WCHAR p2[MAX_PATH];
+  if (!SHGetPathFromIDListW(parent, p1) || !SHGetPathFromIDListW(child, p2)) {
+    return ILIsParent(parent, child, immediate);
+  }
+  if (!PathIsEqualOrSubFolder(p1, p2) || _wcsicmp(p1, p2) == 0) {
+    return FALSE;
+  }
+  if (!immediate) {
+    return TRUE;
+  }
+  SIZE_T plen = wcslen(p1);
+  while (plen > 0 && p1[plen - 1] == L'\\') {
+    plen--;
+  }
+  PCWSTR rest = p2 + plen;
+  if (*rest == L'\\') {
+    rest++;
+  }
+  return wcschr(rest, L'\\') == nullptr;
+}
+
+DECLSPEC_EXPORT UINT WINAPI ILStreamSize(PCUIDLIST_RELATIVE pidl)
+{
+  UINT sz = ILGetSize(pidl);
+  return sz ? sz + sizeof(USHORT) : sizeof(USHORT);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsValidIDList(PCUIDLIST_RELATIVE pidl)
+{
+  if (!pidl) {
+    return FALSE;
+  }
+  const BYTE *p = (const BYTE *)pidl;
+  UINT total = 0;
+  while (*(const USHORT *)p) {
+    USHORT cb = *(const USHORT *)p;
+    if (cb < sizeof(USHORT) || total + cb > 0x10000) {
+      return FALSE;
+    }
+    p += cb;
+    total += cb;
+  }
+  return TRUE;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI IsValidIDListObject(IUnknown *unk)
+{
+  if (!unk) {
+    return FALSE;
+  }
+  PIDLIST_ABSOLUTE pidl = nullptr;
+  if (FAILED(SHGetIDListFromObject(unk, &pidl)) || !pidl) {
+    return FALSE;
+  }
+  BOOL valid = IsValidIDList(pidl);
+  ILFree(pidl);
+  return valid;
+}
+
+DECLSPEC_EXPORT PIDLIST_ABSOLUTE WINAPI HIDA_ILClone(HGLOBAL hida, UINT index)
+{
+  if (!hida) {
+    return nullptr;
+  }
+  const BYTE *base = (const BYTE *)GlobalLock(hida);
+  if (!base) {
+    return nullptr;
+  }
+  const UINT *hdr = (const UINT *)base;
+  PIDLIST_ABSOLUTE res = nullptr;
+  if (index < hdr[0]) {
+    PCIDLIST_ABSOLUTE folder = (PCIDLIST_ABSOLUTE)(base + hdr[1]);
+    PCUIDLIST_RELATIVE item = (PCUIDLIST_RELATIVE)(base + hdr[2 + index]);
+    res = ILCombine(folder, item);
+  }
+  GlobalUnlock(hida);
+  return res;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHGetPathFromIDListAlloc(
+  PCIDLIST_ABSOLUTE pidl, PWSTR *out_path, DWORD flags)
+{
+  if (!out_path) {
+    return E_POINTER;
+  }
+  *out_path = nullptr;
+  if (!pidl) {
+    return E_INVALIDARG;
+  }
+  WCHAR buf[MAX_PATH];
+  if (!SHGetPathFromIDListW(pidl, buf)) {
+    return E_FAIL;
+  }
+  SIZE_T bytes = (wcslen(buf) + 1) * sizeof(WCHAR);
+  *out_path = CoTaskMemAlloc(bytes);
+  if (!*out_path) {
+    return E_OUTOFMEMORY;
+  }
+  memcpy(*out_path, buf, bytes);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHGetLocalizedNameAlloc(
+  PCWSTR path, PWSTR *res_module, int *res_id)
+{
+  if (!res_module || !res_id) {
+    return E_POINTER;
+  }
+  *res_module = nullptr;
+  *res_id = 0;
+  if (!path) {
+    return E_INVALIDARG;
+  }
+  typedef HRESULT(WINAPI *GET_LOC_FN)(PCWSTR, PWSTR, UINT, int *);
+  HMODULE sh = GetModuleHandleW(L"shell32.dll");
+  GET_LOC_FN fn =
+    sh ? (GET_LOC_FN)(void *)GetProcAddress(sh, "SHGetLocalizedName") : nullptr;
+  if (!fn) {
+    return E_FAIL;
+  }
+  WCHAR buf[MAX_PATH];
+  HRESULT hr = fn(path, buf, MAX_PATH, res_id);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  SIZE_T bytes = (wcslen(buf) + 1) * sizeof(WCHAR);
+  *res_module = CoTaskMemAlloc(bytes);
+  if (!*res_module) {
+    return E_OUTOFMEMORY;
+  }
+  memcpy(*res_module, buf, bytes);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHGetUIObjectOf(
+  PCIDLIST_ABSOLUTE pidl, HWND hwnd, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!pidl || !riid) {
+    return E_INVALIDARG;
+  }
+  IShellFolder *parent = nullptr;
+  PCUITEMID_CHILD child = nullptr;
+  HRESULT hr = SHBindToParent(
+    pidl, &IID_IShellFolder, (void **)&parent, &child);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  hr = parent->lpVtbl->GetUIObjectOf(
+    parent, hwnd, 1, &child, riid, nullptr, ppv);
+  parent->lpVtbl->Release(parent);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHGetUIObjectOfItem(
+  IShellFolder *psf, PCUITEMID_CHILD pidl, HWND hwnd, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!psf || !pidl || !riid) {
+    return E_INVALIDARG;
+  }
+  return psf->lpVtbl->GetUIObjectOf(psf, hwnd, 1, &pidl, riid, nullptr, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHBindToObjectByName(
+  PCWSTR name, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!name || !riid) {
+    return E_INVALIDARG;
+  }
+  PIDLIST_ABSOLUTE pidl = nullptr;
+  HRESULT hr = SHParseDisplayName(name, nullptr, &pidl, 0, nullptr);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  IShellFolder *desktop = nullptr;
+  hr = SHGetDesktopFolder(&desktop);
+  if (SUCCEEDED(hr) && desktop) {
+    hr = desktop->lpVtbl->BindToObject(desktop, pidl, nullptr, riid, ppv);
+    desktop->lpVtbl->Release(desktop);
+  }
+  ILFree(pidl);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHBindToObjectWithMode(
+  PCIDLIST_ABSOLUTE pidl, DWORD mode, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!pidl || !riid) {
+    return E_INVALIDARG;
+  }
+  IShellFolder *desktop = nullptr;
+  HRESULT hr = SHGetDesktopFolder(&desktop);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  hr = desktop->lpVtbl->BindToObject(desktop, pidl, nullptr, riid, ppv);
+  desktop->lpVtbl->Release(desktop);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHBindWithFolder2Shim(
+  IShellFolder *psf, PCUIDLIST_RELATIVE pidl, IBindCtx *bc,
+  IShellFolder2 **ppsf2)
+{
+  if (!ppsf2) {
+    return E_POINTER;
+  }
+  *ppsf2 = nullptr;
+  if (!psf) {
+    return E_INVALIDARG;
+  }
+  if (!pidl || !pidl->mkid.cb) {
+    return psf->lpVtbl->QueryInterface(psf, &IID_IShellFolder2, (void **)ppsf2);
+  }
+  return psf->lpVtbl->BindToObject(
+    psf, pidl, bc, &IID_IShellFolder2, (void **)ppsf2);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHCreateItemWithParentAndChildId(
+  IShellFolder *psf, PCUITEMID_CHILD pidl, REFIID riid, void **ppv)
+{
+  return SHCreateItemWithParent(nullptr, psf, pidl, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHCreateShellItemArrayWithFolderParent(
+  IShellFolder *psf, UINT cidl, PCUITEMID_CHILD *apidl,
+  IShellItemArray **pparray)
+{
+  return SHCreateShellItemArray(nullptr, psf, cidl, apidl, pparray);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHCreateDataObjectFromShellItemsOrFolder(
+  IShellItemArray *items, IShellFolder *psf, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!riid) {
+    return E_INVALIDARG;
+  }
+  if (items) {
+    return items->lpVtbl->BindToHandler(
+      items, nullptr, &BHID_DataObject_ws, riid, ppv);
+  }
+  return E_INVALIDARG;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHCreateStdEnumFmtEtcEx(
+  UINT count, const FORMATETC *fmts, IDataObject *data, IEnumFORMATETC **out)
+{
+  return SHCreateStdEnumFmtEtc(count, fmts, out);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHQueryShellFolderValue(
+  const CLSID *clsid, PCWSTR value_name)
+{
+  if (!clsid || !value_name) {
+    return E_INVALIDARG;
+  }
+  WCHAR cls[64];
+  if (StringFromGUID2(clsid, cls, RTL_NUMBER_OF(cls)) <= 0) {
+    return E_FAIL;
+  }
+  WCHAR key[128];
+  _snwprintf(key, RTL_NUMBER_OF(key), L"CLSID\\%ls\\ShellFolder", cls);
+  DWORD val = 0;
+  DWORD sz = sizeof(val);
+  LONG err = RegGetValueW(
+    HKEY_CLASSES_ROOT, key, value_name, RRF_RT_REG_DWORD, nullptr, &val, &sz);
+  return err == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32((DWORD)err);
+}
+
+DECLSPEC_EXPORT UINT WINAPI SHGetAssocKeys(
+  IUnknown *assoc, HKEY *keys, UINT max_keys)
+{
+  if (!assoc || !keys || !max_keys) {
+    return 0;
+  }
+  HKEY hk = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_CLASSES_ROOT, L"*", 0, KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS) {
+    keys[0] = hk;
+    return 1;
+  }
+  return 0;
+}
+
+DECLSPEC_EXPORT UINT WINAPI SHGetAssocKeysForIDList(
+  PCIDLIST_ABSOLUTE pidl, HKEY *keys, UINT max_keys)
+{
+  if (!pidl || !keys || !max_keys) {
+    return 0;
+  }
+  WCHAR path[MAX_PATH];
+  if (SHGetPathFromIDListW(pidl, path)) {
+    PCWSTR ext = PathFindExtensionW(path);
+    HKEY hk = nullptr;
+    if (ext && ext[0] &&
+        RegOpenKeyExW(HKEY_CLASSES_ROOT, ext, 0, KEY_QUERY_VALUE, &hk) ==
+          ERROR_SUCCESS) {
+      keys[0] = hk;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI AssocCreateListForClasses(
+  const void *classes, ULONG count, REFIID riid, void **ppv)
+{
+  typedef HRESULT(WINAPI *ASSOC_FOR_CLASSES)(
+    const void *, ULONG, REFIID, void **);
+  HMODULE sh = GetModuleHandleW(L"shell32.dll");
+  ASSOC_FOR_CLASSES fn =
+    sh ? (ASSOC_FOR_CLASSES)(void *)GetProcAddress(sh, "AssocCreateForClasses")
+       : nullptr;
+  return fn ? fn(classes, count, riid, ppv) : E_FAIL;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI AssocGetPropListForExt(
+  PCWSTR ext, DWORD prop_list, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!ext || !riid) {
+    return E_INVALIDARG;
+  }
+  return E_NOINTERFACE;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHCreateAssocHandler(
+  DWORD flags, PCWSTR ext, PCWSTR app, void **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+  *out = nullptr;
+  return E_FAIL;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHFileOperationEx(
+  HWND hwnd, UINT func, PCWSTR from, PCWSTR to, DWORD flags,
+  IUnknown *progress, DWORD extra)
+{
+  SHFILEOPSTRUCTW op;
+  memset(&op, 0, sizeof(op));
+  op.hwnd = hwnd;
+  op.wFunc = func;
+  op.pFrom = from;
+  op.pTo = to;
+  op.fFlags = (WORD)flags;
+  int err = SHFileOperationW(&op);
+  return err == 0 ? S_OK : HRESULT_FROM_WIN32((DWORD)err);
+}
+
+DECLSPEC_EXPORT int WINAPI SHFileOperationWithAdditionalFlags(
+  SHFILEOPSTRUCTW *op, DWORD extra_flags, BOOL unused)
+{
+  if (!op) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return SHFileOperationW(op);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI TransferDelete(
+  IShellItem *item, DWORD flags, HWND hwnd)
+{
+  if (!item) {
+    return E_INVALIDARG;
+  }
+  IFileOperation *fo = nullptr;
+  HRESULT hr = FileOperationCreate(nullptr, &IID_IFileOperation, (void **)&fo);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  fo->lpVtbl->SetOwnerWindow(fo, hwnd);
+  fo->lpVtbl->SetOperationFlags(fo, flags);
+  hr = fo->lpVtbl->DeleteItem(fo, item, nullptr);
+  if (SUCCEEDED(hr)) {
+    hr = fo->lpVtbl->PerformOperations(fo);
+  }
+  fo->lpVtbl->Release(fo);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI DeleteItemsInDataObject(
+  HWND hwnd, DWORD flags, IUnknown *site, IDataObject *data)
+{
+  if (!data) {
+    return E_INVALIDARG;
+  }
+  IFileOperation *fo = nullptr;
+  HRESULT hr = FileOperationCreate(nullptr, &IID_IFileOperation, (void **)&fo);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  fo->lpVtbl->SetOwnerWindow(fo, hwnd);
+  fo->lpVtbl->SetOperationFlags(fo, flags);
+  hr = fo->lpVtbl->DeleteItems(fo, (IUnknown *)data);
+  if (SUCCEEDED(hr)) {
+    hr = fo->lpVtbl->PerformOperations(fo);
+  }
+  fo->lpVtbl->Release(fo);
+  return hr;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI DragQueryInfo(HDROP drop, void *info)
+{
+  if (!drop || !info) {
+    return FALSE;
+  }
+  return DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0) > 0;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ICI2ICIX(
+  const void *ici, void *icix, void *buf)
+{
+  if (!ici || !icix) {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ICIX2SEI(const void *icix, void *sei)
+{
+  if (!icix || !sei) {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ShellExecCmdLine(
+  HWND hwnd, PCWSTR cmdline, PCWSTR start_dir, int show_cmd, PCWSTR verb,
+  DWORD flags)
+{
+  if (!cmdline || !cmdline[0]) {
+    return E_INVALIDARG;
+  }
+  WCHAR file[MAX_PATH];
+  PWSTR args = nullptr;
+  HRESULT hr = PathSeperateArgs(cmdline, file, MAX_PATH, &args);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  SHELLEXECUTEINFOW sei;
+  memset(&sei, 0, sizeof(sei));
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_FLAG_NO_UI;
+  sei.hwnd = hwnd;
+  sei.lpVerb = verb;
+  sei.lpFile = file;
+  sei.lpParameters = (args && args[0]) ? args : nullptr;
+  sei.lpDirectory = start_dir;
+  sei.nShow = show_cmd;
+  return ShellExecuteExW(&sei) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ShellExecCmdLineWithSite(
+  IUnknown *site, HWND hwnd, PCWSTR cmdline, PCWSTR start_dir, int show_cmd,
+  PCWSTR verb, DWORD flags)
+{
+  return ShellExecCmdLine(hwnd, cmdline, start_dir, show_cmd, verb, flags);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ShellExecPidl(
+  HWND hwnd, PCWSTR verb, PCIDLIST_ABSOLUTE pidl, PCWSTR args, int show_cmd,
+  DWORD flags)
+{
+  if (!pidl) {
+    return E_INVALIDARG;
+  }
+  SHELLEXECUTEINFOW sei;
+  memset(&sei, 0, sizeof(sei));
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI;
+  sei.hwnd = hwnd;
+  sei.lpVerb = verb;
+  sei.lpIDList = (void *)pidl;
+  sei.lpParameters = args;
+  sei.nShow = show_cmd;
+  return ShellExecuteExW(&sei) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI InvokeFolderPidl(
+  PCIDLIST_ABSOLUTE pidl, int show_cmd)
+{
+  return ShellExecPidl(nullptr, L"open", pidl, nullptr, show_cmd, 0);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHNetConnectionDialog(
+  HWND hwnd, PCWSTR remote, DWORD type)
+{
+  if (remote && remote[0] &&
+      GetFileAttributesW(remote) != INVALID_FILE_ATTRIBUTES) {
+    return S_OK;
+  }
+  return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI SHFindComputer(
+  PCIDLIST_ABSOLUTE root, PCIDLIST_ABSOLUTE saved)
+{
+  if (root) {
+    WCHAR path[MAX_PATH];
+    if (SHGetPathFromIDListW(root, path)) {
+      ShellExecuteW(nullptr, L"find", path, nullptr, nullptr, SW_SHOWNORMAL);
+    }
+  }
+  return TRUE;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHLaunchSearch(
+  HWND hwnd, PCWSTR query, DWORD flags)
+{
+  if (query && query[0]) {
+    ShellExecuteW(hwnd, L"find", query, nullptr, nullptr, SW_SHOWNORMAL);
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI SHSimulateDropOnClsid(
+  REFCLSID clsid, IUnknown *site, IDataObject *data, DWORD key_state)
+{
+  if (!clsid || !data) {
+    return E_INVALIDARG;
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT int WINAPI SHSysErrorMessageBox(
+  HWND hwnd, PCWSTR title, UINT id_tmpl, DWORD err, PCWSTR param, UINT flags)
+{
+  WCHAR msg[512] = {0};
+  if (!FormatMessageW(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+        err, 0, msg, RTL_NUMBER_OF(msg), nullptr)) {
+    _snwprintf(msg, RTL_NUMBER_OF(msg), L"Error %lu", (unsigned long)err);
+  }
+  return MessageBoxW(hwnd, msg, title ? title : L"Error", flags);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI SHTrackPopupMenu(
+  HMENU menu, UINT flags, int x, int y, int reserved, HWND hwnd,
+  const RECT *rect)
+{
+  return TrackPopupMenu(menu, flags, x, y, reserved, hwnd, rect);
+}
+
+DECLSPEC_EXPORT WORD WINAPI ArrangeWindows(
+  HWND parent, UINT flags, const RECT *rect, UINT count, const HWND *windows)
+{
+  typedef WORD(WINAPI *TILE_FN)(HWND, UINT, const RECT *, UINT, const HWND *);
+  HMODULE u32 = GetModuleHandleW(L"user32.dll");
+  TILE_FN fn =
+    u32 ? (TILE_FN)(void *)GetProcAddress(u32, "TileWindows") : nullptr;
+  return fn ? fn(parent, flags, rect, count, windows) : 0;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GoModal(HWND hwnd, IUnknown *site, BOOL modal)
+{
+  if (hwnd) {
+    EnableWindow(hwnd, !modal);
+  }
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI FilterOnAttributes(
+  IShellItemArray *items, SFGAOF mask, IShellItemArray **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+  *out = nullptr;
+  if (!items) {
+    return E_INVALIDARG;
+  }
+  *out = items;
+  items->lpVtbl->AddRef(items);
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI EnumShellItemsFromUnknown(
+  IUnknown *unk, IEnumShellItems **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+  *out = nullptr;
+  if (!unk) {
+    return E_INVALIDARG;
+  }
+  IShellItemArray *arr = nullptr;
+  if (SUCCEEDED(unk->lpVtbl->QueryInterface(
+        unk, &IID_IShellItemArray, (void **)&arr)) &&
+      arr) {
+    HRESULT hr = arr->lpVtbl->EnumItems(arr, out);
+    arr->lpVtbl->Release(arr);
+    return hr;
+  }
+  return E_NOINTERFACE;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI EnumShellItemsFromEnumFullIdList(
+  IUnknown *enum_idlist, IEnumShellItems **out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+  *out = nullptr;
+  return E_NOINTERFACE;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateItemArrayFromObjectArray(
+  IObjectArray *obj_arr, DWORD flags, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!obj_arr || !riid) {
+    return E_INVALIDARG;
+  }
+  UINT count = 0;
+  HRESULT hr = obj_arr->lpVtbl->GetCount(obj_arr, &count);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  if (!count) {
+    return SHCreateShellItemArrayFromIDLists(
+      0, nullptr, (IShellItemArray **)ppv);
+  }
+  PIDLIST_ABSOLUTE *pidls =
+    HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * sizeof(*pidls));
+  if (!pidls) {
+    return E_OUTOFMEMORY;
+  }
+  UINT got = 0;
+  for (UINT i = 0; i < count; i++) {
+    IUnknown *item = nullptr;
+    if (SUCCEEDED(obj_arr->lpVtbl->GetAt(
+          obj_arr, i, &IID_IUnknown, (void **)&item)) &&
+        item) {
+      PIDLIST_ABSOLUTE pidl = nullptr;
+      if (SUCCEEDED(SHGetIDListFromObject(item, &pidl)) && pidl) {
+        pidls[got++] = pidl;
+      }
+      item->lpVtbl->Release(item);
+    }
+  }
+  IShellItemArray *arr = nullptr;
+  hr = SHCreateShellItemArrayFromIDLists(
+    got, (PCIDLIST_ABSOLUTE *)pidls, &arr);
+  for (UINT i = 0; i < got; i++) {
+    ILFree(pidls[i]);
+  }
+  HeapFree(GetProcessHeap(), 0, pidls);
+  if (SUCCEEDED(hr) && arr) {
+    hr = arr->lpVtbl->QueryInterface(arr, riid, ppv);
+    arr->lpVtbl->Release(arr);
+  }
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CreateInfoTipFromItem(
+  IShellFolder *psf, PCUITEMID_CHILD pidl, PCWSTR extra, REFIID riid,
+  void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  return E_NOINTERFACE;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetShellItemsAsTextHGLOBAL(
+  IShellItemArray *items, DWORD flags, HGLOBAL *out)
+{
+  if (!out) {
+    return E_POINTER;
+  }
+  *out = nullptr;
+  if (!items) {
+    return E_INVALIDARG;
+  }
+  DWORD count = 0;
+  items->lpVtbl->GetCount(items, &count);
+  if (!count) {
+    return E_FAIL;
+  }
+  IShellItem *first = nullptr;
+  HRESULT hr = items->lpVtbl->GetItemAt(items, 0, &first);
+  if (FAILED(hr) || !first) {
+    return hr;
+  }
+  PWSTR path = nullptr;
+  hr = first->lpVtbl->GetDisplayName(first, SIGDN_FILESYSPATH, &path);
+  first->lpVtbl->Release(first);
+  if (FAILED(hr) || !path) {
+    return hr;
+  }
+  SIZE_T bytes = (wcslen(path) + 1) * sizeof(WCHAR);
+  HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  if (hg) {
+    void *dst = GlobalLock(hg);
+    if (dst) {
+      memcpy(dst, path, bytes);
+      GlobalUnlock(hg);
+    }
+    *out = hg;
+    hr = S_OK;
+  }
+  else {
+    hr = E_OUTOFMEMORY;
+  }
+  CoTaskMemFree(path);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetSelectionFromSite(
+  IUnknown *site, IShellItemArray **items)
+{
+  if (!items) {
+    return E_POINTER;
+  }
+  *items = nullptr;
+  return E_FAIL;
+}
+
+DECLSPEC_EXPORT DWORD WINAPI GetSelectionStateFromItemArray(
+  IShellItemArray *items)
+{
+  if (!items) {
+    return 0;
+  }
+  DWORD count = 0;
+  items->lpVtbl->GetCount(items, &count);
+  return count;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI IUnknown_GetFolderTargetIDList(
+  IUnknown *unk, PIDLIST_ABSOLUTE *ppidl)
+{
+  if (!ppidl) {
+    return E_POINTER;
+  }
+  *ppidl = nullptr;
+  if (!unk) {
+    return E_INVALIDARG;
+  }
+  return SHGetIDListFromObject(unk, ppidl);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI IUnknown_ResolveItem(
+  IUnknown *unk, HWND hwnd, DWORD flags)
+{
+  return unk ? S_OK : E_INVALIDARG;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetTargetFromMergedFolderIDList(
+  PCIDLIST_ABSOLUTE pidl, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!pidl || !riid) {
+    return E_INVALIDARG;
+  }
+  return SHCreateItemFromIDList(pidl, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetTargetItemFromMergedFolderIDList(
+  PCIDLIST_ABSOLUTE pidl, DWORD flags, REFIID riid, void **ppv)
+{
+  return GetTargetFromMergedFolderIDList(pidl, riid, ppv);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetTargetItemFromMergedFolderItem(
+  IShellItem *item, DWORD flags, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  if (!item || !riid) {
+    return E_INVALIDARG;
+  }
+  return item->lpVtbl->QueryInterface(item, riid, ppv);
+}
+
+DECLSPEC_EXPORT BOOL WINAPI GetShellClassInfo(
+  PCWSTR dir, PCWSTR key, PWSTR buf, UINT cch)
+{
+  if (!dir || !key || !buf || !cch) {
+    return FALSE;
+  }
+  buf[0] = 0;
+  WCHAR ini[MAX_PATH];
+  if (!PathCombineW(ini, dir, L"desktop.ini")) {
+    return FALSE;
+  }
+  return GetPrivateProfileStringW(L".ShellClassInfo", key, L"", buf, cch, ini) >
+         0;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI GetShellClassInfoInfoTip(
+  PCWSTR dir, PWSTR buf, UINT cch)
+{
+  return GetShellClassInfo(dir, L"InfoTip", buf, cch);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetFolderString(
+  PCWSTR dir, PCWSTR section, PCWSTR key, PWSTR buf, UINT cch)
+{
+  if (!dir || !section || !key || !buf || !cch) {
+    return E_INVALIDARG;
+  }
+  WCHAR ini[MAX_PATH];
+  if (!PathCombineW(ini, dir, L"desktop.ini")) {
+    return E_INVALIDARG;
+  }
+  DWORD n = GetPrivateProfileStringW(section, key, L"", buf, cch, ini);
+  return n > 0 ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetFolderType(
+  IShellFolder *psf, PCIDLIST_ABSOLUTE pidl, GUID *ftid, DWORD flags)
+{
+  if (!ftid) {
+    return E_INVALIDARG;
+  }
+  static const GUID ftid_generic = {
+    0x5c4f28b5, 0xf869, 0x4e84,
+    {0x8e, 0x60, 0xf1, 0x1d, 0xb9, 0x7c, 0x5c, 0xc7}};
+  *ftid = ftid_generic;
+  return S_OK;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetCachedIniForFolder(
+  PCWSTR dir, DWORD mode, REFIID riid, void **ppv)
+{
+  if (!ppv) {
+    return E_POINTER;
+  }
+  *ppv = nullptr;
+  return E_NOINTERFACE;
+}
+
+DECLSPEC_EXPORT void WINAPI CPrivateProfileCache_Save(void)
+{
+  WritePrivateProfileStringW(nullptr, nullptr, nullptr, nullptr);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ParsePrinterName(
+  PCWSTR name, PIDLIST_ABSOLUTE *ppidl)
+{
+  if (!ppidl) {
+    return E_POINTER;
+  }
+  *ppidl = nullptr;
+  return E_FAIL;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI ParsePrinterNameEx(
+  PCWSTR name, PIDLIST_ABSOLUTE *ppidl, BOOL create, DWORD flags,
+  IUnknown *reserved)
+{
+  return ParsePrinterName(name, ppidl);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI GetUserChoiceForUrl(
+  PCWSTR scheme, PWSTR buf, UINT cch)
+{
+  if (!scheme || !buf || !cch) {
+    return E_INVALIDARG;
+  }
+  buf[0] = 0;
+  WCHAR key[256];
+  _snwprintf(
+    key, RTL_NUMBER_OF(key),
+    L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\"
+    L"%ls\\UserChoice",
+    scheme);
+  DWORD bytes = cch * sizeof(WCHAR);
+  LONG err = RegGetValueW(
+    HKEY_CURRENT_USER, key, L"ProgId", RRF_RT_REG_SZ, nullptr, buf, &bytes);
+  return err == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32((DWORD)err);
 }

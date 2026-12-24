@@ -771,11 +771,13 @@ DECLSPEC_EXPORT HRESULT WINAPI URLDownloadToFileA(LPUNKNOWN caller, LPCSTR url, 
 {
     if (!url || !file)
         return E_INVALIDARG;
-    PWSTR wide_url = UrlWiden(url), wide_file = UrlWiden(file);
+    WCHAR url_buf[260], file_buf[260];
+    LPWSTR wide_url = url_widen_stack(url, url_buf, ARRAYSIZE(url_buf));
+    LPWSTR wide_file = url_widen_stack(file, file_buf, ARRAYSIZE(file_buf));
     HRESULT hr = wide_url && wide_file ? URLDownloadToFileW(caller, wide_url, wide_file, reserved, callback)
                                        : E_OUTOFMEMORY;
-    UrlFree(wide_url);
-    UrlFree(wide_file);
+    url_widen_free(wide_url, url_buf);
+    url_widen_free(wide_file, file_buf);
     return hr;
 }
 
@@ -801,7 +803,8 @@ DECLSPEC_EXPORT HRESULT WINAPI URLDownloadToCacheFileA(LPUNKNOWN caller, LPCSTR 
     if (!file)
         return E_INVALIDARG;
     file[0] = 0;
-    PWSTR wide_url = UrlWiden(url);
+    WCHAR url_buf[260];
+    LPWSTR wide_url = url_widen_stack(url, url_buf, ARRAYSIZE(url_buf));
     WCHAR wide[MAX_PATH * 2];
     HRESULT hr = wide_url || !url ? URLDownloadToCacheFileW(caller, wide_url, wide, ARRAYSIZE(wide), reserved, callback)
                                   : E_OUTOFMEMORY;
@@ -810,7 +813,7 @@ DECLSPEC_EXPORT HRESULT WINAPI URLDownloadToCacheFileA(LPUNKNOWN caller, LPCSTR 
         file[0] = 0;
         hr = E_OUTOFMEMORY;
     }
-    UrlFree(wide_url);
+    url_widen_free(wide_url, url_buf);
     return hr;
 }
 
@@ -827,9 +830,10 @@ DECLSPEC_EXPORT HRESULT WINAPI URLOpenBlockingStreamA(LPUNKNOWN caller, LPCSTR u
 {
     if (!stream)
         return E_INVALIDARG;
-    PWSTR wide = UrlWiden(url);
+    WCHAR url_buf[260];
+    LPWSTR wide = url_widen_stack(url, url_buf, ARRAYSIZE(url_buf));
     HRESULT hr = URLOpenBlockingStreamW(caller, wide, stream, reserved, callback);
-    UrlFree(wide);
+    url_widen_free(wide, url_buf);
     return hr;
 }
 
@@ -842,8 +846,145 @@ DECLSPEC_EXPORT HRESULT WINAPI URLOpenStreamW(LPUNKNOWN caller, LPCWSTR url, DWO
 DECLSPEC_EXPORT HRESULT WINAPI URLOpenStreamA(LPUNKNOWN caller, LPCSTR url, DWORD reserved,
                                              LPBINDSTATUSCALLBACK callback)
 {
-    PWSTR wide = UrlWiden(url);
+    WCHAR url_buf[260];
+    LPWSTR wide = url_widen_stack(url, url_buf, ARRAYSIZE(url_buf));
     HRESULT hr = URLOpenStreamW(caller, wide, reserved, callback);
-    UrlFree(wide);
+    url_widen_free(wide, url_buf);
     return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI URLDownloadW(
+  LPUNKNOWN caller, LPCWSTR url, DWORD type, LPBINDSTATUSCALLBACK callback,
+  DWORD reserved)
+{
+  (void)caller;
+  (void)type;
+  if (!url || !*url) {
+    return E_INVALIDARG;
+  }
+
+  return UrlDownload(
+    url, URL_SINK_PUSH, reserved, callback, nullptr, nullptr, nullptr, 0);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI URLDownloadA(
+  LPUNKNOWN caller, LPCSTR url, DWORD type, LPBINDSTATUSCALLBACK callback,
+  DWORD reserved)
+{
+  if (!url || !*url) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR buf[260];
+  LPWSTR wide = url_widen_stack(url, buf, ARRAYSIZE(buf));
+  if (!wide) {
+    return E_OUTOFMEMORY;
+  }
+
+  HRESULT hr = URLDownloadW(caller, wide, type, callback, reserved);
+  url_widen_free(wide, buf);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI URLOpenPullStreamW(
+  LPUNKNOWN caller, LPCWSTR url, DWORD reserved, LPBINDSTATUSCALLBACK callback)
+{
+  (void)caller;
+  if (!url || !*url) {
+    return E_INVALIDARG;
+  }
+
+  return UrlDownload(
+    url, URL_SINK_PUSH, reserved | BINDF_PULLDATA, callback,
+    nullptr, nullptr, nullptr, 0);
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI URLOpenPullStreamA(
+  LPUNKNOWN caller, LPCSTR url, DWORD reserved, LPBINDSTATUSCALLBACK callback)
+{
+  if (!url || !*url) {
+    return E_INVALIDARG;
+  }
+
+  WCHAR buf[260];
+  LPWSTR wide = url_widen_stack(url, buf, ARRAYSIZE(buf));
+  if (!wide) {
+    return E_OUTOFMEMORY;
+  }
+
+  HRESULT hr = URLOpenPullStreamW(caller, wide, reserved, callback);
+  url_widen_free(wide, buf);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI CopyStgMedium(
+  const STGMEDIUM *source, STGMEDIUM *dest)
+{
+  if (!source || !dest) {
+    return E_POINTER;
+  }
+
+  memset(dest, 0, sizeof(*dest));
+  dest->tymed = source->tymed;
+
+  switch (source->tymed) {
+    case TYMED_NULL:
+      break;
+    case TYMED_HGLOBAL:
+      if (source->hGlobal) {
+        SIZE_T bytes = GlobalSize(source->hGlobal);
+        HGLOBAL copy = GlobalAlloc(GMEM_MOVEABLE, bytes ? bytes : 1);
+        if (!copy) {
+          dest->tymed = TYMED_NULL;
+          return E_OUTOFMEMORY;
+        }
+        void *to = GlobalLock(copy);
+        void *from = GlobalLock(source->hGlobal);
+        if (to && from && bytes) {
+          memcpy(to, from, bytes);
+        }
+        if (to) {
+          GlobalUnlock(copy);
+        }
+        if (from) {
+          GlobalUnlock(source->hGlobal);
+        }
+        dest->hGlobal = copy;
+      }
+      break;
+    case TYMED_FILE:
+      if (source->lpszFileName) {
+        SIZE_T bytes = ((SIZE_T)lstrlenW(source->lpszFileName) + 1) *
+          sizeof(WCHAR);
+        LPWSTR copy = CoTaskMemAlloc(bytes);
+        if (!copy) {
+          dest->tymed = TYMED_NULL;
+          return E_OUTOFMEMORY;
+        }
+        memcpy(copy, source->lpszFileName, bytes);
+        dest->lpszFileName = copy;
+      }
+      break;
+    case TYMED_ISTREAM:
+      dest->pstm = source->pstm;
+      if (dest->pstm) {
+        dest->pstm->lpVtbl->AddRef(dest->pstm);
+      }
+      break;
+    case TYMED_ISTORAGE:
+      dest->pstg = source->pstg;
+      if (dest->pstg) {
+        dest->pstg->lpVtbl->AddRef(dest->pstg);
+      }
+      break;
+    default:
+      dest->hGlobal = source->hGlobal;
+      dest->pUnkForRelease = source->pUnkForRelease;
+      if (dest->pUnkForRelease) {
+        dest->pUnkForRelease->lpVtbl->AddRef(dest->pUnkForRelease);
+      }
+      break;
+  }
+
+  return S_OK;
 }

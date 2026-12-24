@@ -581,3 +581,78 @@ ADVAPI BOOL WINAPI LookupPrivilegeDisplayNameA(LPCSTR system, LPCSTR name, LPSTR
     *size = length;
     return TRUE;
 }
+
+ADVAPI BOOL WINAPI GetUserNameW(LPWSTR buffer, LPDWORD size);
+
+ADVAPI BOOL WINAPI NpGetUserName(HANDLE pipe, LPWSTR user_name, DWORD max_size)
+{
+  if (!pipe || !user_name || !max_size) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  HANDLE saved = nullptr;
+  NTSTATUS st = NtOpenThreadToken(
+    NtCurrentThread(), TOKEN_IMPERSONATE, TRUE, &saved);
+  if (!NT_SUCCESS(st) && st != STATUS_NO_TOKEN) {
+    return AdvSetStatus(st);
+  }
+
+  if (!ImpersonateNamedPipeClient(pipe)) {
+    DWORD err = GetLastError();
+    if (saved) {
+      NtClose(saved);
+    }
+    AdvSetError(err);
+    return FALSE;
+  }
+
+  DWORD chars = max_size;
+  BOOL ok = GetUserNameW(user_name, &chars);
+  DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+
+  if (saved) {
+    NtSetInformationThread(
+      NtCurrentThread(), ThreadImpersonationToken, &saved, sizeof(saved));
+    NtClose(saved);
+  }
+  else {
+    RevertToSelf();
+  }
+
+  if (!ok) {
+    AdvSetError(err);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+ADVAPI BOOL WINAPI IsTokenUntrusted(HANDLE token)
+{
+  HANDLE real = nullptr, opened = nullptr;
+  NTSTATUS st = AdvResolveToken(token, TOKEN_QUERY, &real, &opened);
+  if (!NT_SUCCESS(st)) {
+    return AdvSetStatus(st);
+  }
+
+  BOOL untrusted = FALSE;
+  BYTE buf[256];
+  ULONG ret = 0;
+  st = NtQueryInformationToken(
+    real, TokenIntegrityLevel, buf, sizeof(buf), &ret);
+  if (NT_SUCCESS(st) && ret >= sizeof(SID_AND_ATTRIBUTES)) {
+    const SID_AND_ATTRIBUTES *il = (const SID_AND_ATTRIBUTES *)buf;
+    const SID *sid = (const SID *)il->Sid;
+    if (AdvSidValid(sid) && sid->SubAuthorityCount >= 1) {
+      ULONG rid = sid->SubAuthority[sid->SubAuthorityCount - 1];
+      if (rid < 0x1000) {
+        untrusted = TRUE;
+      }
+    }
+  }
+  if (opened) {
+    NtClose(opened);
+  }
+  AdvSetError(ERROR_SUCCESS);
+  return untrusted;
+}
