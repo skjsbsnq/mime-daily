@@ -316,12 +316,28 @@ static void hash_mix(UINT64 *h0, UINT64 *h1, const void *data, SIZE_T len)
     *h1 = b;
 }
 
+static void hash_sig(UINT64 *h0, UINT64 *h1, const DxbcSignature *sig)
+{
+    UINT count = sig ? sig->count : 0;
+    hash_mix(h0, h1, &count, sizeof(count));
+    if (!sig)
+        return;
+    for (UINT i = 0; i < sig->count; i++) {
+        const DxbcSignatureElement *e = &sig->elements[i];
+        UINT fields[5] = {e->semantic_index, e->system_value, e->component_type, e->reg,
+                          (UINT)e->mask | ((UINT)e->used_mask << 8) | (e->stream << 16)};
+        hash_mix(h0, h1, fields, sizeof(fields));
+        if (e->name)
+            hash_mix(h0, h1, e->name, strlen(e->name) + 1);
+    }
+}
+
 static void shader_cache_key(const D12Device *device, D12Stage stage, const void *bytecode, SIZE_T length,
                              const DxbcRootBinding *bindings, UINT count, const DxbcCompileOptions *options, UINT64 *o0,
                              UINT64 *o1)
 {
     UINT64 h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
-    UINT meta[16] = {
+    UINT meta[] = {
         D12_SHADER_CACHE_VERSION,
         (UINT)stage,
         (UINT)length,
@@ -331,6 +347,7 @@ static void shader_cache_key(const D12Device *device, D12Stage stage, const void
         (UINT)options->dual_source,
         (UINT)options->nonconstant_offsets,
         (UINT)options->compute_derivatives,
+        (UINT)options->mesh_derivatives,
         (UINT)options->residency,
         options->inf_nan_widths,
         (UINT)device->has_native16,
@@ -340,8 +357,16 @@ static void shader_cache_key(const D12Device *device, D12Stage stage, const void
         (UINT)device->has_barycentrics,
     };
     hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (stage == D12_CS) {
+      UINT32 revision = DXIL_COMPUTE_REVISION;
+      hash_mix(&h0, &h1, &revision, sizeof(revision));
+    }
     if (count)
         hash_mix(&h0, &h1, bindings, count * sizeof(*bindings));
+    if (options->linked_inputs || options->per_primitive) {
+        hash_sig(&h0, &h1, options->linked_inputs);
+        hash_sig(&h0, &h1, options->per_primitive);
+    }
     hash_mix(&h0, &h1, bytecode, length);
     if (!h0)
         h0 = 1;
@@ -587,10 +612,11 @@ static HRESULT compile_stage(D12Device *device, D12PipelineState *state, D12Stag
     options->root_count = count;
     options->nonconstant_offsets = device->has_maintenance8;
     options->compute_derivatives = device->has_compute_derivatives;
+    options->mesh_derivatives = device->has_mesh_derivatives;
     options->residency = device->tiled_tier >= D3D12_TILED_RESOURCES_TIER_2;
     options->inf_nan_widths = device->inf_nan_widths;
 
-    BOOL cacheable = !options->so_count && !options->linked_inputs && !options->per_primitive;
+    BOOL cacheable = !options->so_count;
     UINT64 h0 = 0, h1 = 0;
     const UINT *spirv = nullptr;
     UINT spirv_words = 0, wave_min = 0, wave_max = 0, wave_preferred = 0;
@@ -630,7 +656,12 @@ static HRESULT compile_stage(D12Device *device, D12PipelineState *state, D12Stag
         int failed = dxil_is(bytecode, length) ? dxil_compile(bytecode, length, options, &info, &alloc)
                                                : dxbc_compile(bytecode, length, options, &info, &alloc);
         if (failed) {
-            D12Log("d3d12: shader compilation failed: %s", info.error);
+            static const char *const names[D12_STAGES] = {
+              "vertex", "hull", "domain", "geometry", "pixel", "compute",
+              "amplification", "mesh"
+            };
+            D12Log("d3d12: %s shader compilation failed, %llu bytes: %s",
+                   names[stage], (ULONGLONG)length, info.error);
             dxbc_free(&info, &alloc);
             if (arena)
                 arena->used = 0;
@@ -826,6 +857,10 @@ static void host_stage_hash(const MvkD12Stage *s, UINT64 *o0, UINT64 *o1)
     UINT64 h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
     UINT32 meta[6] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths};
     hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (s->stage == D12_CS) {
+      UINT32 revision = DXIL_COMPUTE_REVISION;
+      hash_mix(&h0, &h1, &revision, sizeof(revision));
+    }
     if (s->binding_count && s->bindings)
         hash_mix(&h0, &h1, s->bindings, (SIZE_T)s->binding_count * sizeof(DxbcRootBinding));
     if (s->dxil_size && s->dxil) {
@@ -926,6 +961,8 @@ static HRESULT fill_host_stage(D12Device *device, D12PipelineState *state, D12St
         flags |= 4u;
     if (device->tiled_tier >= D3D12_TILED_RESOURCES_TIER_2)
         flags |= 8u;
+    if (device->has_mesh_derivatives)
+        flags |= 16u;
     *out = (MvkD12Stage){
         .h0 = 0,
         .h1 = 0,
@@ -973,15 +1010,21 @@ HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE
         DxbcRootBinding stack_bindings[64];
         DxbcRootBinding *heap_bindings = nullptr;
         MvkD12Stage hs = {};
-        hr = fill_host_stage(device, state, D12_CS, &desc->CS, 0, FALSE, FALSE, stack_bindings,
+        hr = fill_host_stage(device, state, D12_CS, &desc->CS, 0, FALSE, TRUE, stack_bindings,
                              RTL_NUMBER_OF(stack_bindings), &heap_bindings, &hs);
         if (SUCCEEDED(hr)) {
             VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
             info.layout = state->root->layout;
-            if (device->vk.vkMxCreateD12ComputePipeline(device->vk.device, device->pipeline_cache, &info, &hs,
-                                                        &state->pipeline) != VK_SUCCESS)
-                hr = E_INVALIDARG;
+            VkResult vr = device->vk.vkMxCreateD12ComputePipeline(
+              device->vk.device, device->pipeline_cache, &info, &hs,
+              &state->pipeline);
+            if (vr != VK_SUCCESS) {
+              D12Log("d3d12: host compute pipeline creation failed: %d", vr);
+              hr = E_INVALIDARG;
+            }
+            else if (hs.dxil_size)
+                sent_stage_add(device, hs.h0, hs.h1);
         }
         if (heap_bindings)
             HeapFree(GetProcessHeap(), 0, heap_bindings);
@@ -996,9 +1039,13 @@ HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE
             info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
             info.stage = stage_info(&shader, VK_SHADER_STAGE_COMPUTE_BIT);
             info.layout = state->root->layout;
-            if (device->vk.vkCreateComputePipelines(device->vk.device, device->pipeline_cache, 1, &info, nullptr,
-                                                    &state->pipeline) != VK_SUCCESS)
-                hr = E_INVALIDARG;
+            VkResult vr = device->vk.vkCreateComputePipelines(
+              device->vk.device, device->pipeline_cache, 1, &info, nullptr,
+              &state->pipeline);
+            if (vr != VK_SUCCESS) {
+              D12Log("d3d12: compute pipeline creation failed: %d", vr);
+              hr = E_INVALIDARG;
+            }
         }
         release_shader(device, &shader);
     }
@@ -1499,7 +1546,8 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
     if (!state->mesh) {
         dynamic[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
         dynamic[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
-        dynamic[dyn_count++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+        if (binding_count)
+          dynamic[dyn_count++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
         if (device->has_patch_points)
             dynamic[dyn_count++] = VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT;
     }
@@ -1547,8 +1595,11 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
                                                                  host_stage_count, host_stages, &state->pipeline)
                       : device->vk.vkCreateGraphicsPipelines(device->vk.device, device->pipeline_cache, 1, &info,
                                                              nullptr, &state->pipeline);
-    if (vr != VK_SUCCESS)
+    if (vr != VK_SUCCESS) {
+        D12Log("d3d12: graphics pipeline creation failed with Vulkan error %d",
+               vr);
         return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -1590,10 +1641,7 @@ static HRESULT create_graphics(D12Device *device, const GraphicsDesc *g, D12Pipe
     state->strip_cut = g->strip_cut;
     state->topology_type = g->topology;
     state->rt_count = D12_MIN(g->rtv.NumRenderTargets, 8u);
-    /*
-     * dual source blending writes the first target only. vulkan takes one color attachment with it, so the others a
-     * game leaves in the pipeline are dropped, as vkd3d-proton does: they made the gpu blend garbage.
-     */
+    /* Dual-source blending allows only one color attachment. */
     if (dual_source(&g->blend.RenderTarget[0]))
         state->rt_count = D12_MIN(state->rt_count, 1u);
     memcpy(state->rtv_formats, g->rtv.RTFormats, sizeof(state->rtv_formats));

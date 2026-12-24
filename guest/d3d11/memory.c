@@ -79,11 +79,7 @@ static int pick_type(D3dDevice *device, D3dMemoryKind kind, UINT allowed)
     return -1;
 }
 
-/*
- * video memory the budget refuses is taken from system memory, as DXVK and windows' drivers do: the gpu reads it
- * slower, but the program goes on where failing would end it. nvidia's plain system memory type comes first, so
- * nothing that expects video memory finds it mapped.
- */
+/* Prefer unmapped system memory when the video memory budget runs out. */
 static int system_type(D3dDevice *device, UINT allowed)
 {
     for (UINT pass = 0; pass < 2; pass++)
@@ -607,25 +603,26 @@ static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
     return chunk;
 }
 
-BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out)
+BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
+                          D3dRingSlice *out)
 {
     AcquireSRWLockExclusive(&device->ring_lock);
     D3dRingChunk *chunk = device->ring_current;
-    if (!chunk || D3D_ALIGN(chunk->head, align) + size > chunk->alloc.size) {
+    if (!chunk || D3D_ALIGN(chunk->head, align) + reserved > chunk->alloc.size) {
         if (chunk) {
             /* reusable once what is recorded now has run. */
             chunk->serial = device->next_serial;
             chunk->next = device->ring_chunks;
             device->ring_chunks = chunk;
         }
-        chunk = device->ring_current = ring_chunk(device, size);
+        chunk = device->ring_current = ring_chunk(device, reserved);
         if (!chunk) {
             ReleaseSRWLockExclusive(&device->ring_lock);
             return FALSE;
         }
     }
     VkDeviceSize offset = D3D_ALIGN(chunk->head, align);
-    chunk->head = offset + size;
+    chunk->head = offset + used;
     chunk->serial = device->next_serial;
     out->chunk = chunk;
     out->buffer = chunk->alloc.buffer;
@@ -636,6 +633,11 @@ BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dR
     return TRUE;
 }
 
+BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out)
+{
+    return D3dRingAllocReserved(device, size, size, align, out);
+}
+
 D3dRingChunk *D3dRingChunkNew(D3dDevice *device, VkDeviceSize size)
 {
     AcquireSRWLockExclusive(&device->ring_lock);
@@ -644,18 +646,24 @@ D3dRingChunk *D3dRingChunkNew(D3dDevice *device, VkDeviceSize size)
     return chunk;
 }
 
-BOOL D3dRingChunkAlloc(D3dRingChunk *chunk, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out)
+BOOL D3dRingChunkAllocReserved(D3dRingChunk *chunk, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
+                               D3dRingSlice *out)
 {
     VkDeviceSize offset = D3D_ALIGN(chunk->head, align);
-    if (offset + size > chunk->alloc.size)
+    if (offset + reserved > chunk->alloc.size)
         return FALSE;
-    chunk->head = offset + size;
+    chunk->head = offset + used;
     out->chunk = chunk;
     out->buffer = chunk->alloc.buffer;
     out->offset = chunk->alloc.offset + offset;
     out->chunk_offset = offset;
     out->mapped = chunk->alloc.mapped + offset;
     return TRUE;
+}
+
+BOOL D3dRingChunkAlloc(D3dRingChunk *chunk, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out)
+{
+    return D3dRingChunkAllocReserved(chunk, size, size, align, out);
 }
 
 /* ------------------------------------------------------------------ the constant buffer ring */

@@ -85,10 +85,34 @@ static GlBuffer *make(GlContext *ctx, GLuint name)
             return nullptr;
         b->name = name;
         b->usage = GL_STATIC_DRAW;
-        b->dirty_index_range = TRUE;
+        b->geometry = 0;
         gl_name_set(&ctx->shared->buffers, name, b);
     }
     return b;
+}
+
+/* One full resolve covers every staged buffer on the channel. */
+void gl_buffer_resolve(GlBuffer *b, BOOL discard)
+{
+  if (!b->staged)
+    return;
+
+  gl_device_lock();
+  if (b->staged > GlDev.resolved) {
+    MimeGpuBufferRange *r = gl_emit(MIME_GPU_RESOLVE_STORAGE, sizeof(*r));
+    if (discard) {
+      r->mem = gl_mem(&b->mem);
+      r->size = b->size;
+    }
+    GlDev.resolve_fence = gl_batch_fence();
+    __atomic_store_n(&GlDev.resolved, GlDev.resolved + 1, __ATOMIC_RELEASE);
+  }
+  if (b->last_use < GlDev.resolve_fence)
+    b->last_use = GlDev.resolve_fence;
+  if (b->stage_fence < GlDev.resolve_fence)
+    b->stage_fence = GlDev.resolve_fence;
+  b->staged = 0;
+  gl_device_unlock();
 }
 
 GLAPI void APIENTRY glDeleteBuffers(GLsizei n, const GLuint *buffers)
@@ -101,6 +125,8 @@ GLAPI void APIENTRY glDeleteBuffers(GLsizei n, const GLuint *buffers)
             continue;
         if (o != GL_RESERVED) {
             GlBuffer *b = o;
+            gl_buffer_resolve(b, TRUE);
+            gl_buffer_changed(b);
             gl_heap_free(&b->mem, b->last_use);
             gl_free(b);
         }
@@ -109,6 +135,10 @@ GLAPI void APIENTRY glDeleteBuffers(GLsizei n, const GLuint *buffers)
             ctx->array_buffer = 0;
         if (ctx->vao->element_buffer == name)
             ctx->vao->element_buffer = 0;
+        if (ctx->pixel_pack == name)
+          ctx->pixel_pack = 0;
+        if (ctx->pixel_unpack == name)
+          ctx->pixel_unpack = 0;
         if (ctx->uniform_buffer == name)
             ctx->uniform_buffer = 0;
         gl_xfb_buffer_deleted(ctx, name);
@@ -159,6 +189,8 @@ GLAPI void APIENTRY glBindBuffer(GLenum target, GLuint name)
         return;
     }
     *b = name;
+    if (name && target == GL_PIXEL_PACK_BUFFER)
+      gl_buffer_gpu_write(gl_buffer(ctx, name));
     if (target == GL_ELEMENT_ARRAY_BUFFER)
         ctx->dirty |= DIRTY_VERTEX;
 }
@@ -280,42 +312,58 @@ GLAPI void APIENTRY glBindBuffersRange(GLenum target, GLuint first, GLsizei coun
 
 static BOOL in_use(GlBuffer *b)
 {
-    return b->last_use && !gl_fence_done(b->last_use);
+  if (b->staged) {
+    if (gl_buffer_staged(b))
+      return TRUE;
+    gl_device_lock();
+    if (b->staged > GlDev.resolved) {
+      gl_device_unlock();
+      return TRUE;
+    }
+    if (b->staged) {
+      if (b->last_use < GlDev.resolve_fence)
+        b->last_use = GlDev.resolve_fence;
+      if (b->stage_fence < GlDev.resolve_fence)
+        b->stage_fence = GlDev.resolve_fence;
+      b->staged = 0;
+    }
+    gl_device_unlock();
+  }
+  return b->last_use && !gl_fence_done(b->last_use);
 }
 
-/* a fence not emitted yet is emitted first, or the wait would be for a command nobody sent. */
-static void buffer_wait(GlBuffer *b)
+void gl_buffer_wait(GlBuffer *b)
 {
-    if (!b->last_use || gl_fence_done(b->last_use))
-        return;
-    if (b->last_use > GlDev.fence)
-        gl_fence();
-    gl_wait(b->last_use);
+  gl_buffer_resolve(b, FALSE);
+  if (!in_use(b))
+    return;
+  if (b->last_use > GlDev.fence)
+    gl_fence();
+  gl_wait(b->last_use);
 }
 
-/* waits for a buffer a shader may write, so that the cpu reads what the gpu wrote. */
-BOOL gl_buffer_read_ready(GlBuffer *b)
+void gl_buffer_read_ready(GlBuffer *b)
 {
-    if (b->gpu_write && in_use(b))
-        buffer_wait(b);
-    return TRUE;
+  if (b->gpu_write)
+    gl_buffer_wait(b);
 }
 
 /* new storage of size, keeping the first keep bytes. */
 static BOOL rename(GlBuffer *b, uint64_t size, uint64_t keep)
 {
     GlMem mem;
-    if (keep && b->gpu_write)
-        gl_buffer_read_ready(b);
     if (!gl_heap_alloc(size ? size : 1, &mem))
         return FALSE;
+    gl_buffer_resolve(b, !keep);
+    if (keep)
+      gl_buffer_read_ready(b);
     if (keep && b->mem.ptr)
         memcpy(mem.ptr, b->mem.ptr, keep < size ? keep : size);
     gl_heap_free(&b->mem, b->last_use);
     b->mem = mem;
     b->size = size;
     b->last_use = 0;
-    b->dirty_index_range = TRUE;
+    b->stage_fence = 0;
     return TRUE;
 }
 
@@ -335,8 +383,8 @@ GLAPI void APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *dat
         }
     }
     if (data && size)
-        memcpy(b->mem.ptr, data, (SIZE_T)size);
-    b->dirty_index_range = TRUE;
+        gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY, TRUE);
+    gl_buffer_changed(b);
     ctx->dirty |= DIRTY_VERTEX;
 }
 
@@ -361,19 +409,33 @@ GLAPI void APIENTRY glBufferStorage(GLenum target, GLsizeiptr size, const void *
         return;
     }
     if (data)
-        memcpy(b->mem.ptr, data, (SIZE_T)size);
+        gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY, TRUE);
     b->usage = GL_STATIC_DRAW;
     b->immutable = TRUE;
     b->storage_flags = flags;
-    b->dirty_index_range = TRUE;
+    gl_buffer_changed(b);
     ctx->dirty |= DIRTY_VERTEX;
+}
+
+static BOOL prepare_write(GlContext *ctx, GlBuffer *b, uint64_t size)
+{
+  if (!in_use(b))
+    return TRUE;
+  if (b->storage_flags & GL_MAP_PERSISTENT_BIT) {
+    gl_buffer_wait(b);
+    return TRUE;
+  }
+  if (rename(b, b->size, size == b->size ? 0 : b->size))
+    return TRUE;
+  gl_error(ctx, GL_OUT_OF_MEMORY);
+  return FALSE;
 }
 
 GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data)
 {
     GL_CONTEXT_OR_RETURN();
     GlBuffer *b = gl_bound_buffer(ctx, target);
-    if (!b || offset < 0 || size < 0 || (uint64_t)(offset + size) > b->size) {
+    if (!b || offset < 0 || size < 0 || (uint64_t)offset + size > b->size) {
         gl_error(ctx, b ? GL_INVALID_VALUE : GL_INVALID_OPERATION);
         return;
     }
@@ -383,35 +445,57 @@ GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr s
     }
     if (!size || !data)
         return;
-    /* a buffer that stays mapped keeps its memory. */
-    if (in_use(b) && !(b->immutable && (b->storage_flags & GL_MAP_PERSISTENT_BIT)) && !rename(b, b->size, b->size)) {
-        gl_error(ctx, GL_OUT_OF_MEMORY);
-        return;
-    }
-    memcpy(b->mem.ptr + offset, data, (SIZE_T)size);
-    b->dirty_index_range = TRUE;
+    if (!prepare_write(ctx, b, (uint64_t)size))
+      return;
+    gl_copy_bytes(b->mem.ptr + offset, data, (SIZE_T)size, PIXEL_COPY, TRUE);
+    gl_buffer_changed(b);
     ctx->dirty |= DIRTY_VERTEX;
 }
 
-GLAPI void APIENTRY glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *data)
+/* Reading a counter should leave the rest of the buffer on the GPU.
+ * Resolve once if more reads follow without any intervening GPU work. */
+static void read_range(GlBuffer *b, uint64_t offset, uint64_t size)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlBuffer *b = gl_bound_buffer(ctx, target);
-    if (!b || offset < 0 || size < 0 || (uint64_t)(offset + size) > b->size) {
-        gl_error(ctx, b ? GL_INVALID_VALUE : GL_INVALID_OPERATION);
-        return;
+  if (gl_buffer_staged(b) && b->stage_fence != b->last_use &&
+      size < b->size / 2) {
+    gl_device_lock();
+    if (b->staged > GlDev.resolved) {
+      MimeGpuBufferRange *r = gl_emit(MIME_GPU_READ_STORAGE, sizeof(*r));
+      r->mem = gl_mem(&b->mem);
+      r->mem.offset += offset;
+      r->size = size;
+      uint64_t fence = gl_fence();
+      b->last_use = b->stage_fence = fence;
+      gl_device_unlock();
+      gl_wait(fence);
+      return;
     }
-    /* the gpu writes buffers only through readbacks and shaders: they finish before the fence. */
-    if (in_use(b))
-        buffer_wait(b);
-    memcpy(data, b->mem.ptr + offset, (SIZE_T)size);
+    gl_device_unlock();
+  }
+  gl_buffer_read_ready(b);
+}
+
+GLAPI void APIENTRY glGetBufferSubData(GLenum target, GLintptr offset,
+                                        GLsizeiptr size, void *data)
+{
+  GL_CONTEXT_OR_RETURN();
+  GlBuffer *b = gl_bound_buffer(ctx, target);
+  if (!b || offset < 0 || size < 0 || (uint64_t)offset + size > b->size) {
+    gl_error(ctx, b ? GL_INVALID_VALUE : GL_INVALID_OPERATION);
+    return;
+  }
+  if (!size)
+    return;
+  read_range(b, offset, size);
+  memcpy(data, b->mem.ptr + offset, (SIZE_T)size);
 }
 
 GLAPI void *APIENTRY glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access)
 {
     GL_CONTEXT_OR_RETURN(nullptr);
     GlBuffer *b = gl_bound_buffer(ctx, target);
-    if (!b || b->mapped || offset < 0 || length < 0 || (uint64_t)(offset + length) > b->size) {
+    if (!b || b->mapped || offset < 0 || length < 0 ||
+        (uint64_t)offset + length > b->size) {
         gl_error(ctx, !b || b->mapped ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
         return nullptr;
     }
@@ -423,10 +507,15 @@ GLAPI void *APIENTRY glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr
         }
     }
     BOOL persistent = (access & GL_MAP_PERSISTENT_BIT) != 0;
+    /* A staged copy can touch bytes outside the application's range. */
+    if ((access & GL_MAP_UNSYNCHRONIZED_BIT) &&
+        (b->staged || (b->stage_fence && !gl_fence_done(b->stage_fence))))
+        gl_buffer_wait(b);
+
     if (!persistent && !(access & GL_MAP_UNSYNCHRONIZED_BIT) && in_use(b)) {
         uint64_t keep = (access & GL_MAP_INVALIDATE_BUFFER_BIT) ? 0 : b->size;
         if ((access & GL_MAP_READ_BIT) || b->immutable) {
-            buffer_wait(b);
+            gl_buffer_wait(b);
         } else if (!rename(b, b->size, keep)) {
             gl_error(ctx, GL_OUT_OF_MEMORY);
             return nullptr;
@@ -436,7 +525,7 @@ GLAPI void *APIENTRY glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr
     b->map_access = access;
     b->map_offset = (uint64_t)offset;
     b->map_length = (uint64_t)length;
-    b->dirty_index_range = TRUE;
+    gl_buffer_changed(b);
     return b->mem.ptr + offset;
 }
 
@@ -527,23 +616,61 @@ GLAPI void APIENTRY glGetBufferPointerv(GLenum target, GLenum pname, void **para
     *params = b && b->mapped ? b->mem.ptr + b->map_offset : nullptr;
 }
 
-GLAPI void APIENTRY glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_offset,
-                                        GLintptr write_offset, GLsizeiptr size)
+GLAPI void APIENTRY glCopyBufferSubData(
+  GLenum read_target, GLenum write_target, GLintptr read_offset,
+  GLintptr write_offset, GLsizeiptr size
+)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlBuffer *src = gl_bound_buffer(ctx, read_target), *dst = gl_bound_buffer(ctx, write_target);
-    if (!src || !dst || read_offset < 0 || write_offset < 0 || size < 0 ||
-        (uint64_t)(read_offset + size) > src->size || (uint64_t)(write_offset + size) > dst->size) {
-        gl_error(ctx, !src || !dst ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
-        return;
-    }
-    if (in_use(dst) && !rename(dst, dst->size, dst->size)) {
-        gl_error(ctx, GL_OUT_OF_MEMORY);
-        return;
-    }
-    memmove(dst->mem.ptr + write_offset, src->mem.ptr + read_offset, (SIZE_T)size);
-    dst->dirty_index_range = TRUE;
-    ctx->dirty |= DIRTY_VERTEX;
+  GL_CONTEXT_OR_RETURN();
+  GlBuffer *src = gl_bound_buffer(ctx, read_target);
+  GlBuffer *dst = gl_bound_buffer(ctx, write_target);
+  if (!src || !dst) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return;
+  }
+  if (read_offset < 0 || write_offset < 0 || size < 0 ||
+      (uint64_t)read_offset + size > src->size ||
+      (uint64_t)write_offset + size > dst->size) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  if (!size)
+    return;
+
+  /* A large copy pays for two bus transfers unless the shader's output
+   * can stay on the device. */
+  BOOL local = gl_buffer_staged(src) && size >= (GLsizeiptr)(64u << 10) &&
+               !dst->mapped &&
+               !(dst->storage_flags & GL_MAP_PERSISTENT_BIT);
+  if (src != dst && src->gpu_write && in_use(src) &&
+      (local || size <= (1 << 20)) &&
+      !((read_offset | write_offset | size) & 3)) {
+    gl_device_lock();
+    gl_flush_clears(ctx);
+    if (local && src->staged <= GlDev.resolved)
+      local = FALSE;
+    MimeGpuBufferCopy *c = gl_emit(MIME_GPU_BUFFER_COPY, sizeof(*c));
+    c->src = gl_mem(&src->mem);
+    c->src.offset += read_offset;
+    c->dst = gl_mem(&dst->mem);
+    c->dst.offset += write_offset;
+    c->size = (uint64_t)size;
+    c->local = local;
+    if (local)
+      dst->staged = GlDev.resolved + 1;
+    dst->last_use = src->last_use = gl_batch_fence();
+    dst->gpu_write = TRUE;
+    gl_device_unlock();
+  }
+  else {
+    gl_buffer_read_ready(src);
+    if (!prepare_write(ctx, dst, src == dst ? 0 : (uint64_t)size))
+      return;
+    memmove(dst->mem.ptr + write_offset, src->mem.ptr + read_offset,
+            (SIZE_T)size);
+  }
+  gl_buffer_changed(dst);
+  ctx->dirty |= DIRTY_VERTEX;
 }
 
 /* ---------------------------------------------------------------- clearing and invalidating */
@@ -660,11 +787,10 @@ GLAPI void APIENTRY glClearBufferSubData(GLenum target, GLenum internal, GLintpt
     if (!size)
         return;
     /* the gpu may be reading or writing it: the fill waits, there is nothing to rename. */
-    if (b->last_use && !gl_fence_done(b->last_use))
-        buffer_wait(b);
+    gl_buffer_wait(b);
     for (GLsizeiptr at = 0; at < size; at += bytes)
         memcpy(b->mem.ptr + offset + at, element, bytes);
-    b->dirty_index_range = TRUE;
+    gl_buffer_changed(b);
     ctx->dirty |= DIRTY_VERTEX;
 }
 

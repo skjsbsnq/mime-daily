@@ -1,13 +1,9 @@
-/*
- * queries. the timer ones read a monotonic clock after the submitted gpu work finished. occlusion and transform
- * feedback queries run on the host, which sums what the gpu counted into a few words of the heap and sets a flag when
- * they are final.
- */
 #include "opengl32.h"
 
 typedef struct GlQuery {
     GLenum target;
     GLuint64 value;
+    uint64_t timer_fence;
     BOOL ready;
     BOOL host;       /* counted by the gpu. */
     BOOL pending;    /* ended, the result is not read yet. */
@@ -75,7 +71,7 @@ static void release_query(GlQuery *q)
 {
     if (q->host && q->id)
         gl_free_id(ID_QUERY, q->id);
-    gl_heap_free(&q->mem, gl_batch_fence());
+    gl_heap_free(&q->mem, q->timer_fence ? q->timer_fence : gl_batch_fence());
     gl_free(q);
 }
 
@@ -146,7 +142,7 @@ GLAPI void APIENTRY glDeleteQueries(GLsizei count, const GLuint *names)
             ctx->st.condition = 0, ctx->st.skip = FALSE;
         if (object != GL_RESERVED) {
             GlQuery *q = object;
-            if (q->host && q->pending) {
+            if (q->host && q->pending && !q->timer_fence) {
                 /* the host writes the result when the work is done: the memory must stay until then. */
                 gl_wait(gl_fence());
             }
@@ -179,6 +175,60 @@ GLAPI void APIENTRY glCreateQueries(GLenum target, GLsizei count, GLuint *names)
         query(ctx, names[i], target);
 }
 
+static GLuint64 nanoseconds(uint64_t ticks)
+{
+  ticks &= GlDev.hdr->timer_mask;
+  if (GlDev.hdr->timer_period == 1)
+    return ticks;
+  return (GLuint64)((GLdouble)ticks * GlDev.hdr->timer_period);
+}
+
+GLuint64 gl_device_time(GlContext *ctx)
+{
+  if (!gl_host_has(MIME_GPU_FEATURE_TIMER))
+    return gl_timestamp();
+
+  /* Sample the device clock as soon as the host sees the command. */
+  gl_device_lock();
+  gl_flush_clears(ctx);
+  gl_emit(MIME_GPU_CLOCK, sizeof(MimeGpuCmd));
+  gl_publish();
+  while (__atomic_load_n(&GlDev.hdr->get, __ATOMIC_ACQUIRE) < GlDev.put &&
+         !GlDev.hdr->lost)
+    NtYieldExecution();
+  GLuint64 time = nanoseconds(GlDev.hdr->clock_ticks);
+  gl_device_unlock();
+  return time;
+}
+
+static BOOL timer_mark(GlContext *ctx, GlQuery *q, BOOL start)
+{
+  /* Reusing a name need not wait for an earlier result to be written. */
+  if (!q->mem.ptr || (q->pending && !gl_fence_done(q->timer_fence))) {
+    GlMem mem;
+    if (!gl_heap_alloc(32, &mem)) {
+      gl_error(ctx, GL_OUT_OF_MEMORY);
+      return FALSE;
+    }
+    gl_heap_free(&q->mem, q->timer_fence);
+    q->mem = mem;
+  }
+  gl_device_lock();
+  gl_flush_clears(ctx);
+  uint64_t *words = (uint64_t *)q->mem.ptr;
+  __atomic_store_n(&words[start ? 3 : 1], 0, __ATOMIC_RELEASE);
+  MimeGpuQuery *m = gl_emit(MIME_GPU_TIMESTAMP, sizeof(*m));
+  m->result = gl_mem(&q->mem);
+  if (start)
+    m->result.offset += 16;
+  q->timer_fence = gl_batch_fence();
+  q->host = TRUE;
+  q->ready = FALSE;
+  q->pending = !start;
+  gl_device_unlock();
+  return TRUE;
+}
+
 GLAPI void APIENTRY glQueryCounter(GLuint name, GLenum target)
 {
     GL_CONTEXT_OR_RETURN();
@@ -189,6 +239,10 @@ GLAPI void APIENTRY glQueryCounter(GLuint name, GLenum target)
     GlQuery *object = query(ctx, name, target);
     if (!object)
         return;
+    if (gl_host_has(MIME_GPU_FEATURE_TIMER)) {
+      timer_mark(ctx, object, FALSE);
+      return;
+    }
     glFinish();
     object->value = gl_timestamp();
     object->ready = TRUE;
@@ -228,9 +282,15 @@ static void begin_query(GlContext *ctx, GLenum target, GLuint index, GLuint name
         GlQuery *object = query(ctx, name, target);
         if (!object)
             return;
-        glFinish();
-        object->value = gl_timestamp();
-        object->ready = FALSE;
+        if (gl_host_has(MIME_GPU_FEATURE_TIMER)) {
+          if (!timer_mark(ctx, object, TRUE))
+            return;
+        }
+        else {
+          glFinish();
+          object->value = gl_timestamp();
+          object->ready = FALSE;
+        }
         ctx->elapsed_query = name;
         return;
     }
@@ -276,9 +336,13 @@ static void end_query(GlContext *ctx, GLenum target, GLuint index)
             return;
         }
         GlQuery *object = query(ctx, ctx->elapsed_query, target);
-        glFinish();
-        object->value = gl_timestamp() - object->value;
-        object->ready = TRUE;
+        if (object->timer_fence)
+          timer_mark(ctx, object, FALSE);
+        else {
+          glFinish();
+          object->value = gl_timestamp() - object->value;
+          object->ready = TRUE;
+        }
         ctx->elapsed_query = 0;
         return;
     }
@@ -333,7 +397,11 @@ static void query_iv(GlContext *ctx, GLenum target, GLuint index, GLenum pname, 
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
-    if (pname == GL_QUERY_COUNTER_BITS)
+    if (pname == GL_QUERY_COUNTER_BITS &&
+        (target == GL_TIMESTAMP || target == GL_TIME_ELAPSED) &&
+        gl_host_has(MIME_GPU_FEATURE_TIMER))
+      *value = GlDev.hdr->timer_bits;
+    else if (pname == GL_QUERY_COUNTER_BITS)
         *value = target == GL_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED ||
                          target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE
                      ? 32
@@ -369,6 +437,18 @@ static BOOL host_ready(GlQuery *q, BOOL wait)
         return TRUE;
     if (__atomic_load_n(&r[1], __ATOMIC_ACQUIRE))
         return TRUE;
+    if (q->timer_fence) {
+      gl_device_lock();
+      if (q->timer_fence > GlDev.fence)
+        gl_fence();
+      if (!wait)
+        gl_publish();
+      gl_device_unlock();
+      if (!wait)
+        return FALSE;
+      gl_wait(q->timer_fence);
+      return TRUE;
+    }
     if (!wait) {
         gl_device_lock();
         gl_publish();
@@ -399,7 +479,11 @@ static BOOL query_value(GlContext *ctx, GlQuery *q, GLenum pname, GLuint64 *valu
             *value = 0;
             return TRUE;
         }
-        q->value = ((volatile uint64_t *)q->mem.ptr)[0];
+        const uint64_t *words = (const uint64_t *)q->mem.ptr;
+        uint64_t ticks = words[0];
+        if (q->target == GL_TIME_ELAPSED)
+          ticks -= words[2];
+        q->value = q->timer_fence ? nanoseconds(ticks) : ticks;
         q->ready = TRUE;
         q->pending = FALSE;
     }
@@ -430,7 +514,7 @@ GLAPI void APIENTRY glGetQueryObjecti64v(GLuint name, GLenum pname, GLint64 *val
     GL_CONTEXT_OR_RETURN();
     GLuint64 number;
     if (value && result(ctx, name, pname, &number))
-        *value = (GLint64)number;
+        *value = number > INT64_MAX ? INT64_MAX : (GLint64)number;
 }
 
 GLAPI void APIENTRY glGetQueryObjectuiv(GLuint name, GLenum pname, GLuint *value)

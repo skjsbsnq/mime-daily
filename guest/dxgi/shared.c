@@ -1,7 +1,3 @@
-/*
- * the host serves a process one vulkan device, so the direct3d 11 and 12 devices made on an adapter share it, with
- * its queues and their locks. the first to ask describes it, the last to release it destroys it.
- */
 #include "dxgi_private.h"
 #include "../d3d11/vkprofile.h"
 #include <mime/mvk_wsi_fifo.h>

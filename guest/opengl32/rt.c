@@ -120,23 +120,27 @@ char *gl_strdup(const char *s)
 /* a recursive lock: contention is rare, so waiters just yield. */
 void gl_lock(GL_LOCK *l)
 {
-    HANDLE self = NtCurrentTeb()->ClientId.UniqueThread;
-    if (l->Owner == self) {
-        l->Depth++;
-        return;
-    }
-    while (__atomic_exchange_n(&l->Locked, 1, __ATOMIC_ACQUIRE))
-        NtYieldExecution();
-    l->Owner = self;
-    l->Depth = 1;
+  HANDLE self = NtCurrentTeb()->ClientId.UniqueThread;
+  if (__atomic_load_n(&l->Owner, __ATOMIC_RELAXED) == self) {
+    l->Depth++;
+    return;
+  }
+
+  HANDLE empty = nullptr;
+  while (!__atomic_compare_exchange_n(&l->Owner, &empty, self, FALSE,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    empty = nullptr;
+    NtYieldExecution();
+  }
+  l->Depth = 1;
 }
 
 void gl_unlock(GL_LOCK *l)
 {
-    if (--l->Depth)
-        return;
-    l->Owner = nullptr;
-    __atomic_store_n(&l->Locked, 0, __ATOMIC_RELEASE);
+  if (--l->Depth)
+    return;
+
+  __atomic_store_n(&l->Owner, nullptr, __ATOMIC_RELEASE);
 }
 
 void gl_log(const char *fmt, ...)

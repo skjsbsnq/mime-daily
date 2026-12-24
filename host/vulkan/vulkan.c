@@ -3,8 +3,8 @@
  * guest ids to host handles. VK_EXT_external_memory_host imports mapped guest RAM without copies. command
  * buffers arrive as complete streams and are recorded when the guest ends them.
  */
-#include "display.h"
 #include "../gpu/gpu.h"
+#include "display.h"
 #include "mvk_host.h"
 #include "fifo_device.h"
 #include "host_profile.h"
@@ -401,8 +401,12 @@ static void pool_of_del_pool(MvkConnection *c, VkCommandPool pool)
 #define CHUNK_IDS (1u << CHUNK_BITS)
 #define CHUNKS (MAX_IDS >> CHUNK_BITS)
 
-static uint64_t table_get(MvkConnection *c, uint64_t id)
+static inline uint64_t table_get(MvkConnection *c, uint64_t id)
 {
+    if (__builtin_expect(id - 1u < CHUNK_IDS - 1u, 1)) {
+        uint64_t *c0 = __atomic_load_n(&c->handle_chunk0, __ATOMIC_ACQUIRE);
+        return c0 ? __atomic_load_n(&c0[id], __ATOMIC_ACQUIRE) : 0;
+    }
     if (!id || id >= MAX_IDS || !c->handle_chunks)
         return 0;
     uint64_t *chunk = __atomic_load_n(&c->handle_chunks[id >> CHUNK_BITS], __ATOMIC_ACQUIRE);
@@ -414,11 +418,14 @@ static void table_set(MvkConnection *c, uint64_t id, uint64_t handle)
 {
     if (!id || id >= MAX_IDS || !c->handle_chunks)
         return;
-    uint64_t *chunk = c->handle_chunks[id >> CHUNK_BITS];
+    uint32_t ci = (uint32_t)(id >> CHUNK_BITS);
+    uint64_t *chunk = c->handle_chunks[ci];
     if (!chunk) {
         if (!handle || !(chunk = calloc(CHUNK_IDS, sizeof(uint64_t))))
             return;
-        __atomic_store_n(&c->handle_chunks[id >> CHUNK_BITS], chunk, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->handle_chunks[ci], chunk, __ATOMIC_RELEASE);
+        if (ci == 0)
+            __atomic_store_n(&c->handle_chunk0, chunk, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&chunk[id & (CHUNK_IDS - 1)], handle, __ATOMIC_RELEASE);
 }
@@ -447,11 +454,15 @@ static __thread bool t_recorder;
  * an unbound id may be an asynchronous pipeline creation. the connection thread waits and binds it; recording
  * workers wait and take its handle directly.
  */
-static uint64_t lookup(MvkConnection *c, uint64_t id)
+static inline uint64_t lookup(MvkConnection *c, uint64_t id)
 {
     uint64_t handle = table_get(c, id);
-    if (!handle && id && __atomic_load_n(&c->jobs, __ATOMIC_ACQUIRE))
-        handle = t_recorder ? await_id_aside(c, id) : await_id(c, id);
+    if (__builtin_expect(!handle && id, 0)) {
+        if (__atomic_load_n(&c->jobs, __ATOMIC_ACQUIRE))
+            handle = t_recorder ? await_id_aside(c, id) : await_id(c, id);
+        if (!handle)
+            handle = table_get(c, id);
+    }
     return handle;
 }
 
@@ -625,9 +636,6 @@ static bool load_library(MvkConnection *c)
 {
     if (c->library)
         return true;
-    /* keep NVIDIA's shader disk cache from evicting large UE5 games at its default cap. */
-    setenv("__GL_SHADER_DISK_CACHE_SIZE", "2000000000", 0);
-    setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 0);
     c->library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!c->library) {
         mime_warn("vulkan: no vulkan loader on the host (%s)", dlerror());
@@ -1871,6 +1879,12 @@ static uint64_t g_vk_busy; /* when a connection last ran a call of the guest, in
 #define QUIET_NS 10000000000ull
 static uint64_t g_quiet_ns = QUIET_NS; /* overridden by MIME_VK_SPARE_QUIET_MS. */
 
+static bool guest_recently_active(void)
+{
+  uint64_t busy = __atomic_load_n(&g_vk_busy, __ATOMIC_RELAXED);
+  return busy && mime_now_ns() - busy < QUIET_NS;
+}
+
 static void maker_request(uint64_t delay, bool quiet)
 {
     pthread_mutex_lock(&g_maker_lock);
@@ -2020,6 +2034,10 @@ static void spare_prune(const Learned *want, unsigned n)
 /* release idle spares; recreate them when a process makes a matching device. */
 static void spare_expire(void)
 {
+    /* device destruction can stall other connections in the driver. */
+    if (guest_recently_active())
+        return;
+
     MvkConnection *doomed[SPARES_MAX * SPARES_MAX];
     unsigned count = 0;
     uint64_t now = mime_now_ns();
@@ -2209,6 +2227,8 @@ static void prefault(void *host, uint64_t span)
     }
 }
 
+void mvk_prefault(void *host, uint64_t span) { prefault(host, span); }
+
 /* mapped guest memory is contiguous guest RAM imported by the host; other allocations belong to the driver. */
 static void allocate_memory(MvkCall *call)
 {
@@ -2279,11 +2299,14 @@ static void allocate_command_buffers(MvkCall *call)
     VkCommandBuffer *buffers = mvk_alloc(d, sizeof(VkCommandBuffer) * (n ? n : 1));
     VkResult result = d->error || !c->device ? VK_ERROR_INITIALIZATION_FAILED
                                              : c->fn.vkAllocateCommandBuffers(c->device, &info, buffers);
-    if (result == VK_SUCCESS)
+    if (result == VK_SUCCESS) {
+        if (info.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+            c->has_secondary = true;
         for (uint32_t i = 0; i < n; i++) {
             bind(c, ids[i], (uint64_t)(uintptr_t)buffers[i]);
             pool_of_put(c, buffers[i], info.commandPool);
         }
+    }
     mvk_put_u32(e, (uint32_t)result);
     mvk_reply_end(call);
 }
@@ -2305,7 +2328,21 @@ static void free_command_buffers(MvkCall *call)
         c->fn.vkFreeCommandBuffers(c->device, pool, n, buffers);
 }
 
-static void run_stream(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *stream, size_t size);
+typedef struct MvkStreamState {
+    bool in_rendering;
+    bool bad_gfx;
+    bool bad_comp;
+    bool failed;
+} MvkStreamState;
+
+static void run_stream_part(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *stream, size_t size,
+                            MvkStreamState *st);
+
+static void run_stream(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *stream, size_t size)
+{
+    MvkStreamState st = {};
+    run_stream_part(outer, buffer, stream, size, &st);
+}
 
 /*
  * records begin information and command chunks from the guest stream. copy chunks before decoding because the
@@ -2326,18 +2363,47 @@ typedef struct MvkRecord {
     VkCommandPool pool;
     VkCommandBufferBeginInfo info;
     uint8_t *stream;
+    size_t stream_cap;
     size_t size;
     volatile int done;
 } MvkRecord;
 
 #define RECORD_ASIDE_MIN 4096u
+#define RECORD_FREE_MAX 32u
+#define RECORD_STREAM_CACHE_MAX (4u << 20)
 
 static pthread_mutex_t g_record_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_record_work = PTHREAD_COND_INITIALIZER;
 static MvkRecord *g_record_first, *g_record_last;
 static uint32_t g_recorders;
 
-static void run_stream(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *stream, size_t size);
+static void record_recycle(MvkConnection *c, MvkRecord *r)
+{
+    if (c->record_free_count < RECORD_FREE_MAX) {
+        if (r->stream_cap > RECORD_STREAM_CACHE_MAX) {
+            free(r->stream);
+            r->stream = nullptr;
+            r->stream_cap = 0;
+        }
+        r->next = c->record_free;
+        c->record_free = r;
+        c->record_free_count++;
+        return;
+    }
+    free(r->stream);
+    free(r);
+}
+
+static void record_free_pool(MvkConnection *c)
+{
+    while (c->record_free) {
+        MvkRecord *r = c->record_free;
+        c->record_free = r->next;
+        free(r->stream);
+        free(r);
+    }
+    c->record_free_count = 0;
+}
 
 #define ARENA_KEEP_BYTES (1u << 20)
 
@@ -2367,9 +2433,20 @@ static size_t record_stream(MvkConnection *c, VkCommandBuffer buffer, const VkCo
 
 static void wait_record(MvkConnection *c, MvkRecord *r)
 {
+    for (unsigned i = 0; i < 512u; i++) {
+        if (__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
+            return;
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ volatile("pause");
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
     pthread_mutex_lock(&c->record_lock);
+    c->record_waiters++;
     while (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
         pthread_cond_wait(&c->record_done, &c->record_lock);
+    c->record_waiters--;
     pthread_mutex_unlock(&c->record_lock);
 }
 
@@ -2395,12 +2472,11 @@ static void *recorder_main(void *arg)
             size_t used = record_stream(c, r->buffer, &r->info, r->stream, r->size, arena, ARENA_SIZE);
             trim_arena_tail(arena, used);
         }
-        free(r->stream);
-        r->stream = nullptr;
         pthread_mutex_lock(&c->record_lock);
         __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
-        c->records_pending--;
-        pthread_cond_broadcast(&c->record_done);
+        __atomic_sub_fetch(&c->records_pending, 1, __ATOMIC_RELEASE);
+        if (c->record_waiters)
+            pthread_cond_broadcast(&c->record_done);
         pthread_mutex_unlock(&c->record_lock);
     }
     return nullptr;
@@ -2433,14 +2509,18 @@ static void drain_records(MvkConnection *c)
 {
     if (!c->records)
         return;
-    pthread_mutex_lock(&c->record_lock);
-    while (c->records_pending)
-        pthread_cond_wait(&c->record_done, &c->record_lock);
-    pthread_mutex_unlock(&c->record_lock);
+    if (__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&c->record_lock);
+        c->record_waiters++;
+        while (__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
+            pthread_cond_wait(&c->record_done, &c->record_lock);
+        c->record_waiters--;
+        pthread_mutex_unlock(&c->record_lock);
+    }
     while (c->records) {
         MvkRecord *r = c->records;
         c->records = r->next;
-        free(r);
+        record_recycle(c, r);
     }
 }
 
@@ -2459,13 +2539,40 @@ static bool records_waited_for(MvkCall *call, uint32_t op)
                 return true;
         return false;
     }
+    case MVK_OP_RESET_COMMAND_POOL: {
+        MvkDecoder peek = call->in;
+        VkCommandPool pool = (VkCommandPool)mvk_get_handle(&peek, 0);
+        if (!pool)
+            return true;
+        for (MvkRecord *r = c->records; r; r = r->next)
+            if (r->pool == pool)
+                return true;
+        return false;
+    }
     case MVK_OP_QUEUE_SUBMIT:
     case MVK_OP_ALLOCATE_COMMAND_BUFFERS:
     case MVK_OP_FREE_COMMAND_BUFFERS:
-    case MVK_OP_RESET_COMMAND_POOL:
     case MVK_OP_DESTROY_COMMAND_POOL:
     case MVK_OP_DESTROY_DEVICE:
+    case MVK_OP_FREE_MEMORY:
+    case MVK_OP_DESTROY_DESCRIPTOR_POOL:
+    case MVK_OP_RESET_DESCRIPTOR_POOL:
+    case MVK_OP_FREE_DESCRIPTOR_SETS:
+    case MVK_OP_DESTROY_EVENT:
     case MVK_OP_vkTrimCommandPool:
+    case MVK_OP_vkDestroyPipeline:
+    case MVK_OP_vkDestroyPipelineLayout:
+    case MVK_OP_vkDestroyBuffer:
+    case MVK_OP_vkDestroyImage:
+    case MVK_OP_vkDestroyImageView:
+    case MVK_OP_vkDestroyBufferView:
+    case MVK_OP_vkDestroySampler:
+    case MVK_OP_vkDestroyDescriptorSetLayout:
+    case MVK_OP_vkDestroyQueryPool:
+    case MVK_OP_vkDestroyFramebuffer:
+    case MVK_OP_vkDestroyRenderPass:
+    case MVK_OP_vkDestroyAccelerationStructureKHR:
+    case MVK_OP_vkDestroyIndirectCommandsLayoutEXT:
         return true;
     default:
         return false;
@@ -2495,18 +2602,103 @@ static void record(MvkCall *call)
     VkCommandBufferBeginInfo info;
     mvk_get_VkCommandBufferBeginInfo(d, &info);
     uint64_t pa = mvk_get_u64(d);
-    uint64_t total = mvk_get_u64(d);
+    uint64_t raw_total = mvk_get_u64(d);
+    bool parallel_hint = (raw_total & MVK_RECORD_PARALLEL_BIT) != 0;
+    uint64_t total = raw_total & ~MVK_RECORD_PARALLEL_BIT;
     if (d->error || !buffer || !c->device || total > (1ull << 31))
         return;
+    if (c->records && !__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
+        drain_records(c);
     VkCommandPool pool = pool_of(c, buffer);
-    bool want_aside = pool && total >= RECORD_ASIDE_MIN && !info.pInheritanceInfo;
+    bool want_aside = pool && total >= RECORD_ASIDE_MIN && !info.pInheritanceInfo && !call->submit_follows &&
+                      (parallel_hint || call->record_follows);
+    if (!want_aside && (!total || pa)) {
+        const uint8_t *ptrs[256];
+        size_t lens[256];
+        uint32_t nchunks = 0;
+        bool direct_ok = true;
+        uint64_t cpa = pa;
+        size_t rem = (size_t)total;
+        while (cpa && rem) {
+            if (nchunks >= 256u) {
+                direct_ok = false;
+                break;
+            }
+            MvkStreamChunk *chunk = mime_vm_phys(c->vm, cpa, MVK_STREAM_CHUNK);
+            if (!chunk)
+                break;
+            MvkStreamChunk head = *chunk;
+            if (head.pad & MVK_CHUNK_SPANNED) {
+                direct_ok = false;
+                break;
+            }
+            size_t n = MIME_MIN((size_t)head.used, (size_t)MVK_STREAM_CHUNK - sizeof(head));
+            n = MIME_MIN(n, rem);
+            ptrs[nchunks] = (const uint8_t *)(chunk + 1);
+            lens[nchunks] = n;
+            nchunks++;
+            rem -= n;
+            cpa = head.next_pa;
+        }
+        if (direct_ok) {
+            MvkRecord *last = nullptr;
+            for (MvkRecord *r = c->records; r && !last; r = r->next)
+                if (r->pool == pool)
+                    last = r;
+            bool has_exec = false;
+            if (c->has_secondary && c->records) {
+                for (uint32_t i = 0; i < nchunks && !has_exec; i++)
+                    if (lens[i] && executes_others(ptrs[i], lens[i]))
+                        has_exec = true;
+            }
+            if (last)
+                wait_record(c, last);
+            if (has_exec)
+                drain_records(c);
+            MvkCall outer = {.conn = c, .fn = &c->fn};
+            outer.header.reply = MVK_NO_REPLY;
+            outer.in = (MvkDecoder){nullptr, nullptr, nullptr, 0, c, d->arena + d->arena_used, 0,
+                                    d->arena_size - d->arena_used};
+            MvkStreamState st = {};
+            c->fn.vkBeginCommandBuffer(buffer, &info);
+            for (uint32_t i = 0; i < nchunks && !st.failed; i++)
+                if (lens[i])
+                    run_stream_part(&outer, buffer, ptrs[i], lens[i], &st);
+            VkResult result = c->fn.vkEndCommandBuffer(buffer);
+            if (result != VK_SUCCESS)
+                mime_warn("vulkan: vkEndCommandBuffer failed: %d", result);
+            return;
+        }
+    }
+    MvkRecord *rec = nullptr;
     uint8_t *stream = nullptr;
-    bool owned = false;
+    size_t need = total ? total : 1;
     if (want_aside) {
-        stream = malloc(total ? total : 1);
-        owned = true;
-    } else {
-        size_t need = total ? total : 1;
+        if (c->record_free) {
+            rec = c->record_free;
+            c->record_free = rec->next;
+            c->record_free_count--;
+        } else {
+            rec = calloc(1, sizeof(*rec));
+        }
+        if (rec) {
+            if (rec->stream_cap < need) {
+                size_t cap = need < 65536u ? 65536u : need;
+                uint8_t *p = realloc(rec->stream, cap);
+                if (p) {
+                    rec->stream = p;
+                    rec->stream_cap = cap;
+                } else {
+                    record_recycle(c, rec);
+                    rec = nullptr;
+                }
+            }
+            if (rec)
+                stream = rec->stream;
+        }
+    }
+    if (!stream) {
+        want_aside = false;
         if (need > c->record_scratch_cap) {
             size_t cap = need < 65536u ? 65536u : need;
             uint8_t *p = realloc(c->record_scratch, cap);
@@ -2517,8 +2709,6 @@ static void record(MvkCall *call)
         }
         stream = c->record_scratch;
     }
-    if (!stream)
-        return;
     size_t at = 0;
     for (int chunks = 0; pa && at < total && chunks < 1 << 20; chunks++) {
         MvkStreamChunk *chunk = mime_vm_phys(c->vm, pa, MVK_STREAM_CHUNK);
@@ -2535,34 +2725,33 @@ static void record(MvkCall *call)
     for (MvkRecord *r = c->records; r && !last; r = r->next)
         if (r->pool == pool)
             last = r;
-    bool has_exec = executes_others(stream, at);
-    bool aside = want_aside && at >= RECORD_ASIDE_MIN && !has_exec;
+    bool has_exec = (c->has_secondary && (c->records || want_aside)) ? executes_others(stream, at) : false;
+    bool aside = want_aside && rec && at >= RECORD_ASIDE_MIN && !has_exec;
     if (!aside) {
         if (last)
             wait_record(c, last);
         if (has_exec)
             drain_records(c);
         d->arena_used += record_stream(c, buffer, &info, stream, at, d->arena + d->arena_used, d->arena_size - d->arena_used);
-        if (owned)
-            free(stream);
+        if (rec)
+            record_recycle(c, rec);
         return;
     }
-    MvkRecord *r = calloc(1, sizeof(*r));
-    if (!r) {
-        d->arena_used += record_stream(c, buffer, &info, stream, at, d->arena + d->arena_used, d->arena_size - d->arena_used);
-        if (owned)
-            free(stream);
-        return;
-    }
-    *r = (MvkRecord){.after = last, .conn = c, .buffer = buffer, .pool = pool, .info = info, .stream = stream,
-                     .size = at};
-    r->info.pNext = nullptr;
-    r->next = c->records;
-    c->records = r;
+    rec->queued = nullptr;
+    rec->after = last;
+    rec->conn = c;
+    rec->buffer = buffer;
+    rec->pool = pool;
+    rec->info = info;
+    rec->info.pNext = nullptr;
+    rec->size = at;
+    rec->done = 0;
+    rec->next = c->records;
+    c->records = rec;
     pthread_mutex_lock(&c->record_lock);
-    c->records_pending++;
+    __atomic_add_fetch(&c->records_pending, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&c->record_lock);
-    record_push(r);
+    record_push(rec);
 }
 
 static void reset_command_buffer(MvkCall *call)
@@ -2637,6 +2826,24 @@ static void note_mirror_signal(MvkConnection *c, VkSemaphore sem, uint64_t value
             return;
         }
     }
+}
+
+static void note_timeline_signals(MvkConnection *c, const void *pnext, uint32_t count, const VkSemaphore *semaphores,
+                                  uint64_t serial, uint64_t at_ns)
+{
+    if (!c->mirror_count || !count || !semaphores)
+        return;
+    const VkTimelineSemaphoreSubmitInfo *ts = nullptr;
+    for (const VkBaseInStructure *p = pnext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+            ts = (const VkTimelineSemaphoreSubmitInfo *)p;
+            break;
+        }
+    if (!ts || !ts->signalSemaphoreValueCount || !ts->pSignalSemaphoreValues)
+        return;
+    uint32_t n = MIME_MIN(count, ts->signalSemaphoreValueCount);
+    for (uint32_t i = 0; i < n; i++)
+        note_mirror_signal(c, semaphores[i], ts->pSignalSemaphoreValues[i], serial, at_ns);
 }
 
 static void forget_mirror(MvkConnection *c, VkSemaphore sem)
@@ -2785,9 +2992,10 @@ static void queue_submit2(MvkCall *call)
         mvk_check(call, result, "vkQueueSubmit2");
         if (result == VK_SUCCESS && call->conn->mirror_count) {
             for (uint32_t i = 0; i < count; i++)
-                for (uint32_t k = 0; k < submits[i].signalSemaphoreInfoCount; k++)
+                for (uint32_t k = 0; k < submits[i].signalSemaphoreInfoCount; k++) {
                     note_mirror_signal(call->conn, submits[i].pSignalSemaphoreInfos[k].semaphore,
                                        submits[i].pSignalSemaphoreInfos[k].value, call->header.serial, driver_end);
+                }
         }
     }
     if (slot != MVK_D12_NO_SLOT && result != VK_SUCCESS)
@@ -2826,9 +3034,15 @@ static void queue_bind_sparse(MvkCall *call)
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     VkResult result = VK_ERROR_DEVICE_LOST;
     if (!d->error && infos && queue && call->fn->vkQueueBindSparse) {
+        uint64_t at_ns = call->conn->profile ? mime_now_ns() : 0;
         MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
         result = call->fn->vkQueueBindSparse(queue, count, infos, fence);
         MvkQueueLeave(&guard);
+        if (result == VK_SUCCESS && call->conn->mirror_count) {
+            for (uint32_t i = 0; i < count; i++)
+                note_timeline_signals(call->conn, infos[i].pNext, infos[i].signalSemaphoreCount,
+                                      infos[i].pSignalSemaphores, call->header.serial, at_ns);
+        }
         mvk_check(call, result, "vkQueueBindSparse");
     }
     if (call->header.reply != MVK_NO_REPLY)
@@ -3651,11 +3865,16 @@ static void finish_job(MvkConnection *c, MvkJob *job)
         bind(c, job->ids[i], (uint64_t)job->pipelines[i]);
         mvk_track(c, (uint64_t)job->pipelines[i], job->op == MVK_OP_vkCreateShadersEXT ? MVK_KIND_VkShaderEXT : MVK_KIND_VkPipeline);
     }
+    if (job->result != VK_SUCCESS) {
+      const char *name = job->op < MVK_OP_GENERATED_COUNT
+        ? mvk_generated_names[job->op] : "d12pipe";
+      mime_warn("vulkan: %s failed: %d", name, job->result);
+    }
     pthread_mutex_lock(&c->job_lock);
     if (job->prev)
         job->prev->next = job->next;
     else
-        c->jobs = job->next;
+        __atomic_store_n(&c->jobs, job->next, __ATOMIC_RELEASE);
     if (job->next)
         job->next->prev = job->prev;
     else
@@ -3663,9 +3882,6 @@ static void finish_job(MvkConnection *c, MvkJob *job)
     bool in_use = job->users > 0;
     job->retired = in_use;
     pthread_mutex_unlock(&c->job_lock);
-    if (job->result != VK_SUCCESS)
-        mime_warn("vulkan: %s failed: %d",
-                  job->op < MVK_OP_GENERATED_COUNT ? mvk_generated_names[job->op] : "d12pipe", job->result);
     if (!in_use) {
         free(job->memory);
         free(job);
@@ -3815,7 +4031,7 @@ static void create_pipelines_aside(MvkCall *call)
     if (c->last_job)
         c->last_job->next = job;
     else
-        c->jobs = job;
+        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
     c->last_job = job;
     pthread_mutex_unlock(&c->job_lock);
     pool_push(job);
@@ -3912,14 +4128,13 @@ static void create_d12_pipeline_aside(MvkCall *call)
         return;
     }
     table_set(c, job->ids[0], 0);
-    if (graphics)
-        mvk_d12pipe_preregister(c, job->d12_stage_count, job->d12_stages);
+    mvk_d12pipe_preregister(c, job->d12_stage_count, job->d12_stages);
     pthread_mutex_lock(&c->job_lock);
     job->prev = c->last_job;
     if (c->last_job)
         c->last_job->next = job;
     else
-        c->jobs = job;
+        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
     c->last_job = job;
     pthread_mutex_unlock(&c->job_lock);
     pool_push(job);
@@ -4068,6 +4283,8 @@ static void *watcher_main(void *arg)
                 if (value >= c->watches[i].value) {
                     uint64_t publish_begin = c->profile ? mime_now_ns() : 0;
                     uint64_t published_ns = mirror_publish(c, (uint32_t)c->watches[i].slot, value, &reached);
+                    if (__atomic_load_n(&c->header->wait_events, __ATOMIC_SEQ_CST))
+                        reached = true;
                     if (event) {
                         event->published_ns = published_ns;
                         event->publish_ns = (c->profile ? mime_now_ns() : 0) - publish_begin;
@@ -4203,7 +4420,10 @@ static void poll_mirrors(MvkConnection *c)
         uint64_t get_end = c->profile ? mime_now_ns() : 0;
         if (got == VK_SUCCESS) {
             uint64_t publish_begin = c->profile ? mime_now_ns() : 0;
+            uint64_t prior = __atomic_load_n(&c->header->mirror[i], __ATOMIC_RELAXED);
             uint64_t published_ns = mirror_publish(c, i, value, &wake);
+            if ((published_ns || value > prior) && __atomic_load_n(&c->header->wait_events, __ATOMIC_SEQ_CST))
+                wake = true;
             uint64_t publish_end = c->profile ? mime_now_ns() : 0;
             if (c->profile) {
                 MvkMirrorSample observed = mirror_profile_capture(c, i, sem, value, get_end, get_begin, false);
@@ -4325,6 +4545,12 @@ void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore)
     }
     wake_watcher(c);
     pthread_mutex_unlock(&c->watch_lock);
+}
+
+/* used by video and external semaphore paths to arm a mirrored signal value. */
+void mvk_mirror_arm(MvkConnection *c, VkSemaphore semaphore, uint64_t value)
+{
+    note_mirror_signal(c, semaphore, value, 0, c->profile ? mime_now_ns() : 0);
 }
 
 static void watch_semaphores(MvkCall *call)
@@ -4514,18 +4740,30 @@ static void run_call(MvkCall *call)
     }
     if (c->records && records_waited_for(call, op))
         drain_records(c);
+    uint64_t destroy_pid = 0;
     if (op == MVK_OP_vkDestroyPipelineLayout && c->d12pipe) {
         MvkDecoder peek = call->in;
         mvk_get_handle(&peek, 1);
         VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&peek, 0);
         if (!peek.error && layout)
             mvk_d12pipe_forget_layout(c, layout);
-    } else if (op == MVK_OP_vkDestroyPipeline && c->d12pipe) {
+    } else if (op == MVK_OP_vkDestroyPipelineCache && c->d12pipe) {
+        MvkDecoder peek = call->in;
+        mvk_get_handle(&peek, 1);
+        VkPipelineCache cache = (VkPipelineCache)mvk_get_handle(&peek, 0);
+        if (!peek.error && cache)
+            mvk_d12pipe_forget_cache(c, cache);
+    } else if (op == MVK_OP_vkDestroyPipeline) {
         MvkDecoder peek = call->in;
         mvk_get_handle(&peek, 1);
         uint64_t pid = mvk_get_u64(&peek);
-        if (!peek.error && pid)
-            mvk_d12pipe_forget_pipeline(c, pid);
+        if (!peek.error && pid) {
+            if (c->jobs)
+                await_id(c, pid);
+            if (c->d12pipe)
+                mvk_d12pipe_forget_pipeline(c, pid);
+            destroy_pid = pid;
+        }
     }
     /* MIME_VK_SYNC_SHADERS=1 serializes shader creation in call order for comparison with worker execution. */
     static int sync_shaders = -1;
@@ -4540,12 +4778,16 @@ static void run_call(MvkCall *call)
         shader_layout_destroy(call);
     else if (op == MVK_OP_D12_CREATE_GRAPHICS_PIPELINE || op == MVK_OP_D12_CREATE_COMPUTE_PIPELINE)
         create_d12_pipeline_aside(call);
+    else if (op == MVK_OP_vkDestroyPipeline && destroy_pid && !lookup(c, destroy_pid))
+        ;
     else if (op > MVK_OP_NONE && op < MVK_OP_GENERATED_COUNT && mvk_generated_commands[op])
         mvk_generated_commands[op](call);
     else if (op >= MVK_OP_HAND && op < MVK_OP_HAND_END)
         run_hand(call);
     else
         mime_warn("vulkan: unknown call %#x", op);
+    if (destroy_pid)
+        bind(c, destroy_pid, 0);
     if (call->in.error)
         mime_warn("vulkan: malformed call %#x", op);
     uint64_t took = mime_now_ns() - began;
@@ -4599,59 +4841,1436 @@ void mime_vk_dump_stats(void)
     memset(g_op_stats, 0, sizeof(g_op_stats));
 }
 
-static void run_stream(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *stream, size_t size)
+static bool is_gfx_draw_op(uint32_t op)
+{
+    switch (op) {
+    case MVK_OP_vkCmdDraw:
+    case MVK_OP_vkCmdDrawIndexed:
+    case MVK_OP_vkCmdDrawIndirect:
+    case MVK_OP_vkCmdDrawIndexedIndirect:
+    case MVK_OP_vkCmdDrawIndirectCount:
+    case MVK_OP_vkCmdDrawIndexedIndirectCount:
+    case MVK_OP_vkCmdDrawIndirectByteCountEXT:
+    case MVK_OP_vkCmdDrawMeshTasksNV:
+    case MVK_OP_vkCmdDrawMeshTasksIndirectNV:
+    case MVK_OP_vkCmdDrawMeshTasksIndirectCountNV:
+    case MVK_OP_vkCmdDrawIndirect2KHR:
+    case MVK_OP_vkCmdDrawIndexedIndirect2KHR:
+    case MVK_OP_vkCmdDrawIndirectCount2KHR:
+    case MVK_OP_vkCmdDrawIndexedIndirectCount2KHR:
+    case MVK_OP_vkCmdDrawIndirectByteCount2EXT:
+    case MVK_OP_vkCmdDrawMeshTasksIndirect2EXT:
+    case MVK_OP_vkCmdDrawMeshTasksIndirectCount2EXT:
+    case MVK_OP_vkCmdDrawMeshTasksEXT:
+    case MVK_OP_vkCmdDrawMeshTasksIndirectEXT:
+    case MVK_OP_vkCmdDrawMeshTasksIndirectCountEXT:
+    case MVK_OP_vkCmdDrawMultiEXT:
+    case MVK_OP_vkCmdDrawMultiIndexedEXT:
+    case MVK_OP_vkCmdDrawClusterHUAWEI:
+    case MVK_OP_vkCmdDrawClusterIndirectHUAWEI:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_comp_dispatch_op(uint32_t op)
+{
+    switch (op) {
+    case MVK_OP_vkCmdDispatch:
+    case MVK_OP_vkCmdDispatchIndirect:
+    case MVK_OP_vkCmdDispatchBase:
+    case MVK_OP_vkCmdDispatchIndirect2KHR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline uint64_t fast_handle(MvkConnection *c, const uint64_t *c0, uint64_t id, int *err)
+{
+    if (__builtin_expect(id - 1u < CHUNK_IDS - 1u && c0 != nullptr, 1)) {
+        uint64_t h = __atomic_load_n(&c0[id], __ATOMIC_RELAXED);
+        if (__builtin_expect(h != 0, 1))
+            return h;
+    }
+    if (!id)
+        return 0;
+    uint64_t h = lookup(c, id);
+    if (!h)
+        *err = 1;
+    return h;
+}
+
+static void run_stream_part(MvkCall *outer, VkCommandBuffer buffer, const uint8_t *stream, size_t size,
+                            MvkStreamState *st)
 {
     MvkConnection *c = outer->conn;
+    const MvkDispatch *fn = &c->fn;
+    const uint64_t *c0 = __atomic_load_n(&c->handle_chunk0, __ATOMIC_ACQUIRE);
+    bool in_rendering = st->in_rendering;
+    bool bad_gfx = st->bad_gfx;
+    bool bad_comp = st->bad_comp;
+    MvkCall call = {
+        .in = {nullptr, nullptr, nullptr, 0, c, outer->in.arena + outer->in.arena_used, 0,
+               outer->in.arena_size - outer->in.arena_used},
+        .conn = c,
+        .fn = fn,
+        .command_buffer = buffer,
+        .header = {.reply = MVK_NO_REPLY},
+    };
     size_t at = 0;
     while (at + sizeof(MvkStreamCommand) <= size) {
         MvkStreamCommand h;
         memcpy(&h, stream + at, sizeof(h));
-        if (h.size < sizeof(h) || (h.size & 7) || h.size > size - at)
+        if (__builtin_expect(h.size < sizeof(h) || (h.size & 7) || h.size > size - at, 0))
             break;
-        /* Direct draws have fixed-size records in the snapshotted stream.
-         * The generic decoder handles any other size or missing entry point. */
-        if (h.op == MVK_OP_vkCmdDraw && h.size == sizeof(h) + 4 * sizeof(uint32_t) && c->fn.vkCmdDraw) {
-            uint32_t args[4];
-            memcpy(args, stream + at + sizeof(h), sizeof(args));
-            c->fn.vkCmdDraw(buffer, args[0], args[1], args[2], args[3]);
-            at += h.size;
-            continue;
+        const uint8_t *cmd_start = stream + at + sizeof(h);
+        const uint8_t *cmd_end = stream + at + h.size;
+        size_t payload = h.size - sizeof(h);
+
+        /* ultra-fast direct-decode paths for the highest-frequency draw, dispatch, push-constant, and vb commands. */
+        if (h.op == MVK_OP_vkCmdDrawIndexed) {
+            if (__builtin_expect(!bad_gfx && payload >= 20u && fn->vkCmdDrawIndexed != nullptr, 1)) {
+                uint32_t w[5];
+                memcpy(w, cmd_start, sizeof(w));
+                fn->vkCmdDrawIndexed(buffer, w[0], w[1], w[2], (int32_t)w[3], w[4]);
+                at += h.size;
+                continue;
+            }
+        } else if (h.op == MVK_OP_vkCmdPushConstants) {
+            if (__builtin_expect(payload >= 32u && fn->vkCmdPushConstants != nullptr, 1)) {
+                uint64_t lid, blen;
+                uint32_t w[3];
+                memcpy(&lid, cmd_start, 8);
+                memcpy(w, cmd_start + 8, 12);
+                memcpy(&blen, cmd_start + 24, 8);
+                int herr = 0;
+                uint64_t lh = fast_handle(c, c0, lid, &herr);
+                if (__builtin_expect(!herr && blen != ~0ull && blen <= payload - 32u, 1)) {
+                    fn->vkCmdPushConstants(buffer, (VkPipelineLayout)lh, (VkShaderStageFlags)w[0], w[1], w[2],
+                                           cmd_start + 32);
+                    at += h.size;
+                    continue;
+                }
+            }
+        } else if (h.op == MVK_OP_vkCmdDraw) {
+            if (__builtin_expect(!bad_gfx && payload >= 16u && fn->vkCmdDraw != nullptr, 1)) {
+                uint32_t w[4];
+                memcpy(w, cmd_start, sizeof(w));
+                fn->vkCmdDraw(buffer, w[0], w[1], w[2], w[3]);
+                at += h.size;
+                continue;
+            }
+        } else if (h.op == MVK_OP_vkCmdDispatch) {
+            if (__builtin_expect(!bad_comp && payload >= 12u && fn->vkCmdDispatch != nullptr, 1)) {
+                uint32_t w[3];
+                memcpy(w, cmd_start, sizeof(w));
+                fn->vkCmdDispatch(buffer, w[0], w[1], w[2]);
+                at += h.size;
+                continue;
+            }
+        } else if (h.op == MVK_OP_vkCmdBindVertexBuffers2) {
+            if (__builtin_expect(payload >= 60u && fn->vkCmdBindVertexBuffers2 != nullptr, 1)) {
+                uint32_t hdr[3];
+                memcpy(hdr, cmd_start, 12);
+                if (__builtin_expect(hdr[1] == 1u && hdr[2] != 0u, 1)) {
+                    uint32_t ho, hs, hst;
+                    memcpy(&ho, cmd_start + 24, 4);
+                    memcpy(&hs, cmd_start + 36, 4);
+                    memcpy(&hst, cmd_start + 48, 4);
+                    if (__builtin_expect(ho != 0u && hs != 0u && hst != 0u, 1)) {
+                        uint64_t bid;
+                        VkDeviceSize off, sz, str;
+                        memcpy(&bid, cmd_start + 16, 8);
+                        memcpy(&off, cmd_start + 28, 8);
+                        memcpy(&sz, cmd_start + 40, 8);
+                        memcpy(&str, cmd_start + 52, 8);
+                        int herr = 0;
+                        VkBuffer vb = (VkBuffer)fast_handle(c, c0, bid, &herr);
+                        if (__builtin_expect(!herr, 1)) {
+                            fn->vkCmdBindVertexBuffers2(buffer, hdr[0], 1, &vb, &off, &sz, &str);
+                            at += h.size;
+                            continue;
+                        }
+                    }
+                }
+            }
         }
-        if (h.op == MVK_OP_vkCmdDrawIndexed && h.size == sizeof(h) + 6 * sizeof(uint32_t) && c->fn.vkCmdDrawIndexed) {
-            uint32_t args[5];
-            memcpy(args, stream + at + sizeof(h), sizeof(args));
-            c->fn.vkCmdDrawIndexed(buffer, args[0], args[1], args[2], (int32_t)args[3], args[4]);
-            at += h.size;
-            continue;
-        }
-        MvkCall call = {.conn = c, .fn = &c->fn, .command_buffer = buffer};
+
         call.header.op = h.op;
         call.header.size = h.size;
-        call.header.reply = MVK_NO_REPLY;
-        call.in = (MvkDecoder){stream + at + sizeof(h), stream + at + sizeof(h), stream + at + h.size, 0, c,
-                               outer->in.arena + outer->in.arena_used, 0, outer->in.arena_size - outer->in.arena_used};
-        if (h.op > MVK_OP_NONE && h.op < MVK_OP_GENERATED_COUNT && mvk_generated_commands[h.op]) {
-            uint64_t bind_pid = 0;
-            if (h.op == MVK_OP_vkCmdBindPipeline && c->d12pipe) {
-                MvkDecoder peek = call.in;
-                uint32_t bp = mvk_get_u32(&peek);
-                uint64_t pid = mvk_get_u64(&peek);
-                if (!peek.error && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && pid)
-                    bind_pid = pid;
+        call.in.start = cmd_start;
+        call.in.p = cmd_start;
+        call.in.end = cmd_end;
+        call.in.error = 0;
+        call.in.arena_used = 0;
+
+        switch (h.op) {
+        case MVK_OP_vkCmdBindPipeline: {
+            uint32_t bp = mvk_get_u32(&call.in);
+            uint64_t pid = mvk_get_u64(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                uint64_t handle = pid ? lookup(c, pid) : 0;
+                if (__builtin_expect(pid && !handle, 0)) {
+                    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
+                        bad_gfx = true;
+                    else if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
+                        bad_comp = true;
+                    at += h.size;
+                    continue;
+                }
+                if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
+                    bad_gfx = false;
+                else if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
+                    bad_comp = false;
+                if (__builtin_expect(fn->vkCmdBindPipeline != nullptr, 1))
+                    fn->vkCmdBindPipeline(buffer, (VkPipelineBindPoint)bp, (VkPipeline)handle);
+                else
+                    mvk_unsupported(&call, "vkCmdBindPipeline");
+                if (pid && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && c->d12pipe)
+                    mvk_d12pipe_touch(c, pid);
             }
+            break;
+        }
+        case MVK_OP_vkCmdPushConstants: {
+            VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&call.in, 0);
+            VkShaderStageFlags stages = (VkShaderStageFlags)mvk_get_u32(&call.in);
+            uint32_t offset = mvk_get_u32(&call.in);
+            uint32_t psize = mvk_get_u32(&call.in);
+            const void *values = mvk_get_blob(&call.in, nullptr);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdPushConstants != nullptr, 1))
+                    fn->vkCmdPushConstants(buffer, layout, stages, offset, psize, values);
+                else
+                    mvk_unsupported(&call, "vkCmdPushConstants");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdDrawIndexed: {
+            if (__builtin_expect(bad_gfx, 0)) {
+                at += h.size;
+                continue;
+            }
+            uint32_t ic = mvk_get_u32(&call.in);
+            uint32_t inst = mvk_get_u32(&call.in);
+            uint32_t fi = mvk_get_u32(&call.in);
+            int32_t vo = (int32_t)mvk_get_u32(&call.in);
+            uint32_t finst = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdDrawIndexed != nullptr, 1))
+                    fn->vkCmdDrawIndexed(buffer, ic, inst, fi, vo, finst);
+                else
+                    mvk_unsupported(&call, "vkCmdDrawIndexed");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdDraw: {
+            if (__builtin_expect(bad_gfx, 0)) {
+                at += h.size;
+                continue;
+            }
+            uint32_t vc = mvk_get_u32(&call.in);
+            uint32_t inst = mvk_get_u32(&call.in);
+            uint32_t fv = mvk_get_u32(&call.in);
+            uint32_t finst = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdDraw != nullptr, 1))
+                    fn->vkCmdDraw(buffer, vc, inst, fv, finst);
+                else
+                    mvk_unsupported(&call, "vkCmdDraw");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdDispatch: {
+            if (__builtin_expect(bad_comp, 0)) {
+                at += h.size;
+                continue;
+            }
+            uint32_t x = mvk_get_u32(&call.in);
+            uint32_t y = mvk_get_u32(&call.in);
+            uint32_t z = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdDispatch != nullptr, 1))
+                    fn->vkCmdDispatch(buffer, x, y, z);
+                else
+                    mvk_unsupported(&call, "vkCmdDispatch");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBindIndexBuffer: {
+            VkBuffer ib = (VkBuffer)mvk_get_handle(&call.in, 0);
+            VkDeviceSize off = (VkDeviceSize)mvk_get_u64(&call.in);
+            VkIndexType it = (VkIndexType)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdBindIndexBuffer != nullptr, 1))
+                    fn->vkCmdBindIndexBuffer(buffer, ib, off, it);
+                else
+                    mvk_unsupported(&call, "vkCmdBindIndexBuffer");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBindVertexBuffers: {
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 16u, 1)) {
+                VkBuffer bufs[16];
+                VkDeviceSize offs[16];
+                const VkBuffer *pbufs = nullptr;
+                const VkDeviceSize *poffs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < count; i++)
+                        bufs[i] = (VkBuffer)mvk_get_handle(&call.in, 0);
+                    pbufs = bufs;
+                }
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, offs, (size_t)count * sizeof(VkDeviceSize));
+                    poffs = offs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdBindVertexBuffers != nullptr, 1))
+                        fn->vkCmdBindVertexBuffers(buffer, first, count, pbufs, poffs);
+                    else
+                        mvk_unsupported(&call, "vkCmdBindVertexBuffers");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBeginRenderPass: {
+            uint32_t pres = mvk_get_u32(&call.in);
+            bool fast_ok = pres != 0 && mvk_get_u32(&call.in) == 0;
+            VkRenderPassBeginInfo bi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            VkClearValue clears[8];
+            if (fast_ok) {
+                bi.renderPass = (VkRenderPass)mvk_get_handle(&call.in, 0);
+                bi.framebuffer = (VkFramebuffer)mvk_get_handle(&call.in, 0);
+                bi.renderArea.offset.x = (int32_t)mvk_get_u32(&call.in);
+                bi.renderArea.offset.y = (int32_t)mvk_get_u32(&call.in);
+                bi.renderArea.extent.width = mvk_get_u32(&call.in);
+                bi.renderArea.extent.height = mvk_get_u32(&call.in);
+                bi.clearValueCount = mvk_get_u32(&call.in);
+                if (mvk_get_u32(&call.in)) {
+                    if (bi.clearValueCount > 8u) {
+                        fast_ok = false;
+                    } else {
+                        mvk_get_bytes(&call.in, clears, (size_t)bi.clearValueCount * sizeof(VkClearValue));
+                        bi.pClearValues = clears;
+                    }
+                }
+            }
+            if (__builtin_expect(fast_ok, 1)) {
+                VkSubpassContents contents = (VkSubpassContents)mvk_get_u32(&call.in);
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdBeginRenderPass != nullptr, 1))
+                        fn->vkCmdBeginRenderPass(buffer, &bi, contents);
+                    else
+                        mvk_unsupported(&call, "vkCmdBeginRenderPass");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdEndRenderPass: {
+            if (__builtin_expect(fn->vkCmdEndRenderPass != nullptr, 1))
+                fn->vkCmdEndRenderPass(buffer);
+            else
+                mvk_unsupported(&call, "vkCmdEndRenderPass");
+            break;
+        }
+        case MVK_OP_vkCmdPipelineBarrier: {
+            VkPipelineStageFlags src_s = (VkPipelineStageFlags)mvk_get_u32(&call.in);
+            VkPipelineStageFlags dst_s = (VkPipelineStageFlags)mvk_get_u32(&call.in);
+            VkDependencyFlags dep_f = (VkDependencyFlags)mvk_get_u32(&call.in);
+            uint32_t mb_n = mvk_get_u32(&call.in);
+            bool fast_ok = true;
+            VkMemoryBarrier mbs[8];
+            VkBufferMemoryBarrier bbs[8];
+            VkImageMemoryBarrier ibs[8];
+            const VkMemoryBarrier *pmbs = nullptr;
+            const VkBufferMemoryBarrier *pbbs = nullptr;
+            const VkImageMemoryBarrier *pibs = nullptr;
+            if (mvk_get_u32(&call.in)) {
+                if (mb_n > 8u) {
+                    fast_ok = false;
+                } else {
+                    for (uint32_t i = 0; i < mb_n; i++) {
+                        if (mvk_get_u32(&call.in) != 0) {
+                            fast_ok = false;
+                            break;
+                        }
+                        mbs[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                        mbs[i].pNext = nullptr;
+                        mbs[i].srcAccessMask = (VkAccessFlags)mvk_get_u32(&call.in);
+                        mbs[i].dstAccessMask = (VkAccessFlags)mvk_get_u32(&call.in);
+                    }
+                    pmbs = mbs;
+                }
+            }
+            uint32_t bb_n = 0;
+            if (fast_ok) {
+                bb_n = mvk_get_u32(&call.in);
+                if (mvk_get_u32(&call.in)) {
+                    if (bb_n > 8u) {
+                        fast_ok = false;
+                    } else {
+                        for (uint32_t i = 0; i < bb_n; i++) {
+                            if (mvk_get_u32(&call.in) != 0) {
+                                fast_ok = false;
+                                break;
+                            }
+                            bbs[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                            bbs[i].pNext = nullptr;
+                            bbs[i].srcAccessMask = (VkAccessFlags)mvk_get_u32(&call.in);
+                            bbs[i].dstAccessMask = (VkAccessFlags)mvk_get_u32(&call.in);
+                            bbs[i].srcQueueFamilyIndex = mvk_get_u32(&call.in);
+                            bbs[i].dstQueueFamilyIndex = mvk_get_u32(&call.in);
+                            bbs[i].buffer = (VkBuffer)mvk_get_handle(&call.in, 0);
+                            bbs[i].offset = mvk_get_u64(&call.in);
+                            bbs[i].size = mvk_get_u64(&call.in);
+                        }
+                        pbbs = bbs;
+                    }
+                }
+            }
+            uint32_t ib_n = 0;
+            if (fast_ok) {
+                ib_n = mvk_get_u32(&call.in);
+                if (mvk_get_u32(&call.in)) {
+                    if (ib_n > 8u) {
+                        fast_ok = false;
+                    } else {
+                        for (uint32_t i = 0; i < ib_n; i++) {
+                            if (mvk_get_u32(&call.in) != 0) {
+                                fast_ok = false;
+                                break;
+                            }
+                            ibs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                            ibs[i].pNext = nullptr;
+                            ibs[i].srcAccessMask = (VkAccessFlags)mvk_get_u32(&call.in);
+                            ibs[i].dstAccessMask = (VkAccessFlags)mvk_get_u32(&call.in);
+                            ibs[i].oldLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                            ibs[i].newLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                            ibs[i].srcQueueFamilyIndex = mvk_get_u32(&call.in);
+                            ibs[i].dstQueueFamilyIndex = mvk_get_u32(&call.in);
+                            ibs[i].image = (VkImage)mvk_get_handle(&call.in, 0);
+                            ibs[i].subresourceRange.aspectMask = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.baseMipLevel = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.levelCount = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.baseArrayLayer = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.layerCount = mvk_get_u32(&call.in);
+                        }
+                        pibs = ibs;
+                    }
+                }
+            }
+            if (__builtin_expect(fast_ok, 1)) {
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdPipelineBarrier != nullptr, 1))
+                        fn->vkCmdPipelineBarrier(buffer, src_s, dst_s, dep_f, mb_n, pmbs, bb_n, pbbs, ib_n, pibs);
+                    else
+                        mvk_unsupported(&call, "vkCmdPipelineBarrier");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBindVertexBuffers2: {
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 16u, 1)) {
+                VkBuffer bufs[16];
+                VkDeviceSize offs[16], sizes[16], strides[16];
+                VkBuffer *pbufs = nullptr;
+                VkDeviceSize *poffs = nullptr, *psizes = nullptr, *pstrides = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < count; i++)
+                        bufs[i] = (VkBuffer)mvk_get_handle(&call.in, 0);
+                    pbufs = bufs;
+                }
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, offs, (size_t)count * sizeof(VkDeviceSize));
+                    poffs = offs;
+                }
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, sizes, (size_t)count * sizeof(VkDeviceSize));
+                    psizes = sizes;
+                }
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, strides, (size_t)count * sizeof(VkDeviceSize));
+                    pstrides = strides;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdBindVertexBuffers2 != nullptr, 1))
+                        fn->vkCmdBindVertexBuffers2(buffer, first, count, pbufs, poffs, psizes, pstrides);
+                    else
+                        mvk_unsupported(&call, "vkCmdBindVertexBuffers2");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetDescriptorBufferOffsetsEXT: {
+            VkPipelineBindPoint bp = (VkPipelineBindPoint)mvk_get_u32(&call.in);
+            VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&call.in, 0);
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 8u, 1)) {
+                uint32_t idxs[8];
+                VkDeviceSize offs[8];
+                const uint32_t *pidxs = nullptr;
+                const VkDeviceSize *poffs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, idxs, (size_t)count * sizeof(uint32_t));
+                    pidxs = idxs;
+                }
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, offs, (size_t)count * sizeof(VkDeviceSize));
+                    poffs = offs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdSetDescriptorBufferOffsetsEXT != nullptr, 1))
+                        fn->vkCmdSetDescriptorBufferOffsetsEXT(buffer, bp, layout, first, count, pidxs, poffs);
+                    else
+                        mvk_unsupported(&call, "vkCmdSetDescriptorBufferOffsetsEXT");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBindDescriptorBufferEmbeddedSamplersEXT: {
+            VkPipelineBindPoint bp = (VkPipelineBindPoint)mvk_get_u32(&call.in);
+            VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&call.in, 0);
+            uint32_t set = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdBindDescriptorBufferEmbeddedSamplersEXT != nullptr, 1))
+                    fn->vkCmdBindDescriptorBufferEmbeddedSamplersEXT(buffer, bp, layout, set);
+                else
+                    mvk_unsupported(&call, "vkCmdBindDescriptorBufferEmbeddedSamplersEXT");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBindDescriptorSets: {
+            VkPipelineBindPoint bp = (VkPipelineBindPoint)mvk_get_u32(&call.in);
+            VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&call.in, 0);
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t scount = mvk_get_u32(&call.in);
+            if (__builtin_expect(scount <= 8u, 1)) {
+                VkDescriptorSet sets[8];
+                uint32_t doffs[16];
+                const VkDescriptorSet *psets = nullptr;
+                const uint32_t *pdoffs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < scount; i++)
+                        sets[i] = (VkDescriptorSet)mvk_get_handle(&call.in, 0);
+                    psets = sets;
+                }
+                uint32_t dcount = mvk_get_u32(&call.in);
+                if (__builtin_expect(dcount <= 16u, 1)) {
+                    if (mvk_get_u32(&call.in)) {
+                        mvk_get_bytes(&call.in, doffs, (size_t)dcount * sizeof(uint32_t));
+                        pdoffs = doffs;
+                    }
+                    if (__builtin_expect(!call.in.error, 1)) {
+                        if (__builtin_expect(fn->vkCmdBindDescriptorSets != nullptr, 1))
+                            fn->vkCmdBindDescriptorSets(buffer, bp, layout, first, scount, psets, dcount, pdoffs);
+                        else
+                            mvk_unsupported(&call, "vkCmdBindDescriptorSets");
+                    }
+                    break;
+                }
+            }
+            call.in.p = cmd_start;
+            call.in.error = 0;
             mvk_generated_commands[h.op](&call);
-            if (bind_pid)
-                mvk_d12pipe_touch(c, bind_pid);
-        } else
-            mime_warn("vulkan: unknown recorded command %#x", h.op);
+            break;
+        }
+        case MVK_OP_vkCmdPipelineBarrier2: {
+            uint32_t pres = mvk_get_u32(&call.in);
+            if (__builtin_expect(!pres, 0)) {
+                if (!call.in.error && fn->vkCmdPipelineBarrier2)
+                    fn->vkCmdPipelineBarrier2(buffer, nullptr);
+                break;
+            }
+            bool fast_ok = (mvk_get_u32(&call.in) == 0);
+            VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            VkMemoryBarrier2 mbs[8];
+            VkBufferMemoryBarrier2 bbs[8];
+            VkImageMemoryBarrier2 ibs[8];
+            if (fast_ok) {
+                dep.dependencyFlags = (VkDependencyFlags)mvk_get_u32(&call.in);
+                dep.memoryBarrierCount = mvk_get_u32(&call.in);
+                if (mvk_get_u32(&call.in)) {
+                    if (dep.memoryBarrierCount > 8u) {
+                        fast_ok = false;
+                    } else {
+                        for (uint32_t i = 0; i < dep.memoryBarrierCount; i++) {
+                            if (mvk_get_u32(&call.in) != 0) {
+                                fast_ok = false;
+                                break;
+                            }
+                            mbs[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                            mbs[i].pNext = nullptr;
+                            mbs[i].srcStageMask = mvk_get_u64(&call.in);
+                            mbs[i].srcAccessMask = mvk_get_u64(&call.in);
+                            mbs[i].dstStageMask = mvk_get_u64(&call.in);
+                            mbs[i].dstAccessMask = mvk_get_u64(&call.in);
+                        }
+                        dep.pMemoryBarriers = mbs;
+                    }
+                }
+            }
+            if (fast_ok) {
+                dep.bufferMemoryBarrierCount = mvk_get_u32(&call.in);
+                if (mvk_get_u32(&call.in)) {
+                    if (dep.bufferMemoryBarrierCount > 8u) {
+                        fast_ok = false;
+                    } else {
+                        for (uint32_t i = 0; i < dep.bufferMemoryBarrierCount; i++) {
+                            if (mvk_get_u32(&call.in) != 0) {
+                                fast_ok = false;
+                                break;
+                            }
+                            bbs[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+                            bbs[i].pNext = nullptr;
+                            bbs[i].srcStageMask = mvk_get_u64(&call.in);
+                            bbs[i].srcAccessMask = mvk_get_u64(&call.in);
+                            bbs[i].dstStageMask = mvk_get_u64(&call.in);
+                            bbs[i].dstAccessMask = mvk_get_u64(&call.in);
+                            bbs[i].srcQueueFamilyIndex = mvk_get_u32(&call.in);
+                            bbs[i].dstQueueFamilyIndex = mvk_get_u32(&call.in);
+                            bbs[i].buffer = (VkBuffer)mvk_get_handle(&call.in, 0);
+                            bbs[i].offset = mvk_get_u64(&call.in);
+                            bbs[i].size = mvk_get_u64(&call.in);
+                        }
+                        dep.pBufferMemoryBarriers = bbs;
+                    }
+                }
+            }
+            if (fast_ok) {
+                dep.imageMemoryBarrierCount = mvk_get_u32(&call.in);
+                if (mvk_get_u32(&call.in)) {
+                    if (dep.imageMemoryBarrierCount > 8u) {
+                        fast_ok = false;
+                    } else {
+                        for (uint32_t i = 0; i < dep.imageMemoryBarrierCount; i++) {
+                            if (mvk_get_u32(&call.in) != 0) {
+                                fast_ok = false;
+                                break;
+                            }
+                            ibs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                            ibs[i].pNext = nullptr;
+                            ibs[i].srcStageMask = mvk_get_u64(&call.in);
+                            ibs[i].srcAccessMask = mvk_get_u64(&call.in);
+                            ibs[i].dstStageMask = mvk_get_u64(&call.in);
+                            ibs[i].dstAccessMask = mvk_get_u64(&call.in);
+                            ibs[i].oldLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                            ibs[i].newLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                            ibs[i].srcQueueFamilyIndex = mvk_get_u32(&call.in);
+                            ibs[i].dstQueueFamilyIndex = mvk_get_u32(&call.in);
+                            ibs[i].image = (VkImage)mvk_get_handle(&call.in, 0);
+                            ibs[i].subresourceRange.aspectMask = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.baseMipLevel = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.levelCount = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.baseArrayLayer = mvk_get_u32(&call.in);
+                            ibs[i].subresourceRange.layerCount = mvk_get_u32(&call.in);
+                        }
+                        dep.pImageMemoryBarriers = ibs;
+                    }
+                }
+            }
+            if (__builtin_expect(fast_ok, 1)) {
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdPipelineBarrier2 != nullptr, 1))
+                        fn->vkCmdPipelineBarrier2(buffer, &dep);
+                    else
+                        mvk_unsupported(&call, "vkCmdPipelineBarrier2");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdClearColorImage: {
+            VkImage img = (VkImage)mvk_get_handle(&call.in, 0);
+            VkImageLayout layout = (VkImageLayout)mvk_get_u32(&call.in);
+            VkClearColorValue color;
+            const VkClearColorValue *pcolor = nullptr;
+            if (mvk_get_u32(&call.in)) {
+                mvk_get_bytes(&call.in, &color, sizeof(color));
+                pcolor = &color;
+            }
+            uint32_t rcount = mvk_get_u32(&call.in);
+            if (__builtin_expect(rcount <= 4u, 1)) {
+                VkImageSubresourceRange ranges[4];
+                const VkImageSubresourceRange *pranges = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < rcount; i++) {
+                        ranges[i].aspectMask = mvk_get_u32(&call.in);
+                        ranges[i].baseMipLevel = mvk_get_u32(&call.in);
+                        ranges[i].levelCount = mvk_get_u32(&call.in);
+                        ranges[i].baseArrayLayer = mvk_get_u32(&call.in);
+                        ranges[i].layerCount = mvk_get_u32(&call.in);
+                    }
+                    pranges = ranges;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdClearColorImage != nullptr, 1))
+                        fn->vkCmdClearColorImage(buffer, img, layout, pcolor, rcount, pranges);
+                    else
+                        mvk_unsupported(&call, "vkCmdClearColorImage");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdCopyBuffer: {
+            VkBuffer src = (VkBuffer)mvk_get_handle(&call.in, 0);
+            VkBuffer dst = (VkBuffer)mvk_get_handle(&call.in, 0);
+            uint32_t rcount = mvk_get_u32(&call.in);
+            if (__builtin_expect(rcount <= 16u, 1)) {
+                VkBufferCopy regs[16];
+                const VkBufferCopy *pregs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < rcount; i++) {
+                        regs[i].srcOffset = mvk_get_u64(&call.in);
+                        regs[i].dstOffset = mvk_get_u64(&call.in);
+                        regs[i].size = mvk_get_u64(&call.in);
+                    }
+                    pregs = regs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdCopyBuffer != nullptr, 1))
+                        fn->vkCmdCopyBuffer(buffer, src, dst, rcount, pregs);
+                    else
+                        mvk_unsupported(&call, "vkCmdCopyBuffer");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdWriteTimestamp2: {
+            VkPipelineStageFlags2 stage = mvk_get_u64(&call.in);
+            VkQueryPool qp = (VkQueryPool)mvk_get_handle(&call.in, 0);
+            uint32_t query = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdWriteTimestamp2 != nullptr, 1))
+                    fn->vkCmdWriteTimestamp2(buffer, stage, qp, query);
+                else
+                    mvk_unsupported(&call, "vkCmdWriteTimestamp2");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdResetQueryPool: {
+            VkQueryPool qp = (VkQueryPool)mvk_get_handle(&call.in, 0);
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdResetQueryPool != nullptr, 1))
+                    fn->vkCmdResetQueryPool(buffer, qp, first, count);
+                else
+                    mvk_unsupported(&call, "vkCmdResetQueryPool");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdCopyQueryPoolResults: {
+            VkQueryPool qp = (VkQueryPool)mvk_get_handle(&call.in, 0);
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            VkBuffer dst = (VkBuffer)mvk_get_handle(&call.in, 0);
+            VkDeviceSize off = mvk_get_u64(&call.in);
+            VkDeviceSize stride = mvk_get_u64(&call.in);
+            VkQueryResultFlags flags = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdCopyQueryPoolResults != nullptr, 1))
+                    fn->vkCmdCopyQueryPoolResults(buffer, qp, first, count, dst, off, stride, flags);
+                else
+                    mvk_unsupported(&call, "vkCmdCopyQueryPoolResults");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetViewport: {
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 8u, 1)) {
+                VkViewport vps[8];
+                const VkViewport *pvps = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < count; i++) {
+                        vps[i].x = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].y = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].width = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].height = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].minDepth = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].maxDepth = mvk_bits_f32(mvk_get_u32(&call.in));
+                    }
+                    pvps = vps;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdSetViewport != nullptr, 1))
+                        fn->vkCmdSetViewport(buffer, first, count, pvps);
+                    else
+                        mvk_unsupported(&call, "vkCmdSetViewport");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetViewportWithCount: {
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 8u, 1)) {
+                VkViewport vps[8];
+                const VkViewport *pvps = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < count; i++) {
+                        vps[i].x = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].y = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].width = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].height = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].minDepth = mvk_bits_f32(mvk_get_u32(&call.in));
+                        vps[i].maxDepth = mvk_bits_f32(mvk_get_u32(&call.in));
+                    }
+                    pvps = vps;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdSetViewportWithCount != nullptr, 1))
+                        fn->vkCmdSetViewportWithCount(buffer, count, pvps);
+                    else
+                        mvk_unsupported(&call, "vkCmdSetViewportWithCount");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetScissor: {
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 8u, 1)) {
+                VkRect2D scs[8];
+                const VkRect2D *pscs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < count; i++) {
+                        scs[i].offset.x = (int32_t)mvk_get_u32(&call.in);
+                        scs[i].offset.y = (int32_t)mvk_get_u32(&call.in);
+                        scs[i].extent.width = mvk_get_u32(&call.in);
+                        scs[i].extent.height = mvk_get_u32(&call.in);
+                    }
+                    pscs = scs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdSetScissor != nullptr, 1))
+                        fn->vkCmdSetScissor(buffer, first, count, pscs);
+                    else
+                        mvk_unsupported(&call, "vkCmdSetScissor");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetScissorWithCount: {
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 8u, 1)) {
+                VkRect2D scs[8];
+                const VkRect2D *pscs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < count; i++) {
+                        scs[i].offset.x = (int32_t)mvk_get_u32(&call.in);
+                        scs[i].offset.y = (int32_t)mvk_get_u32(&call.in);
+                        scs[i].extent.width = mvk_get_u32(&call.in);
+                        scs[i].extent.height = mvk_get_u32(&call.in);
+                    }
+                    pscs = scs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdSetScissorWithCount != nullptr, 1))
+                        fn->vkCmdSetScissorWithCount(buffer, count, pscs);
+                    else
+                        mvk_unsupported(&call, "vkCmdSetScissorWithCount");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdEndRendering: {
+            if (__builtin_expect(fn->vkCmdEndRendering != nullptr, 1)) {
+                fn->vkCmdEndRendering(buffer);
+                in_rendering = false;
+            } else {
+                mvk_unsupported(&call, "vkCmdEndRendering");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBeginRendering: {
+            uint32_t pres = mvk_get_u32(&call.in);
+            if (__builtin_expect(!pres, 0)) {
+                if (!call.in.error && fn->vkCmdBeginRendering) {
+                    fn->vkCmdBeginRendering(buffer, nullptr);
+                    in_rendering = true;
+                }
+                break;
+            }
+            bool fast_ok = (mvk_get_u32(&call.in) == 0);
+            VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+            VkRenderingAttachmentInfo cols[8];
+            VkRenderingAttachmentInfo depth, stencil;
+            if (fast_ok) {
+                ri.flags = (VkRenderingFlags)mvk_get_u32(&call.in);
+                ri.renderArea.offset.x = (int32_t)mvk_get_u32(&call.in);
+                ri.renderArea.offset.y = (int32_t)mvk_get_u32(&call.in);
+                ri.renderArea.extent.width = mvk_get_u32(&call.in);
+                ri.renderArea.extent.height = mvk_get_u32(&call.in);
+                ri.layerCount = mvk_get_u32(&call.in);
+                ri.viewMask = mvk_get_u32(&call.in);
+                ri.colorAttachmentCount = mvk_get_u32(&call.in);
+                if (mvk_get_u32(&call.in)) {
+                    if (ri.colorAttachmentCount > 8u) {
+                        fast_ok = false;
+                    } else {
+                        for (uint32_t i = 0; i < ri.colorAttachmentCount; i++) {
+                            if (mvk_get_u32(&call.in) != 0) {
+                                fast_ok = false;
+                                break;
+                            }
+                            cols[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                            cols[i].pNext = nullptr;
+                            cols[i].imageView = (VkImageView)mvk_get_handle(&call.in, 0);
+                            cols[i].imageLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                            cols[i].resolveMode = (VkResolveModeFlagBits)mvk_get_u32(&call.in);
+                            cols[i].resolveImageView = (VkImageView)mvk_get_handle(&call.in, 0);
+                            cols[i].resolveImageLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                            cols[i].loadOp = (VkAttachmentLoadOp)mvk_get_u32(&call.in);
+                            cols[i].storeOp = (VkAttachmentStoreOp)mvk_get_u32(&call.in);
+                            mvk_get_bytes(&call.in, &cols[i].clearValue, sizeof(cols[i].clearValue));
+                        }
+                        ri.pColorAttachments = cols;
+                    }
+                }
+            }
+            if (fast_ok && mvk_get_u32(&call.in)) {
+                if (mvk_get_u32(&call.in) != 0) {
+                    fast_ok = false;
+                } else {
+                    depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                    depth.pNext = nullptr;
+                    depth.imageView = (VkImageView)mvk_get_handle(&call.in, 0);
+                    depth.imageLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                    depth.resolveMode = (VkResolveModeFlagBits)mvk_get_u32(&call.in);
+                    depth.resolveImageView = (VkImageView)mvk_get_handle(&call.in, 0);
+                    depth.resolveImageLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                    depth.loadOp = (VkAttachmentLoadOp)mvk_get_u32(&call.in);
+                    depth.storeOp = (VkAttachmentStoreOp)mvk_get_u32(&call.in);
+                    mvk_get_bytes(&call.in, &depth.clearValue, sizeof(depth.clearValue));
+                    ri.pDepthAttachment = &depth;
+                }
+            }
+            if (fast_ok && mvk_get_u32(&call.in)) {
+                if (mvk_get_u32(&call.in) != 0) {
+                    fast_ok = false;
+                } else {
+                    stencil.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                    stencil.pNext = nullptr;
+                    stencil.imageView = (VkImageView)mvk_get_handle(&call.in, 0);
+                    stencil.imageLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                    stencil.resolveMode = (VkResolveModeFlagBits)mvk_get_u32(&call.in);
+                    stencil.resolveImageView = (VkImageView)mvk_get_handle(&call.in, 0);
+                    stencil.resolveImageLayout = (VkImageLayout)mvk_get_u32(&call.in);
+                    stencil.loadOp = (VkAttachmentLoadOp)mvk_get_u32(&call.in);
+                    stencil.storeOp = (VkAttachmentStoreOp)mvk_get_u32(&call.in);
+                    mvk_get_bytes(&call.in, &stencil.clearValue, sizeof(stencil.clearValue));
+                    ri.pStencilAttachment = &stencil;
+                }
+            }
+            if (__builtin_expect(fast_ok, 1)) {
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdBeginRendering != nullptr, 1)) {
+                        fn->vkCmdBeginRendering(buffer, &ri);
+                        in_rendering = true;
+                    } else {
+                        mvk_unsupported(&call, "vkCmdBeginRendering");
+                    }
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+                if (!call.in.error)
+                    in_rendering = true;
+            }
+            break;
+        }
+        case MVK_OP_vkCmdCopyBufferToImage: {
+            VkBuffer src = (VkBuffer)mvk_get_handle(&call.in, 0);
+            VkImage dst = (VkImage)mvk_get_handle(&call.in, 0);
+            VkImageLayout layout = (VkImageLayout)mvk_get_u32(&call.in);
+            uint32_t rcount = mvk_get_u32(&call.in);
+            if (__builtin_expect(rcount <= 8u, 1)) {
+                VkBufferImageCopy regs[8];
+                const VkBufferImageCopy *pregs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < rcount; i++) {
+                        regs[i].bufferOffset = mvk_get_u64(&call.in);
+                        regs[i].bufferRowLength = mvk_get_u32(&call.in);
+                        regs[i].bufferImageHeight = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.aspectMask = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.mipLevel = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.baseArrayLayer = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.layerCount = mvk_get_u32(&call.in);
+                        regs[i].imageOffset.x = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].imageOffset.y = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].imageOffset.z = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].imageExtent.width = mvk_get_u32(&call.in);
+                        regs[i].imageExtent.height = mvk_get_u32(&call.in);
+                        regs[i].imageExtent.depth = mvk_get_u32(&call.in);
+                    }
+                    pregs = regs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdCopyBufferToImage != nullptr, 1))
+                        fn->vkCmdCopyBufferToImage(buffer, src, dst, layout, rcount, pregs);
+                    else
+                        mvk_unsupported(&call, "vkCmdCopyBufferToImage");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdCopyImageToBuffer: {
+            VkImage src = (VkImage)mvk_get_handle(&call.in, 0);
+            VkImageLayout layout = (VkImageLayout)mvk_get_u32(&call.in);
+            VkBuffer dst = (VkBuffer)mvk_get_handle(&call.in, 0);
+            uint32_t rcount = mvk_get_u32(&call.in);
+            if (__builtin_expect(rcount <= 8u, 1)) {
+                VkBufferImageCopy regs[8];
+                const VkBufferImageCopy *pregs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < rcount; i++) {
+                        regs[i].bufferOffset = mvk_get_u64(&call.in);
+                        regs[i].bufferRowLength = mvk_get_u32(&call.in);
+                        regs[i].bufferImageHeight = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.aspectMask = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.mipLevel = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.baseArrayLayer = mvk_get_u32(&call.in);
+                        regs[i].imageSubresource.layerCount = mvk_get_u32(&call.in);
+                        regs[i].imageOffset.x = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].imageOffset.y = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].imageOffset.z = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].imageExtent.width = mvk_get_u32(&call.in);
+                        regs[i].imageExtent.height = mvk_get_u32(&call.in);
+                        regs[i].imageExtent.depth = mvk_get_u32(&call.in);
+                    }
+                    pregs = regs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdCopyImageToBuffer != nullptr, 1))
+                        fn->vkCmdCopyImageToBuffer(buffer, src, layout, dst, rcount, pregs);
+                    else
+                        mvk_unsupported(&call, "vkCmdCopyImageToBuffer");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdCopyImage: {
+            VkImage src = (VkImage)mvk_get_handle(&call.in, 0);
+            VkImageLayout sl = (VkImageLayout)mvk_get_u32(&call.in);
+            VkImage dst = (VkImage)mvk_get_handle(&call.in, 0);
+            VkImageLayout dl = (VkImageLayout)mvk_get_u32(&call.in);
+            uint32_t rcount = mvk_get_u32(&call.in);
+            if (__builtin_expect(rcount <= 8u, 1)) {
+                VkImageCopy regs[8];
+                const VkImageCopy *pregs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < rcount; i++) {
+                        regs[i].srcSubresource.aspectMask = mvk_get_u32(&call.in);
+                        regs[i].srcSubresource.mipLevel = mvk_get_u32(&call.in);
+                        regs[i].srcSubresource.baseArrayLayer = mvk_get_u32(&call.in);
+                        regs[i].srcSubresource.layerCount = mvk_get_u32(&call.in);
+                        regs[i].srcOffset.x = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].srcOffset.y = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].srcOffset.z = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].dstSubresource.aspectMask = mvk_get_u32(&call.in);
+                        regs[i].dstSubresource.mipLevel = mvk_get_u32(&call.in);
+                        regs[i].dstSubresource.baseArrayLayer = mvk_get_u32(&call.in);
+                        regs[i].dstSubresource.layerCount = mvk_get_u32(&call.in);
+                        regs[i].dstOffset.x = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].dstOffset.y = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].dstOffset.z = (int32_t)mvk_get_u32(&call.in);
+                        regs[i].extent.width = mvk_get_u32(&call.in);
+                        regs[i].extent.height = mvk_get_u32(&call.in);
+                        regs[i].extent.depth = mvk_get_u32(&call.in);
+                    }
+                    pregs = regs;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdCopyImage != nullptr, 1))
+                        fn->vkCmdCopyImage(buffer, src, sl, dst, dl, rcount, pregs);
+                    else
+                        mvk_unsupported(&call, "vkCmdCopyImage");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBlitImage: {
+            VkImage src = (VkImage)mvk_get_handle(&call.in, 0);
+            VkImageLayout sl = (VkImageLayout)mvk_get_u32(&call.in);
+            VkImage dst = (VkImage)mvk_get_handle(&call.in, 0);
+            VkImageLayout dl = (VkImageLayout)mvk_get_u32(&call.in);
+            uint32_t rcount = mvk_get_u32(&call.in);
+            if (__builtin_expect(rcount <= 8u, 1)) {
+                VkImageBlit regs[8];
+                const VkImageBlit *pregs = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < rcount; i++) {
+                        regs[i].srcSubresource.aspectMask = mvk_get_u32(&call.in);
+                        regs[i].srcSubresource.mipLevel = mvk_get_u32(&call.in);
+                        regs[i].srcSubresource.baseArrayLayer = mvk_get_u32(&call.in);
+                        regs[i].srcSubresource.layerCount = mvk_get_u32(&call.in);
+                        mvk_get_bytes(&call.in, regs[i].srcOffsets, sizeof(regs[i].srcOffsets));
+                        regs[i].dstSubresource.aspectMask = mvk_get_u32(&call.in);
+                        regs[i].dstSubresource.mipLevel = mvk_get_u32(&call.in);
+                        regs[i].dstSubresource.baseArrayLayer = mvk_get_u32(&call.in);
+                        regs[i].dstSubresource.layerCount = mvk_get_u32(&call.in);
+                        mvk_get_bytes(&call.in, regs[i].dstOffsets, sizeof(regs[i].dstOffsets));
+                    }
+                    pregs = regs;
+                }
+                VkFilter filter = (VkFilter)mvk_get_u32(&call.in);
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdBlitImage != nullptr, 1))
+                        fn->vkCmdBlitImage(buffer, src, sl, dst, dl, rcount, pregs, filter);
+                    else
+                        mvk_unsupported(&call, "vkCmdBlitImage");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdPushDescriptorSet: {
+            VkPipelineBindPoint bp = (VkPipelineBindPoint)mvk_get_u32(&call.in);
+            VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&call.in, 0);
+            uint32_t set = mvk_get_u32(&call.in);
+            uint32_t wcount = mvk_get_u32(&call.in);
+            uint32_t pres = mvk_get_u32(&call.in);
+            bool fast_ok = !pres || wcount <= 16u;
+            VkWriteDescriptorSet writes[16];
+            VkDescriptorBufferInfo bufs[16];
+            if (fast_ok && pres) {
+                for (uint32_t i = 0; i < wcount; i++) {
+                    if (mvk_get_u32(&call.in) != 0) {
+                        fast_ok = false;
+                        break;
+                    }
+                    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].pNext = nullptr;
+                    writes[i].dstSet = (VkDescriptorSet)mvk_get_handle(&call.in, 0);
+                    writes[i].dstBinding = mvk_get_u32(&call.in);
+                    writes[i].dstArrayElement = mvk_get_u32(&call.in);
+                    writes[i].descriptorCount = mvk_get_u32(&call.in);
+                    writes[i].descriptorType = (VkDescriptorType)mvk_get_u32(&call.in);
+                    writes[i].pImageInfo = nullptr;
+                    writes[i].pBufferInfo = nullptr;
+                    writes[i].pTexelBufferView = nullptr;
+                    uint32_t has_img = mvk_get_u32(&call.in);
+                    if (has_img || writes[i].descriptorCount != 1u) {
+                        fast_ok = false;
+                        break;
+                    }
+                    if (mvk_get_u32(&call.in)) {
+                        bufs[i].buffer = (VkBuffer)mvk_get_handle(&call.in, 0);
+                        bufs[i].offset = mvk_get_u64(&call.in);
+                        bufs[i].range = mvk_get_u64(&call.in);
+                        writes[i].pBufferInfo = &bufs[i];
+                    }
+                    if (mvk_get_u32(&call.in)) {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (__builtin_expect(fast_ok, 1)) {
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdPushDescriptorSet != nullptr, 1))
+                        fn->vkCmdPushDescriptorSet(buffer, bp, layout, set, wcount, pres ? writes : nullptr);
+                    else
+                        mvk_unsupported(&call, "vkCmdPushDescriptorSet");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdBindShadersEXT: {
+            uint32_t scount = mvk_get_u32(&call.in);
+            if (__builtin_expect(scount <= 8u, 1)) {
+                VkShaderStageFlagBits stages[8];
+                VkShaderEXT shaders[8];
+                const VkShaderStageFlagBits *pstages = nullptr;
+                const VkShaderEXT *pshaders = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, stages, (size_t)scount * sizeof(VkShaderStageFlagBits));
+                    pstages = stages;
+                }
+                if (mvk_get_u32(&call.in)) {
+                    for (uint32_t i = 0; i < scount; i++)
+                        shaders[i] = (VkShaderEXT)mvk_get_handle(&call.in, 0);
+                    pshaders = shaders;
+                }
+                if (__builtin_expect(!call.in.error, 1)) {
+                    if (__builtin_expect(fn->vkCmdBindShadersEXT != nullptr, 1))
+                        fn->vkCmdBindShadersEXT(buffer, scount, pstages, pshaders);
+                    else
+                        mvk_unsupported(&call, "vkCmdBindShadersEXT");
+                }
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetCullMode: {
+            VkCullModeFlags cm = (VkCullModeFlags)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetCullMode, 1))
+                fn->vkCmdSetCullMode(buffer, cm);
+            break;
+        }
+        case MVK_OP_vkCmdSetFrontFace: {
+            VkFrontFace ff = (VkFrontFace)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetFrontFace, 1))
+                fn->vkCmdSetFrontFace(buffer, ff);
+            break;
+        }
+        case MVK_OP_vkCmdSetDepthTestEnable: {
+            VkBool32 en = (VkBool32)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetDepthTestEnable, 1))
+                fn->vkCmdSetDepthTestEnable(buffer, en);
+            break;
+        }
+        case MVK_OP_vkCmdSetDepthWriteEnable: {
+            VkBool32 en = (VkBool32)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetDepthWriteEnable, 1))
+                fn->vkCmdSetDepthWriteEnable(buffer, en);
+            break;
+        }
+        case MVK_OP_vkCmdSetDepthCompareOp: {
+            VkCompareOp op = (VkCompareOp)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetDepthCompareOp, 1))
+                fn->vkCmdSetDepthCompareOp(buffer, op);
+            break;
+        }
+        case MVK_OP_vkCmdSetStencilTestEnable: {
+            VkBool32 en = (VkBool32)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetStencilTestEnable, 1))
+                fn->vkCmdSetStencilTestEnable(buffer, en);
+            break;
+        }
+        case MVK_OP_vkCmdSetRasterizerDiscardEnable: {
+            VkBool32 en = (VkBool32)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetRasterizerDiscardEnable, 1))
+                fn->vkCmdSetRasterizerDiscardEnable(buffer, en);
+            break;
+        }
+        case MVK_OP_vkCmdSetDepthBiasEnable: {
+            VkBool32 en = (VkBool32)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error && fn->vkCmdSetDepthBiasEnable, 1))
+                fn->vkCmdSetDepthBiasEnable(buffer, en);
+            break;
+        }
+        case MVK_OP_vkCmdSetColorBlendEnableEXT: {
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 8u, 1)) {
+                VkBool32 ens[8];
+                const VkBool32 *pens = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, ens, (size_t)count * sizeof(VkBool32));
+                    pens = ens;
+                }
+                if (__builtin_expect(!call.in.error && fn->vkCmdSetColorBlendEnableEXT, 1))
+                    fn->vkCmdSetColorBlendEnableEXT(buffer, first, count, pens);
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetColorWriteMaskEXT: {
+            uint32_t first = mvk_get_u32(&call.in);
+            uint32_t count = mvk_get_u32(&call.in);
+            if (__builtin_expect(count <= 8u, 1)) {
+                VkColorComponentFlags ms[8];
+                const VkColorComponentFlags *pms = nullptr;
+                if (mvk_get_u32(&call.in)) {
+                    mvk_get_bytes(&call.in, ms, (size_t)count * sizeof(VkColorComponentFlags));
+                    pms = ms;
+                }
+                if (__builtin_expect(!call.in.error && fn->vkCmdSetColorWriteMaskEXT, 1))
+                    fn->vkCmdSetColorWriteMaskEXT(buffer, first, count, pms);
+            } else {
+                call.in.p = cmd_start;
+                call.in.error = 0;
+                mvk_generated_commands[h.op](&call);
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetPrimitiveTopology: {
+            VkPrimitiveTopology topo = (VkPrimitiveTopology)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdSetPrimitiveTopology != nullptr, 1))
+                    fn->vkCmdSetPrimitiveTopology(buffer, topo);
+                else
+                    mvk_unsupported(&call, "vkCmdSetPrimitiveTopology");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdSetPrimitiveRestartEnable: {
+            VkBool32 en = (VkBool32)mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdSetPrimitiveRestartEnable != nullptr, 1))
+                    fn->vkCmdSetPrimitiveRestartEnable(buffer, en);
+                else
+                    mvk_unsupported(&call, "vkCmdSetPrimitiveRestartEnable");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdDrawIndexedIndirect: {
+            if (__builtin_expect(bad_gfx, 0)) {
+                at += h.size;
+                continue;
+            }
+            VkBuffer buf = (VkBuffer)mvk_get_handle(&call.in, 0);
+            VkDeviceSize off = mvk_get_u64(&call.in);
+            uint32_t cnt = mvk_get_u32(&call.in);
+            uint32_t stride = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdDrawIndexedIndirect != nullptr, 1))
+                    fn->vkCmdDrawIndexedIndirect(buffer, buf, off, cnt, stride);
+                else
+                    mvk_unsupported(&call, "vkCmdDrawIndexedIndirect");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdDrawIndirect: {
+            if (__builtin_expect(bad_gfx, 0)) {
+                at += h.size;
+                continue;
+            }
+            VkBuffer buf = (VkBuffer)mvk_get_handle(&call.in, 0);
+            VkDeviceSize off = mvk_get_u64(&call.in);
+            uint32_t cnt = mvk_get_u32(&call.in);
+            uint32_t stride = mvk_get_u32(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdDrawIndirect != nullptr, 1))
+                    fn->vkCmdDrawIndirect(buffer, buf, off, cnt, stride);
+                else
+                    mvk_unsupported(&call, "vkCmdDrawIndirect");
+            }
+            break;
+        }
+        case MVK_OP_vkCmdDispatchIndirect: {
+            if (__builtin_expect(bad_comp, 0)) {
+                at += h.size;
+                continue;
+            }
+            VkBuffer buf = (VkBuffer)mvk_get_handle(&call.in, 0);
+            VkDeviceSize off = mvk_get_u64(&call.in);
+            if (__builtin_expect(!call.in.error, 1)) {
+                if (__builtin_expect(fn->vkCmdDispatchIndirect != nullptr, 1))
+                    fn->vkCmdDispatchIndirect(buffer, buf, off);
+                else
+                    mvk_unsupported(&call, "vkCmdDispatchIndirect");
+            }
+            break;
+        }
+        default:
+            if (__builtin_expect(bad_gfx | bad_comp, 0) &&
+                ((bad_gfx && is_gfx_draw_op(h.op)) || (bad_comp && is_comp_dispatch_op(h.op)) ||
+                 h.op == MVK_OP_vkCmdExecuteGeneratedCommandsEXT)) {
+                at += h.size;
+                continue;
+            }
+            if (__builtin_expect(h.op > MVK_OP_NONE && h.op < MVK_OP_GENERATED_COUNT && mvk_generated_commands[h.op], 1)) {
+                mvk_generated_commands[h.op](&call);
+                if (!call.in.error) {
+                    if (h.op == MVK_OP_vkCmdBeginRendering)
+                        in_rendering = true;
+                    else if (h.op == MVK_OP_vkCmdEndRendering || h.op == MVK_OP_vkCmdEndRendering2KHR)
+                        in_rendering = false;
+                }
+            } else {
+                mime_warn("vulkan: unknown recorded command %#x", h.op);
+            }
+            break;
+        }
+
         /* stop recording after a decode failure: later commands may depend on it and crash the driver. */
-        if (call.in.error) {
+        if (__builtin_expect(call.in.error, 0)) {
             mime_warn("vulkan: the rest of a command buffer is dropped");
+            if (in_rendering && fn->vkCmdEndRendering) {
+                fn->vkCmdEndRendering(buffer);
+                in_rendering = false;
+            }
+            st->failed = true;
             break;
         }
         at += h.size;
     }
+    st->in_rendering = in_rendering;
+    st->bad_gfx = bad_gfx;
+    st->bad_comp = bad_comp;
 }
+
 
 static void *connection_main(void *arg)
 {
@@ -4659,31 +6278,55 @@ static void *connection_main(void *arg)
     mime_set_thread_name("mime-vulkan");
     MvkHeader *h = c->header;
     uint64_t get = h->get;
+    uint64_t published_get = get;
+    uint64_t last_serial = h->done;
     uint32_t busy_calls = 0;
-    while (!__atomic_load_n(&h->lost, __ATOMIC_ACQUIRE)) {
+    uint32_t burst_calls = 0;
+    uint32_t spin_ns = 0;
+    for (;;) {
         uint64_t put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
         if (put == get) {
+            if (published_get != get) {
+                __atomic_store_n(&h->get, get, __ATOMIC_RELEASE);
+                __atomic_store_n(&h->done, last_serial, __ATOMIC_RELEASE);
+                published_get = get;
+                uint64_t wait = __atomic_load_n(&h->wait_serial, __ATOMIC_ACQUIRE);
+                if (wait && wait <= last_serial &&
+                    __atomic_compare_exchange_n(&h->wait_serial, &wait, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+            }
             if (busy_calls) {
                 __atomic_store_n(&g_vk_busy, mime_now_ns(), __ATOMIC_RELAXED);
                 busy_calls = 0;
             }
-            /* drain queued calls, including final destructions, before closing. */
             if (__atomic_load_n(&c->closing, __ATOMIC_ACQUIRE))
                 break;
-            /* a short spin catches the next call of a busy guest without a kick, and updates pending fence mirrors. */
-            uint64_t until = mime_now_ns() + 50000;
-            for (unsigned spin = 0; put == get; spin++) {
-                poll_mirrors(c);
-                if ((spin & 63u) == 63u && mime_now_ns() >= until)
-                    break;
+            if (burst_calls >= 1u && spin_ns < 32000u)
+                spin_ns = 32000u;
+            if (spin_ns) {
+                uint64_t until = mime_now_ns() + spin_ns;
+                for (unsigned spin = 0; put == get; spin++) {
+                    poll_mirrors(c);
+                    if ((spin & 63u) == 63u && mime_now_ns() >= until)
+                        break;
 #if defined(__x86_64__)
-                __builtin_ia32_pause();
+                    __builtin_ia32_pause();
 #else
-                __asm__ volatile("yield");
+                    __asm__ volatile("yield");
 #endif
-                put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
+                    put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
+                }
             }
-            if (put == get) {
+            if (put != get) {
+                if (spin_ns < 250000u) {
+                    spin_ns += 64000u;
+                    if (spin_ns > 250000u)
+                        spin_ns = 250000u;
+                }
+            }
+            else {
+                spin_ns = burst_calls >= 2u ? spin_ns / 2u : 0u;
+                burst_calls = 0;
                 poll_mirrors(c);
                 if (c->mirrors_pending)
                     arm_lazy_mirrors(c);
@@ -4716,6 +6359,22 @@ static void *connection_main(void *arg)
         if (header.op != MVK_OP_NOP) {
             memcpy(c->call, c->ring + at, header.size);
             MvkCall call = {.conn = c, .fn = &c->fn, .header = header};
+            if (header.op == MVK_OP_RECORD && get + header.size < put) {
+                uint64_t next_get = get + header.size;
+                uint32_t next_at = (uint32_t)(next_get % MVK_RING_SIZE);
+                if (MVK_RING_SIZE - next_at < sizeof(MvkCallHeader)) {
+                    next_get += MVK_RING_SIZE - next_at;
+                    next_at = 0;
+                }
+                if (next_get + sizeof(MvkCallHeader) <= put) {
+                    MvkCallHeader next_hdr;
+                    memcpy(&next_hdr, c->ring + next_at, sizeof(next_hdr));
+                    if (next_hdr.op == MVK_OP_QUEUE_SUBMIT || next_hdr.op == MVK_OP_QUEUE_SUBMIT2)
+                        call.submit_follows = true;
+                    else if (next_hdr.op == MVK_OP_RECORD)
+                        call.record_follows = true;
+                }
+            }
             if (header.reply != MVK_NO_REPLY &&
                 (header.reply > MVK_REPLY_SIZE || header.reply_size > MVK_REPLY_SIZE - header.reply ||
                  header.reply_size < 16))
@@ -4724,17 +6383,26 @@ static void *connection_main(void *arg)
                                    c->arena, 0, ARENA_SIZE};
             run_call(&call);
             trim_arena_tail(c->arena, call.in.arena_used);
+            burst_calls++;
+            last_serial = header.serial;
             if (++busy_calls >= 256u) {
                 __atomic_store_n(&g_vk_busy, mime_now_ns(), __ATOMIC_RELAXED);
                 busy_calls = 0;
             }
         }
         get += header.size;
-        __atomic_store_n(&h->get, get, __ATOMIC_RELEASE);
-        __atomic_store_n(&h->done, header.serial, __ATOMIC_RELEASE);
         uint64_t wait = __atomic_load_n(&h->wait_serial, __ATOMIC_ACQUIRE);
-        if (wait && wait <= header.serial)
-            mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+        if (header.reply != MVK_NO_REPLY || get >= put || (burst_calls & 15u) == 0 ||
+            (wait && wait <= last_serial)) {
+            __atomic_store_n(&h->get, get, __ATOMIC_RELEASE);
+            published_get = get;
+            if (header.op != MVK_OP_NOP || wait) {
+                __atomic_store_n(&h->done, last_serial, __ATOMIC_RELEASE);
+                if (wait && wait <= last_serial &&
+                    __atomic_compare_exchange_n(&h->wait_serial, &wait, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+            }
+        }
     }
     return nullptr;
 }
@@ -4838,6 +6506,7 @@ uint64_t mime_vk_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *index)
     pthread_mutex_init(&c->job_lock, nullptr);
     pthread_cond_init(&c->job_done, nullptr);
     pthread_mutex_init(&c->watch_lock, nullptr);
+    pthread_cond_init(&c->watch_cond, nullptr);
     pthread_cond_init(&c->watch_round, nullptr);
     pthread_mutex_init(&c->record_lock, nullptr);
     pthread_cond_init(&c->record_done, nullptr);
@@ -4963,6 +6632,10 @@ void mime_vk_close(uint64_t index)
     }
     pthread_join(c->thread, nullptr);
     drain_records(c);
+    /* ensure any recorder worker that just hit records_pending == 0 has unlocked record_lock before freeing c. */
+    pthread_mutex_lock(&c->record_lock);
+    pthread_mutex_unlock(&c->record_lock);
+    record_free_pool(c);
     drain_jobs(c);
     mvk_wsi_close(c);
     if (c->device)
@@ -5227,6 +6900,7 @@ static void *warm_run(void)
         }
         bool stop = g_maker_stop, fill = g_maker_at != 0, quiet = g_maker_quiet;
         g_maker_at = 0;
+        g_maker_quiet = false;
         pthread_mutex_unlock(&g_maker_lock);
         if (stop)
             break;
@@ -5235,10 +6909,8 @@ static void *warm_run(void)
             if (quiet && mime_now_ns() - __atomic_load_n(&g_vk_busy, __ATOMIC_RELAXED) < g_quiet_ns) {
                 /* the guest is calling the driver: asked again in a second. */
                 maker_request(1000000000ull, true);
-            } else {
-                pthread_mutex_lock(&g_maker_lock);
-                g_maker_quiet = false;
-                pthread_mutex_unlock(&g_maker_lock);
+            }
+            else {
                 spare_fill(quiet);
                 /* a second device is for the next program, and made when no program is starting. */
                 if (!quiet)

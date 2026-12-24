@@ -43,6 +43,8 @@ void D3dResourceAddRef(D3dResource *r) { abort(); }
 void D3dResourceRelease(D3dResource *r) { abort(); }
 void EnterCriticalSection(LPCRITICAL_SECTION cs) { abort(); }
 void LeaveCriticalSection(LPCRITICAL_SECTION cs) { abort(); }
+void AcquireSRWLockExclusive(PSRWLOCK lock) { abort(); }
+void ReleaseSRWLockExclusive(PSRWLOCK lock) { abort(); }
 HANDLE GetProcessHeap(void) { abort(); }
 void *HeapAlloc(HANDLE h, DWORD f, SIZE_T n) { abort(); }
 void *HeapReAlloc(HANDLE h, DWORD f, void *p, SIZE_T n) { abort(); }
@@ -90,7 +92,7 @@ int main(void)
     ID3D11RenderTargetView *ra = (void *)&va, *rb = (void *)&vb;
     set_render_targets(&c, 1, &ra, (void *)&vz);
     begin_rendering(&c, cmd.buffer);
-    c.rp_wrote_dsv = TRUE;
+    c.rp_dsv_store = TRUE;
     set_render_targets(&c, 1, &ra, (void *)&vz);
     assert(c.rendering && !ends);
     set_render_targets(&c, 1, &rb, nullptr);

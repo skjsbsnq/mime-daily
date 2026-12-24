@@ -8,6 +8,17 @@
 
 #define SPIRV_MAX_FEEDBACK 64
 
+typedef struct SpirvVertexFetch {
+  uint32_t packed;
+  uint32_t narrow;
+  uint32_t spec_base;
+  /* The second location plus one for vectors wider than two doubles. */
+  uint8_t high[MIME_GPU_MAX_ATTRIBS];
+} SpirvVertexFetch;
+
+bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
+                        uint32_t limit, SpirvVertexFetch *fetch);
+
 typedef struct SpirvFeedback {
     uint32_t count;
     MimeGpuFeedbackInfo info[SPIRV_MAX_FEEDBACK];

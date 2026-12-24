@@ -33,58 +33,90 @@ GLAPI void APIENTRY glShaderStorageBlockBinding(GLuint program, GLuint index, GL
     p->storage[index].binding = binding;
 }
 
-static void emit_binding(GlContext *ctx, uint32_t slot, const GlBufferBinding *binding)
+static void emit_binding(GlContext *ctx, uint32_t slot,
+                         const GlBufferBinding *binding, BOOL local)
 {
-    GlBuffer *buffer = gl_buffer(ctx, binding->name);
-    MimeGpuSetStorageBuffer *c = gl_emit(MIME_GPU_SET_STORAGE_BUFFER, sizeof(MimeGpuSetStorageBuffer));
-    c->slot = slot;
-    if (!buffer || !buffer->mem.ptr || binding->offset >= buffer->size)
-        return;
-    if (buffer->mapped && !(buffer->map_access & GL_MAP_PERSISTENT_BIT))
-        return;
-    uint64_t size = binding->whole ? buffer->size : binding->size;
-    if (size > buffer->size - binding->offset)
-        size = buffer->size - binding->offset;
-    c->mem = gl_mem(&buffer->mem);
-    c->mem.offset += binding->offset;
-    c->size = size;
-    buffer->gpu_write = TRUE;
-    buffer->last_use = gl_batch_fence();
+  if (slot >= MIME_GPU_MAX_STORAGE_BLOCKS)
+    return;
+
+  GlBuffer *b = gl_buffer(ctx, binding->name);
+  MimeGpuMem mem = {};
+  uint64_t size = 0;
+  uint32_t staging = MIME_GPU_STORAGE_SHARED;
+  if (b && b->mem.ptr && binding->offset < b->size &&
+      (!b->mapped || (b->map_access & GL_MAP_PERSISTENT_BIT))) {
+    size = b->size - binding->offset;
+    if (!binding->whole && binding->size < size)
+      size = binding->size;
+    mem = gl_mem(&b->mem);
+    mem.offset += binding->offset;
+    gl_buffer_gpu_write(b);
+    b->last_use = gl_batch_fence();
+    BOOL commands = b->name == ctx->draw_indirect_buffer ||
+                    b->name == ctx->dispatch_indirect_buffer ||
+                    b->name == ctx->parameter_buffer;
+    if (local && (size >= (64u << 10) || commands) && !b->mapped &&
+        !(b->storage_flags & GL_MAP_PERSISTENT_BIT)) {
+      staging = commands ? MIME_GPU_STORAGE_COMMANDS : MIME_GPU_STORAGE_LOCAL;
+      b->staged = GlDev.resolved + 1;
+    }
+  }
+
+  MimeGpuSetStorageBuffer *last = &GlDev.storage[slot];
+  if (last->mem.block == mem.block && last->mem.offset == mem.offset &&
+      last->size == size && last->staging == staging)
+    return;
+
+  MimeGpuSetStorageBuffer *c = gl_emit(MIME_GPU_SET_STORAGE_BUFFER,
+                                       sizeof(*c));
+  c->slot = slot;
+  c->staging = staging;
+  c->mem = mem;
+  c->size = size;
+  *last = *c;
 }
 
 /* sends the buffer of each storage block and atomic counter binding of the program. the device lock must be held. */
 BOOL gl_emit_storage(GlContext *ctx, GlProgram *p)
 {
-    for (uint32_t i = 0; i < p->storage_count; i++)
-        emit_binding(ctx, p->storage[i].slot, &ctx->storage_bindings[p->storage[i].binding]);
-    for (uint32_t i = 0; i < p->counter_buffer_count; i++)
-        emit_binding(ctx, p->counter_buffers[i].slot, &ctx->atomic_bindings[p->counter_buffers[i].binding]);
-    return TRUE;
+  BOOL local = p->compute && p->storage_count &&
+               !p->counter_buffer_count && !p->block_count &&
+               !p->images && !p->samplers &&
+               gl_host_has(MIME_GPU_FEATURE_LOCAL_STORAGE);
+  for (uint32_t i = 0; i < p->storage_count; i++)
+    emit_binding(ctx, p->storage[i].slot,
+                 &ctx->storage_bindings[p->storage[i].binding], local);
+  for (uint32_t i = 0; i < p->counter_buffer_count; i++)
+    emit_binding(ctx, p->counter_buffers[i].slot,
+                 &ctx->atomic_bindings[p->counter_buffers[i].binding],
+                 FALSE);
+  return TRUE;
 }
 
 /* sends the texture each image uniform of the program names through its image unit. */
 void gl_emit_images(GlContext *ctx, GlProgram *p)
 {
-    for (uint32_t i = 0; i < p->uniform_count; i++) {
-        const GlUniform *u = &p->uniforms[i];
-        if (!u->units || !gl_is_image_type(u->type) || u->texture[0] < 0)
+    for (const GlUniform *u = p->images; u; u = u->next) {
+        if (u->texture[0] < 0)
             continue;
         for (GLint e = 0; e < u->size; e++) {
             GLint unit = u->units[e];
             uint32_t slot = (uint32_t)u->texture[0] + (uint32_t)e;
             if (slot >= MIME_GPU_MAX_IMAGES)
                 continue;
-            MimeGpuSetImage *c = gl_emit(MIME_GPU_SET_IMAGE, sizeof(MimeGpuSetImage));
+            GlTexture *t = nullptr;
+            if (unit >= 0 && unit < MIME_GPU_MAX_IMAGES)
+                t = gl_texture(ctx, ctx->image_units[unit].texture);
+            /* Preparing the texture can publish the channel. */
+            BOOL ready = t && gl_texture_ready(ctx, t);
+            MimeGpuSetImage *c = gl_emit(MIME_GPU_SET_IMAGE, sizeof(*c));
             c->slot = slot;
-            if (unit < 0 || unit >= MIME_GPU_MAX_IMAGES)
-                continue;
-            GlTexture *t = gl_texture(ctx, ctx->image_units[unit].texture);
-            if (!t || !gl_texture_ready(ctx, t))
+            if (!ready)
                 continue;
             if (t->target == GL_TEXTURE_BUFFER) {
                 GlBuffer *b = gl_buffer(ctx, t->tb.buffer);
                 if (b)
-                    b->gpu_write = TRUE;
+                    gl_buffer_gpu_write(b);
             }
             c->id = t->id;
             c->level = (uint32_t)ctx->image_units[unit].level;
@@ -153,51 +185,75 @@ GLAPI void APIENTRY glBindImageTextures(GLuint first, GLsizei count, const GLuin
 #define MAX_GROUPS 65535u
 #define MAX_INVOCATIONS 1024u
 
-static void dispatch(GlContext *ctx, GLuint x, GLuint y, GLuint z)
+static void dispatch(GlContext *ctx, GLuint x, GLuint y, GLuint z,
+                     GlBuffer *commands, uint64_t offset)
 {
-    GlProgram *p = ctx->current_program;
-    if (!p || !p->compute || !gl_program_ready(p)) {
-        gl_error(ctx, GL_INVALID_OPERATION);
-        return;
-    }
-    if (x > MAX_GROUPS || y > MAX_GROUPS || z > MAX_GROUPS) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return;
-    }
-    if (!x || !y || !z)
-        return;
-    gl_device_lock();
-    gl_flush_clears(ctx);
-    gl_emit_compute_state(ctx, p);
+  GlProgram *p = ctx->current_program;
+  if (!p || !p->compute || !gl_program_ready(p)) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return;
+  }
+  if (x > MAX_GROUPS || y > MAX_GROUPS || z > MAX_GROUPS) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  if (!commands && (!x || !y || !z))
+    return;
+
+  gl_device_lock();
+  gl_flush_clears(ctx);
+  gl_take_channel(ctx);
+  gl_emit_compute_state(ctx, p);
+  if (p->storage_count || p->counter_buffer_count)
     gl_emit_storage(ctx, p);
+  if (p->images)
     gl_emit_images(ctx, p);
-    MimeGpuDispatch *d = gl_emit(MIME_GPU_DISPATCH, sizeof(MimeGpuDispatch));
+
+  if (commands) {
+    MimeGpuDispatchIndirect *d =
+      gl_emit(MIME_GPU_DISPATCH_INDIRECT, sizeof(*d));
+    d->base.program = p->id;
+    d->groups = gl_mem(&commands->mem);
+    d->groups.offset += offset;
+    commands->last_use = gl_batch_fence();
+  }
+  else {
+    MimeGpuDispatch *d = gl_emit(MIME_GPU_DISPATCH, sizeof(*d));
     d->program = p->id;
     d->x = x;
     d->y = y;
     d->z = z;
-    gl_device_unlock();
+  }
+  gl_device_unlock();
 }
 
 GLAPI void APIENTRY glDispatchCompute(GLuint x, GLuint y, GLuint z)
 {
-    GL_CONTEXT_OR_RETURN();
-    dispatch(ctx, x, y, z);
+  GL_CONTEXT_OR_RETURN();
+  dispatch(ctx, x, y, z, nullptr, 0);
 }
 
 GLAPI void APIENTRY glDispatchComputeIndirect(GLintptr indirect)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlBuffer *b = gl_buffer(ctx, ctx->dispatch_indirect_buffer);
-    if (!b || indirect < 0 || (indirect & 3) || (uint64_t)indirect + 12 > b->size) {
-        gl_error(ctx, !b ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
-        return;
-    }
-    /* the groups may come from a shader: they are read once the gpu is done with the buffer. */
-    gl_buffer_read_ready(b);
-    GLuint groups[3];
-    memcpy(groups, b->mem.ptr + indirect, sizeof(groups));
-    dispatch(ctx, groups[0], groups[1], groups[2]);
+  GL_CONTEXT_OR_RETURN();
+  if (indirect < 0 || (indirect & 3)) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  GLuint groups[3];
+  GlBuffer *b = gl_buffer(ctx, ctx->dispatch_indirect_buffer);
+  if (!b || (uint64_t)indirect + sizeof(groups) > b->size) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return;
+  }
+  if (gl_host_has(MIME_GPU_FEATURE_INDIRECT)) {
+    dispatch(ctx, 0, 0, 0, b, indirect);
+    return;
+  }
+
+  gl_buffer_read_ready(b);
+  memcpy(groups, b->mem.ptr + indirect, sizeof(groups));
+  dispatch(ctx, groups[0], groups[1], groups[2], nullptr, 0);
 }
 
 GLAPI void APIENTRY glMemoryBarrier(GLbitfield barriers)
@@ -214,7 +270,11 @@ GLAPI void APIENTRY glMemoryBarrier(GLbitfield barriers)
     }
     gl_device_lock();
     gl_flush_clears(ctx);
-    gl_emit(MIME_GPU_MEMORY_BARRIER, sizeof(MimeGpuCmd));
+    BOOL commands = (barriers & GL_COMMAND_BARRIER_BIT) &&
+                    barriers != GL_ALL_BARRIER_BITS &&
+                    gl_host_has(MIME_GPU_FEATURE_INDIRECT);
+    gl_emit(commands ? MIME_GPU_COMMAND_BARRIER : MIME_GPU_MEMORY_BARRIER,
+            sizeof(MimeGpuCmd));
     gl_device_unlock();
 }
 

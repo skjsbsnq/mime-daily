@@ -3,9 +3,15 @@
 #include "dxbc/dxbc.h"
 #include "dxil/dxil.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #ifndef __APPLE__
 #include <sys/resource.h>
 #endif
@@ -177,10 +183,16 @@ typedef struct HotGfxEntry {
     VkPipelineColorBlendAttachmentState cb_att[8];
     VkPipelineRenderingCreateInfo rend;
     VkFormat color_fmts[8];
+    VkPipelineFragmentShadingRateStateCreateInfoKHR fsr;
+    bool has_fsr;
     VkDynamicState dyn[24];
     uint32_t dyn_count;
     bool has_vi, has_ia, has_vp, has_rs, has_ms, has_ds, has_cb, has_rend;
 } HotGfxEntry;
+
+#define HOT_CHUNK_BITS 12
+#define HOT_CHUNK_IDS (1u << HOT_CHUNK_BITS)
+#define HOT_MAX_CHUNKS 256u
 
 typedef struct MvkD12PipeCache {
     MvkConnection *conn;
@@ -200,6 +212,7 @@ typedef struct MvkD12PipeCache {
     pthread_cond_t hot_done_cond;
     HotGfxEntry **hot_tab;
     size_t hot_count, hot_cap;
+    uint8_t *hot_chunks[HOT_MAX_CHUNKS];
     volatile uint32_t hot_idle;
     HotGfxEntry *lto_head, *lto_tail;
     pthread_t lto_threads[2];
@@ -207,7 +220,201 @@ typedef struct MvkD12PipeCache {
     bool stopping;
     VkPipeline *retired;
     size_t retired_count, retired_cap;
+
+    /* host-side disk persistence for compiled SPIR-V and driver VkPipelineCache. */
+    pthread_mutex_t disk_lock;
+    int spirv_fd;
+    uint64_t spirv_bytes;
+    VkPipelineCache vk_cache;
+    char vk_cache_path[MIME_PATH_MAX];
 } MvkD12PipeCache;
+
+#define D12_HOST_SPIRV_MAGIC 0x56505344u
+#define D12_HOST_SPIRV_VERSION 1u
+#define D12_HOST_SPIRV_MAX_FILE (256ull << 20)
+#define D12_HOST_VKPIPE_MAX_FILE (128ull << 20)
+
+typedef struct D12HostSpirvRecord {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t h0, h1;
+    uint32_t spirv_words;
+    uint32_t wave_min, wave_max, wave_preferred;
+} D12HostSpirvRecord;
+
+static bool write_all(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = buf;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool read_all(int fd, void *buf, size_t len)
+{
+    uint8_t *p = buf;
+    while (len) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static StageEntry *stage_find_locked(MvkD12PipeCache *pc, uint64_t h0, uint64_t h1);
+static bool stage_put_locked(MvkD12PipeCache *pc, StageEntry *e);
+
+static void host_spirv_cache_init(MvkD12PipeCache *pc, const char *dir)
+{
+    pc->spirv_fd = -1;
+    char path[MIME_PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/d12_spirv_v1.cache", dir) >= (int)sizeof(path))
+        return;
+    int fd = open(path, O_RDWR | O_CREAT | O_APPEND, 0644);
+    if (fd < 0)
+        return;
+    pc->spirv_fd = fd;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size > D12_HOST_SPIRV_MAX_FILE)
+        return;
+    uint64_t total = (uint64_t)st.st_size, off = 0;
+    while (off + sizeof(D12HostSpirvRecord) <= total) {
+        D12HostSpirvRecord rec;
+        if (!read_all(fd, &rec, sizeof(rec)))
+            break;
+        uint64_t bytes = (uint64_t)rec.spirv_words * 4u;
+        if (rec.magic != D12_HOST_SPIRV_MAGIC || rec.version != D12_HOST_SPIRV_VERSION || !rec.h0 ||
+            !rec.spirv_words || bytes > total - (off + sizeof(rec)))
+            break;
+        uint32_t *spv = malloc(bytes);
+        if (!spv)
+            break;
+        if (!read_all(fd, spv, bytes) || spv[0] != 0x07230203u) {
+            free(spv);
+            break;
+        }
+        if (!stage_find_locked(pc, rec.h0, rec.h1)) {
+            StageEntry *e = calloc(1, sizeof(*e));
+            if (e && stage_put_locked(pc, e)) {
+                e->h0 = rec.h0;
+                e->h1 = rec.h1;
+                e->state = ENTRY_READY;
+                e->spirv = spv;
+                e->spirv_words = rec.spirv_words;
+                e->wave_min = rec.wave_min;
+                e->wave_max = rec.wave_max;
+                e->wave_preferred = rec.wave_preferred;
+            } else {
+                free(e);
+                free(spv);
+            }
+        } else {
+            free(spv);
+        }
+        off += sizeof(rec) + bytes;
+    }
+    if (off < total)
+        (void)ftruncate(fd, (off_t)off);
+    pc->spirv_bytes = off;
+}
+
+static void host_spirv_cache_append(MvkD12PipeCache *pc, uint64_t h0, uint64_t h1, const uint32_t *spv,
+                                    uint32_t words, uint32_t wmin, uint32_t wmax, uint32_t wpref)
+{
+    if (pc->spirv_fd < 0 || !h0 || !spv || !words)
+        return;
+    uint64_t bytes = (uint64_t)words * 4u;
+    uint64_t total = sizeof(D12HostSpirvRecord) + bytes;
+    pthread_mutex_lock(&pc->disk_lock);
+    if (pc->spirv_bytes + total <= D12_HOST_SPIRV_MAX_FILE) {
+        D12HostSpirvRecord rec = {D12_HOST_SPIRV_MAGIC, D12_HOST_SPIRV_VERSION, h0, h1, words, wmin, wmax, wpref};
+        struct iovec iov[2] = {{&rec, sizeof(rec)}, {(void *)spv, (size_t)bytes}};
+        ssize_t n;
+        do {
+            n = writev(pc->spirv_fd, iov, 2);
+        } while (n < 0 && errno == EINTR);
+        if (n == (ssize_t)total)
+            pc->spirv_bytes += total;
+    }
+    pthread_mutex_unlock(&pc->disk_lock);
+}
+
+static void host_vk_cache_init(MvkConnection *c, MvkD12PipeCache *pc, const char *dir)
+{
+    if (!c->device || !c->physical_device || !c->fn.vkGetPhysicalDeviceProperties || !c->fn.vkCreatePipelineCache)
+        return;
+    VkPhysicalDeviceProperties props = {};
+    c->fn.vkGetPhysicalDeviceProperties(c->physical_device, &props);
+    if (snprintf(pc->vk_cache_path, sizeof(pc->vk_cache_path), "%s/d12_vkpipe_%04x_%04x.cache", dir, props.vendorID,
+                 props.deviceID) >= (int)sizeof(pc->vk_cache_path)) {
+        pc->vk_cache_path[0] = 0;
+        return;
+    }
+    void *initial = nullptr;
+    size_t initial_size = 0;
+    int fd = open(pc->vk_cache_path, O_RDONLY);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size <= D12_HOST_VKPIPE_MAX_FILE) {
+            initial = malloc((size_t)st.st_size);
+            if (initial && read_all(fd, initial, (size_t)st.st_size))
+                initial_size = (size_t)st.st_size;
+            else {
+                free(initial);
+                initial = nullptr;
+            }
+        }
+        close(fd);
+    }
+    VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    ci.initialDataSize = initial_size;
+    ci.pInitialData = initial;
+    if (c->fn.vkCreatePipelineCache(c->device, &ci, nullptr, &pc->vk_cache) != VK_SUCCESS)
+        pc->vk_cache = VK_NULL_HANDLE;
+    free(initial);
+}
+
+static void host_vk_cache_save(MvkConnection *c, MvkD12PipeCache *pc)
+{
+    if (!pc->vk_cache || !c->device)
+        return;
+    if (pc->vk_cache_path[0] && c->fn.vkGetPipelineCacheData) {
+        size_t size = 0;
+        if (c->fn.vkGetPipelineCacheData(c->device, pc->vk_cache, &size, nullptr) == VK_SUCCESS && size > 0 &&
+            size <= D12_HOST_VKPIPE_MAX_FILE) {
+            void *data = malloc(size);
+            if (data && c->fn.vkGetPipelineCacheData(c->device, pc->vk_cache, &size, data) == VK_SUCCESS && size > 0) {
+                char tmp[sizeof(pc->vk_cache_path) + sizeof(".XXXXXX")];
+                snprintf(tmp, sizeof(tmp), "%s.XXXXXX", pc->vk_cache_path);
+                int fd = mkstemp(tmp);
+                if (fd >= 0) {
+                  bool ok = write_all(fd, data, size);
+                  if (close(fd) != 0 || !ok || rename(tmp, pc->vk_cache_path))
+                    unlink(tmp);
+                }
+            }
+            free(data);
+        }
+    }
+    if (c->fn.vkDestroyPipelineCache)
+        c->fn.vkDestroyPipelineCache(c->device, pc->vk_cache, nullptr);
+    pc->vk_cache = VK_NULL_HANDLE;
+}
 
 static pthread_mutex_t g_cache_init_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -229,6 +436,13 @@ static MvkD12PipeCache *cache_of(MvkConnection *c)
             pthread_mutex_init(&pc->hot_lock, nullptr);
             pthread_cond_init(&pc->hot_work_cond, nullptr);
             pthread_cond_init(&pc->hot_done_cond, nullptr);
+            pthread_mutex_init(&pc->disk_lock, nullptr);
+            pc->spirv_fd = -1;
+            const MimePaths *paths = mime_daemon_paths();
+            if (paths && paths->cache[0]) {
+              host_spirv_cache_init(pc, paths->cache);
+              host_vk_cache_init(c, pc, paths->cache);
+            }
             __atomic_store_n(&c->d12pipe, pc, __ATOMIC_RELEASE);
         }
     }
@@ -241,6 +455,8 @@ static void stage_key(const MvkD12HostStage *s, uint64_t *o0, uint64_t *o1)
     uint64_t h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
     uint32_t meta[6] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths};
     hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (s->vk_stage == VK_SHADER_STAGE_COMPUTE_BIT)
+      hash_u32(&h0, &h1, DXIL_COMPUTE_REVISION);
     if (s->binding_count && s->bindings)
         hash_mix(&h0, &h1, s->bindings, (size_t)s->binding_count * sizeof(DxbcRootBinding));
     if (s->dxil_size && s->dxil)
@@ -345,6 +561,7 @@ static bool compile_dxil_raw(const MvkD12HostStage *s, uint32_t **out_spirv, uin
     opt.nonconstant_offsets = (s->flags & 2u) != 0;
     opt.compute_derivatives = (s->flags & 4u) != 0;
     opt.residency = (s->flags & 8u) != 0;
+    opt.mesh_derivatives = (s->flags & 16u) != 0;
     opt.inf_nan_widths = s->inf_nan_widths;
 
     HostArena *a = arena_get();
@@ -354,7 +571,9 @@ static bool compile_dxil_raw(const MvkD12HostStage *s, uint32_t **out_spirv, uin
     DxbcShaderInfo info = {};
     int failed = dxil_compile(s->dxil, s->dxil_size, &opt, &info, &alloc);
     if (failed || !info.spirv || !info.spirv_words) {
-        mime_warn("d12pipe: host dxil_compile failed: %s", info.error[0] ? info.error : "unknown");
+        mime_warn("d3d12: DXIL compilation failed for Vulkan stage %#x, "
+                  "%u bytes: %s", s->vk_stage, s->dxil_size,
+                  info.error[0] ? info.error : "no SPIR-V output");
         free_shader_info(&info, &alloc);
         if (a)
             a->used = 0;
@@ -451,10 +670,19 @@ static bool get_stage(MvkD12PipeCache *pc, const MvkD12HostStage *s, bool cache_
             return false;
         bool wave_ok = true;
         out->required_wave = resolve_wave_size(s, wmin, wmax, wpref, &wave_ok);
+        if (!wave_ok) {
+          mime_warn(
+            "d12pipe: unsupported wave size %u..%u", wmin, wmax
+          );
+        }
         return wave_ok;
     }
     if (!s->dxil_size) {
         pthread_mutex_unlock(&pc->stage_lock);
+        mime_warn(
+          "d12pipe: stage %#llx missing from host cache",
+          (unsigned long long)out->h0
+        );
         return false;
     }
     e = calloc(1, sizeof(*e));
@@ -489,6 +717,7 @@ compile_entry:;
 
     if (!ok)
         return false;
+    host_spirv_cache_append(pc, out->h0, out->h1, spv, words, wmin, wmax, wpref);
     bool wave_ok = true;
     out->spirv = spv;
     out->spirv_words = words;
@@ -548,8 +777,8 @@ static bool gpl_put_locked(MvkD12PipeCache *pc, GplEntry *e)
     return true;
 }
 
-static VkPipeline gpl_get_or_create(MvkConnection *c, MvkD12PipeCache *pc, VkDevice device, uint32_t kind,
-                                    VkPipelineLayout layout, uint64_t h0, uint64_t h1,
+static VkPipeline gpl_get_or_create(MvkConnection *c, MvkD12PipeCache *pc, VkDevice device, VkPipelineCache cache,
+                                    uint32_t kind, VkPipelineLayout layout, uint64_t h0, uint64_t h1,
                                     const VkGraphicsPipelineCreateInfo *ci)
 {
     if (!h0)
@@ -577,7 +806,7 @@ static VkPipeline gpl_get_or_create(MvkConnection *c, MvkD12PipeCache *pc, VkDev
     pthread_mutex_unlock(&pc->gpl_lock);
 
     VkPipeline lib = VK_NULL_HANDLE;
-    VkResult r = c->fn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, ci, nullptr, &lib);
+    VkResult r = c->fn.vkCreateGraphicsPipelines(device, cache, 1, ci, nullptr, &lib);
     if (r != VK_SUCCESS)
         lib = VK_NULL_HANDLE;
 
@@ -606,7 +835,8 @@ static uint32_t filter_dynamic(const VkPipelineDynamicStateCreateInfo *src, uint
                    ds == VK_DYNAMIC_STATE_DEPTH_BIAS || ds == VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE ||
                    ds == VK_DYNAMIC_STATE_CULL_MODE || ds == VK_DYNAMIC_STATE_FRONT_FACE ||
                    ds == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE ||
-                   ds == VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT;
+                   ds == VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT ||
+                   ds == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
         } else if (kind == GPL_FS) {
             keep = ds == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE || ds == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE ||
                    ds == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP || ds == VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE ||
@@ -673,7 +903,7 @@ static void hash_multisample(uint64_t *h0, uint64_t *h1, const VkPipelineMultisa
     }
 }
 
-static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice device,
+static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice device, VkPipelineCache cache,
                                  const VkGraphicsPipelineCreateInfo *info, const CompiledStage *vs,
                                  const CompiledStage *ps, VkPipeline *out)
 {
@@ -724,7 +954,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     vi_ci.pVertexInputState = info->pVertexInputState;
     vi_ci.pInputAssemblyState = info->pInputAssemblyState;
     vi_ci.pDynamicState = vi_dyn_n ? &vi_dyn : nullptr;
-    VkPipeline vi_lib = gpl_get_or_create(c, pc, device, GPL_VI, VK_NULL_HANDLE, vh0, vh1, &vi_ci);
+    VkPipeline vi_lib = gpl_get_or_create(c, pc, device, cache, GPL_VI, VK_NULL_HANDLE, vh0, vh1, &vi_ci);
     if (!vi_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -763,6 +993,16 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     const VkPipelineRasterizationConservativeStateCreateInfoEXT *cons =
         find_pnext(rs->pNext, VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT);
     hash_u32(&ph0, &ph1, cons ? (uint32_t)cons->conservativeRasterizationMode + 1u : 0u);
+    const VkPipelineRasterizationLineStateCreateInfoEXT *line =
+        find_pnext(rs->pNext, VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT);
+    if (line) {
+        hash_u32(&ph0, &ph1, (uint32_t)line->lineRasterizationMode + 1u);
+        hash_u32(&ph0, &ph1, (uint32_t)line->stippledLineEnable);
+        hash_u32(&ph0, &ph1, line->lineStippleFactor);
+        hash_u32(&ph0, &ph1, line->lineStipplePattern);
+    } else {
+        hash_u32(&ph0, &ph1, 0u);
+    }
     hash_u32(&ph0, &ph1, rend->viewMask);
     hash_mix(&ph0, &ph1, pr_dyns, pr_dyn_n * sizeof(VkDynamicState));
 
@@ -781,7 +1021,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     pr_ci.pRasterizationState = rs;
     pr_ci.pDynamicState = pr_dyn_n ? &pr_dyn : nullptr;
     pr_ci.layout = info->layout;
-    VkPipeline pr_lib = gpl_get_or_create(c, pc, device, GPL_PRERAST, info->layout, ph0, ph1, &pr_ci);
+    VkPipeline pr_lib = gpl_get_or_create(c, pc, device, cache, GPL_PRERAST, info->layout, ph0, ph1, &pr_ci);
     if (!pr_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -859,7 +1099,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     fs_ci.pDepthStencilState = info->pDepthStencilState;
     fs_ci.pDynamicState = fs_dyn_n ? &fs_dyn : nullptr;
     fs_ci.layout = info->layout;
-    VkPipeline fs_lib = gpl_get_or_create(c, pc, device, GPL_FS, info->layout, fh0, fh1, &fs_ci);
+    VkPipeline fs_lib = gpl_get_or_create(c, pc, device, cache, GPL_FS, info->layout, fh0, fh1, &fs_ci);
     if (!fs_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -899,7 +1139,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     fo_ci.pMultisampleState = info->pMultisampleState;
     fo_ci.pColorBlendState = info->pColorBlendState;
     fo_ci.pDynamicState = fo_dyn_n ? &fo_dyn : nullptr;
-    VkPipeline fo_lib = gpl_get_or_create(c, pc, device, GPL_FRAGOUT, VK_NULL_HANDLE, oh0, oh1, &fo_ci);
+    VkPipeline fo_lib = gpl_get_or_create(c, pc, device, cache, GPL_FRAGOUT, VK_NULL_HANDLE, oh0, oh1, &fo_ci);
     if (!fo_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -912,25 +1152,33 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
         info->flags & ~(VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT),
     };
     final_ci.layout = info->layout;
-    return c->fn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &final_ci, nullptr, out);
+    return c->fn.vkCreateGraphicsPipelines(device, cache, 1, &final_ci, nullptr, out);
 }
 
-static bool is_static_d12_dynamic(VkDynamicState s)
+static void hot_flag_set_locked(MvkD12PipeCache *pc, uint64_t id, uint8_t value)
 {
-    /* keep DEPTH_TEST_ENABLE, DEPTH_WRITE_ENABLE, STENCIL_TEST_ENABLE and STENCIL_WRITE_MASK dynamic:
-     * guest/d3d12 computes them at draw time from DSV presence and read-only DSV flags. */
-    switch (s) {
-    case VK_DYNAMIC_STATE_CULL_MODE:
-    case VK_DYNAMIC_STATE_FRONT_FACE:
-    case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:
-    case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP:
-    case VK_DYNAMIC_STATE_STENCIL_OP:
-    case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK:
-    case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE:
-        return true;
-    default:
-        return false;
+    uint64_t ci = id >> HOT_CHUNK_BITS;
+    if (!id || ci >= HOT_MAX_CHUNKS)
+        return;
+    uint8_t *chunk = pc->hot_chunks[ci];
+    if (!chunk) {
+        if (!value)
+            return;
+        chunk = calloc(HOT_CHUNK_IDS, 1);
+        if (!chunk)
+            return;
+        __atomic_store_n(&pc->hot_chunks[ci], chunk, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&chunk[id & (HOT_CHUNK_IDS - 1)], value, __ATOMIC_RELEASE);
+}
+
+static bool hot_flag_get(MvkD12PipeCache *pc, uint64_t id)
+{
+    uint64_t ci = id >> HOT_CHUNK_BITS;
+    if (!id || ci >= HOT_MAX_CHUNKS)
+        return false;
+    uint8_t *chunk = __atomic_load_n(&pc->hot_chunks[ci], __ATOMIC_ACQUIRE);
+    return chunk && __atomic_load_n(&chunk[id & (HOT_CHUNK_IDS - 1)], __ATOMIC_ACQUIRE) != 0;
 }
 
 static size_t hot_hash(uint64_t id)
@@ -962,8 +1210,12 @@ static bool hot_put_locked(MvkD12PipeCache *pc, HotGfxEntry *e)
         size_t mask = ncap - 1;
         for (size_t i = 0; i < pc->hot_cap; i++) {
             HotGfxEntry *old = pc->hot_tab[i];
-            if (!old || old->state == HOT_CANCELLED)
+            if (!old)
                 continue;
+            if (old->state == HOT_CANCELLED && !old->busy) {
+                free(old);
+                continue;
+            }
             size_t j = hot_hash(old->pipeline_id) & mask;
             while (ntab[j])
                 j = (j + 1) & mask;
@@ -1071,14 +1323,26 @@ static VkPipeline compile_hot_monolithic(MvkConnection *c, const HotGfxEntry *e)
     VkPipelineRenderingCreateInfo rend = e->rend;
     rend.pNext = nullptr;
     rend.pColorAttachmentFormats = rend.colorAttachmentCount ? e->color_fmts : nullptr;
+    VkPipelineFragmentShadingRateStateCreateInfoKHR fsr = e->fsr;
+    fsr.pNext = nullptr;
 
     VkPipelineDynamicStateCreateInfo dyn = {
         VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, e->dyn_count,
         e->dyn_count ? e->dyn : nullptr,
     };
 
+    const void *ci_next = nullptr;
+    if (e->has_fsr) {
+        fsr.pNext = ci_next;
+        ci_next = &fsr;
+    }
+    if (e->has_rend) {
+        rend.pNext = ci_next;
+        ci_next = &rend;
+    }
+
     VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    ci.pNext = e->has_rend ? &rend : nullptr;
+    ci.pNext = ci_next;
     ci.flags = e->flags & ~(VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT);
     ci.stageCount = stage_count;
     ci.pStages = stages;
@@ -1165,9 +1429,13 @@ static void register_hot_gpl(MvkD12PipeCache *pc, VkPipelineCache cache, const V
     if (info->pColorBlendState && info->pColorBlendState->attachmentCount > 8)
         return;
     const VkPipelineRenderingCreateInfo *rend = nullptr;
-    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
+    const VkPipelineFragmentShadingRateStateCreateInfoKHR *fsr = nullptr;
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
         if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO)
             rend = (const VkPipelineRenderingCreateInfo *)s;
+        else if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR)
+            fsr = (const VkPipelineFragmentShadingRateStateCreateInfoKHR *)s;
+    }
     if (rend && rend->colorAttachmentCount > 8)
         return;
 
@@ -1267,16 +1535,19 @@ static void register_hot_gpl(MvkD12PipeCache *pc, VkPipelineCache cache, const V
             memcpy(e->color_fmts, rend->pColorAttachmentFormats, e->rend.colorAttachmentCount * sizeof(*e->color_fmts));
         e->rend.pColorAttachmentFormats = nullptr;
     }
+    if (fsr) {
+        e->has_fsr = true;
+        e->fsr = *fsr;
+        e->fsr.pNext = nullptr;
+    }
     if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
-        for (uint32_t i = 0; i < info->pDynamicState->dynamicStateCount && e->dyn_count < 24; i++) {
-            VkDynamicState ds = info->pDynamicState->pDynamicStates[i];
-            if (!is_static_d12_dynamic(ds))
-                e->dyn[e->dyn_count++] = ds;
-        }
+        for (uint32_t i = 0; i < info->pDynamicState->dynamicStateCount && e->dyn_count < 24; i++)
+            e->dyn[e->dyn_count++] = info->pDynamicState->pDynamicStates[i];
     }
 
     pthread_mutex_lock(&pc->hot_lock);
     if (!pc->stopping && hot_put_locked(pc, e)) {
+        hot_flag_set_locked(pc, pipeline_id, 1);
         __atomic_add_fetch(&pc->hot_idle, 1, __ATOMIC_RELEASE);
     } else {
         free(e);
@@ -1287,9 +1558,10 @@ static void register_hot_gpl(MvkD12PipeCache *pc, VkPipelineCache cache, const V
 void mvk_d12pipe_touch(MvkConnection *c, uint64_t pipeline_id)
 {
     MvkD12PipeCache *pc = __atomic_load_n(&c->d12pipe, __ATOMIC_ACQUIRE);
-    if (!pc || !pipeline_id || !__atomic_load_n(&pc->hot_idle, __ATOMIC_ACQUIRE))
+    if (!pc || !pipeline_id || !hot_flag_get(pc, pipeline_id))
         return;
     pthread_mutex_lock(&pc->hot_lock);
+    hot_flag_set_locked(pc, pipeline_id, 0);
     HotGfxEntry *e = hot_find_locked(pc, pipeline_id);
     if (e && e->state == HOT_IDLE && !pc->stopping) {
         e->state = HOT_QUEUED;
@@ -1316,6 +1588,7 @@ void mvk_d12pipe_forget_pipeline(MvkConnection *c, uint64_t pipeline_id)
     if (!pc || !pipeline_id)
         return;
     pthread_mutex_lock(&pc->hot_lock);
+    hot_flag_set_locked(pc, pipeline_id, 0);
     HotGfxEntry *e = hot_find_locked(pc, pipeline_id);
     if (e) {
         if (e->state == HOT_IDLE)
@@ -1355,10 +1628,11 @@ VkResult mvk_d12pipe_graphics(MvkConnection *c, VkDevice device, VkPipelineCache
     if (!all_ok)
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    VkPipelineCache use_cache = pc->vk_cache ? pc->vk_cache : cache;
     if (c->gpl && only_vs_ps && vs) {
-        VkResult r = try_gpl_graphics(c, pc, device, info, vs, ps, out);
+        VkResult r = try_gpl_graphics(c, pc, device, use_cache, info, vs, ps, out);
         if (r == VK_SUCCESS && *out) {
-            register_hot_gpl(pc, cache, info, vs, ps, pipeline_id, *out);
+            register_hot_gpl(pc, use_cache, info, vs, ps, pipeline_id, *out);
             return VK_SUCCESS;
         }
     }
@@ -1372,7 +1646,7 @@ VkResult mvk_d12pipe_graphics(MvkConnection *c, VkDevice device, VkPipelineCache
     VkGraphicsPipelineCreateInfo mono = *info;
     mono.stageCount = stage_count;
     mono.pStages = vk_stages;
-    return c->fn.vkCreateGraphicsPipelines(device, cache, 1, &mono, nullptr, out);
+    return c->fn.vkCreateGraphicsPipelines(device, use_cache, 1, &mono, nullptr, out);
 }
 
 VkResult mvk_d12pipe_compute(MvkConnection *c, VkDevice device, VkPipelineCache cache,
@@ -1384,18 +1658,47 @@ VkResult mvk_d12pipe_compute(MvkConnection *c, VkDevice device, VkPipelineCache 
         return VK_ERROR_INITIALIZATION_FAILED;
 
     CompiledStage cs;
-    if (!get_stage(pc, stage, false, &cs))
+    if (!get_stage(pc, stage, true, &cs))
         return VK_ERROR_INITIALIZATION_FAILED;
 
     VkShaderModuleCreateInfo sm;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave;
     VkComputePipelineCreateInfo ci = *info;
     fill_stage_ci(&cs, &sm, &wave, &ci.stage);
-    /* unique compute pipelines compile faster across worker threads without shared VkPipelineCache lock contention. */
-    (void)cache;
-    VkResult r = c->fn.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, out);
+    VkPipelineCache use_cache = pc->vk_cache ? pc->vk_cache : cache;
+    VkResult r = c->fn.vkCreateComputePipelines(device, use_cache, 1, &ci, nullptr, out);
     free(cs.owned_spirv);
     return r;
+}
+
+void mvk_d12pipe_forget_cache(MvkConnection *c, VkPipelineCache cache)
+{
+    MvkD12PipeCache *pc = __atomic_load_n(&c->d12pipe, __ATOMIC_ACQUIRE);
+    if (!pc || !cache)
+        return;
+    pthread_mutex_lock(&pc->hot_lock);
+    bool compiling;
+    do {
+        compiling = false;
+        for (size_t i = 0; i < pc->hot_cap; i++) {
+            HotGfxEntry *e = pc->hot_tab[i];
+            if (!e || e->cache != cache)
+                continue;
+            hot_flag_set_locked(pc, e->pipeline_id, 0);
+            if (e->state == HOT_IDLE) {
+                __atomic_sub_fetch(&pc->hot_idle, 1, __ATOMIC_RELAXED);
+                e->state = HOT_CANCELLED;
+            } else if (e->state == HOT_QUEUED) {
+                e->state = HOT_CANCELLED;
+            } else if (e->busy) {
+                e->state = HOT_CANCELLED;
+                compiling = true;
+            }
+        }
+        if (compiling)
+            pthread_cond_wait(&pc->hot_done_cond, &pc->hot_lock);
+    } while (compiling);
+    pthread_mutex_unlock(&pc->hot_lock);
 }
 
 void mvk_d12pipe_forget_layout(MvkConnection *c, VkPipelineLayout layout)
@@ -1411,6 +1714,7 @@ void mvk_d12pipe_forget_layout(MvkConnection *c, VkPipelineLayout layout)
             HotGfxEntry *e = pc->hot_tab[i];
             if (!e || e->layout != layout)
                 continue;
+            hot_flag_set_locked(pc, e->pipeline_id, 0);
             if (e->state == HOT_IDLE) {
                 __atomic_sub_fetch(&pc->hot_idle, 1, __ATOMIC_RELAXED);
                 e->state = HOT_CANCELLED;
@@ -1451,6 +1755,12 @@ void mvk_d12pipe_close(MvkConnection *c)
     pthread_mutex_unlock(&pc->hot_lock);
     for (uint32_t i = 0; i < pc->lto_thread_count; i++)
         pthread_join(pc->lto_threads[i], nullptr);
+    host_vk_cache_save(c, pc);
+    if (pc->spirv_fd >= 0) {
+        close(pc->spirv_fd);
+        pc->spirv_fd = -1;
+    }
+    pthread_mutex_destroy(&pc->disk_lock);
     for (size_t i = 0; i < pc->retired_count; i++)
         if (pc->retired[i] && c->device)
             c->fn.vkDestroyPipeline(c->device, pc->retired[i], nullptr);
@@ -1458,6 +1768,8 @@ void mvk_d12pipe_close(MvkConnection *c)
     for (size_t i = 0; i < pc->hot_cap; i++)
         free(pc->hot_tab[i]);
     free(pc->hot_tab);
+    for (uint32_t i = 0; i < HOT_MAX_CHUNKS; i++)
+        free(pc->hot_chunks[i]);
     pthread_cond_destroy(&pc->hot_done_cond);
     pthread_cond_destroy(&pc->hot_work_cond);
     pthread_mutex_destroy(&pc->hot_lock);

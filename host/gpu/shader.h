@@ -54,7 +54,8 @@ enum {
 };
 
 typedef struct MimeShaderResult {
-    bool ok;
+    bool ok, draw_parameters;
+    uint32_t draw_location;
     char *msl[MIME_GPU_STAGES];   /* Metal source of each stage. */
     char entry[MIME_GPU_STAGES][64];
     uint32_t *spirv[MIME_GPU_STAGES]; /* Vulkan: the SPIR-V of each stage. */
@@ -76,6 +77,10 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
                                 MimeShaderResult *out);
 /* a compute program: the SPIR-V is spirv[0], its resources use stage 0 of the bindings. */
 bool mime_shader_compile_compute(const char *cs, size_t cs_len, MimeShaderResult *out);
+uint32_t *mime_shader_draw_uniforms(const MimeShaderResult *r,
+                                    uint32_t stage, uint32_t stages,
+                                    uint32_t stride, uint32_t slots,
+                                    size_t *length);
 void mime_shader_free(MimeShaderResult *r);
 
 #endif

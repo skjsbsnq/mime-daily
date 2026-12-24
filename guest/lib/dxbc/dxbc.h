@@ -178,6 +178,7 @@ typedef struct DxbcCompileOptions {
     int nonconstant_offsets;
     /* compute shaders take derivatives over quads, as VK_KHR_compute_shader_derivatives' linear groups. */
     int compute_derivatives;
+    int mesh_derivatives;
     /* reads report whether what they read is mapped, for CheckAccessFullyMapped. */
     int residency;
     /*

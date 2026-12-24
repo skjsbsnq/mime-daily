@@ -11,7 +11,7 @@ area = gpu[gpu.index('/* Texture view dimensions') if '/* Texture view dimension
 wgl = (root / 'guest/opengl32/wgl.c').read_text()
 refresh = wgl[wgl.index('void gl_surface_refresh('):wgl.index('/* ---------------------------------------------------------------- contexts */')]
 fbo = (root / 'guest/opengl32/fbo.c').read_text()
-blit = fbo[fbo.index('GLAPI void APIENTRY glBlitFramebuffer('):fbo.index('GLAPI void APIENTRY glInvalidateFramebuffer(')]
+blit = fbo[fbo.index('GLAPI void APIENTRY glBlitFramebuffer('):fbo.index('static void invalidate_framebuffer(')]
 
 common = r'''
 #include <stdbool.h>
@@ -34,16 +34,29 @@ host_prefix = r'''
 #define MIME_MAX(a, b) ((a) > (b) ? (a) : (b))
 #define ATTACHMENTS (MIME_GPU_MAX_COLORS + 2)
 enum { LOAD_LOAD = 1, LOAD_CLEAR = 2, DIRTY_ALL = 0x3ff };
-typedef struct { uint32_t width, height, levels, base_level; } Texture;
+enum { WRITE_COLOR = 1u << 0, WRITE_DEPTH = 1u << 1, WRITE_ALL = 1u << 6 };
+typedef struct ImageState {
+    VkImage image;
+    VkImageLayout layout;
+    VkPipelineStageFlags2 write_stage;
+    VkAccessFlags2 write_access;
+    VkPipelineStageFlags2 read_stages;
+    VkImageAspectFlags aspect;
+    uint32_t width, height, depth, levels, layers;
+} ImageState;
+typedef struct { uint32_t width, height, levels, base_level; ImageState *img; } Texture;
+typedef struct { uint32_t count; bool transitioned; } ImageBarrierBatch;
 typedef struct {
     unsigned id;
     MimeGpuPass pass;
     Texture textures[4];
     VkExtent2D render_extent;
     bool pass_live, rendering, wrote, warned_render_extent;
+    uint32_t writes;
     VkFormat pass_depth, pass_stencil;
     struct { uint32_t dirty; VkPipeline bound; } st;
 } Channel;
+static ImageState states[4];
 static VkExtent2D actual;
 static unsigned starts, ends;
 static void VKAPI_CALL record_begin(VkCommandBuffer cb, const VkRenderingInfo *info)
@@ -61,12 +74,41 @@ static VkCommandBuffer cbuf(Channel *c) { (void)c; return VK_NULL_HANDLE; }
 static void mime_warn(const char *fmt, ...) { (void)fmt; }
 static void use_surface(Channel *c, uint32_t id, bool is_surface) { (void)c; (void)id; (void)is_surface; }
 static void barrier(Channel *c) { (void)c; }
+static void pass_barrier(Channel *c) { (void)c; }
 static void scopes_resume(Channel *c) { (void)c; }
 static void scopes_suspend(Channel *c) { (void)c; }
+static void push_image_barrier(Channel *c, ImageBarrierBatch *list, ImageState *img,
+                               VkImageLayout dst, VkPipelineStageFlags2 stage,
+                               VkAccessFlags2 access, bool discard)
+{
+    (void)c; (void)stage; (void)access; (void)discard;
+    if (!img) return;
+    img->layout = dst;
+    list->count++;
+}
+static void flush_image_barriers(Channel *c, ImageBarrierBatch *list)
+{
+    (void)c;
+    list->count = 0;
+}
 static Texture *texture_of(Channel *c, uint32_t id, bool surface, bool depth)
 {
-    (void)surface; (void)depth;
-    return id < 4 && c->textures[id].levels ? &c->textures[id] : nullptr;
+    (void)surface;
+    if (id < 4 && c->textures[id].levels) {
+        ImageState *s = &states[id];
+        memset(s, 0, sizeof(*s));
+        s->width = c->textures[id].width;
+        s->height = c->textures[id].height;
+        s->levels = c->textures[id].levels;
+        s->layers = 1;
+        s->depth = 1;
+        s->image = (VkImage)(uintptr_t)(id + 1);
+        s->layout = VK_IMAGE_LAYOUT_GENERAL;
+        s->aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        c->textures[id].img = s;
+        return &c->textures[id];
+    }
+    return nullptr;
 }
 static VkImageView attachment_view(const Texture *t, uint32_t level, uint32_t slice)
 {
@@ -136,6 +178,10 @@ typedef uint32_t GLbitfield, GLenum;
 #define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_DEPTH_BUFFER_BIT 0x0100
 #define GL_STENCIL_BUFFER_BIT 0x0400
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_INVALID_COLOR (1u << 0)
+#define GL_INVALID_DEPTH (1u << 1)
+#define GL_INVALID_STENCIL (1u << 2)
 #define GL_LINEAR 0x2601
 #define GL_NEAREST 0x2600
 #define GLAPI
@@ -154,6 +200,7 @@ typedef struct {
     uintptr_t hwnd;
     bool configured, memory, sync;
     unsigned id, depth_format, stencil_format;
+    uint8_t invalidated;
     MIME_GPU_SURFACE info;
 } GlSurface;
 typedef struct {
@@ -199,7 +246,15 @@ static void gl_end_pass(GlContext *ctx)
         ctx->pass_open = false;
     }
 }
-static void take_channel(GlContext *ctx) { GlDev.owner = ctx; }
+static void gl_take_channel(GlContext *ctx) { GlDev.owner = ctx; }
+typedef struct { int dummy; } GlAttachment;
+typedef struct GlFramebuffer {
+    GLenum draw_buffers[MIME_GPU_MAX_COLORS];
+    GlAttachment color[MIME_GPU_MAX_COLORS], depth, stencil;
+} GlFramebuffer;
+static GlFramebuffer *gl_framebuffer(GlContext *ctx, unsigned name) { (void)ctx; (void)name; return nullptr; }
+static BOOL consume_invalid(GlContext *ctx, const GlAttachment *a, uint8_t bit)
+{ (void)ctx; (void)a; (void)bit; return FALSE; }
 static void *gl_emit(uint32_t op, uint32_t size)
 {
     if (!locks || count >= 16) abort();

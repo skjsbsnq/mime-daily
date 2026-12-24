@@ -381,6 +381,7 @@ typedef struct Program {
     unsigned uniform_count, uniform_cap;
     Attrib *attribs;
     unsigned attrib_count;
+    bool flat_inputs;
     uint32_t uniform_bytes;
     struct {
         char *name;
@@ -678,8 +679,22 @@ static bool assign_attribs(Program *p, spvc_compiler c, const char *bindings, si
     return true;
 }
 
+static bool flat_input(spvc_compiler fs, const spvc_reflected_resource *r)
+{
+  if (spvc_compiler_has_decoration(fs, r->id, SpvDecorationFlat))
+    return true;
+  spvc_type type = spvc_compiler_get_type_handle(fs, r->base_type_id);
+  unsigned count = spvc_type_get_num_member_types(type);
+  for (unsigned i = 0; i < count; i++) {
+    if (spvc_compiler_has_member_decoration(fs, r->base_type_id, i,
+                                            SpvDecorationFlat))
+      return true;
+  }
+  return false;
+}
+
 /* matches fragment inputs to vertex outputs by name. */
-static void match_varyings(spvc_compiler vs, spvc_compiler fs)
+static void match_varyings(Program *p, spvc_compiler vs, spvc_compiler fs)
 {
     size_t vn, fn;
     const spvc_reflected_resource *out = resources(vs, SPVC_RESOURCE_TYPE_STAGE_OUTPUT, &vn);
@@ -689,6 +704,8 @@ static void match_varyings(spvc_compiler vs, spvc_compiler fs)
     for (size_t i = 0; i < fn; i++) {
         if (is_builtin(fs, in[i].id))
             continue;
+        if (!p->flat_inputs && flat_input(fs, &in[i]))
+          p->flat_inputs = true;
         for (size_t j = 0; j < vn; j++) {
             if (!is_builtin(vs, outs[j].id) && !strcmp(outs[j].name, in[i].name) &&
                 spvc_compiler_has_decoration(vs, outs[j].id, SpvDecorationLocation)) {
@@ -840,8 +857,17 @@ static bool bind_resources(Program *p, spvc_compiler c, int stage, int bit, SpvE
                 p->blocks[index].info.binding = -1;
                 p->block_count++;
             }
-            if (p->blocks[index].info.binding < 0)
-                p->blocks[index].info.binding = explicit_binding(source, name);
+            int explicit_b = explicit_binding(source, name);
+            if (explicit_b >= 0) {
+                uint32_t binding = spvc_compiler_get_decoration(c, ubo[i].id, SpvDecorationBinding);
+                if (binding >= MIME_GPU_MAX_UNIFORM_BLOCKS) {
+                    buf_str(&p->log, "uniform block binding out of range\n");
+                    return false;
+                }
+                p->blocks[index].info.binding = binding;
+            } else if (p->blocks[index].info.binding < 0) {
+                p->blocks[index].info.binding = explicit_b;
+            }
             p->blocks[index].info.bytes = (uint32_t)size;
             p->blocks[index].info.stages |= (uint32_t)bit;
             slot = index + 1;
@@ -966,12 +992,16 @@ static spvc_compiler msl_compiler(spvc_context ctx, const uint32_t *spirv, size_
 }
 
 /* writes assigned locations and bindings into SPIR-V decorations. */
-static void patch_spirv(spvc_compiler c, uint32_t *words, size_t count)
+static bool patch_spirv(spvc_compiler c, uint32_t *words, size_t count)
 {
+    bool draw_parameters = false;
     for (size_t i = 5; i < count;) {
         uint32_t n = words[i] >> 16, op = words[i] & 0xFFFF;
         if (!n || i + n > count)
             break;
+        if (op == SpvOpCapability && n == 2 &&
+            words[i + 1] == SpvCapabilityDrawParameters)
+            draw_parameters = true;
         if (op == SpvOpDecorate && n >= 4) {
             SpvDecoration d = (SpvDecoration)words[i + 2];
             if ((d == SpvDecorationLocation || d == SpvDecorationBinding || d == SpvDecorationDescriptorSet) &&
@@ -980,6 +1010,341 @@ static void patch_spirv(spvc_compiler c, uint32_t *words, size_t count)
         }
         i += n;
     }
+    return draw_parameters;
+}
+
+static uint64_t type_slots(spvc_compiler c, spvc_type_id type_id)
+{
+  spvc_type t = spvc_compiler_get_type_handle(c, type_id);
+  uint64_t array = 1;
+  unsigned dims = spvc_type_get_num_array_dimensions(t);
+  for (unsigned d = 0; d < dims; d++) {
+    if (!spvc_type_array_dimension_is_literal(t, d))
+      return 0;
+    uint32_t len = spvc_type_get_array_dimension(t, d);
+    if (!len || len > UINT32_MAX / array)
+      return 0;
+    array *= len;
+  }
+
+  if (spvc_type_get_basetype(t) == SPVC_BASETYPE_STRUCT) {
+    spvc_type base = spvc_compiler_get_type_handle(
+      c, spvc_type_get_base_type_id(t)
+    );
+    uint64_t total = 0;
+    unsigned members = spvc_type_get_num_member_types(base);
+    for (unsigned m = 0; m < members; m++) {
+      uint64_t s = type_slots(c, spvc_type_get_member_type(base, m));
+      if (!s || s > UINT32_MAX - total)
+        return 0;
+      total += s;
+    }
+    if (!total || total > UINT32_MAX / array)
+      return 0;
+    return total * array;
+  }
+
+  unsigned bits = spvc_type_get_bit_width(t);
+  if (bits > 64)
+    return 0;
+  uint64_t col_slots = (bits > 32 && spvc_type_get_vector_size(t) > 2) ? 2 : 1;
+  uint64_t cols = spvc_type_get_columns(t);
+  if (!cols)
+    cols = 1;
+  uint64_t slots = col_slots * cols;
+  if (slots > UINT32_MAX / array)
+    return 0;
+  return slots * array;
+}
+
+/* Use a whole spare location for the flat draw index. */
+static uint32_t varying_end(spvc_compiler c, spvc_resource_type direction)
+{
+  size_t count;
+  const spvc_reflected_resource *vars = resources(c, direction, &count);
+  uint32_t end = 0;
+  for (size_t i = 0; i < count; i++) {
+    SpvId id = vars[i].id;
+    if (is_builtin(c, id))
+      continue;
+
+    spvc_type t = spvc_compiler_get_type_handle(c, vars[i].type_id);
+    if (spvc_type_get_basetype(t) == SPVC_BASETYPE_STRUCT) {
+      if (spvc_type_get_num_array_dimensions(t) > 0)
+        return UINT32_MAX;
+      bool has_loc = spvc_compiler_has_decoration(c, id, SpvDecorationLocation);
+      uint32_t next_loc = has_loc ?
+        spvc_compiler_get_decoration(c, id, SpvDecorationLocation) : 0;
+      spvc_type_id base_id = vars[i].base_type_id;
+      spvc_type base = spvc_compiler_get_type_handle(c, base_id);
+      unsigned members = spvc_type_get_num_member_types(base);
+      for (unsigned m = 0; m < members; m++) {
+        if (spvc_compiler_has_member_decoration(c, base_id, m,
+                                                SpvDecorationBuiltIn))
+          continue;
+        uint32_t loc;
+        if (spvc_compiler_has_member_decoration(c, base_id, m,
+                                                SpvDecorationLocation))
+          loc = spvc_compiler_get_member_decoration(c, base_id, m,
+                                                    SpvDecorationLocation);
+        else if (has_loc)
+          loc = next_loc;
+        else
+          return UINT32_MAX;
+
+        uint64_t slots = type_slots(c, spvc_type_get_member_type(base, m));
+        if (!slots || slots > UINT32_MAX - loc)
+          return UINT32_MAX;
+        next_loc = (uint32_t)(loc + slots);
+        if (next_loc > end)
+          end = next_loc;
+      }
+      continue;
+    }
+
+    if (!spvc_compiler_has_decoration(c, id, SpvDecorationLocation))
+      return UINT32_MAX;
+
+    uint64_t slots = type_slots(c, vars[i].type_id);
+    uint32_t loc = spvc_compiler_get_decoration(c, id, SpvDecorationLocation);
+    if (!slots || slots > UINT32_MAX - loc)
+      return UINT32_MAX;
+    if (loc + slots > end)
+      end = (uint32_t)(loc + slots);
+  }
+  return end;
+}
+
+/* Index a std140 array of the original uniform block by DrawIndex.
+ * Fragment shaders receive the index from the last vertex stage. */
+uint32_t *mime_shader_draw_uniforms(const MimeShaderResult *r,
+                                    uint32_t stage, uint32_t stages,
+                                    uint32_t stride, uint32_t slots,
+                                    size_t *length)
+{
+  bool vertex = stage == MIME_GPU_STAGE_VERTEX;
+  bool forward = vertex && (stages & MIME_SHADER_BIT_FRAGMENT);
+  bool uniforms = (stages & (1u << stage)) != 0;
+  const uint32_t *code = r->spirv[stage];
+  size_t words = r->spirv_words[stage];
+  if (!code || words < 5 || code[1] != 0x10000 || r->draw_parameters ||
+      slots < 2)
+    return nullptr;
+
+  /* Binding zero holds the loose uniforms. Named blocks keep their slots. */
+  uint32_t integer = 0, input_ptr = 0, block = 0, ptr = 0, var = 0;
+  uint32_t output_ptr = 0;
+  size_t caps = 5, reads = 0, types = 0, entry = 0, returns = 0;
+  bool in_func = false;
+  uint32_t model = vertex ? SpvExecutionModelVertex : SpvExecutionModelFragment;
+  for (size_t i = 5; i < words;) {
+    const uint32_t *a = code + i;
+    uint32_t n = a[0] >> 16, op = a[0] & 0xFFFF;
+    if (!n || n > words - i || n > UINT16_MAX - 2)
+      return nullptr;
+    if (op == SpvOpEntryPoint) {
+      if (entry || n < 4 || a[1] != model)
+        return nullptr;
+      entry = i;
+    }
+    if ((op == SpvOpDecorate && n < 3) ||
+        ((op == SpvOpTypeInt || op == SpvOpTypePointer ||
+          op == SpvOpVariable || op == SpvOpAccessChain ||
+          op == SpvOpInBoundsAccessChain) && n < 4))
+      return nullptr;
+    if (op == SpvOpCapability)
+      caps = i + n;
+    if (op == SpvOpReturn)
+      returns++;
+    if (op == SpvOpFunction) {
+      if (n < 5)
+        return nullptr;
+      in_func = true;
+    }
+    if (!types && op >= SpvOpTypeVoid && op <= SpvOpTypePointer)
+      types = i;
+    if (op == SpvOpTypeInt && a[2] == 32 && a[3] == 1)
+      integer = a[1];
+    if (op == SpvOpTypePointer && a[2] == SpvStorageClassInput &&
+        a[3] == integer)
+      input_ptr = a[1];
+    if (op == SpvOpTypePointer && a[2] == SpvStorageClassOutput &&
+        a[3] == integer)
+      output_ptr = a[1];
+    if (uniforms && op == SpvOpDecorate && n >= 4 &&
+        a[2] == SpvDecorationBinding && !a[3]) {
+      if (var)
+        return nullptr;
+      var = a[1];
+    }
+    if (var && op == SpvOpVariable && a[2] == var) {
+      if (a[3] != SpvStorageClassUniform || ptr)
+        return nullptr;
+      ptr = a[1];
+    }
+    else if (var && !in_func && op == SpvOpVariable && n > 4 && a[4] == var) {
+      return nullptr;
+    }
+    if (var && in_func &&
+        op != SpvOpLine && op != SpvOpNoLine &&
+        op != SpvOpName && op != SpvOpMemberName &&
+        op != SpvOpDecorate && op != SpvOpMemberDecorate &&
+        op != SpvOpDecorateId && op != SpvOpDecorateString &&
+        op != SpvOpMemberDecorateString && op != SpvOpGroupDecorate &&
+        op != SpvOpGroupMemberDecorate && op != SpvOpEntryPoint) {
+      bool hit = false;
+      for (uint32_t k = 1; k < n; k++) {
+        if (a[k] == var) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        if (op != SpvOpAccessChain && op != SpvOpInBoundsAccessChain)
+          return nullptr;
+        if (a[3] != var)
+          return nullptr;
+        for (uint32_t k = 1; k < n; k++)
+          if (k != 3 && a[k] == var)
+            return nullptr;
+        reads++;
+      }
+    }
+    i += n;
+  }
+  if (!entry || !types || (uniforms && (!ptr || !integer || !reads)))
+    return nullptr;
+  for (size_t i = types; ptr && i < words; i += code[i] >> 16) {
+    if ((code[i] & 0xFFFF) == SpvOpTypePointer && code[i + 1] == ptr) {
+      block = code[i + 3];
+      break;
+    }
+  }
+  if (uniforms && !block)
+    return nullptr;
+
+  /* Reserve declarations, a load and two indices per access, and a
+   * load and store at each vertex exit. */
+  size_t capacity = words + 96 + 6 * reads + 7 * returns;
+  uint32_t *out = malloc(capacity * sizeof(*out));
+  if (!out)
+    return nullptr;
+  uint32_t id = code[3];
+  uint32_t array = id++, outer = id++, zero = id++;
+  uint32_t count = id++, draw = id++, varying = forward ? id++ : draw;
+  if (!integer)
+    integer = id++;
+  memcpy(out, code, 5 * sizeof(*out));
+  uint32_t *p = out + 5;
+#define EMIT(op, ...) do { \
+  uint32_t v[] = {SpvOp##op, __VA_ARGS__}; \
+  v[0] |= (sizeof(v) / sizeof(*v)) << 16; \
+  memcpy(p, v, sizeof(v)); \
+  p += sizeof(v) / sizeof(*v); \
+} while (0)
+
+  bool decorated = false, wrapped = false, begun = false, in_main = false;
+  for (size_t i = 5; i < words;) {
+    const uint32_t *a = code + i;
+    uint32_t n = a[0] >> 16, op = a[0] & 0xFFFF;
+    if (vertex && i == caps) {
+      EMIT(Capability, SpvCapabilityDrawParameters);
+      static const char name[32] = "SPV_KHR_shader_draw_parameters";
+      *p++ = SpvOpExtension | (9u << 16);
+      memcpy(p, name, sizeof(name));
+      p += 8;
+    }
+    /* The array length needs this type before the block pointer. */
+    if (i == types) {
+      if (vertex)
+        EMIT(Decorate, draw, SpvDecorationBuiltIn, SpvBuiltInDrawIndex);
+      if (forward || !vertex) {
+        EMIT(Decorate, varying, SpvDecorationLocation, r->draw_location);
+        EMIT(Decorate, varying, SpvDecorationFlat);
+      }
+      EMIT(TypeInt, integer, 32, 1);
+    }
+    if (op == SpvOpTypeInt && a[1] == integer) {
+      i += n;
+      continue;
+    }
+    if (i == entry) {
+      memcpy(p, a, n * 4);
+      *p += (forward ? 2u : 1u) << 16;
+      p += n;
+      *p++ = draw;
+      if (forward)
+        *p++ = varying;
+    }
+    else if (op == SpvOpDecorate && a[1] == block &&
+             a[2] == SpvDecorationBlock) {
+      if (decorated)
+        goto fail;
+      EMIT(Decorate, outer, SpvDecorationBlock);
+      EMIT(MemberDecorate, outer, 0, SpvDecorationOffset, 0);
+      EMIT(Decorate, array, SpvDecorationArrayStride, stride);
+      decorated = true;
+    }
+    else if (op == SpvOpTypePointer && a[1] == ptr) {
+      if (wrapped)
+        goto fail;
+      wrapped = true;
+      EMIT(Constant, integer, count, slots);
+      EMIT(Constant, integer, zero, 0);
+      EMIT(TypeArray, array, block, count);
+      EMIT(TypeStruct, outer, array);
+      EMIT(TypePointer, ptr, SpvStorageClassUniform, outer);
+    }
+    else if (var && (op == SpvOpAccessChain ||
+                     op == SpvOpInBoundsAccessChain) && a[3] == var) {
+      uint32_t index = id++;
+      EMIT(Load, integer, index, draw);
+      memcpy(p, a, 16);
+      *p += 2u << 16;
+      p += 4;
+      *p++ = zero;
+      *p++ = index;
+      memcpy(p, a + 4, (n - 4) * 4);
+      p += n - 4;
+    }
+    else {
+      if (op == SpvOpFunction && !begun) {
+        if (!input_ptr) {
+          input_ptr = id++;
+          EMIT(TypePointer, input_ptr, SpvStorageClassInput, integer);
+        }
+        EMIT(Variable, input_ptr, draw, SpvStorageClassInput);
+        if (forward) {
+          if (!output_ptr) {
+            output_ptr = id++;
+            EMIT(TypePointer, output_ptr, SpvStorageClassOutput, integer);
+          }
+          EMIT(Variable, output_ptr, varying, SpvStorageClassOutput);
+        }
+        begun = true;
+      }
+      if (op == SpvOpFunction)
+        in_main = a[2] == code[entry + 2];
+      if (forward && in_main && op == SpvOpReturn) {
+        uint32_t index = id++;
+        EMIT(Load, integer, index, draw);
+        EMIT(Store, varying, index);
+      }
+      memcpy(p, a, n * 4);
+      p += n;
+    }
+    i += n;
+  }
+#undef EMIT
+  if (!begun || (uniforms && (!decorated || !wrapped)))
+    goto fail;
+  out[3] = id;
+  *length = p - out;
+  return out;
+
+fail:
+  free(out);
+  return nullptr;
 }
 #endif
 
@@ -1094,6 +1459,7 @@ static void write_info(Program *p, bool ok, MimeShaderResult *out)
     MimeGpuProgramInfo info = {};
     buf_add(&b, &info, sizeof(info));
     info.status = ok ? 0 : 1;
+    info.flat_inputs = p->flat_inputs;
     info.attrib_count = ok ? p->attrib_count : 0;
     info.attrib_offset = (uint32_t)b.len;
     for (unsigned i = 0; i < info.attrib_count; i++)
@@ -1265,10 +1631,10 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
     if (!assign_attribs(&p, vc, bindings, bindings_len, glslang_shader_get_preprocessed_code(vsh)))
         goto done;
     /* the stages between the vertex and fragment ones get their locations from the linker. */
-    match_varyings(xc[MIME_SHADER_GEOMETRY]     ? xc[MIME_SHADER_GEOMETRY]
-                   : xc[MIME_SHADER_EVALUATION] ? xc[MIME_SHADER_EVALUATION]
-                                                : vc,
-                   fc);
+    spvc_compiler last = xc[MIME_SHADER_GEOMETRY];
+    if (!last)
+      last = xc[MIME_SHADER_EVALUATION];
+    match_varyings(&p, last ? last : vc, fc);
     if (!bind_resources(&p, vc, MIME_GPU_STAGE_VERTEX, MIME_SHADER_BIT_VERTEX, SpvExecutionModelVertex,
                         glslang_shader_get_preprocessed_code(vsh)) ||
         !bind_resources(&p, fc, MIME_GPU_STAGE_FRAGMENT, MIME_SHADER_BIT_FRAGMENT, SpvExecutionModelFragment,
@@ -1288,8 +1654,14 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
     snprintf(out->entry[1], sizeof(out->entry[1]), "%s",
              spvc_compiler_get_cleansed_entry_point_name(fc, "main", SpvExecutionModelFragment));
 #else
-    patch_spirv(vc, out->spirv[0], out->spirv_words[0]);
+    out->draw_parameters = patch_spirv(vc, out->spirv[0],
+                                       out->spirv_words[0]);
     patch_spirv(fc, out->spirv[1], out->spirv_words[1]);
+    if (p.uniform_bytes) {
+      uint32_t vs_end = varying_end(vc, SPVC_RESOURCE_TYPE_STAGE_OUTPUT);
+      uint32_t fs_end = varying_end(fc, SPVC_RESOURCE_TYPE_STAGE_INPUT);
+      out->draw_location = vs_end > fs_end ? vs_end : fs_end;
+    }
     for (int x = 0; x < MIME_SHADER_EXTRAS; x++)
         if (xc[x])
             patch_spirv(xc[x], out->spirv_extra[x], out->extra_words[x]);

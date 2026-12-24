@@ -374,6 +374,7 @@ int gl_read_array(GlContext *ctx, const GlVertexAttrib *a, GLint i, GLfloat *out
         GlBuffer *b = gl_buffer(ctx, a->buffer);
         if (!b || !b->mem.ptr)
             return 0;
+        gl_buffer_read_ready(b);
         base = b->mem.ptr + (ULONG_PTR)a->pointer;
     }
     if (!base)

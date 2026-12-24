@@ -124,8 +124,8 @@ typedef struct GlDlBatch {
     GLfloat final[3][4];
     GlMem vb;                   /* the vertices in the heap, size 0 when they are on the cpu. */
     GlFfVertex *cpu;
-    GlMem idx[2];               /* indices that list quads, fans and the like as triangles, for smooth and for flat shading. */
-    uint32_t idx_count[2], idx_prim[2];
+    GlMem idx[INDEX_ORDERS];
+    uint32_t idx_count[INDEX_ORDERS], idx_prim[INDEX_ORDERS];
     uint64_t last_use;
 } GlDlBatch;
 

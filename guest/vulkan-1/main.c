@@ -296,7 +296,7 @@ uint64_t mvk_last_serial(void)
 void mvk_wait_serial(uint64_t serial)
 {
     /* a short spin catches a quick reply without sleeping. */
-    for (int i = 0; i < 2000; i++) {
+    for (int i = 0; i < 16000; i++) {
         if (__atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) >= serial)
             return;
         YieldProcessor();
@@ -309,6 +309,18 @@ void mvk_wait_serial(uint64_t serial)
 uint64_t mvk_events(void)
 {
     return g_header ? __atomic_load_n(&g_header->events, __ATOMIC_ACQUIRE) : 0;
+}
+
+void mvk_wait_events_enter(void)
+{
+    if (g_header)
+        __atomic_add_fetch(&g_header->wait_events, 1, __ATOMIC_SEQ_CST);
+}
+
+void mvk_wait_events_leave(void)
+{
+    if (g_header)
+        __atomic_sub_fetch(&g_header->wait_events, 1, __ATOMIC_RELEASE);
 }
 
 /* Wait for either GPU progress or the D3D12 waiter's local registration event. */

@@ -727,6 +727,7 @@ static void record_elements(GlContext *ctx, GLenum mode, GLsizei count, GLenum t
     if (eb) {
         if (!eb->mem.ptr || (uint64_t)(ULONG_PTR)indices + (uint64_t)count * size > eb->size)
             return;
+        gl_buffer_read_ready(eb);
         data = eb->mem.ptr + (ULONG_PTR)indices;
     }
     if (!data)
@@ -903,6 +904,7 @@ static const uint8_t *unpack_source(GlContext *ctx, const void *pixels, uint64_t
         uint64_t offset = (uint64_t)(ULONG_PTR)pixels;
         if (!b || !b->mem.ptr || offset > b->size || needed > b->size - offset)
             return nullptr;
+        gl_buffer_read_ready(b);
         return b->mem.ptr + offset;
     }
     return pixels;
@@ -1523,11 +1525,98 @@ GLAPI void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists)
 
 /* ---------------------------------------------------------------- the glyphs of a font */
 
-/*
- * wglUseFontBitmaps: a list of a bitmap for each character, the glyph the device context's font draws as one bit pixels, the
- * origin and the advance of its metrics being the origin and the move of the bitmap. the rows of the glyph come from the top
- * and a bitmap starts from the bottom, so they are turned over.
- */
+/* Raster fonts have no outlines. Draw a row of cells into a bottom-up
+ * monochrome bitmap so each list can read its columns directly. */
+static BOOL raster_lists(GlContext *ctx, HDC dc, DWORD first, DWORD count,
+                         DWORD base)
+{
+  struct {
+    TEXTMETRICW tm;
+    DWORD diff[2];
+  } metrics;
+  TEXTMETRICW *tm = &metrics.tm;
+  if (!NtGdiGetTextMetricsW(dc, tm, sizeof(metrics)) ||
+      (tm->tmPitchAndFamily & TMPF_VECTOR))
+    return FALSE;
+
+  enum { CELLS = 64 };
+  int64_t cell = (int64_t)tm->tmMaxCharWidth + tm->tmOverhang;
+  if (cell <= 0 || cell > 32768 || tm->tmHeight <= 0)
+    return FALSE;
+  DWORD batch = count < CELLS ? count : CELLS;
+  if (batch * cell > 32768)
+    batch = (DWORD)(32768 / cell);
+  LONG width = (LONG)(cell * batch);
+  struct {
+    BITMAPINFOHEADER header;
+    RGBQUAD colors[2];
+  } info = {
+    {sizeof(BITMAPINFOHEADER), width, tm->tmHeight, 1, 1, BI_RGB},
+    {{255, 255, 255}, {0, 0, 0}}
+  };
+  HDC mem = NtGdiCreateCompatibleDC(dc);
+  if (!mem)
+    return FALSE;
+  HFONT font = NtGdiGetDCObject(dc, OBJ_FONT);
+  void *bits = nullptr;
+  HBITMAP image = NtGdiCreateDIBSection(
+    mem, nullptr, 0, (BITMAPINFO *)&info, DIB_RGB_COLORS,
+    sizeof(info), 0, 0, &bits
+  );
+  BOOL ok = image && bits && NtGdiSelectBitmap(mem, image) &&
+            NtGdiSelectFont(mem, font);
+  ctx->unpack_alignment = 4;
+  ctx->unpack_row_length = width;
+  SIZE_T stride = (SIZE_T)((width + 31) / 32) * 4;
+  SIZE_T bytes = stride * (SIZE_T)tm->tmHeight;
+  for (DWORD i = 0; ok && i < count; i += batch) {
+    memset(bits, 0, bytes);
+    WCHAR text[CELLS];
+    WORD glyphs[CELLS];
+    INT dx[CELLS], advances[CELLS];
+    DWORD n = count - i < batch ? count - i : batch;
+    for (DWORD j = 0; j < n; j++) {
+      text[j] = (WCHAR)(first + i + j);
+      dx[j] = (INT)cell;
+    }
+    if (NtGdiGetGlyphIndicesW(mem, text, n, glyphs,
+                              GGI_MARK_NONEXISTING_GLYPHS) != n ||
+        !NtGdiGetCharWidthW(mem, first + i, n, nullptr, MIME_GCW_INT,
+                            advances)) {
+      ok = FALSE;
+      break;
+    }
+    for (DWORD j = 0; j < n; j++) {
+      if (glyphs[j] == 0xffff)
+        text[j] = ' ';
+    }
+    if (!NtGdiExtTextOutW(mem, 0, 0, 0, nullptr, text, n, dx, 0)) {
+      ok = FALSE;
+      break;
+    }
+    for (DWORD j = 0; j < n; j++) {
+      glNewList(base + i + j, GL_COMPILE);
+      if (!ctx->dl.mode) {
+        ok = FALSE;
+        break;
+      }
+      if (glyphs[j] != 0xffff) {
+        ctx->unpack_skip_pixels = (GLint)(j * cell);
+        gl_dl_custom_glBitmap(ctx, (GLsizei)cell, tm->tmHeight, 0,
+                              (GLfloat)tm->tmDescent, (GLfloat)advances[j],
+                              0, bits);
+      }
+      glEndList();
+    }
+  }
+
+  NtGdiDeleteObjectApp(mem);
+  if (image)
+    NtGdiDeleteObjectApp(image);
+  return ok;
+}
+
+/* The rows of an outline glyph start at the top. OpenGL starts at the bottom. */
 BOOL gl_dl_font_bitmaps(GlContext *ctx, HDC dc, DWORD first, DWORD count, DWORD list_base)
 {
     if (ctx->dl.mode || ctx->ff.in_begin || !dc || !count || first > 0xFFFF || count > 0x10000 - first)
@@ -1547,8 +1636,8 @@ BOOL gl_dl_font_bitmaps(GlContext *ctx, HDC dc, DWORD first, DWORD count, DWORD 
         memset(&gm, 0, sizeof(gm));
         ULONG size = NtGdiGetGlyphOutline(dc, (WCHAR)(first + i), GGO_BITMAP, &gm, 0, nullptr, (LPMAT2)&identity, FALSE);
         if (size == GDI_ERROR) {
-            ok = FALSE;
-            break;
+          ok = i == 0 && raster_lists(ctx, dc, first, count, list_base);
+          break;
         }
         uint8_t *rows = nullptr, *flipped = nullptr;
         UINT w = gm.gmBlackBoxX, h = gm.gmBlackBoxY;

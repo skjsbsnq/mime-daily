@@ -43,9 +43,8 @@ void gl_log(const char *fmt, ...);
 uint64_t gl_hash(const void *data, SIZE_T size, uint64_t seed);
 
 typedef struct GL_LOCK {
-    volatile LONG Locked;
-    HANDLE Owner;
-    LONG Depth;
+  HANDLE Owner;
+  LONG Depth;
 } GL_LOCK;
 
 void gl_lock(GL_LOCK *l);
@@ -65,15 +64,20 @@ enum { ID_TEXTURE, ID_PROGRAM, ID_PIPELINE, ID_DEPTH_STENCIL, ID_SAMPLER, ID_SUR
 typedef struct GlDevice {
     GL_LOCK lock;
     void *owner; /* the context whose state the host holds. */
-    BOOL open, failed;
+    BOOL open, failed, attachments_dirty;
     MimeGpuHeader *hdr;
     uint8_t *base;
     uint8_t *ring;
-    uint64_t put, published;
+    uint64_t put, published, fenced, limit;
+    uint64_t resolved, resolve_fence;
+    uint32_t image_write_serial;
+    MimeGpuSetUniformBuffer blocks[MIME_GPU_MAX_UNIFORM_BLOCKS];
+    MimeGpuSetStorageBuffer storage[MIME_GPU_MAX_STORAGE_BLOCKS];
     uint64_t fence; /* the last fence emitted. */
+    uint64_t vertex_fence;
     uint8_t *block_base[MIME_GPU_MAX_BLOCKS];
     uint64_t block_size[MIME_GPU_MAX_BLOCKS];
-    uint32_t block_count;
+    uint32_t block_count, next_geometry;
     uint64_t features; /* MIME_GPU_FEATURE_* the host announced when the channel opened. */
     uint32_t *free_ids[ID_KINDS];
     uint32_t free_count[ID_KINDS], free_cap[ID_KINDS], next_id[ID_KINDS];
@@ -87,13 +91,45 @@ void gl_device_lock(void);
 void gl_device_unlock(void);
 uint32_t gl_new_id(int kind);
 void gl_free_id(int kind, uint32_t id);
-void *gl_emit(uint32_t op, uint32_t size); /* the record, header written; the device lock must be held. */
+BOOL gl_make_space(uint32_t size);
+void *gl_discard_record(uint32_t size);
 void gl_publish(void);
 uint64_t gl_fence(void);
 uint64_t gl_batch_fence(void); /* the fence that will cover the commands written now. */
 BOOL gl_fence_done(uint64_t fence);
 void gl_want(uint64_t fence);
 void gl_wait(uint64_t fence);
+
+/* Hold the device lock until the body of this record is complete. */
+static inline void *gl_emit(uint32_t op, uint32_t size)
+{
+  if (!GlDev.open || GlDev.hdr->lost || size > MIME_GPU_MAX_RECORD)
+    return gl_discard_record(size);
+  size = (size + 7) & ~7u;
+  if (GlDev.put + size > GlDev.limit && !gl_make_space(size))
+    return gl_discard_record(size);
+
+  if (op == MIME_GPU_TEXTURE_CREATE || op == MIME_GPU_TEXTURE_DESTROY ||
+      op == MIME_GPU_TEXTURE_BUFFER || op == MIME_GPU_TEXTURE_VIEW ||
+      op == MIME_GPU_SURFACE_CONFIG || op == MIME_GPU_SURFACE_DESTROY)
+    GlDev.attachments_dirty = TRUE;
+  if (op == MIME_GPU_COPY_IMAGE || op == MIME_GPU_DISPATCH ||
+      op == MIME_GPU_DISPATCH_INDIRECT)
+    GlDev.image_write_serial++;
+
+  uint64_t pos = GlDev.put % MIME_GPU_RING_SIZE;
+  MimeGpuCmd *cmd = (MimeGpuCmd *)(GlDev.ring + pos);
+  if (op == MIME_GPU_SET_UNIFORMS && size >= sizeof(MimeGpuSetUniforms))
+    ((MimeGpuSetUniforms *)cmd)->pad = 0;
+  else
+    __builtin_memset(cmd, 0, size);
+  cmd->op = op;
+  cmd->size = size;
+  GlDev.put += size;
+  return cmd;
+}
+
+/* Hold the device lock from allocation through the consuming command. */
 BOOL gl_stream_alloc(uint64_t size, uint32_t align, GlMem *mem);
 BOOL gl_heap_alloc(uint64_t size, GlMem *mem);
 void gl_heap_free(GlMem *mem, uint64_t fence);
@@ -111,12 +147,38 @@ typedef struct GlBuffer {
     BOOL mapped;
     GLbitfield map_access;
     uint64_t map_offset, map_length;
-    BOOL dirty_index_range;
-    uint32_t max_index[3]; /* cached per index type: u8, u16, u32. */
+    uint32_t geometry; /* UINT32_MAX after the first static draw. */
     BOOL immutable;        /* made by glBufferStorage. */
     GLbitfield storage_flags;
-    BOOL gpu_write;        /* a shader may write it: it is never moved to new memory while the gpu works. */
+    uint64_t staged, stage_fence;
+    BOOL gpu_write;
 } GlBuffer;
+
+/* Another context can replace the storage without drawing anything. */
+static inline void gl_buffer_changed(GlBuffer *b)
+{
+  b->geometry = 0;
+  __atomic_store_n(&GlDev.vertex_fence, 0, __ATOMIC_RELEASE);
+}
+
+static inline void gl_buffer_gpu_write(GlBuffer *b)
+{
+  if (!b->gpu_write) {
+    b->gpu_write = TRUE;
+    gl_buffer_changed(b);
+  }
+}
+
+static inline BOOL gl_buffer_staged(const GlBuffer *b)
+{
+  return b->staged > __atomic_load_n(&GlDev.resolved, __ATOMIC_ACQUIRE);
+}
+
+enum {
+  GL_INVALID_COLOR = 1u << 0,
+  GL_INVALID_DEPTH = 1u << 1,
+  GL_INVALID_STENCIL = 1u << 2,
+};
 
 typedef struct GlSamplerState {
     GLenum min_filter, mag_filter;
@@ -142,6 +204,9 @@ typedef struct GlTexture {
     BOOL compressed;
     BOOL generate_mipmap; /* GL_GENERATE_MIPMAP: level 0 uploads rebuild the chain. */
     uint16_t defined_levels;
+    uint8_t invalidated;
+    GLint invalidated_level, invalidated_layer;
+    uint32_t invalidated_serial;
     GlSamplerState sampler;
     uint32_t sampler_id;  /* 0 when the state changed. */
     GLint base_level, max_level;
@@ -168,6 +233,8 @@ typedef struct GlRenderbuffer {
     GLenum internal_format;
     uint32_t mtl_format;
     uint32_t width, height, samples;
+    uint8_t invalidated;
+    uint32_t invalidated_serial;
 } GlRenderbuffer;
 
 enum { ATTACH_NONE, ATTACH_TEXTURE, ATTACH_RENDERBUFFER };
@@ -198,6 +265,7 @@ typedef struct GlShader {
 } GlShader;
 
 typedef struct GlUniform {
+    struct GlUniform *next;
     char *name;      /* "name" or "name[0]". */
     SIZE_T base_len; /* length without "[0]". */
     GLenum type;
@@ -244,6 +312,7 @@ typedef struct GlAttrib {
     GLint size;
     GLint location;
     uint32_t slots;
+    uint8_t doubles;
 } GlAttrib;
 
 typedef struct GlSubroutines GlSubroutines;
@@ -260,13 +329,14 @@ typedef struct GlProgram {
     GlMem info;            /* MimeGpuProgramInfo written by the host. */
     BOOL linking, linked, link_status, deleted;
     char *log;
-    GlUniform *uniforms;
+    GlUniform *uniforms, *samplers, *images;
     uint32_t uniform_count;
     GlUniformBlock *blocks;
     uint32_t block_count;
     GlAttrib *attribs;
     uint32_t attrib_count;
     uint32_t attrib_mask;  /* locations the vertex stage reads. */
+    BOOL flat_inputs;
     /* the fixed function built-ins of GLSL the program reads, see compatglsl.c: the locations of its built-in inputs and
        the array of uniforms they are read from. */
     uint32_t cg_attribs;
@@ -384,6 +454,7 @@ typedef struct GlSurface {
     BOOL sync;
     uint64_t frames[3]; /* fences of the last presents. */
     uint32_t frame_index;
+    uint8_t invalidated;
 } GlSurface;
 
 GlSurface *gl_surface_for(HDC dc, int pixel_format);
@@ -393,7 +464,7 @@ BOOL WINAPI wglSwapBuffers(HDC dc);
 /* ---------------------------------------------------------------- contexts */
 
 enum {
-    DIRTY_PIPELINE = 1u << 0,   /* program, vertex formats, blend, targets. */
+    DIRTY_PIPELINE = 1u << 0,   /* program, vertex formats, blend. */
     DIRTY_DEPTH = 1u << 1,
     DIRTY_RASTER = 1u << 2,
     DIRTY_VIEWPORT = 1u << 3,
@@ -402,7 +473,8 @@ enum {
     DIRTY_TEXTURES = 1u << 6,
     DIRTY_UNIFORMS = 1u << 7,
     DIRTY_VERTEX = 1u << 8,
-    DIRTY_ALL = 0x1FF,
+    DIRTY_TARGET = 1u << 9,     /* render target formats or sample count. */
+    DIRTY_ALL = 0x3FF,
 };
 
 typedef struct GlTarget {
@@ -524,12 +596,17 @@ typedef struct GlFixed {
     GLubyte polygon_stipple[128];
 } GlFixed;
 
+typedef enum GlIndexOrder {
+  INDEX_KEEP, INDEX_FIRST, INDEX_LAST, INDEX_ORDERS
+} GlIndexOrder;
+
 /* where a draw reads its vertices: a table of attributes by location, and the values of disabled ones. */
 typedef struct GlVertexInput {
     const GlVertexAttrib *attribs;
     uint32_t mask;
     const GLfloat (*constants)[4]; /* NULL: the generic attribute values of the context. */
-    BOOL fixed, flat;
+    BOOL fixed, provoking_last;
+    GlIndexOrder order;
     uint32_t constant_mask; /* with constants: the locations they are for, 0 for all of them. */
 } GlVertexInput;
 
@@ -599,6 +676,7 @@ typedef struct GlContext {
     int pixel_format;
     PIXELFORMATDESCRIPTOR pfd;
     int major, minor, profile;
+    char version[64];
     BOOL software; /* a pixel format of Microsoft's software renderer. */
     GLbitfield flags;          /* GL_CONTEXT_FLAG_* from WGL_CONTEXT_FLAGS_ARB. */
     GLenum reset_strategy;     /* GL_NO_RESET_NOTIFICATION or GL_LOSE_CONTEXT_ON_RESET. */
@@ -667,9 +745,11 @@ typedef struct GlContext {
     /* the point parameters: the size limits, the fade threshold, the attenuation and the sprite coordinate origin. */
     GLfloat point_size_min, point_size_max, point_fade_threshold, point_attenuation[3];
     GLenum point_sprite_origin;
-    GLint pack_alignment, unpack_alignment, unpack_row_length, unpack_skip_rows, unpack_skip_pixels,
-        unpack_image_height, unpack_skip_images, pack_row_length, pack_skip_rows, pack_skip_pixels;
-    GLfloat generic[MIME_GPU_MAX_ATTRIBS][4];
+    GLint pack_alignment, pack_row_length, pack_skip_rows, pack_skip_pixels;
+    GLint pack_image_height, pack_skip_images;
+    GLint unpack_alignment, unpack_row_length, unpack_skip_rows;
+    GLint unpack_skip_pixels, unpack_image_height, unpack_skip_images;
+    GLdouble generic[MIME_GPU_MAX_ATTRIBS][4];
     GLuint generic_integer[MIME_GPU_MAX_ATTRIBS][4];
     GLenum generic_type[MIME_GPU_MAX_ATTRIBS];
     GLenum hints[8];
@@ -684,7 +764,8 @@ typedef struct GlContext {
 
     /* what the host has. */
     uint32_t dirty;
-    uint32_t pipeline_id, depth_id;
+    uint32_t pipeline_id, depth_id, pipeline_mask;
+    BOOL direct_vertices;
     MimeGpuPipelineDesc pipeline_desc;
     struct {
         uint32_t id, sampler;
@@ -708,6 +789,7 @@ typedef struct GlContext {
         GLfloat depth;
         GLint stencil;
         const void *owner;
+        BOOL surface;
         uint32_t serial;
         GlTarget target;
     } pending_clear;
@@ -753,9 +835,11 @@ GLfloat gl_point_size(const GlContext *ctx);
 void gl_context_init(GlContext *ctx);
 void gl_queries_destroy(GlContext *ctx);
 GLuint64 gl_timestamp(void);
+GLuint64 gl_device_time(GlContext *ctx);
 
 /* framebuffers and passes, fbo.c. */
 void gl_resolve_target(GlContext *ctx, BOOL draw, GlTarget *t, const void **owner, uint32_t *serial);
+void gl_take_channel(GlContext *ctx);
 void gl_begin_pass(GlContext *ctx);
 void gl_end_pass(GlContext *ctx);
 void gl_flush_clears(GlContext *ctx);
@@ -768,16 +852,27 @@ BOOL gl_read_depth_source(GlContext *ctx, BOOL stencil, MimeGpuAttachment *a, ui
 /* buffers, buffer.c. */
 GlBuffer *gl_buffer(GlContext *ctx, GLuint name);
 GlBuffer *gl_bound_buffer(GlContext *ctx, GLenum target);
+GlBuffer *gl_client_array(uint32_t slot, const uint8_t *src, uint64_t size);
+void gl_buffer_wait(GlBuffer *b);
+void gl_buffer_resolve(GlBuffer *b, BOOL discard);
+void gl_buffer_read_ready(GlBuffer *b);
 
 /* textures, texture.c. */
+typedef struct GlTextureExtent {
+  uint32_t width, height, depth;
+} GlTextureExtent;
+
+GlTextureExtent gl_texture_extent(const GlTexture *t, GLint level);
 GlTexture *gl_texture(GlContext *ctx, GLuint name);
 GlTexture *gl_texture_create(GlContext *ctx, GLuint name, GLenum target);
 GLuint *gl_texture_slot(GlContext *ctx, GLenum target);
 BOOL gl_is_proxy_target(GLenum target);
 void gl_texture_copy_sub(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, GLint dx, GLint dy, GLint x, GLint y,
                          GLsizei w, GLsizei h);
-BOOL gl_texture_read_compressed(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, GLint x, GLint y, GLsizei w,
-                                GLsizei h, uint8_t *dst);
+BOOL gl_texture_read(GlContext *ctx, GlTexture *t, GLint level,
+                     GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
+                     GLsizei d, GLenum format, GLenum type, GLsizei size,
+                     void *pixels);
 BOOL gl_query_create(GlContext *ctx, GLuint name, GLenum target);
 
 /* vertex array objects and the binding model, vattrib.c. */
@@ -788,7 +883,7 @@ int gl_dsa_get(GlContext *ctx, GLenum pname, GLdouble *v); /* dsa.c: the limits 
 BOOL gl_vertex_binding_get(GlContext *ctx, GLenum pname, GLuint index, GLint64 *value);
 GlTexture *gl_unit_texture(GlContext *ctx, GLuint unit, GLenum sampler_type);
 uint32_t gl_texture_sampler(GlTexture *t);
-uint32_t gl_sampler_state_id(const GlSamplerState *s, uint32_t levels, GLint base_level, GLint max_level);
+uint32_t gl_sampler_state_id(const GlSamplerState *s, const GlTexture *t);
 uint32_t gl_unit_sampler(GlContext *ctx, GLuint unit, GlTexture *t); /* the sampler object bound to the unit or the texture's. */
 BOOL gl_texture_ready(GlContext *ctx, GlTexture *t);
 uint32_t gl_mtl_format(GLenum internal_format, GLenum format, GLenum type, uint32_t *swizzle, BOOL *compressed);
@@ -798,6 +893,13 @@ uint32_t gl_format_bytes(uint32_t mtl_format);
 uint32_t gl_dummy_texture(GlContext *ctx);
 GlRenderbuffer *gl_renderbuffer(GlContext *ctx, GLuint name);
 uint32_t gl_client_pixel_bytes(GLenum format, GLenum type);
+typedef enum GlPixelOp {
+  PIXEL_CONVERT, PIXEL_COPY, PIXEL_SWAP_RB
+} GlPixelOp;
+
+GlPixelOp gl_pixel_op(uint32_t mtl, GLenum format, GLenum type);
+void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
+                   GlPixelOp op, BOOL stream_store);
 GLenum gl_pixel_transfer_error(uint32_t mtl_format, GLenum format, GLenum type);
 void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width);
 void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum type, uint8_t *dst, uint32_t width);
@@ -811,7 +913,6 @@ void gl_emit_images(GlContext *ctx, GlProgram *p);
 void gl_emit_compute_state(GlContext *ctx, GlProgram *p); /* draw.c */
 int gl_compute_get(GlContext *ctx, GLenum pname, GLdouble *v);
 BOOL gl_compute_get_indexed(GlContext *ctx, GLenum target, GLuint index, GLint *data);
-BOOL gl_buffer_read_ready(GlBuffer *b); /* waits for the gpu to finish writing a buffer a shader may write. */
 
 /* programs, program.c. */
 GlProgram *gl_program(GlContext *ctx, GLuint name);

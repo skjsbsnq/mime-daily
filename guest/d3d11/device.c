@@ -424,6 +424,9 @@ static void destroy_device(D3dDevice *device)
         vk->vkDestroyDescriptorSetLayout(vk->device, device->table_layout, nullptr);
         if (device->cb_layout)
             vk->vkDestroyDescriptorSetLayout(vk->device, device->cb_layout, nullptr);
+        for (UINT i = 0; i < device->list_pool_count; i++)
+            vk->vkDestroyCommandPool(vk->device, device->list_pools[i].pool, nullptr);
+        device->list_pool_count = 0;
         vk->vkDestroyCommandPool(vk->device, device->init_pool, nullptr);
         vk->vkDestroySemaphore(vk->device, device->timeline, nullptr);
         release_vulkan_device(device);
@@ -930,13 +933,120 @@ static HRESULT STDMETHODCALLTYPE device_create_predicate(ID3D11Device5 *iface, c
     return device_create_query(iface, desc, (ID3D11Query **)predicate);
 }
 
-static HRESULT STDMETHODCALLTYPE device_create_counter(ID3D11Device5 *iface, const D3D11_COUNTER_DESC *desc,
-                                                       ID3D11Counter **counter)
+static const ID3D11Query1Vtbl *g_counter_query_vtbl;
+
+static HRESULT STDMETHODCALLTYPE counter_query(ID3D11Counter *iface,
+                                               REFIID riid, void **out)
 {
-    D3D_DEVICE_SYNC(impl(iface));
-    if (counter)
-        *counter = nullptr;
+  if (!out)
+    return E_POINTER;
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_ID3D11DeviceChild) ||
+      IsEqualGUID(riid, &IID_ID3D11Asynchronous) ||
+      IsEqualGUID(riid, &IID_ID3D11Counter)) {
+    iface->lpVtbl->AddRef(iface);
+    *out = iface;
+    return S_OK;
+  }
+  *out = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE counter_add_ref(ID3D11Counter *iface)
+{
+  return g_counter_query_vtbl->AddRef((ID3D11Query1 *)iface);
+}
+
+static ULONG STDMETHODCALLTYPE counter_release(ID3D11Counter *iface)
+{
+  return g_counter_query_vtbl->Release((ID3D11Query1 *)iface);
+}
+
+static void STDMETHODCALLTYPE counter_get_device(ID3D11Counter *iface,
+                                                 ID3D11Device **device)
+{
+  g_counter_query_vtbl->GetDevice((ID3D11Query1 *)iface, device);
+}
+
+static HRESULT STDMETHODCALLTYPE counter_get_private_data(ID3D11Counter *iface,
+                                                          REFGUID guid,
+                                                          UINT *size,
+                                                          void *data)
+{
+  return g_counter_query_vtbl->GetPrivateData((ID3D11Query1 *)iface, guid,
+                                              size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE counter_set_private_data(ID3D11Counter *iface,
+                                                          REFGUID guid,
+                                                          UINT size,
+                                                          const void *data)
+{
+  return g_counter_query_vtbl->SetPrivateData((ID3D11Query1 *)iface, guid,
+                                              size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE counter_set_private_data_interface(
+    ID3D11Counter *iface, REFGUID guid, const IUnknown *data)
+{
+  return g_counter_query_vtbl->SetPrivateDataInterface((ID3D11Query1 *)iface,
+                                                       guid, data);
+}
+
+static UINT STDMETHODCALLTYPE counter_get_data_size(ID3D11Counter *iface)
+{
+  return g_counter_query_vtbl->GetDataSize((ID3D11Query1 *)iface);
+}
+
+static void STDMETHODCALLTYPE counter_get_desc(ID3D11Counter *iface,
+                                               D3D11_COUNTER_DESC *desc)
+{
+  (void)iface;
+  if (desc) {
+    desc->Counter = D3D11_COUNTER_DEVICE_DEPENDENT_0;
+    desc->MiscFlags = 0;
+  }
+}
+
+static const ID3D11CounterVtbl counter_vtbl = {
+    counter_query,
+    counter_add_ref,
+    counter_release,
+    counter_get_device,
+    counter_get_private_data,
+    counter_set_private_data,
+    counter_set_private_data_interface,
+    counter_get_data_size,
+    counter_get_desc,
+};
+
+static HRESULT STDMETHODCALLTYPE device_create_counter(
+    ID3D11Device5 *iface, const D3D11_COUNTER_DESC *desc,
+    ID3D11Counter **counter)
+{
+  D3D_DEVICE_SYNC(impl(iface));
+  if (counter)
+    *counter = nullptr;
+  if (!desc || desc->MiscFlags)
+    return E_INVALIDARG;
+  if (desc->Counter != D3D11_COUNTER_DEVICE_DEPENDENT_0)
     return DXGI_ERROR_UNSUPPORTED;
+  if (!counter)
+    return S_FALSE;
+  D3D11_QUERY_DESC1 qd = {
+      D3D11_QUERY_OCCLUSION,
+      0,
+      D3D11_CONTEXT_TYPE_ALL,
+  };
+  D3dQuery *q = nullptr;
+  HRESULT hr = D3dCreateQuery(impl(iface), &qd, &q);
+  if (FAILED(hr))
+    return hr;
+  if (!g_counter_query_vtbl)
+    __atomic_store_n(&g_counter_query_vtbl, q->iface.lpVtbl, __ATOMIC_RELEASE);
+  q->iface.lpVtbl = (const ID3D11Query1Vtbl *)&counter_vtbl;
+  *counter = (ID3D11Counter *)&q->iface;
+  return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE device_create_deferred_context(ID3D11Device5 *iface, UINT flags,
@@ -1028,20 +1138,61 @@ static HRESULT STDMETHODCALLTYPE device_check_multisample_quality_levels(ID3D11D
     return device_check_multisample_quality_levels1(iface, format, samples, 0, levels);
 }
 
-static void STDMETHODCALLTYPE device_check_counter_info(ID3D11Device5 *iface, D3D11_COUNTER_INFO *info)
+static void STDMETHODCALLTYPE device_check_counter_info(
+    ID3D11Device5 *iface, D3D11_COUNTER_INFO *info)
 {
-    D3D_DEVICE_SYNC(impl(iface));
-    if (info)
-        memset(info, 0, sizeof(*info));
+  D3D_DEVICE_SYNC(impl(iface));
+  if (info) {
+    info->LastDeviceDependentCounter = D3D11_COUNTER_DEVICE_DEPENDENT_0;
+    info->NumSimultaneousCounters = 1;
+    info->NumDetectableParallelUnits = 1;
+  }
 }
 
-static HRESULT STDMETHODCALLTYPE device_check_counter(ID3D11Device5 *iface, const D3D11_COUNTER_DESC *desc,
-                                                      D3D11_COUNTER_TYPE *type, UINT *active, LPSTR name,
-                                                      UINT *name_length, LPSTR units, UINT *units_length,
-                                                      LPSTR description, UINT *description_length)
+static HRESULT copy_counter_string(const char *src, LPSTR dst, UINT *len)
 {
-    D3D_DEVICE_SYNC(impl(iface));
+  if (!len)
+    return dst ? E_INVALIDARG : S_OK;
+  UINT need = (UINT)strlen(src) + 1;
+  if (!dst) {
+    *len = need;
+    return S_OK;
+  }
+  UINT room = *len;
+  *len = need;
+  if (room < need) {
+    if (room) {
+      memcpy(dst, src, room - 1);
+      dst[room - 1] = 0;
+    }
+    return E_INVALIDARG;
+  }
+  memcpy(dst, src, need);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE device_check_counter(
+    ID3D11Device5 *iface, const D3D11_COUNTER_DESC *desc,
+    D3D11_COUNTER_TYPE *type, UINT *active, LPSTR name, UINT *name_length,
+    LPSTR units, UINT *units_length, LPSTR description,
+    UINT *description_length)
+{
+  D3D_DEVICE_SYNC(impl(iface));
+  if (!desc || desc->MiscFlags)
+    return E_INVALIDARG;
+  if (desc->Counter != D3D11_COUNTER_DEVICE_DEPENDENT_0)
     return DXGI_ERROR_UNSUPPORTED;
+  if (type)
+    *type = D3D11_COUNTER_TYPE_UINT64;
+  if (active)
+    *active = 1;
+  HRESULT hr = copy_counter_string("GPU Busy", name, name_length);
+  if (SUCCEEDED(hr))
+    hr = copy_counter_string("Cycles", units, units_length);
+  if (SUCCEEDED(hr))
+    hr = copy_counter_string("GPU device counter", description,
+                             description_length);
+  return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE device_check_feature_support(ID3D11Device5 *iface, D3D11_FEATURE feature,
@@ -1521,11 +1672,82 @@ static HRESULT STDMETHODCALLTYPE dxgi_get_adapter(IDXGIDevice4 *iface, IDXGIAdap
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dxgi_create_surface(IDXGIDevice4 *iface, const DXGI_SURFACE_DESC *desc, UINT count,
-                                                     DXGI_USAGE usage, const DXGI_SHARED_RESOURCE *shared,
-                                                     IDXGISurface **surfaces)
+static HRESULT STDMETHODCALLTYPE dxgi_create_surface(
+    IDXGIDevice4 *iface, const DXGI_SURFACE_DESC *desc, UINT count,
+    DXGI_USAGE usage, const DXGI_SHARED_RESOURCE *shared,
+    IDXGISurface **surfaces)
 {
-    return E_NOTIMPL;
+  D3dDevice *device = dxgi_impl(iface);
+  D3D_DEVICE_SYNC(device);
+  if (!desc || !count || !surfaces)
+    return E_INVALIDARG;
+  memset(surfaces, 0, (SIZE_T)count * sizeof(*surfaces));
+
+  D3D11_TEXTURE2D_DESC1 td = {};
+  td.Width = desc->Width;
+  td.Height = desc->Height;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = desc->Format;
+  td.SampleDesc = desc->SampleDesc;
+  if (!td.SampleDesc.Count)
+    td.SampleDesc.Count = 1;
+
+  if (usage & DXGI_USAGE_SHADER_INPUT)
+    td.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+  if (usage & DXGI_USAGE_RENDER_TARGET_OUTPUT)
+    td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+  if (usage & DXGI_USAGE_UNORDERED_ACCESS)
+    td.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+  if ((usage & DXGI_USAGE_BACK_BUFFER) && !td.BindFlags)
+    td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+
+  UINT cpu = usage & 0x0Fu;
+  if (cpu == 1u) {
+    td.Usage = D3D11_USAGE_DYNAMIC;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  }
+  else if (cpu == 2u || cpu == 3u) {
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    td.BindFlags = 0;
+  }
+  else {
+    td.Usage = D3D11_USAGE_DEFAULT;
+  }
+  if (usage & DXGI_USAGE_SHARED)
+    td.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+
+  HRESULT hr = S_OK;
+  UINT created = 0;
+  for (; created < count; created++) {
+    if (shared && shared->Handle) {
+      hr = D3dShareOpen(device, shared->Handle, FALSE, &IID_IDXGISurface,
+                        (void **)&surfaces[created]);
+      if (hr == E_INVALIDARG)
+        hr = D3dShareOpen(device, shared->Handle, TRUE, &IID_IDXGISurface,
+                          (void **)&surfaces[created]);
+    }
+    else {
+      D3dResource *res = nullptr;
+      hr = D3dCreateTexture(device, D3D11_RESOURCE_DIMENSION_TEXTURE2D, &td,
+                            nullptr, &res);
+      if (SUCCEEDED(hr)) {
+        hr = res->iface->lpVtbl->QueryInterface(res->iface, &IID_IDXGISurface,
+                                                (void **)&surfaces[created]);
+        D3dResourceRelease(res);
+      }
+    }
+    if (FAILED(hr))
+      break;
+  }
+  if (FAILED(hr)) {
+    for (UINT i = 0; i < created; i++) {
+      surfaces[i]->lpVtbl->Release(surfaces[i]);
+      surfaces[i] = nullptr;
+    }
+  }
+  return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_query_resource_residency(IDXGIDevice4 *iface, IUnknown *const *resources,
@@ -1664,21 +1886,32 @@ static ULONG STDMETHODCALLTYPE presenter_release(IMimeDXGIPresenter *iface)
     return device_release(&presenter_impl(iface)->iface);
 }
 
-static HRESULT STDMETHODCALLTYPE presenter_create_swap_chain(IMimeDXGIPresenter *iface, IDXGIFactory *factory,
-                                                             HWND window, const DXGI_SWAP_CHAIN_DESC1 *desc,
-                                                             const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen,
-                                                             IDXGIOutput *restrict_to, IDXGISwapChain1 **swapchain)
+void D3dSwapChainSetRestrictToOutput(IDXGISwapChain1 *swapchain,
+                                     IDXGIOutput *output);
+
+static HRESULT STDMETHODCALLTYPE presenter_create_swap_chain(
+    IMimeDXGIPresenter *iface, IDXGIFactory *factory, HWND window,
+    const DXGI_SWAP_CHAIN_DESC1 *desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen, IDXGIOutput *restrict_to,
+    IDXGISwapChain1 **swapchain)
 {
-    return D3dCreateSwapChain(presenter_impl(iface), factory, window, desc, fullscreen, swapchain);
+  HRESULT hr = D3dCreateSwapChain(presenter_impl(iface), factory, window, desc,
+                                  fullscreen, swapchain);
+  if (SUCCEEDED(hr) && restrict_to && swapchain && *swapchain)
+    D3dSwapChainSetRestrictToOutput(*swapchain, restrict_to);
+  return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE presenter_create_composition_swap_chain(IMimeDXGIPresenter *iface,
-                                                                         IDXGIFactory *factory, HANDLE surface,
-                                                                         const DXGI_SWAP_CHAIN_DESC1 *desc,
-                                                                         IDXGIOutput *restrict_to,
-                                                                         IDXGISwapChain1 **swapchain)
+static HRESULT STDMETHODCALLTYPE presenter_create_composition_swap_chain(
+    IMimeDXGIPresenter *iface, IDXGIFactory *factory, HANDLE surface,
+    const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGIOutput *restrict_to,
+    IDXGISwapChain1 **swapchain)
 {
-    return D3dCreateCompositionSwapChain(presenter_impl(iface), factory, surface, desc, swapchain);
+  HRESULT hr = D3dCreateCompositionSwapChain(presenter_impl(iface), factory,
+                                             surface, desc, swapchain);
+  if (SUCCEEDED(hr) && restrict_to && swapchain && *swapchain)
+    D3dSwapChainSetRestrictToOutput(*swapchain, restrict_to);
+  return hr;
 }
 
 static const IMimeDXGIPresenterVtbl presenter_vtbl = {

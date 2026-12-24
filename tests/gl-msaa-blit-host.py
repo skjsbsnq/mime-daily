@@ -30,14 +30,26 @@ static void check(bool pass, const char *name)
     failures += !pass;
 }
 enum { TEXTURE_2D = 2 };
+enum { WRITE_TRANSFER = 1u << 2 };
+typedef struct ImageState {
+    VkImage image;
+    VkImageLayout layout;
+    VkPipelineStageFlags2 write_stage;
+    VkAccessFlags2 write_access;
+    VkPipelineStageFlags2 read_stages;
+    VkImageAspectFlags aspect;
+} ImageState;
 typedef struct {
     uint32_t width, height, levels, samples;
     uint32_t format, mtl_format, base_level, base_layer;
     VkImageAspectFlags aspect;
     VkImage image;
+    ImageState *img;
 } Texture;
-typedef struct { bool wrote; } Channel;
+typedef struct { uint32_t writes; } Channel;
+typedef struct { uint32_t count; bool transitioned; } ImageBarrierBatch;
 static Texture src_tex, dst_tex, tmp_tex;
+static ImageState src_img, dst_img, tmp_img;
 static unsigned makes, layouts, barriers, frees, copies, resolves, blits;
 static uint32_t made_w, made_h;
 static VkImageResolve got_resolve;
@@ -47,6 +59,27 @@ static const MimeGpuBlit *last_blit;
 static void end_rendering(Channel *c) { (void)c; }
 static void use_surface(Channel *c, uint32_t id, bool surface) { (void)c; (void)id; (void)surface; }
 static void barrier(Channel *c) { (void)c; ++barriers; }
+static void push_image_barrier(Channel *c, ImageBarrierBatch *list, ImageState *img,
+                               VkImageLayout dst, VkPipelineStageFlags2 stage,
+                               VkAccessFlags2 access, bool discard)
+{
+    (void)c; (void)stage; (void)access; (void)discard;
+    if (!img) return;
+    img->layout = dst;
+    list->count++;
+}
+static void flush_image_barriers(Channel *c, ImageBarrierBatch *list)
+{
+    (void)c;
+    if (list->count) { ++barriers; list->count = 0; }
+}
+static void transition_image(Channel *c, ImageState *img, VkImageLayout dst,
+                             VkPipelineStageFlags2 stage, VkAccessFlags2 access, bool discard)
+{
+    (void)c; (void)stage; (void)access; (void)discard;
+    if (img) { img->layout = dst; img->write_stage = 0; img->write_access = 0; img->read_stages = 0; }
+    ++layouts;
+}
 static VkCommandBuffer cbuf(Channel *c) { (void)c; return VK_NULL_HANDLE; }
 static Texture *texture_of(Channel *c, uint32_t id, bool surface, bool depth)
 {
@@ -59,8 +92,11 @@ static bool texture_make(Texture *t, uint32_t type, uint32_t mtl_format, uint32_
     (void)type; (void)depth; (void)levels; (void)samples; (void)target;
     ++makes; made_w = w; made_h = h;
     memset(t, 0, sizeof(*t));
+    memset(&tmp_img, 0, sizeof(tmp_img));
     t->width = w; t->height = h; t->levels = 1; t->samples = 1; t->mtl_format = mtl_format;
     t->aspect = VK_IMAGE_ASPECT_COLOR_BIT; t->image = (VkImage)(uintptr_t)0x99;
+    tmp_img.image = t->image; tmp_img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    tmp_img.aspect = t->aspect; t->img = &tmp_img;
     return true;
 }
 static void texture_init_layout(Channel *c, Texture *t) { (void)c; (void)t; ++layouts; }
@@ -82,13 +118,20 @@ static struct { struct {
 static void reset(Texture *a, Texture *b, MimeGpuBlit *dest)
 {
     memset(&src_tex, 0, sizeof(src_tex)); memset(&dst_tex, 0, sizeof(dst_tex)); memset(&tmp_tex, 0, sizeof(tmp_tex));
+    memset(&src_img, 0, sizeof(src_img)); memset(&dst_img, 0, sizeof(dst_img)); memset(&tmp_img, 0, sizeof(tmp_img));
     memset(&got_resolve, 0, sizeof(got_resolve)); memset(&got_blit, 0, sizeof(got_blit));
     makes = layouts = barriers = frees = copies = resolves = blits = 0;
     made_w = made_h = 0; got_filter = VK_FILTER_MAX_ENUM; last_blit = nullptr;
+    src_img.image = (VkImage)(uintptr_t)0x11; src_img.layout = VK_IMAGE_LAYOUT_GENERAL;
+    src_img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    dst_img.image = (VkImage)(uintptr_t)0x22; dst_img.layout = VK_IMAGE_LAYOUT_GENERAL;
+    dst_img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     *a = (Texture){.width = 2560, .height = 1440, .levels = 1, .samples = 2, .format = VK_FORMAT_B8G8R8A8_UNORM,
-                   .mtl_format = 80, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .image = (VkImage)(uintptr_t)0x11};
+                   .mtl_format = 80, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .image = (VkImage)(uintptr_t)0x11,
+                   .img = &src_img};
     *b = (Texture){.width = 2560, .height = 1600, .levels = 1, .samples = 1, .format = VK_FORMAT_B8G8R8A8_UNORM,
-                   .mtl_format = 80, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .image = (VkImage)(uintptr_t)0x22};
+                   .mtl_format = 80, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .image = (VkImage)(uintptr_t)0x22,
+                   .img = &dst_img};
     *dest = (MimeGpuBlit){.src = {.id = 1}, .dst = {.id = 2}, .src_x0 = 0, .src_y0 = 0, .src_x1 = 2560,
                           .src_y1 = 1440, .dst_x0 = 0, .dst_y0 = 0, .dst_x1 = 2560, .dst_y1 = 1600,
                           .mask = MIME_GPU_CLEAR_COLOR, .linear = 0};
@@ -105,15 +148,15 @@ int main(void)
     blit(&c, &b);
     check(resolves == 1 && blits == 0 && copies == 0 &&
           got_resolve.srcOffset.y == 0 && got_resolve.dstOffset.y == 80 && got_resolve.extent.width == 2560 &&
-          got_resolve.extent.height == 1440 && c.wrote,
+          got_resolve.extent.height == 1440 && (c.writes & WRITE_TRANSFER),
           "multisample resolve honors a non-zero destination rectangle offset");
     reset(&src_tex, &dst_tex, &b);
     b.linear = 1;
     blit(&c, &b);
-    check(resolves == 1 && blits == 1 && copies == 0 && makes == 1 && layouts == 1 && frees == 1 &&
+    check(resolves == 1 && blits == 1 && copies == 0 && makes == 1 && layouts == 2 && frees == 1 &&
           made_w == 2560 && made_h == 1440 && got_resolve.dstOffset.y == 0 && got_resolve.extent.height == 1440 &&
           got_blit.srcOffsets[1].y == 1440 && got_blit.dstOffsets[1].y == 1600 && got_filter == VK_FILTER_LINEAR &&
-          barriers >= 1 && c.wrote,
+          barriers >= 1 && (c.writes & WRITE_TRANSFER),
           "multisample resolve stretches through a temporary source-format image with linear filtering");
     reset(&src_tex, &dst_tex, &b);
     b.dst_y0 = 80; b.dst_y1 = 1520; b.linear = 0;

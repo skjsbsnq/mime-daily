@@ -4,6 +4,7 @@
  */
 #include "spirv_patch.h"
 
+#include <SPIRV-Cross/spirv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -351,6 +352,324 @@ static void out_add(Out *o, const uint32_t *words, size_t count)
     }
     memcpy(o->w + o->n, words, count * 4);
     o->n += count;
+}
+
+/* An OpenGL attribute holds up to four doubles. A Vulkan input location
+ * holds four 32-bit words. Keep the extra locations private to the host. */
+typedef struct Fetch {
+  const Module *m;
+  SpirvVertexFetch *map;
+  uint32_t next, word, pair, quad, ptr;
+  uint32_t boolean, dbl, dzero, done, comps[3];
+  Out vars, inputs, decorations, setup;
+} Fetch;
+
+static uint32_t double_width(const Module *m, uint32_t id, uint32_t *slots)
+{
+  uint32_t width = 1;
+  *slots = 1;
+  while (id < m->bound && m->inst[id]) {
+    const uint32_t *t = m->inst[id];
+    switch (t[0] & 0xffff) {
+    case OpTypeArray: {
+      const uint32_t *length = m->inst[t[3]];
+      if (!length || (length[0] & 0xffff) != OpConstant ||
+          !length[3] || length[3] > MIME_GPU_MAX_ATTRIBS / *slots) {
+        *slots = 0;
+        return 0;
+      }
+      *slots *= length[3];
+      break;
+    }
+    case OpTypeMatrix:
+      *slots *= t[3];
+      break;
+    case OpTypeVector:
+      width = t[3];
+      break;
+    case OpTypeFloat:
+      return t[2] == 64 ? width : 0;
+    default:
+      return 0;
+    }
+    id = t[2];
+  }
+  return 0;
+}
+
+static uint32_t double_input(const Module *m, uint32_t id)
+{
+  const uint32_t *v = m->inst[id];
+  if (!v || (v[0] & 0xffff) != OpVariable || v[3] != SpvStorageClassInput)
+    return 0;
+  uint32_t type = m->inst[v[1]][3], slots;
+  return double_width(m, type, &slots) ? type : 0;
+}
+
+#define EMIT(out, op, ...) do { \
+  uint32_t inst[] = {SpvOp##op, __VA_ARGS__}; \
+  size_t size = sizeof(inst) / sizeof(*inst); \
+  inst[0] |= (uint32_t)size << 16; \
+  out_add(&(out), inst, size); \
+} while (0)
+
+static void fetch_types(Fetch *f)
+{
+  const Module *m = f->m;
+  for (uint32_t i = 1; i < m->bound; i++) {
+    const uint32_t *t = m->inst[i];
+    if (!t)
+      continue;
+    uint32_t op = t[0] & 0xffff;
+    if (op == OpTypeInt && t[2] == 32 && !t[3])
+      f->word = i;
+    else if (op == OpTypeBool)
+      f->boolean = i;
+    else if (op == OpTypeFloat && t[2] == 64)
+      f->dbl = i;
+  }
+  if (!f->word) {
+    f->word = f->next++;
+    EMIT(f->vars, TypeInt, f->word, 32, 0);
+  }
+  if (!f->boolean) {
+    f->boolean = f->next++;
+    EMIT(f->vars, TypeBool, f->boolean);
+  }
+  if (!f->dbl) {
+    f->dbl = f->next++;
+    EMIT(f->vars, TypeFloat, f->dbl, 64);
+  }
+  for (uint32_t i = 1; i < m->bound; i++) {
+    const uint32_t *t = m->inst[i];
+    if (!t || (t[0] & 0xffff) != OpTypeVector || t[2] != f->word)
+      continue;
+    if (t[3] == 2)
+      f->pair = i;
+    if (t[3] == 4)
+      f->quad = i;
+  }
+  if (!f->pair) {
+    f->pair = f->next++;
+    EMIT(f->vars, TypeVector, f->pair, f->word, 2);
+  }
+  if (!f->quad) {
+    f->quad = f->next++;
+    EMIT(f->vars, TypeVector, f->quad, f->word, 4);
+  }
+  f->ptr = f->next++;
+  EMIT(f->vars, TypePointer, f->ptr, SpvStorageClassInput, f->quad);
+  for (uint32_t i = 0; i < 3; i++) {
+    f->comps[i] = f->next++;
+    EMIT(f->vars, Constant, f->word, f->comps[i], i + 1);
+  }
+  f->dzero = f->next++;
+  EMIT(f->vars, Constant, f->dbl, f->dzero, 0u, 0u);
+  f->done = f->next++;
+  EMIT(f->vars, Constant, f->dbl, f->done, 0u, 0x3ff00000u);
+}
+
+static uint32_t fetch_value(Fetch *f, uint32_t type, uint32_t *slot)
+{
+  const uint32_t *t = f->m->inst[type];
+  uint32_t op = t[0] & 0xffff;
+  uint32_t values[MIME_GPU_MAX_ATTRIBS], count;
+  if (op == OpTypeArray || op == OpTypeMatrix) {
+    count = op == OpTypeMatrix ? t[3] : f->m->inst[t[3]][3];
+    for (uint32_t i = 0; i < count; i++)
+      values[i] = fetch_value(f, t[2], slot);
+  }
+  else {
+    uint32_t loc = (*slot)++, words = 0, spec = 0;
+    count = op == OpTypeVector ? t[3] : 1;
+    if (count > 1) {
+      spec = f->next++;
+      f->map->narrow |= 1u << loc;
+      EMIT(f->decorations, Decorate, spec, SpvDecorationSpecId,
+           f->map->spec_base + loc);
+      EMIT(f->vars, SpecConstant, f->word, spec, count);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+      if (!(i & 1)) {
+        uint32_t input = f->next++;
+        uint32_t at = i ? f->map->high[loc] - 1u : loc;
+        out_add(&f->inputs, &input, 1);
+        EMIT(f->decorations, Decorate, input, SpvDecorationLocation, at);
+        EMIT(f->vars, Variable, f->ptr, input, SpvStorageClassInput);
+        words = f->next++;
+        EMIT(f->setup, Load, f->quad, words, input);
+      }
+      uint32_t pair = f->next++, low = (i & 1) * 2;
+      EMIT(f->setup, VectorShuffle, f->pair, pair, words, words, low, low + 1);
+      uint32_t raw = f->next++;
+      EMIT(f->setup, Bitcast, count == 1 ? type : t[2], raw, pair);
+      if (i > 0) {
+        uint32_t has = f->next++;
+        EMIT(f->setup, UGreaterThan, f->boolean, has, spec, f->comps[i - 1]);
+        values[i] = f->next++;
+        EMIT(f->setup, Select, f->dbl, values[i], has, raw,
+             i == 3 ? f->done : f->dzero);
+      }
+      else {
+        values[i] = raw;
+      }
+    }
+    if (count == 1)
+      return values[0];
+  }
+  uint32_t result = f->next++;
+  uint32_t header[] = {
+    ((count + 3) << 16) | SpvOpCompositeConstruct, type, result
+  };
+  out_add(&f->setup, header, 3);
+  out_add(&f->setup, values, count);
+  return result;
+}
+
+static bool fetch_inputs(Fetch *f, bool native, uint32_t limit)
+{
+  const Module *m = f->m;
+  uint32_t used = 0, wide = 0, inputs[MIME_GPU_MAX_ATTRIBS] = {};
+  for (size_t i = 5; i < m->n; i += m->w[i] >> 16) {
+    const uint32_t *x = m->w + i;
+    if ((x[0] & 0xffff) != OpDecorate)
+      continue;
+    if (x[2] == SpvDecorationSpecId && (x[0] >> 16) >= 4 &&
+        x[3] >= f->map->spec_base) {
+      f->map->spec_base = x[3] + 1;
+      continue;
+    }
+    if (x[2] != SpvDecorationLocation)
+      continue;
+    const uint32_t *v = m->inst[x[1]];
+    if (!v || (v[0] & 0xffff) != OpVariable || v[3] != SpvStorageClassInput)
+      continue;
+    uint32_t loc = x[3], slots;
+    uint32_t width = double_width(m, m->inst[v[1]][3], &slots);
+    if (loc >= MIME_GPU_MAX_ATTRIBS || !slots ||
+        slots > MIME_GPU_MAX_ATTRIBS - loc)
+      return false;
+    uint32_t mask = ((1u << slots) - 1) << loc;
+    if ((width && (used & mask)) || (f->map->packed & mask))
+      return false;
+    used |= mask;
+    if (width) {
+      inputs[loc] = x[1];
+      f->map->packed |= mask;
+      if (width > 2)
+        wide |= mask;
+    }
+  }
+  if (!f->map->packed || (native && !wide)) {
+    f->map->packed = 0;
+    f->map->narrow = 0;
+    f->map->spec_base = 0;
+    return true;
+  }
+  uint32_t free_slots = ~used & (limit >= 32 ? UINT32_MAX : (1u << limit) - 1);
+  while (wide) {
+    if (!free_slots)
+      return false;
+    uint32_t high = (uint32_t)__builtin_ctz(free_slots);
+    f->map->high[__builtin_ctz(wide)] = (uint8_t)(high + 1);
+    free_slots &= free_slots - 1;
+    wide &= wide - 1;
+  }
+  fetch_types(f);
+  for (uint32_t i = 0; i < MIME_GPU_MAX_ATTRIBS; i++) {
+    if (!inputs[i])
+      continue;
+    uint32_t slot = i, type = double_input(m, inputs[i]);
+    uint32_t value = fetch_value(f, type, &slot);
+    EMIT(f->setup, Store, inputs[i], value);
+  }
+  return true;
+}
+
+#undef EMIT
+
+bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
+                        uint32_t limit, SpirvVertexFetch *fetch)
+{
+  const uint32_t *w = *code;
+  size_t n = *words, at = 5;
+  while (at < n && (w[at] & 0xffff) == OpCapability &&
+         w[at + 1] != SpvCapabilityFloat64)
+    at += w[at] >> 16;
+  if (at >= n || (w[at] & 0xffff) != OpCapability)
+    return true;
+
+  Module m;
+  if (!module_open(&m, w, n))
+    return false;
+  Fetch f = {.m = &m, .map = fetch, .next = m.bound};
+  bool ok = fetch_inputs(&f, native, limit);
+  if (!ok || !fetch->packed) {
+    module_close(&m);
+    return ok;
+  }
+
+  /* Keep the original inputs as private variables, including all pointers
+   * into matrix columns and array elements. Initialize them once in main. */
+  Out r = {};
+  out_add(&r, w, 5);
+  r.w[3] = f.next;
+  uint32_t entry = 0;
+  bool main = false, setup = false;
+  for (size_t i = 5; i < n; i += w[i] >> 16) {
+    const uint32_t *x = w + i;
+    uint32_t op = x[0] & 0xffff, count = x[0] >> 16;
+    if (op == OpEntryPoint) {
+      entry = x[2];
+      size_t start = r.n, first = 4 + strlen(literal(x + 3)) / 4;
+      out_add(&r, x, first);
+      for (size_t k = first; k < count; k++)
+        if (!double_input(&m, x[k]))
+          out_add(&r, x + k, 1);
+      out_add(&r, f.inputs.w, f.inputs.n);
+      r.w[start] = ((uint32_t)(r.n - start) << 16) | op;
+      continue;
+    }
+    if (op == OpDecorate && x[2] == SpvDecorationLocation &&
+        double_input(&m, x[1]))
+      continue;
+    if (f.decorations.n && op >= SpvOpTypeVoid && op <= OpTypePointer) {
+      out_add(&r, f.decorations.w, f.decorations.n);
+      f.decorations.n = 0;
+    }
+    if (op == SpvOpFunction) {
+      main = x[2] == entry;
+      if (f.vars.n) {
+        out_add(&r, f.vars.w, f.vars.n);
+        f.vars.n = 0;
+      }
+    }
+    if (setup && op != OpVariable && op != SpvOpLine && op != SpvOpNoLine) {
+      out_add(&r, f.setup.w, f.setup.n);
+      setup = false;
+    }
+    if (main && op == SpvOpLabel) {
+      main = false;
+      setup = true;
+    }
+    size_t pos = r.n;
+    out_add(&r, x, count);
+    uint32_t slots;
+    if (op == OpTypePointer && x[2] == SpvStorageClassInput &&
+        double_width(&m, x[3], &slots))
+      r.w[pos + 2] = SpvStorageClassPrivate;
+    if (op == OpVariable && double_input(&m, x[2]))
+      r.w[pos + 3] = SpvStorageClassPrivate;
+  }
+  free(f.setup.w);
+  free(f.vars.w);
+  free(f.inputs.w);
+  free(f.decorations.w);
+  module_close(&m);
+  free(*code);
+  *code = r.w;
+  *words = r.n;
+  return true;
 }
 
 bool spirv_feedback(const uint32_t *w, size_t n, const char *names, size_t names_len, bool separate, uint32_t **out_w,

@@ -4,6 +4,7 @@
  * setters only mark what changed; draws send it.
  */
 #include "opengl32.h"
+#include <mime/gpu_identity.h>
 
 static int hint_index(GLenum target);
 
@@ -823,10 +824,14 @@ GLAPI void APIENTRY glPixelStorei(GLenum pname, GLint param)
     case GL_PACK_SKIP_PIXELS:
         ctx->pack_skip_pixels = param;
         break;
+    case GL_PACK_IMAGE_HEIGHT:
+        ctx->pack_image_height = param;
+        break;
+    case GL_PACK_SKIP_IMAGES:
+        ctx->pack_skip_images = param;
+        break;
     case GL_PACK_SWAP_BYTES:
     case GL_PACK_LSB_FIRST:
-    case GL_PACK_IMAGE_HEIGHT:
-    case GL_PACK_SKIP_IMAGES:
         break;
     default:
         gl_error(ctx, GL_INVALID_ENUM);
@@ -865,7 +870,7 @@ GLAPI void APIENTRY glFinish(void)
     GL_CONTEXT_OR_RETURN();
     gl_device_lock();
     gl_flush_clears(ctx);
-    uint64_t f = gl_fence();
+    uint64_t f = GlDev.put == GlDev.fenced ? GlDev.fence : gl_fence();
     gl_device_unlock();
     gl_wait(f);
     present_front_buffer(ctx);
@@ -873,42 +878,48 @@ GLAPI void APIENTRY glFinish(void)
 
 /* ---------------------------------------------------------------- strings */
 
-/*
- * an arm64 machine's gpu is the reference machine's, which its x64 and x86 programs see too. on x64 the host gpu is
- * real hardware: its vendor decides what the strings name.
- */
-#define ADRENO_BUILD "31.0.63.7"
-#define HOST_BUILD "31.0.101.5333"
-
 static const char *gl_vendor_text(void)
 {
-    if (MimeArm64Machine())
-        return "Qualcomm";
-#if !defined(__aarch64__)
-    uint32_t regs[4];
-    __asm__ volatile("cpuid" : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]), "=d"(regs[3]) : "a"(0), "c"(0));
-    if (*(const uint32_t *)"Auth" == regs[1] && *(const uint32_t *)"enti" == regs[3])
-        return "AuthenticAMD";
-#endif
-    return "Intel";
+  if (MimeArm64Machine())
+    return "Qualcomm";
+
+  switch (GlDev.hdr->vendor_id) {
+    case 0x10DE:
+      return "NVIDIA Corporation";
+    case 0x1002:
+      return "ATI Technologies Inc.";
+    case 0x8086:
+      return "Intel";
+    case 0x5143:
+      return "Qualcomm";
+    case 0x13B5:
+      return "ARM";
+    case 0x10005:
+      return "Mesa";
+    default:
+      return "Unknown";
+  }
 }
 
 static const char *gl_renderer_text(void)
 {
-    if (MimeArm64Machine())
-        return "Qualcomm Adreno X1-85";
-    const char *vendor = gl_vendor_text();
-    return vendor[0] == 'A' ? "AMD Radeon(TM) Graphics" : "Intel(R) Arc(TM) Graphics";
+  if (MimeArm64Machine())
+    return "Qualcomm Adreno X1-85";
+  return GlDev.hdr->renderer[0] ? GlDev.hdr->renderer : "OpenGL";
 }
 
-static const char *gl_version_text(int major, int minor)
+static const char *gl_version_text(GlContext *ctx)
 {
-    static char text[2][5][8][64];
-    int arm = MimeArm64Machine() ? 1 : 0;
-    char *t = text[arm][(major & 3) | (major == 4 ? 4 : 0)][minor & 7];
-    if (!t[0])
-        _snprintf(t, 64, "%d.%d.0 - Build %s", major, minor, arm ? ADRENO_BUILD : HOST_BUILD);
-    return t;
+  if (!ctx->version[0]) {
+    USHORT parts[4] = {31, 0, 63, 7};
+    if (!MimeArm64Machine())
+      MimeGpuDriverVersion(GlDev.hdr->vendor_id, GlDev.hdr->driver_version,
+                           parts);
+    _snprintf(ctx->version, sizeof(ctx->version),
+              "%d.%d.0 - Build %u.%u.%u.%u", ctx->major, ctx->minor,
+              parts[0], parts[1], parts[2], parts[3]);
+  }
+  return ctx->version;
 }
 
 static const char *gl_glsl_text(int major, int minor)
@@ -932,7 +943,8 @@ GLAPI const GLubyte *APIENTRY glGetString(GLenum name)
     case GL_RENDERER:
         return (const GLubyte *)(ctx->software ? "GDI Generic" : gl_renderer_text());
     case GL_VERSION:
-        return (const GLubyte *)(ctx->software ? "1.1.0" : gl_version_text(ctx->major, ctx->minor));
+        return (const GLubyte *)(ctx->software ? "1.1.0" :
+                                 gl_version_text(ctx));
     case GL_SHADING_LANGUAGE_VERSION:
         if (ctx->software) {
             gl_error(ctx, GL_INVALID_ENUM);
@@ -987,6 +999,9 @@ static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
         return 1;
     case GL_CONTEXT_FLAGS:
         v[0] = ctx->flags;
+        return 1;
+    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION:
+        v[0] = GL_TRUE;
         return 1;
     case GL_PROVOKING_VERTEX:
         v[0] = ctx->provoking_vertex;
@@ -1277,10 +1292,14 @@ static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
     case GL_PACK_SKIP_PIXELS:
         v[0] = ctx->pack_skip_pixels;
         return 1;
+    case GL_PACK_IMAGE_HEIGHT:
+        v[0] = ctx->pack_image_height;
+        return 1;
+    case GL_PACK_SKIP_IMAGES:
+        v[0] = ctx->pack_skip_images;
+        return 1;
     case GL_PACK_SWAP_BYTES:
     case GL_PACK_LSB_FIRST:
-    case GL_PACK_IMAGE_HEIGHT:
-    case GL_PACK_SKIP_IMAGES:
         v[0] = 0;
         return 1;
     case GL_ACTIVE_TEXTURE:
@@ -1404,7 +1423,7 @@ static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
         v[0] = ctx->hints[hint_index(pname)];
         return 1;
     case GL_TIMESTAMP:
-        v[0] = (GLdouble)gl_timestamp();
+        v[0] = (GLdouble)gl_device_time(ctx);
         return 1;
     default: {
         GLboolean b;
@@ -1464,6 +1483,8 @@ static int get_int_values(GlContext *ctx, GLenum pname, GLint *data)
     for (int i = 0; i < n; i++) {
         if (colors)
             data[i] = (GLint)(v[i] * 2147483647.0);
+        else if (pname == GL_TIMESTAMP && v[i] > INT32_MAX)
+          data[i] = INT32_MAX;
         else if (v[i] >= 4294967295.0)
             data[i] = -1;
         else
@@ -1480,12 +1501,25 @@ GLAPI void APIENTRY glGetIntegerv(GLenum pname, GLint *data)
 
 GLAPI void APIENTRY glGetInteger64v(GLenum pname, GLint64 *data)
 {
-    GL_CONTEXT_OR_RETURN();
-    GLint v[16];
-    /* The caller only reserves space for this pname's components. */
-    int n = get_int_values(ctx, pname, v);
-    for (int i = 0; i < n; i++)
-        data[i] = v[i];
+  GL_CONTEXT_OR_RETURN();
+  if (pname == GL_TIMESTAMP) {
+    *data = (GLint64)gl_device_time(ctx);
+    return;
+  }
+  GLdouble v[16];
+  BOOL colors;
+  int n = get_values(ctx, pname, v, &colors);
+  if (!n)
+    gl_error(ctx, GL_INVALID_ENUM);
+  for (int i = 0; i < n; i++) {
+    GLdouble x = colors ? v[i] * 0x1p63 : v[i];
+    if (x >= 0x1p63)
+      data[i] = INT64_MAX;
+    else if (x <= -0x1p63)
+      data[i] = INT64_MIN;
+    else
+      data[i] = (GLint64)x;
+  }
 }
 
 GLAPI void APIENTRY glGetBooleanv(GLenum pname, GLboolean *data)

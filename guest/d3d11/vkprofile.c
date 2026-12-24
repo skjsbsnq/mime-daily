@@ -44,6 +44,7 @@ typedef struct Request {
     VkPhysicalDeviceVulkan12Features f12;
     VkPhysicalDeviceVulkan13Features f13;
     VkPhysicalDeviceShaderObjectFeaturesEXT object;
+    VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT legacy;
     VkPhysicalDeviceRobustness2FeaturesEXT robust;
     VkPhysicalDeviceDescriptorBufferFeaturesEXT db;
     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_type;
@@ -83,6 +84,7 @@ typedef struct Props {
     VkPhysicalDeviceVulkan13Properties p13;
     VkPhysicalDeviceSubgroupProperties sub;
     VkPhysicalDevicePushDescriptorPropertiesKHR push_desc;
+    VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR derivatives;
 } Props;
 
 /*
@@ -149,6 +151,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
                                has_extension(available, count, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
     if (has_float_controls2)
         r->names[n++] = VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME;
+    BOOL legacy = FALSE;
 #define WANT(name, flag)                                                                                               \
     if (has_extension(available, count, name)) {                                                                     \
         r->names[n++] = name;                                                                                          \
@@ -162,6 +165,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     WANT(MVK_VIDEO_DECODE_EXTENSION, p->has_video = TRUE)
     WANT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, (void)0)
     WANT(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, (void)0)
+    WANT(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME, legacy = TRUE)
     WANT(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME, p->has_conservative = TRUE)
     WANT(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, p->has_patch_points = TRUE)
     WANT(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME, p->has_unused_attachments = TRUE)
@@ -173,10 +177,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     WANT(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, p->has_vrs = TRUE)
     WANT(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, p->has_maintenance5 = TRUE)
     WANT(VK_EXT_HDR_METADATA_EXTENSION_NAME, (void)0)
-    if (base.properties.apiVersion >= VK_API_VERSION_1_4)
-        p->has_push_descriptor = TRUE;
-    else
-        WANT(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, p->has_push_descriptor = TRUE)
+    WANT(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, p->has_push_descriptor = TRUE)
     if (p->has_maintenance5)
         WANT(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME, p->has_dgc = TRUE)
     /*
@@ -223,6 +224,12 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     if (shader_object) {
         SET(r->object, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT);
         LINK(r->object);
+    }
+    if (legacy) {
+      /* D3D input layouts can differ in signedness from shader inputs. */
+      r->legacy.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT;
+      LINK(r->legacy);
     }
     if (descriptor_buffer) {
         SET(r->db, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
@@ -447,6 +454,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         PSET(props.as, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR);
     if (p->has_push_descriptor)
         PSET(props.push_desc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR);
+    if (p->has_compute_derivatives)
+        PSET(props.derivatives, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR);
 #undef PSET
     props.base = (VkPhysicalDeviceProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, chain};
     fn->properties2(physical, &props.base);
@@ -479,6 +488,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     /* shader objects want both stages bound when either feature is on, so both go off together. */
     if (!p->has_mesh)
         r->mesh.meshShader = r->mesh.taskShader = FALSE;
+    p->has_mesh_derivatives = p->has_mesh && p->has_compute_derivatives &&
+                              props.derivatives.meshAndTaskShaderDerivatives;
 
     /*
      * variable rate shading: tier 1 is a rate per draw. tier 2 adds per primitive rates and a rate image with square

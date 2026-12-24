@@ -352,10 +352,17 @@ int dxil_derivatives(Compiler *c)
     if (c->kind == KIND_PIXEL)
         return 1;
     uint32_t threads = c->thread_group[0] * c->thread_group[1] * c->thread_group[2];
-    if (c->kind != KIND_COMPUTE || !c->options->compute_derivatives || !threads || threads % 4)
+    if (!threads || threads % 4)
         return 0;
-    c->compute_derivatives = 1;
-    return 1;
+    if (c->kind == KIND_COMPUTE && c->options->compute_derivatives) {
+        c->compute_derivatives = 1;
+        return 1;
+    }
+    if ((c->kind == KIND_MESH || c->kind == KIND_AMPLIFICATION) && c->options->mesh_derivatives) {
+        c->compute_derivatives = 1;
+        return 1;
+    }
+    return 0;
 }
 
 int dxil_is_constant(Compiler *c, uint32_t id)

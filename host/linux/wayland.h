@@ -11,7 +11,11 @@ struct wl_seat;
 struct wl_compositor;
 struct wl_subcompositor;
 struct wl_shm;
+struct zwp_linux_dmabuf_v1;
 struct wp_viewport;
+
+#define MIME_WL_XRGB8888 0x34325258u
+#define MIME_WL_XBGR8888 0x34324258u
 
 typedef struct MimeWlWindow MimeWlWindow;
 typedef struct MimeWlCursor MimeWlCursor;
@@ -92,6 +96,7 @@ struct wl_display *mime_wl_display(void);
 struct wl_compositor *mime_wl_compositor(void);
 struct wl_subcompositor *mime_wl_subcompositor(void);
 struct wl_shm *mime_wl_shm(void);
+struct zwp_linux_dmabuf_v1 *mime_wl_dmabuf(uint32_t format, uint64_t modifier);
 struct wl_seat *mime_wl_seat(void);
 /* a viewport for a surface of the caller, null without the protocol. */
 struct wp_viewport *mime_wl_viewport(struct wl_surface *surface);

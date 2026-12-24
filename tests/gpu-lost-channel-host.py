@@ -15,7 +15,7 @@ if 'static bool channel_lost(' in gpu:
     reader = gpu[gpu.index('static bool channel_lost('):gpu.index('static void lose(')]
 else:
     reader = ''
-fence = gpu[gpu.index('static void signal_fence('):gpu.index('/* submits recorded commands')]
+fence = gpu[gpu.index('static void signal_fence('):gpu.index('static void submit_batch(')]
 
 prefix = r'''
 #define _GNU_SOURCE
@@ -28,12 +28,15 @@ prefix = r'''
 #include <mime/gpu.h>
 #include <mime/abi.h>
 
+typedef struct MimeWake MimeWake;
 typedef struct {
     MimeGpuHeader *hdr;
     unsigned char *ring;
     void *vm;
     pthread_mutex_t lock;
     pthread_cond_t cond;
+    MimeWake *kick;
+    uint64_t batch_ns, deferred_fence;
     bool batch, stop, kicked, lose_on_execute;
     unsigned executed, commits, interrupts;
 } Channel;
@@ -46,17 +49,26 @@ static double now_s(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
+static uint64_t now_ns(void) { return (uint64_t)(now_s() * 1000000000.0); }
+static bool mime_wake_wait(MimeWake *wake, uint32_t ms)
+{
+    (void)wake;
+    nanosleep(&(struct timespec){0, (long)ms * 1000000}, nullptr);
+    return false;
+}
 static void lose(Channel *c, const char *why)
 {
     (void)why;
     __atomic_store_n(&c->hdr->lost, 1, __ATOMIC_RELEASE);
 }
-static void execute(Channel *c, const MimeGpuCmd *cmd)
+static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
 {
+    (void)available;
     if (cmd->op == MIME_GPU_NOP)
         c->executed++;
     if (c->lose_on_execute)
         lose(c, "simulated loss during command execution");
+    return cmd->size;
 }
 static void commit(Channel *c, uint64_t fence)
 {

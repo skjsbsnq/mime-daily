@@ -46,7 +46,9 @@ typedef struct MvkHeader {
     /* written by the guest. */
     volatile uint64_t put;         /* bytes written to the ring since creation. */
     volatile uint64_t wait_serial; /* a thread sleeps until done reaches this, 0 when none. */
-    uint64_t guest_pad[6];
+    volatile uint32_t wait_events; /* threads sleeping on mirrored semaphore progress. */
+    uint32_t guest_pad_lo;
+    uint64_t guest_pad[5];
     /* written by the host. */
     volatile uint64_t get;         /* bytes run. */
     volatile uint64_t done;        /* serial of the last call run. */
@@ -169,6 +171,8 @@ enum {
 
 /* the stream of a command buffer: chunks of guest memory linked by guest physical address. */
 #define MVK_STREAM_CHUNK (64u << 10)
+#define MVK_RECORD_PARALLEL_BIT (1ull << 63)
+#define MVK_CHUNK_SPANNED 1u
 typedef struct MvkStreamChunk {
     uint64_t next_pa; /* 0 at the end. */
     uint32_t used;    /* bytes of commands after this header. */
@@ -308,15 +312,26 @@ static inline void mvk_put_u64(MvkEncoder *e, uint64_t v)
         MVK_COPY(at, &v, 8);
 }
 
-static inline MVK_NOINLINE void mvk_put_bytes(MvkEncoder *e, const void *data, size_t n)
+static inline MVK_NOINLINE void mvk_put_bytes_slow(MvkEncoder *e, const void *data, size_t n)
 {
-    void *at = mvk_reserve(e, n, 4);
+    void *at = mvk_reserve_slow(e, n, 4);
     if (at && n)
         MVK_COPY(at, data, n);
 }
 
+static inline void mvk_put_bytes(MvkEncoder *e, const void *data, size_t n)
+{
+    if (__builtin_expect((((uintptr_t)(e->p - e->start) & 3u) == 0) && (size_t)(e->end - e->p) >= n, 1)) {
+        if (n)
+            MVK_COPY(e->p, data, n);
+        e->p += n;
+        return;
+    }
+    mvk_put_bytes_slow(e, data, n);
+}
+
 /* bytes of a known length, NULL as an all ones length. */
-static inline MVK_NOINLINE void mvk_put_blob(MvkEncoder *e, const void *data, size_t n)
+static inline void mvk_put_blob(MvkEncoder *e, const void *data, size_t n)
 {
     mvk_put_u64(e, data ? (uint64_t)n : ~0ull);
     if (data)
@@ -445,13 +460,24 @@ static inline uint64_t mvk_get_u64(MvkDecoder *d)
     return v;
 }
 
-static inline MVK_NOINLINE void mvk_get_bytes(MvkDecoder *d, void *out, size_t n)
+static inline MVK_NOINLINE void mvk_get_bytes_slow(MvkDecoder *d, void *out, size_t n)
 {
-    const void *at = mvk_take(d, n, 4);
+    const void *at = mvk_take_slow(d, n, 4);
     if (at && n)
         MVK_COPY(out, at, n);
     else if (n)
         memset(out, 0, n);
+}
+
+static inline void mvk_get_bytes(MvkDecoder *d, void *out, size_t n)
+{
+    if (__builtin_expect((((uintptr_t)(d->p - d->start) & 3u) == 0) && (size_t)(d->end - d->p) >= n, 1)) {
+        if (n)
+            MVK_COPY(out, d->p, n);
+        d->p += n;
+        return;
+    }
+    mvk_get_bytes_slow(d, out, n);
 }
 
 static inline MVK_NOINLINE void *mvk_alloc(MvkDecoder *d, size_t n)
@@ -485,10 +511,10 @@ static inline MVK_NOINLINE const char *mvk_get_string(MvkDecoder *d)
     return s;
 }
 
-static inline MVK_NOINLINE const void *mvk_get_blob(MvkDecoder *d, size_t *size)
+static inline const void *mvk_get_blob(MvkDecoder *d, size_t *size)
 {
     uint64_t n = mvk_get_u64(d);
-    if (n == ~0ull) {
+    if (__builtin_expect(n == ~0ull, 0)) {
         if (size)
             *size = 0;
         return nullptr;

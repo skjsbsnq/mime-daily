@@ -224,6 +224,92 @@ static void pack_integer(uint32_t mtl, const uint8_t *src, GLenum format, GLenum
     }
 }
 
+GlPixelOp gl_pixel_op(uint32_t mtl, GLenum format, GLenum type)
+{
+  if ((type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_INT_8_8_8_8_REV) &&
+      (format == GL_RGBA || format == GL_BGRA)) {
+    if (mtl == MTL_RGBA8 || mtl == MTL_RGBA8_SRGB)
+      return format == GL_RGBA ? PIXEL_COPY : PIXEL_SWAP_RB;
+    if (mtl == MTL_BGRA8 || mtl == MTL_BGRA8_SRGB)
+      return format == GL_BGRA ? PIXEL_COPY : PIXEL_SWAP_RB;
+  }
+
+  BOOL same = FALSE;
+  switch (type) {
+    case GL_UNSIGNED_BYTE:
+      same = (format == GL_RGBA_INTEGER && mtl == MTL_RGBA8UI)
+          || (format == GL_RED && mtl == MTL_R8)
+          || (format == GL_RG && mtl == MTL_RG8);
+      break;
+    case GL_UNSIGNED_INT:
+      same = format == GL_RED_INTEGER && mtl == MTL_R32UI;
+      break;
+    case GL_FLOAT:
+      same = (format == GL_RGBA && mtl == MTL_RGBA32F)
+          || (format == GL_RG && mtl == MTL_RG32F)
+          || (format == GL_RED && mtl == MTL_R32F);
+      break;
+    case GL_HALF_FLOAT:
+      same = (format == GL_RGBA && mtl == MTL_RGBA16F)
+          || (format == GL_RG && mtl == MTL_RG16F)
+          || (format == GL_RED && mtl == MTL_R16F);
+      break;
+  }
+  return same ? PIXEL_COPY : PIXEL_CONVERT;
+}
+
+typedef uint32_t Pixels __attribute__((vector_size(16), may_alias, aligned(1)));
+
+static inline Pixels swap_rb(Pixels p)
+{
+  return (p & 0xff00ff00u) | ((p & 255u) << 16) | ((p >> 16) & 255u);
+}
+
+void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
+                   GlPixelOp op, BOOL stream_store)
+{
+#if defined(__i386__) || defined(__x86_64__)
+  if (stream_store && bytes >= (256u << 10) && !((ULONG_PTR)dst & 15)) {
+    typedef uint32_t Aligned __attribute__((vector_size(16), may_alias));
+    while (bytes >= 64) {
+      for (unsigned i = 0; i < 4; i++) {
+        Pixels p = ((const Pixels *)src)[i];
+        if (op == PIXEL_SWAP_RB)
+          p = swap_rb(p);
+        __builtin_nontemporal_store(p, (Aligned *)dst + i);
+      }
+      bytes -= 64;
+      src += 64;
+      dst += 64;
+    }
+    __asm__ volatile("sfence" ::: "memory");
+  }
+#else
+  (void)stream_store;
+#endif
+  if (op == PIXEL_COPY) {
+    memcpy(dst, src, bytes);
+    return;
+  }
+
+  while (bytes >= sizeof(Pixels)) {
+    *(Pixels *)dst = swap_rb(*(const Pixels *)src);
+    bytes -= sizeof(Pixels);
+    src += sizeof(Pixels);
+    dst += sizeof(Pixels);
+  }
+  while (bytes >= 4) {
+    uint8_t r = src[0];
+    dst[0] = src[2];
+    dst[1] = src[1];
+    dst[2] = r;
+    dst[3] = src[3];
+    bytes -= 4;
+    src += 4;
+    dst += 4;
+  }
+}
+
 uint32_t gl_client_pixel_bytes(GLenum format, GLenum type)
 {
     switch (type) {
@@ -632,28 +718,17 @@ static void encode_client(GLenum format, GLenum type, const float c[4], uint8_t 
 
 void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width)
 {
+    GlPixelOp op = gl_pixel_op(dst_format, format, type);
+    if (op != PIXEL_CONVERT) {
+      gl_copy_bytes(dst, src, (SIZE_T)width * gl_format_bytes(dst_format),
+                    op, TRUE);
+      return;
+    }
     if (dst_format == MTL_RGBA8UI || dst_format == MTL_R32UI) {
         unpack_integer(dst_format, dst, format, type, src, width);
         return;
     }
     if (type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_INT_8_8_8_8_REV) {
-        BOOL rgba = format == GL_RGBA && (dst_format == MTL_RGBA8 || dst_format == MTL_RGBA8_SRGB);
-        BOOL bgra = format == GL_BGRA && (dst_format == MTL_BGRA8 || dst_format == MTL_BGRA8_SRGB);
-        if (rgba || bgra) {
-            memcpy(dst, src, (SIZE_T)width * 4);
-            return;
-        }
-        BOOL swap = (format == GL_BGRA && (dst_format == MTL_RGBA8 || dst_format == MTL_RGBA8_SRGB)) ||
-                    (format == GL_RGBA && (dst_format == MTL_BGRA8 || dst_format == MTL_BGRA8_SRGB));
-        if (swap) {
-            for (uint32_t x = 0; x < width; x++, src += 4, dst += 4) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
-            }
-            return;
-        }
         if ((format == GL_RGB || format == GL_BGR) && dst_format == MTL_RGBA8) {
             int r = format == GL_RGB ? 0 : 2, b = 2 - r;
             for (uint32_t x = 0; x < width; x++, src += 3, dst += 4) {
@@ -673,14 +748,6 @@ void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type
             return;
         }
     }
-    if (type == GL_FLOAT && dst_format == MTL_RGBA32F && format == GL_RGBA) {
-        memcpy(dst, src, (SIZE_T)width * 16);
-        return;
-    }
-    if (type == GL_HALF_FLOAT && dst_format == MTL_RGBA16F && format == GL_RGBA) {
-        memcpy(dst, src, (SIZE_T)width * 8);
-        return;
-    }
     uint32_t sb = gl_client_pixel_bytes(format, type), db = gl_format_bytes(dst_format);
     for (uint32_t x = 0; x < width; x++, src += sb, dst += db) {
         float c[4];
@@ -695,20 +762,11 @@ void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum 
         pack_integer(src_format, src, format, type, dst, width);
         return;
     }
-    if (type == GL_UNSIGNED_BYTE) {
-        if ((format == GL_RGBA && src_format == MTL_RGBA8) || (format == GL_BGRA && src_format == MTL_BGRA8)) {
-            memcpy(dst, src, (SIZE_T)width * 4);
-            return;
-        }
-        if ((format == GL_RGBA && src_format == MTL_BGRA8) || (format == GL_BGRA && src_format == MTL_RGBA8)) {
-            for (uint32_t x = 0; x < width; x++, src += 4, dst += 4) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
-            }
-            return;
-        }
+    GlPixelOp op = gl_pixel_op(src_format, format, type);
+    if (op != PIXEL_CONVERT) {
+      gl_copy_bytes(dst, src, (SIZE_T)width * gl_format_bytes(src_format),
+                    op, FALSE);
+      return;
     }
     uint32_t sb = gl_format_bytes(src_format), db = gl_client_pixel_bytes(format, type);
     if (format == GL_STENCIL_INDEX) {

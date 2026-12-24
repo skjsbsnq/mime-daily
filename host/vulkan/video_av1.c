@@ -171,14 +171,23 @@ bool video_av1_prepare(MvkConnection *c, VideoSession *s, const MvkVideoDecodeIn
     color->matrix_coefficients = s->av1.matrix_identity ? STD_VIDEO_AV1_MATRIX_COEFFICIENTS_IDENTITY
                                                         : STD_VIDEO_AV1_MATRIX_COEFFICIENTS_UNSPECIFIED;
     color->chroma_sample_position = STD_VIDEO_AV1_CHROMA_SAMPLE_POSITION_UNKNOWN;
-    Av1Key work = key;
-    work.sequence.pColorConfig = &work.color;
-    VkVideoDecodeAV1SessionParametersCreateInfoKHR av1 = {
-        VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR, nullptr, &work.sequence};
-    VkVideoSessionParametersCreateInfoKHR create = {VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, &av1};
-    if (!video_set_parameters(c, s, &key, sizeof(key), &create)) {
+    if (!s->params || s->key_size != sizeof(key) ||
+        memcmp(s->key, &key, sizeof(key))) {
+      video_clear_parameters(c, s);
+      s->av1.sequence = key.sequence;
+      s->av1.color = key.color;
+      s->av1.sequence.pColorConfig = &s->av1.color;
+      VkVideoDecodeAV1SessionParametersCreateInfoKHR av1 = {
+        VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
+        nullptr, &s->av1.sequence
+      };
+      VkVideoSessionParametersCreateInfoKHR create = {
+        VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, &av1
+      };
+      if (!video_set_parameters(c, s, &key, sizeof(key), &create)) {
         mime_warn("video: the av1 sequence header was refused");
         return false;
+      }
     }
     f->params = s->params;
 

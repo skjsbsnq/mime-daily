@@ -80,49 +80,72 @@ GLAPI void APIENTRY glDeleteSync(GLsync handle)
         gl_error(ctx, GL_INVALID_VALUE);
 }
 
-GLAPI GLenum APIENTRY glClientWaitSync(GLsync handle, GLbitfield flags, GLuint64 timeout)
+GLAPI GLenum APIENTRY glClientWaitSync(GLsync handle, GLbitfield flags,
+                                       GLuint64 timeout)
 {
-    GL_CONTEXT_OR_RETURN(GL_WAIT_FAILED);
-    if (flags & ~GL_SYNC_FLUSH_COMMANDS_BIT) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return GL_WAIT_FAILED;
-    }
-    uint64_t fence;
-    if (!sync_fence(ctx, handle, &fence))
-        return GL_WAIT_FAILED;
+  GL_CONTEXT_OR_RETURN(GL_WAIT_FAILED);
+  if (flags & ~GL_SYNC_FLUSH_COMMANDS_BIT) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return GL_WAIT_FAILED;
+  }
+  uint64_t fence;
+  if (!sync_fence(ctx, handle, &fence))
+    return GL_WAIT_FAILED;
+  if (gl_fence_done(fence))
+    return GL_ALREADY_SIGNALED;
+
+  if (timeout)
+    gl_want(fence);
+  if (flags & GL_SYNC_FLUSH_COMMANDS_BIT) {
+    gl_device_lock();
+    gl_publish();
+    gl_device_unlock();
+  }
+  if (!timeout)
+    return gl_fence_done(fence) ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
+
+  GLuint64 start = gl_timestamp();
+  for (unsigned i = 0; i < 2048; i++) {
     if (gl_fence_done(fence))
-        return GL_ALREADY_SIGNALED;
-    if (flags & GL_SYNC_FLUSH_COMMANDS_BIT) {
-        gl_device_lock();
-        gl_publish();
-        gl_device_unlock();
-    }
-    if (timeout)
-        gl_want(fence);
-    GLuint64 start = gl_timestamp();
-    while (!gl_fence_done(fence)) {
-        GLuint64 elapsed = gl_timestamp() - start;
-        if (elapsed >= timeout)
-            return GL_TIMEOUT_EXPIRED;
-        GLuint64 remaining = timeout - elapsed;
-        ULONG ticks = remaining >= 1000000000ull ? 10000000 : (ULONG)((remaining + 99) / 100);
-        NTSTATUS status = NtGdiMimeGpuWait(fence, ticks);
-        if (!NT_SUCCESS(status) && status != STATUS_TIMEOUT)
-            return GL_WAIT_FAILED;
-    }
-    return GL_CONDITION_SATISFIED;
+      return GL_CONDITION_SATISFIED;
+    if ((i & 31) == 31 && gl_timestamp() - start >= timeout)
+      return GL_TIMEOUT_EXPIRED;
+    YieldProcessor();
+  }
+
+  while (!gl_fence_done(fence)) {
+    GLuint64 elapsed = gl_timestamp() - start;
+    if (elapsed >= timeout)
+      return GL_TIMEOUT_EXPIRED;
+    GLuint64 left = timeout - elapsed;
+    ULONG ticks = left >= 1000000000 ? 10000000 : (ULONG)((left + 99) / 100);
+    NTSTATUS status = NtGdiMimeGpuWait(fence, ticks);
+    if (!NT_SUCCESS(status) && status != STATUS_TIMEOUT)
+      return GL_WAIT_FAILED;
+  }
+  return GL_CONDITION_SATISFIED;
 }
 
 GLAPI void APIENTRY glWaitSync(GLsync handle, GLbitfield flags, GLuint64 timeout)
 {
-    GL_CONTEXT_OR_RETURN();
-    if (flags || timeout != GL_TIMEOUT_IGNORED) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return;
-    }
-    uint64_t fence;
-    if (sync_fence(ctx, handle, &fence))
-        gl_wait(fence);
+  GL_CONTEXT_OR_RETURN();
+  if (flags || timeout != GL_TIMEOUT_IGNORED) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  uint64_t fence;
+  if (!sync_fence(ctx, handle, &fence) || gl_fence_done(fence))
+    return;
+  if (!gl_host_has(MIME_GPU_FEATURE_COMPUTE)) {
+    gl_wait(fence);
+    return;
+  }
+
+  /* Shared contexts submit to the same queue. Only the GPU waits. */
+  gl_device_lock();
+  gl_flush_clears(ctx);
+  gl_emit(MIME_GPU_MEMORY_BARRIER, sizeof(MimeGpuCmd));
+  gl_device_unlock();
 }
 
 GLAPI void APIENTRY glGetSynciv(GLsync handle, GLenum pname, GLsizei size, GLsizei *length, GLint *values)

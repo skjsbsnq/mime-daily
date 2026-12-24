@@ -789,16 +789,17 @@ GLAPI void APIENTRY glFogCoordPointer(GLenum type, GLsizei stride, const void *p
     glVertexAttribPointer(5, 1, type, GL_FALSE, stride, pointer);
 }
 
-/* ---------------------------------------------------------------- state kept for queries */
-
 GLAPI void APIENTRY glProvokingVertex(GLenum mode)
 {
-    GL_CONTEXT_OR_RETURN();
-    if (mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION) {
-        gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
+  GL_CONTEXT_OR_RETURN();
+  if (mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+  if (ctx->provoking_vertex != mode) {
     ctx->provoking_vertex = mode;
+    ctx->dirty |= DIRTY_PIPELINE;
+  }
 }
 
 GLAPI void APIENTRY glClampColor(GLenum target, GLenum clamp)

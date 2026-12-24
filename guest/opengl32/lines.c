@@ -328,6 +328,7 @@ void gl_lines_draw_elements(GlContext *ctx, GLenum mode, GLsizei count, GLenum t
         GlBuffer *eb = gl_buffer(ctx, ctx->vao->element_buffer);
         if (!eb || !eb->mem.ptr || (uint64_t)(ULONG_PTR)indices + (uint64_t)count * size > eb->size)
             return;
+        gl_buffer_read_ready(eb);
         data = eb->mem.ptr + (ULONG_PTR)indices;
     }
     if (!data)

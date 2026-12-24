@@ -129,13 +129,14 @@ void D12AddressRemove(D12Device *device, D12Heap *heap)
             memmove(&device->address_heaps[i], &device->address_heaps[i + 1],
                     (device->address_count - i - 1) * sizeof(D12Heap *));
             device->address_count--;
+            __atomic_add_fetch(&device->address_gen, 1, __ATOMIC_RELEASE);
             break;
         }
     ReleaseSRWLockExclusive(&device->address_lock);
 }
 
-BOOL D12AddressLookup(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer *buffer, VkDeviceSize *offset,
-                      UINT64 *available)
+BOOL D12AddressLookupRange(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer *buffer,
+                           D3D12_GPU_VIRTUAL_ADDRESS *va_base, UINT64 *heap_size)
 {
     BOOL found = FALSE;
     AcquireSRWLockShared(&device->address_lock);
@@ -149,15 +150,27 @@ BOOL D12AddressLookup(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer 
             lo = mid + 1;
         else {
             *buffer = h->buffer;
-            *offset = va - h->va;
-            if (available)
-                *available = h->desc.SizeInBytes - *offset;
+            *va_base = h->va;
+            *heap_size = h->desc.SizeInBytes;
             found = TRUE;
             break;
         }
     }
     ReleaseSRWLockShared(&device->address_lock);
     return found;
+}
+
+BOOL D12AddressLookup(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer *buffer, VkDeviceSize *offset,
+                      UINT64 *available)
+{
+    D3D12_GPU_VIRTUAL_ADDRESS base = 0;
+    UINT64 size = 0;
+    if (!D12AddressLookupRange(device, va, buffer, &base, &size))
+        return FALSE;
+    *offset = va - base;
+    if (available)
+        *available = size - *offset;
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ heaps */
@@ -521,7 +534,7 @@ void D12Free(D12Device *device, D12Allocation *alloc)
     AcquireSRWLockExclusive(&device->memory_lock);
     D12Heap *heap = alloc->heap;
     add_free(heap, alloc->offset, alloc->size);
-    if (heap->free_count == 1 && heap->free[0].offset == 0 && heap->free[0].size == heap->desc.SizeInBytes) {
+    if (heap->internal && heap->free_count == 1 && heap->free[0].offset == 0 && heap->free[0].size == heap->desc.SizeInBytes) {
         BOOL has_warm = FALSE;
         for (D12Heap *o = device->internal_heaps; o; o = o->next) {
             if (o != heap && o->kind == heap->kind && o->type == heap->type && o->demoted == heap->demoted &&
@@ -530,7 +543,7 @@ void D12Free(D12Device *device, D12Allocation *alloc)
                 break;
             }
         }
-        if (has_warm) {
+        if (has_warm || heap->desc.SizeInBytes > INTERNAL_HEAP_SIZE) {
             for (D12Heap **link = &device->internal_heaps; *link; link = &(*link)->next) {
                 if (*link == heap) {
                     *link = heap->next;
@@ -1246,13 +1259,22 @@ static BOOL share_image(D12Heap *heap, UINT64 offset, D12Resource *resource)
     return s != nullptr;
 }
 
-static void remember_image(D12Heap *heap, UINT64 offset, D12Resource *resource)
+static void remember_image(D12Heap *heap, UINT64 offset, UINT64 size, D12Resource *resource)
 {
     D12SharedImage *s = HeapAlloc(GetProcessHeap(), 0, sizeof(*s));
     if (!s)
         return;
-    *s = (D12SharedImage){nullptr, heap, offset, resource->desc, resource->image, 1, SRWLOCK_INIT, nullptr};
+    BOOL aliased = heap->buffer != VK_NULL_HANDLE;
+    *s = (D12SharedImage){
+        nullptr, heap, offset, size, resource->desc, resource->image, 1, aliased, SRWLOCK_INIT, nullptr
+    };
     AcquireSRWLockExclusive(&heap->images_lock);
+    for (D12SharedImage *o = heap->images; o; o = o->next) {
+        if (offset < o->offset + o->size && o->offset < offset + size) {
+            __atomic_store_n(&s->aliased, TRUE, __ATOMIC_RELEASE);
+            __atomic_store_n(&o->aliased, TRUE, __ATOMIC_RELEASE);
+        }
+    }
     s->next = heap->images;
     heap->images = s;
     ReleaseSRWLockExclusive(&heap->images_lock);
@@ -1316,18 +1338,11 @@ static HRESULT create_texture(D12Device *device, D12Resource *resource, D12Heap 
         external.pNext = info.pNext;
         info.pNext = &external;
     }
-    /*
-     * textures placed alike at one place in a heap share their contents, which windows calls data inheritance and
-     * games use: vulkan only promises it to images made with the alias bit, as vkd3d-proton makes them.
-     */
+    /* The alias flag preserves texels across overlapping placements. */
     if (heap)
         info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
     resource->aspect = format_aspect(info.format);
-    /*
-     * a texture placed alike where another lives takes its image: even with the alias bit, two images of one memory
-     * need not share what the gpu keeps beside the texels, like compression, and games read through the second what
-     * they drew through the first.
-     */
+    /* Reuse the image to preserve its compression metadata too. */
     if (heap && !shared && share_image(heap, offset, resource))
         return S_OK;
     if (vk->vkCreateImage(vk->device, &info, nullptr, &resource->image) != VK_SUCCESS)
@@ -1377,7 +1392,7 @@ static HRESULT create_texture(D12Device *device, D12Resource *resource, D12Heap 
             return E_INVALIDARG;
         if (vk->vkBindImageMemory(vk->device, resource->image, heap->memory, offset) != VK_SUCCESS)
             return E_OUTOFMEMORY;
-        remember_image(heap, offset, resource);
+        remember_image(heap, offset, req.size, resource);
     } else {
         HRESULT hr = D12Alloc(device, D12HeapKind(device, &resource->heap_props), req.memoryTypeBits, req.size,
                               req.alignment, TRUE, &resource->alloc);

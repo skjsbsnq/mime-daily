@@ -38,7 +38,14 @@ typedef struct MimeGpuHeader {
     volatile uint32_t host_idle;    /* the host sleeps until kicked. */
     volatile uint32_t lost;         /* the host stopped executing this channel after an error. */
     volatile uint64_t features;     /* MIME_GPU_FEATURE_*, written before the channel is handed to the guest. */
-    uint64_t host_pad[4];
+    volatile uint64_t clock_ticks;
+    uint64_t timer_mask;
+    float timer_period;
+    uint32_t timer_bits;
+    uint64_t host_pad;
+    uint32_t vendor_id, driver_version;
+    char renderer[256];
+    uint32_t max_draws;
 } MimeGpuHeader;
 
 /* a record is a MimeGpuCmd header followed by its body, padded to 8 bytes. */
@@ -89,6 +96,13 @@ enum {
     MIME_GPU_SET_IMAGE,                   /* MimeGpuSetImage */
     MIME_GPU_MEMORY_BARRIER,              /* MimeGpuCmd: every write reaches every later access. */
     MIME_GPU_COPY_IMAGE,                  /* MimeGpuCopyImage */
+    MIME_GPU_RESOLVE_STORAGE,     /* MimeGpuBufferRange to discard. */
+    MIME_GPU_DRAW_INDIRECT,
+    MIME_GPU_COMMAND_BARRIER,
+    MIME_GPU_DISPATCH_INDIRECT,
+    MIME_GPU_READ_STORAGE,        /* MimeGpuBufferRange to read. */
+    MIME_GPU_TIMESTAMP,           /* MimeGpuQuery for completed GPU work. */
+    MIME_GPU_CLOCK,               /* Sample the device clock on receipt. */
     MIME_GPU_OP_COUNT
 };
 
@@ -132,8 +146,16 @@ enum {
     MIME_GPU_SET_VIEWPORT_INDEXED, /* MimeGpuSetViewportIndexed */
     MIME_GPU_SET_SCISSOR_INDEXED,  /* MimeGpuSetScissorIndexed */
     MIME_GPU_DRAW_XFB,             /* MimeGpuDrawXfb */
+    MIME_GPU_CACHE_GEOMETRY,
 };
 
+#define MIME_GPU_FEATURE_GEOMETRY_CACHE (1ull << 41)
+#define MIME_GPU_FEATURE_LOCAL_STORAGE (1ull << 42)
+#define MIME_GPU_FEATURE_INDIRECT_COUNT (1ull << 43)
+#define MIME_GPU_FEATURE_PIXEL_BUFFER (1ull << 44)
+#define MIME_GPU_FEATURE_PROVOKING_LAST (1ull << 45)
+#define MIME_GPU_FEATURE_TIMER (1ull << 46)
+#define MIME_GPU_MAX_GEOMETRY (16u << 20)
 #define MIME_GPU_MAX_XFB_BUFFERS 4
 #define MIME_GPU_MAX_VIEWPORTS 16
 
@@ -142,9 +164,15 @@ enum {
 
 typedef struct MimeGpuMem {
     uint32_t block;
-    uint32_t pad;
+    uint32_t cache_id;
     uint64_t offset;
 } MimeGpuMem;
+
+typedef struct MimeGpuBufferRange {
+  MimeGpuCmd cmd;
+  MimeGpuMem mem;
+  uint64_t size;
+} MimeGpuBufferRange;
 
 typedef struct MimeGpuObject {
     MimeGpuCmd cmd;
@@ -210,6 +238,7 @@ enum {
     MIME_GPU_COPY_SURFACE = 1,
     MIME_GPU_COPY_SURFACE_DEPTH = 2,
     MIME_GPU_COPY_STENCIL = 0x100, /* the stencil of a depth and stencil format, not its depth. */
+    MIME_GPU_COPY_LOCAL = 0x200, /* Packed pixels for another GPU copy. */
 };
 
 /* a region of a texture and its rows in the heap. */
@@ -229,6 +258,7 @@ typedef struct MimeGpuBufferCopy {
     MimeGpuMem src;
     MimeGpuMem dst;
     uint64_t size;
+    uint32_t local, pad;
 } MimeGpuBufferCopy;
 
 /*
@@ -293,7 +323,7 @@ typedef struct MimeGpuProgramInfo {
     uint32_t attrib_count, attrib_offset;   /* MimeGpuAttribInfo array. */
     uint32_t uniform_count, uniform_offset; /* MimeGpuUniformInfo array. */
     uint32_t uniform_bytes;                 /* size of the uniform block. */
-    uint32_t pad;
+    uint32_t flat_inputs;
     uint32_t block_count, block_offset;
     MimeGpuStageInfo stage;
     uint32_t storage_count, storage_offset; /* MimeGpuStorageBlockInfo array. */
@@ -376,7 +406,8 @@ typedef struct MimeGpuPipelineDesc {
     uint32_t program_serial;
     uint16_t depth_format, stencil_format;
     uint32_t samples;
-    uint32_t topology; /* MTLPrimitiveTopologyClass; 4 is patches, whose size is in bits 8 to 15. */
+    uint16_t topology; /* The high byte holds the patch size. */
+    uint8_t provoking_last, pad;
     MimeGpuColorTarget color[MIME_GPU_MAX_COLORS];
     MimeGpuVertexAttrib attribs[MIME_GPU_MAX_ATTRIBS]; /* by location. */
     MimeGpuVertexLayout layouts[MIME_GPU_MAX_ATTRIBS]; /* by slot. */
@@ -411,7 +442,8 @@ typedef struct MimeGpuSamplerCreate {
     uint8_t compare; /* MTLCompareFunction, 0 without comparison. */
     uint8_t border;  /* MTLSamplerBorderColor */
     uint8_t max_anisotropy;
-    uint8_t pad[3];
+    uint8_t integer;
+    uint8_t pad[2];
     float lod_min, lod_max;
 } MimeGpuSamplerCreate;
 
@@ -544,6 +576,14 @@ typedef struct MimeGpuSetTexture {
     uint32_t pad2;
 } MimeGpuSetTexture;
 
+typedef struct MimeGpuDrawIndirect {
+  MimeGpuCmd cmd;
+  uint32_t primitive, count;
+  MimeGpuMem indices, commands, parameter;
+  uint32_t index_size, index_bytes, stride, counted;
+  uint32_t local, pad;
+} MimeGpuDrawIndirect;
+
 typedef struct MimeGpuDraw {
     MimeGpuCmd cmd;
     uint32_t primitive; /* MTLPrimitiveType; 6 to 10 are Vulkan's adjacency and patch topologies when the host has geometry. */
@@ -624,10 +664,21 @@ typedef struct MimeGpuDispatch {
     uint32_t x, y, z;
 } MimeGpuDispatch;
 
+typedef struct MimeGpuDispatchIndirect {
+  MimeGpuDispatch base;
+  MimeGpuMem groups;
+} MimeGpuDispatchIndirect;
+
 /* the block slot is the index of the block in the program, as for uniform blocks. */
+enum {
+  MIME_GPU_STORAGE_SHARED,
+  MIME_GPU_STORAGE_LOCAL,
+  MIME_GPU_STORAGE_COMMANDS
+};
+
 typedef struct MimeGpuSetStorageBuffer {
     MimeGpuCmd cmd;
-    uint32_t slot, pad;
+    uint32_t slot, staging;
     MimeGpuMem mem;
     uint64_t size; /* 0 unbinds. */
 } MimeGpuSetStorageBuffer;

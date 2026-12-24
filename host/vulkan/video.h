@@ -117,6 +117,9 @@ struct VideoSession {
     struct {
         /* reference metadata for the last picture decoded at each DXVA index. */
         StdVideoDecodeAV1ReferenceInfo refs[VIDEO_MAX_INDEX];
+        /* NVIDIA retains pColorConfig after create_parameters. */
+        StdVideoAV1SequenceHeader sequence;
+        StdVideoAV1ColorConfig color;
         /* DXVA reports this in the last frame with film grain. */
         bool matrix_identity;
     } av1;
@@ -185,6 +188,7 @@ VideoPicture *video_current(MvkConnection *c, VideoSession *s, uint32_t index, c
                             uint64_t image, uint32_t layer, uint32_t width, uint32_t height);
 void video_picture_resource(const VideoPicture *p, VkVideoPictureResourceInfoKHR *r);
 /* reuses the parameters object when its key matches. */
+void video_clear_parameters(MvkConnection *c, VideoSession *s);
 bool video_set_parameters(MvkConnection *c, VideoSession *s, const void *key, uint32_t key_size,
                           const VkVideoSessionParametersCreateInfoKHR *info);
 

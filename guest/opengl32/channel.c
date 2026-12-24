@@ -1,19 +1,13 @@
-/*
- * the process's gpu channel: the command ring, fences, and the heap of guest memory the host gpu reads in place.
- *
- * the ring is published to the host at flushes, waits and every 256K, not per command, and the host is only kicked
- * when it went idle. transient data such as client arrays, uniforms of large programs and texture rows goes into a
- * stream region reused once the gpu passed the fence that covered it. buffer objects get blocks from a first fit heap
- * whose freed ranges wait for their last fence.
- */
 #include "opengl32.h"
 
 GlDevice GlDev;
 
 #define STREAM_OFFSET (MIME_GPU_HEADER_SIZE + MIME_GPU_RING_SIZE)
-#define STREAM_SIZE (12u << 20)
+#define STREAM_SIZE (24u << 20)
 #define HEAP0_OFFSET (STREAM_OFFSET + STREAM_SIZE)
-#define PUBLISH_BYTES (256u << 10)
+#define PUBLISH_BYTES (64u << 10)
+
+static BOOL g_fence_uploads;
 
 void gl_device_lock(void)
 {
@@ -22,7 +16,12 @@ void gl_device_lock(void)
 
 void gl_device_unlock(void)
 {
-    gl_unlock(&GlDev.lock);
+  /* A draw can need several uploads. Fence only after its last command. */
+  if (g_fence_uploads && GlDev.lock.Depth == 1) {
+    gl_fence();
+    gl_publish();
+  }
+  gl_unlock(&GlDev.lock);
 }
 
 static void heap_add_range(uint32_t block, uint64_t offset, uint64_t size);
@@ -55,7 +54,8 @@ BOOL gl_device_open(void)
             GlDev.block_base[0] = base;
             GlDev.block_size[0] = size;
             GlDev.block_count = 1;
-            heap_add_range(0, HEAP0_OFFSET, size - HEAP0_OFFSET);
+            if (size > HEAP0_OFFSET)
+              heap_add_range(0, HEAP0_OFFSET, size - HEAP0_OFFSET);
             GlDev.open = TRUE;
         }
     }
@@ -109,46 +109,55 @@ void gl_publish(void)
         NtGdiMimeGpuKick();
 }
 
-static void wait_space(uint32_t size)
+static BOOL wait_space(uint32_t size)
 {
-    while (GlDev.put + size - __atomic_load_n(&GlDev.hdr->get, __ATOMIC_ACQUIRE) > MIME_GPU_RING_SIZE) {
-        if (GlDev.hdr->lost)
-            return;
-        gl_publish();
-        NtYieldExecution();
-    }
+  uint64_t end = GlDev.put + size;
+  while (end - __atomic_load_n(&GlDev.hdr->get, __ATOMIC_ACQUIRE) >
+         MIME_GPU_RING_SIZE) {
+    if (GlDev.hdr->lost)
+      return FALSE;
+    gl_publish();
+    NtYieldExecution();
+  }
+  return TRUE;
 }
 
-static uint8_t g_sink[MIME_GPU_MAX_RECORD] __attribute__((aligned(16)));
-
-void *gl_emit(uint32_t op, uint32_t size)
+void *gl_discard_record(uint32_t size)
 {
-    size = (size + 7) & ~7u;
-    if (!GlDev.open || GlDev.hdr->lost || size > MIME_GPU_MAX_RECORD) {
-        /* nothing reaches the host: the record lands in a sink. */
-        memset(g_sink, 0, size < sizeof(g_sink) ? size : sizeof(g_sink));
-        return g_sink;
-    }
-    /* The caller fills the new payload after gl_emit returns. Publish only earlier records. */
-    if (GlDev.put - GlDev.published >= PUBLISH_BYTES)
-        gl_publish();
-    uint64_t pos = GlDev.put % MIME_GPU_RING_SIZE;
-    if (pos + size > MIME_GPU_RING_SIZE) {
-        uint32_t pad = (uint32_t)(MIME_GPU_RING_SIZE - pos);
-        wait_space(pad);
-        MimeGpuCmd *nop = (MimeGpuCmd *)(GlDev.ring + pos);
-        nop->op = MIME_GPU_NOP;
-        nop->size = pad;
-        GlDev.put += pad;
-        pos = 0;
-    }
-    wait_space(size);
-    MimeGpuCmd *cmd = (MimeGpuCmd *)(GlDev.ring + pos);
-    memset(cmd, 0, size);
-    cmd->op = op;
-    cmd->size = size;
-    GlDev.put += size;
-    return cmd;
+  static uint8_t sink[MIME_GPU_MAX_RECORD] __attribute__((aligned(16)));
+  memset(sink, 0, size < sizeof(sink) ? size : sizeof(sink));
+  return sink;
+}
+
+BOOL gl_make_space(uint32_t size)
+{
+  if (GlDev.put - GlDev.published >= PUBLISH_BYTES)
+    gl_publish();
+
+  uint32_t pos = GlDev.put % MIME_GPU_RING_SIZE;
+  if (pos + size > MIME_GPU_RING_SIZE) {
+    uint32_t pad = MIME_GPU_RING_SIZE - pos;
+    if (!wait_space(pad))
+      return FALSE;
+    MimeGpuCmd *nop = (MimeGpuCmd *)(GlDev.ring + pos);
+    nop->op = MIME_GPU_NOP;
+    nop->size = pad;
+    GlDev.put += pad;
+    pos = 0;
+  }
+  if (!wait_space(size))
+    return FALSE;
+
+  /* The consumer only advances. Reserve up to the next wrap or publish. */
+  uint64_t end = GlDev.put + MIME_GPU_RING_SIZE - pos;
+  uint64_t get = __atomic_load_n(&GlDev.hdr->get, __ATOMIC_ACQUIRE);
+  uint64_t publish = GlDev.published + PUBLISH_BYTES;
+  GlDev.limit = get + MIME_GPU_RING_SIZE;
+  if (end < GlDev.limit)
+    GlDev.limit = end;
+  if (publish < GlDev.limit)
+    GlDev.limit = publish;
+  return TRUE;
 }
 
 /* ---------------------------------------------------------------- fences */
@@ -168,6 +177,8 @@ uint64_t gl_fence(void)
     uint64_t value = ++GlDev.fence;
     MimeGpuFence *f = gl_emit(MIME_GPU_FENCE, sizeof(MimeGpuFence));
     f->value = value;
+    GlDev.fenced = GlDev.put;
+    g_fence_uploads = FALSE;
     if (g_stream_head != g_stream_marked && g_mark_count < MAX_MARKS) {
         uint32_t i = (g_mark_head + g_mark_count++) % MAX_MARKS;
         g_marks[i].pos = g_stream_head;
@@ -199,29 +210,44 @@ void gl_want(uint64_t fence)
         ;
 }
 
+static BOOL g_wait_slow;
+
 void gl_wait(uint64_t fence)
 {
-    if (gl_fence_done(fence))
+  if (gl_fence_done(fence))
+    return;
+  gl_want(fence);
+  gl_device_lock();
+  gl_publish();
+  BOOL latest = fence == GlDev.fence;
+  gl_device_unlock();
+
+  /* Short sync waits spin up to 160 us. Multi-ms frames sleep sooner. */
+  BOOL slow = !latest || __atomic_load_n(&g_wait_slow, __ATOMIC_RELAXED);
+  uint64_t start = latest ? gl_timestamp() : 0;
+  int rounds = slow ? 1 : 32;
+  int iters = slow ? 256 : 512;
+  for (int round = 0; round < rounds; round++) {
+    for (int i = 0; i < iters; i++) {
+      if (gl_fence_done(fence)) {
+        if (latest && slow)
+          __atomic_store_n(&g_wait_slow, FALSE, __ATOMIC_RELAXED);
         return;
-    gl_want(fence);
-    gl_device_lock();
-    gl_publish();
-    gl_device_unlock();
-    /* short waits spin: ending a sleep costs a host interrupt. */
-    for (int i = 0; i < 4000; i++) {
-        if (gl_fence_done(fence))
-            return;
-#if defined(__x86_64__) || defined(__i386__)
-        __asm__ volatile("pause");
-#else
-        __asm__ volatile("yield");
-#endif
+      }
+      YieldProcessor();
     }
-    while (!gl_fence_done(fence)) {
-        NTSTATUS s = NtGdiMimeGpuWait(fence, 10000000);
-        if (!NT_SUCCESS(s) && s != STATUS_TIMEOUT)
-            return;
-    }
+    if (slow || !start || gl_timestamp() - start >= 160000)
+      break;
+  }
+  while (!gl_fence_done(fence)) {
+    NTSTATUS s = NtGdiMimeGpuWait(fence, 10000000);
+    if (!NT_SUCCESS(s) && s != STATUS_TIMEOUT)
+      return;
+  }
+  if (latest && start) {
+    BOOL exceeded = gl_timestamp() - start >= 160000;
+    __atomic_store_n(&g_wait_slow, exceeded, __ATOMIC_RELAXED);
+  }
 }
 
 /* ---------------------------------------------------------------- stream */
@@ -232,45 +258,50 @@ MimeGpuMem gl_mem(const GlMem *m)
     return r;
 }
 
-/* waits for the oldest fence, making its stream data reusable. */
-static BOOL retire_mark(void)
+/* A single draw can exceed the stream. Retire the extra storage with
+ * the draw, never with a fence inserted halfway through its bindings. */
+static BOOL spill_upload(uint64_t size, GlMem *mem)
 {
-    if (!g_mark_count) {
-        gl_fence();
-        if (!g_mark_count)
-            return FALSE;
-    }
-    uint32_t i = g_mark_head;
-    gl_wait(g_marks[i].fence);
-    g_stream_tail = g_marks[i].pos;
-    g_mark_head = (g_mark_head + 1) % MAX_MARKS;
-    g_mark_count--;
-    return TRUE;
+  if (!gl_heap_alloc(size, mem))
+    return FALSE;
+  GlMem retired = *mem;
+  gl_heap_free(&retired, gl_batch_fence());
+  g_fence_uploads = TRUE;
+  return TRUE;
 }
 
 BOOL gl_stream_alloc(uint64_t size, uint32_t align, GlMem *mem)
 {
-    if (!GlDev.open || size > STREAM_SIZE / 2)
-        return FALSE;
-    if (align < 16)
-        align = 16;
-    gl_device_lock();
-    uint64_t head = (g_stream_head + align - 1) & ~(uint64_t)(align - 1);
-    if (head % STREAM_SIZE + size > STREAM_SIZE)
-        head = (head / STREAM_SIZE + 1) * STREAM_SIZE;
-    while (head + size - g_stream_tail > STREAM_SIZE) {
-        if (!retire_mark()) {
-            gl_device_unlock();
-            return FALSE;
-        }
-    }
-    g_stream_head = head + size;
-    mem->block = 0;
-    mem->offset = STREAM_OFFSET + head % STREAM_SIZE;
-    mem->ptr = GlDev.base + mem->offset;
-    mem->size = size;
-    gl_device_unlock();
-    return TRUE;
+  if (!GlDev.open)
+    return FALSE;
+  if (align < 16)
+    align = 16;
+  if (size > STREAM_SIZE / 2)
+    return spill_upload(size, mem);
+
+  uint64_t head = (g_stream_head + align - 1) & ~(uint64_t)(align - 1);
+  if (head % STREAM_SIZE + size > STREAM_SIZE)
+    head = (head / STREAM_SIZE + 1) * STREAM_SIZE;
+
+  while (head + size - g_stream_tail > STREAM_SIZE) {
+    if (!g_mark_count)
+      return spill_upload(size, mem);
+    uint32_t i = g_mark_head;
+    gl_wait(g_marks[i].fence);
+    g_stream_tail = g_marks[i].pos;
+    g_mark_head = (i + 1) % MAX_MARKS;
+    g_mark_count--;
+  }
+
+  g_stream_head = head + size;
+  if (g_mark_count < MAX_MARKS &&
+      g_stream_head - g_stream_marked >= STREAM_SIZE / 2)
+    g_fence_uploads = TRUE;
+  mem->block = 0;
+  mem->offset = STREAM_OFFSET + head % STREAM_SIZE;
+  mem->ptr = GlDev.base + mem->offset;
+  mem->size = size;
+  return TRUE;
 }
 
 /* ---------------------------------------------------------------- heap */
@@ -286,17 +317,18 @@ static uint32_t g_range_count, g_range_cap;
 static Range *g_retired;
 static uint32_t g_retired_count, g_retired_cap;
 
-static void push_range(Range **list, uint32_t *count, uint32_t *cap, Range r)
+static BOOL push_range(Range **list, uint32_t *count, uint32_t *cap, Range r)
 {
-    if (*count == *cap) {
-        uint32_t n = *cap ? *cap * 2 : 64;
-        Range *l = gl_realloc(*list, n * sizeof(Range));
-        if (!l)
-            return;
-        *list = l;
-        *cap = n;
-    }
-    (*list)[(*count)++] = r;
+  if (*count == *cap) {
+    uint32_t n = *cap ? *cap * 2 : 64;
+    Range *l = gl_realloc(*list, n * sizeof(Range));
+    if (!l)
+      return FALSE;
+    *list = l;
+    *cap = n;
+  }
+  (*list)[(*count)++] = r;
+  return TRUE;
 }
 
 /* keeps free ranges sorted by block and offset, merged with their neighbors. */
@@ -319,7 +351,8 @@ static void heap_add_range(uint32_t block, uint64_t offset, uint64_t size)
         g_ranges[i].size += size;
         return;
     }
-    push_range(&g_ranges, &g_range_count, &g_range_cap, (Range){0});
+    if (!push_range(&g_ranges, &g_range_count, &g_range_cap, (Range){0}))
+      return;
     memmove(&g_ranges[i + 1], &g_ranges[i], (g_range_count - 1 - i) * sizeof(Range));
     g_ranges[i] = (Range){block, offset, size, 0};
 }
@@ -386,9 +419,85 @@ static BOOL grow(uint64_t size)
     return FALSE;
 }
 
+#define CLIENT_BYTES (8u << 20)
+
+static struct {
+  const uint8_t *source;
+  uint64_t size;
+  GlBuffer buffer;
+} g_arrays[MIME_GPU_MAX_ATTRIBS];
+static uint64_t g_array_bytes;
+
+static void trim_arrays(void)
+{
+  for (uint32_t i = 0; i < MIME_GPU_MAX_ATTRIBS; i++) {
+    GlBuffer *b = &g_arrays[i].buffer;
+    if (b->mem.size && gl_fence_done(b->last_use)) {
+      g_array_bytes -= b->mem.size;
+      gl_heap_free(&b->mem, b->last_use);
+    }
+  }
+}
+
+static BOOL equal_vertices(const uint8_t *a, const uint8_t *b, size_t size)
+{
+  typedef uint32_t Vec __attribute__((vector_size(16), may_alias, aligned(1)));
+  while (size >= 64) {
+    const Vec *p = (const Vec *)a;
+    const Vec *q = (const Vec *)b;
+    Vec diff = (p[0] ^ q[0]) | (p[1] ^ q[1]) |
+               (p[2] ^ q[2]) | (p[3] ^ q[3]);
+    if (__builtin_reduce_or(diff != 0))
+      return FALSE;
+    size -= 64;
+    a += 64;
+    b += 64;
+  }
+  return !memcmp(a, b, size);
+}
+
+/* A client pointer can change between draws. Compare every byte, and
+ * never grow the heap or stall an in-flight draw to cache an array. */
+GlBuffer *gl_client_array(uint32_t slot, const uint8_t *src, uint64_t size)
+{
+  if (!(GlDev.features & MIME_GPU_FEATURE_GEOMETRY_CACHE) ||
+      !size || size > CLIENT_BYTES / 2)
+    return nullptr;
+  /* A constant attribute can come from a different stack slot each draw. */
+  if (size > 16 &&
+      (g_arrays[slot].source != src || g_arrays[slot].size != size)) {
+    g_arrays[slot].source = src;
+    g_arrays[slot].size = size;
+    return nullptr;
+  }
+
+  GlBuffer *b = &g_arrays[slot].buffer;
+  if (b->mem.ptr && b->size == size && equal_vertices(b->mem.ptr, src, size))
+    return b;
+  if (b->mem.ptr && !gl_fence_done(b->last_use))
+    return nullptr;
+
+  if (b->mem.size < size) {
+    uint64_t bytes = (size + 255) & ~255ull;
+    g_array_bytes -= b->mem.size;
+    gl_heap_free(&b->mem, b->last_use);
+    if (g_array_bytes + bytes > CLIENT_BYTES)
+      trim_arrays();
+    if (g_array_bytes + bytes > CLIENT_BYTES || !take(bytes, &b->mem))
+      return nullptr;
+    g_array_bytes += bytes;
+  }
+
+  b->usage = GL_STATIC_DRAW;
+  b->size = size;
+  b->geometry = 0;
+  memcpy(b->mem.ptr, src, (SIZE_T)size);
+  return b;
+}
+
 BOOL gl_heap_alloc(uint64_t size, GlMem *mem)
 {
-    if (!GlDev.open)
+    if (!GlDev.open || size > MIME_GPU_MAX_BLOCK_SIZE)
         return FALSE;
     size = (size + 255) & ~255ull;
     if (!size)
@@ -396,13 +505,15 @@ BOOL gl_heap_alloc(uint64_t size, GlMem *mem)
     gl_device_lock();
     reclaim();
     BOOL ok = take(size, mem);
+    if (!ok && g_array_bytes) {
+      trim_arrays();
+      ok = take(size, mem);
+    }
     if (!ok && g_retired_count) {
-        /* ranges the gpu still reads are freed once it is done. */
-        gl_wait(GlDev.fence);
-        gl_fence();
-        gl_wait(GlDev.fence);
-        reclaim();
-        ok = take(size, mem);
+      /* A nested allocation can belong to an unfinished draw. */
+      gl_wait(GlDev.lock.Depth == 1 ? gl_fence() : GlDev.fence);
+      reclaim();
+      ok = take(size, mem);
     }
     if (!ok && grow(size))
         ok = take(size, mem);

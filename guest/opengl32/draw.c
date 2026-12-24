@@ -170,7 +170,8 @@ GLAPI void APIENTRY glVertexAttribDivisor(GLuint index, GLuint divisor)
     ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
 }
 
-static void generic(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+static void generic(GLuint index, GLdouble x, GLdouble y, GLdouble z,
+                    GLdouble w)
 {
     GL_CONTEXT_OR_RETURN();
     if (index >= MIME_GPU_MAX_ATTRIBS) {
@@ -276,22 +277,22 @@ GLAPI void APIENTRY glVertexAttribI4uiv(GLuint i, const GLuint *v)
 
 GLAPI void APIENTRY glVertexAttribL1d(GLuint i, GLdouble x)
 {
-    generic(i, (GLfloat)x, 0, 0, 1);
+    generic(i, x, 0, 0, 1);
 }
 
 GLAPI void APIENTRY glVertexAttribL2d(GLuint i, GLdouble x, GLdouble y)
 {
-    generic(i, (GLfloat)x, (GLfloat)y, 0, 1);
+    generic(i, x, y, 0, 1);
 }
 
 GLAPI void APIENTRY glVertexAttribL3d(GLuint i, GLdouble x, GLdouble y, GLdouble z)
 {
-    generic(i, (GLfloat)x, (GLfloat)y, (GLfloat)z, 1);
+    generic(i, x, y, z, 1);
 }
 
 GLAPI void APIENTRY glVertexAttribL4d(GLuint i, GLdouble x, GLdouble y, GLdouble z, GLdouble w)
 {
-    generic(i, (GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w);
+    generic(i, x, y, z, w);
 }
 
 GLAPI void APIENTRY glVertexAttribL1dv(GLuint i, const GLdouble *v)
@@ -616,7 +617,7 @@ static uint8_t stencil_op(GLenum o)
 
 /* where an attribute's data comes from for this draw. */
 typedef struct Source {
-    BOOL used, copied, constant;
+    BOOL copied, constant;
     MimeGpuMem mem;
     uint32_t stride;
     uint8_t format;
@@ -696,6 +697,14 @@ static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base, uint32_t f
     if (!gl_stream_alloc((uint64_t)stride * (count ? count : 1), 16, &mem))
         return FALSE;
     const uint8_t *src = base + (uint64_t)first * src_stride;
+    s->copied = TRUE;
+    s->mem = gl_mem(&mem);
+    s->stride = stride;
+    if (!dbl && src_stride == elem && stride == elem) {
+      memcpy(mem.ptr, src, (SIZE_T)count * elem);
+      return TRUE;
+    }
+
     for (uint32_t v = 0; v < count; v++) {
         uint8_t *d = mem.ptr + (uint64_t)v * stride;
         const uint8_t *p = src + (uint64_t)v * src_stride;
@@ -715,65 +724,177 @@ static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base, uint32_t f
             memcpy(d, p, elem);
         }
     }
-    s->copied = TRUE;
-    s->mem = gl_mem(&mem);
-    s->stride = stride;
     if (widened(a))
         s->format = (uint8_t)(28 + a->size - 1);
     return TRUE;
 }
 
-/* resolves every attribute location the program reads; FALSE when the draw cannot run. */
+/* Promote static data once it survives a batch without edits. */
+static MimeGpuMem geometry(GlBuffer *b, uint64_t fence)
+{
+  MimeGpuMem mem = gl_mem(&b->mem);
+  if (!b->gpu_write && !b->mapped && b->usage == GL_STATIC_DRAW &&
+      !(b->storage_flags & GL_MAP_PERSISTENT_BIT) &&
+      b->size >= 4096 && b->size <= MIME_GPU_MAX_GEOMETRY &&
+      (GlDev.features & MIME_GPU_FEATURE_GEOMETRY_CACHE)) {
+    if (!b->geometry)
+      b->geometry = UINT32_MAX;
+    else if (b->geometry == UINT32_MAX && b->last_use != fence) {
+      if (++GlDev.next_geometry == UINT32_MAX)
+        GlDev.next_geometry = 1;
+      b->geometry = GlDev.next_geometry;
+      b->stage_fence = fence;
+
+      MimeGpuBufferRange *cmd =
+        gl_emit(MIME_GPU_CACHE_GEOMETRY, sizeof(*cmd));
+      cmd->mem = mem;
+      cmd->mem.cache_id = b->geometry;
+      cmd->size = b->size;
+    }
+    if (b->geometry != UINT32_MAX)
+      mem.cache_id = b->geometry;
+  }
+  b->last_use = fence;
+  return mem;
+}
+
+static BOOL direct_attrib(const GlVertexAttrib *a)
+{
+  uint32_t mask = a->is_long ? 7 : 3;
+  uint32_t stride = a->stride ? (uint32_t)a->stride : element_bytes(a);
+  return a->buffer && !((ULONG_PTR)a->pointer & mask) && !(stride & mask) &&
+         (a->type != GL_DOUBLE || a->is_long) && !widened(a);
+}
+
+static BOOL client_data(uint32_t slot, const void *src, uint64_t size,
+                        MimeGpuMem *data)
+{
+  GlBuffer *buffer = gl_client_array(slot, src, size);
+  if (buffer) {
+    *data = geometry(buffer, gl_batch_fence());
+    return TRUE;
+  }
+
+  GlMem mem;
+  if (!gl_stream_alloc(size, 16, &mem))
+    return FALSE;
+  memcpy(mem.ptr, src, (SIZE_T)size);
+  *data = gl_mem(&mem);
+  return TRUE;
+}
+
+/* Interleaved attributes can share one copy of each vertex. */
+static BOOL client_vertices(uint32_t slot, const GlVertexInput *in,
+                            const DrawRange *r, Source *src, uint32_t *mask)
+{
+  const GlVertexAttrib *a = &in->attribs[slot];
+  uint32_t width = element_bytes(a);
+  uint32_t stride = a->stride ? (uint32_t)a->stride : width;
+  if (a->divisor || a->is_long || !r->count || a->type == GL_DOUBLE ||
+      (stride & 3) || stride > 256 || stride < width || widened(a))
+    return FALSE;
+
+  uintptr_t lo = (uintptr_t)a->pointer;
+  uintptr_t hi = lo + width;
+  uint32_t shared = 0;
+  if (stride > width) {
+    for (uint32_t m = *mask; m; m &= m - 1) {
+      uint32_t l = (uint32_t)__builtin_ctz(m);
+      const GlVertexAttrib *b = &in->attribs[l];
+      uintptr_t ptr = (uintptr_t)b->pointer;
+      if (!b->enabled || b->buffer || !ptr || b->stride != a->stride ||
+          b->divisor || b->is_long || b->type == GL_DOUBLE ||
+          ((ptr ^ lo) & 3) || widened(b))
+        continue;
+      uintptr_t start = ptr < lo ? ptr : lo;
+      uintptr_t end = ptr + element_bytes(b);
+      if (end < hi)
+        end = hi;
+      if (end - start > stride)
+        continue;
+      lo = start;
+      hi = end;
+      shared |= 1u << l;
+    }
+    if (!shared)
+      return FALSE;
+  }
+
+  uint64_t size = (uint64_t)(r->count - 1) * stride + (hi - lo);
+  const uint8_t *base = (const uint8_t *)lo + (uint64_t)r->first * stride;
+  MimeGpuMem data;
+  if (!client_data(slot, base, size, &data))
+    return FALSE;
+
+  *mask &= ~shared;
+  for (uint32_t m = shared | (1u << slot); m; m &= m - 1) {
+    uint32_t l = (uint32_t)__builtin_ctz(m);
+    const GlVertexAttrib *b = &in->attribs[l];
+    src[l] = (Source){TRUE, FALSE, data, stride, vertex_format(b)};
+    src[l].mem.offset += (uintptr_t)b->pointer - lo;
+  }
+  return TRUE;
+}
+
+static BOOL constant_attrib(GlContext *ctx, const GlProgram *p,
+                            const GlVertexInput *in, uint32_t slot, Source *s)
+{
+  s->constant = TRUE;
+  s->format = 31;
+  if (in->constants && (!in->constant_mask || (in->constant_mask >> slot & 1)))
+    return client_data(slot, in->constants[slot], 16, &s->mem);
+
+  for (uint32_t i = 0; i < p->attrib_count; ++i) {
+    const GlAttrib *a = &p->attribs[i];
+    if (slot - (uint32_t)a->location >= a->slots)
+      continue;
+    if (a->doubles) {
+      s->format = (uint8_t)(119 + a->doubles);
+      return client_data(slot, ctx->generic[slot], a->doubles * 8, &s->mem);
+    }
+    GLenum t = a->type;
+    if (t == GL_INT || (t >= GL_INT_VEC2 && t <= GL_INT_VEC4))
+      s->format = 35;
+    else if (t == GL_UNSIGNED_INT ||
+             (t >= GL_UNSIGNED_INT_VEC2 && t <= GL_UNSIGNED_INT_VEC4))
+      s->format = 39;
+    break;
+  }
+
+  union {
+    GLint i[4];
+    GLuint u[4];
+    GLfloat f[4];
+  } data;
+  for (unsigned i = 0; i < 4; i++) {
+    double value = generic_component(ctx, slot, i);
+    if (s->format == 35)
+      data.i[i] = ctx->generic_type[slot] == GL_UNSIGNED_INT ?
+        (GLint)ctx->generic_integer[slot][i] : (GLint)value;
+    else if (s->format == 39)
+      data.u[i] = ctx->generic_type[slot] == GL_INT ?
+        (GLuint)(GLint)ctx->generic_integer[slot][i] : (GLuint)value;
+    else
+      data.f[i] = (GLfloat)value;
+  }
+  return client_data(slot, &data, sizeof(data), &s->mem);
+}
+
 static BOOL setup_vertices(GlContext *ctx, GlProgram *p, const GlVertexInput *in, const DrawRange *r, Source *src)
 {
-    memset(src, 0, sizeof(Source) * MIME_GPU_MAX_ATTRIBS);
+    if (!in->mask)
+        return TRUE;
     uint64_t batch = gl_batch_fence();
-    for (uint32_t m = in->mask, l; m; m &= m - 1) {
+    for (uint32_t m = in->mask, l; m;) {
         l = (uint32_t)__builtin_ctz(m);
+        m &= m - 1;
         const GlVertexAttrib *a = &in->attribs[l];
         Source *s = &src[l];
-        s->used = TRUE;
-        if (!a->enabled && in->constants && (!in->constant_mask || (in->constant_mask >> l & 1))) {
-            GlMem mem;
-            if (!gl_stream_alloc(16, 16, &mem))
-                return FALSE;
-            memcpy(mem.ptr, in->constants[l], 16);
-            s->constant = TRUE;
-            s->mem = gl_mem(&mem);
-            s->format = 31;
-            continue;
-        }
+        *s = (Source){};
         if (!a->enabled) {
-            GlMem mem;
-            if (!gl_stream_alloc(16, 16, &mem))
-                return FALSE;
-            GLenum type = GL_FLOAT;
-            for (uint32_t i = 0; i < p->attrib_count; ++i) {
-                const GlAttrib *attrib = &p->attribs[i];
-                if (l < (uint32_t)attrib->location || l >= (uint32_t)attrib->location + attrib->slots)
-                    continue;
-                if (attrib->type == GL_INT || (attrib->type >= GL_INT_VEC2 && attrib->type <= GL_INT_VEC4))
-                    type = GL_INT;
-                else if (attrib->type == GL_UNSIGNED_INT ||
-                         (attrib->type >= GL_UNSIGNED_INT_VEC2 && attrib->type <= GL_UNSIGNED_INT_VEC4))
-                    type = GL_UNSIGNED_INT;
-                break;
-            }
-            for (unsigned int i = 0; i < 4; ++i) {
-                double value = generic_component(ctx, l, i);
-                if (type == GL_INT)
-                    ((GLint *)mem.ptr)[i] = ctx->generic_type[l] == GL_UNSIGNED_INT ?
-                        (GLint)ctx->generic_integer[l][i] : (GLint)value;
-                else if (type == GL_UNSIGNED_INT)
-                    ((GLuint *)mem.ptr)[i] = ctx->generic_type[l] == GL_INT ?
-                        (GLuint)(GLint)ctx->generic_integer[l][i] : (GLuint)value;
-                else
-                    ((GLfloat *)mem.ptr)[i] = (GLfloat)value;
-            }
-            s->constant = TRUE;
-            s->mem = gl_mem(&mem);
-            s->format = type == GL_INT ? 35 : type == GL_UNSIGNED_INT ? 39 : 31;
-            continue;
+          if (!constant_attrib(ctx, p, in, l, s))
+            return FALSE;
+          continue;
         }
         s->format = vertex_format(a);
         uint32_t elem = element_bytes(a);
@@ -784,12 +905,9 @@ static BOOL setup_vertices(GlContext *ctx, GlProgram *p, const GlVertexInput *in
             GlBuffer *b = gl_buffer(ctx, a->buffer);
             if (!b || !b->mem.ptr)
                 return FALSE;
-            b->last_use = batch;
             uint64_t offset = (uint64_t)(ULONG_PTR)a->pointer;
-            uint32_t mask = a->is_long ? 7 : 3;
-            BOOL direct = !(offset & mask) && !(stride & mask) && (a->type != GL_DOUBLE || a->is_long) && !widened(a);
-            if (direct) {
-                s->mem = gl_mem(&b->mem);
+            if (direct_attrib(a)) {
+                s->mem = geometry(b, batch);
                 s->mem.offset += offset;
                 if (!a->divisor)
                     s->mem.offset += (uint64_t)r->rebase * stride;
@@ -802,31 +920,88 @@ static BOOL setup_vertices(GlContext *ctx, GlProgram *p, const GlVertexInput *in
         }
         if (!a->pointer)
             return FALSE;
+        if (client_vertices(l, in, r, src, &m))
+          continue;
         if (!copy_attrib(a, a->pointer, first, count, s))
             return FALSE;
     }
     return TRUE;
 }
 
-/* whether an attribute the program reads cannot be bound where it is. */
-static BOOL needs_copy(const GlVertexInput *in)
+/* Resolve GPU writes before allocating any temporary vertex data.
+ * Waiting can close the batch that owns those allocations. */
+static BOOL prepare_copies(GlContext *ctx, const GlVertexInput *in)
 {
-    for (uint32_t m = in->mask, l; m; m &= m - 1) {
-        l = (uint32_t)__builtin_ctz(m);
-        const GlVertexAttrib *a = &in->attribs[l];
-        if (!a->enabled || a->divisor)
-            continue;
-        uint32_t stride = a->stride ? (uint32_t)a->stride : element_bytes(a);
-        uint32_t mask = a->is_long ? 7 : 3;
-        if (!a->buffer || ((ULONG_PTR)a->pointer & mask) || (stride & mask) || (a->type == GL_DOUBLE && !a->is_long) ||
-            widened(a))
-            return TRUE;
+  BOOL rebase = FALSE;
+  for (uint32_t m = in->mask; m; m &= m - 1) {
+    const GlVertexAttrib *a = &in->attribs[__builtin_ctz(m)];
+    if (!a->enabled || direct_attrib(a))
+      continue;
+    if (a->buffer) {
+      GlBuffer *b = gl_buffer(ctx, a->buffer);
+      if (b)
+        gl_buffer_read_ready(b);
     }
+    if (!a->divisor)
+      rebase = TRUE;
+  }
+  return rebase;
+}
+
+static BOOL target_matches_pipeline(const GlContext *ctx)
+{
+  const MimeGpuPipelineDesc *d = &ctx->pipeline_desc;
+  const GlTarget *t = &ctx->target;
+  uint32_t samples = t->samples ? t->samples : 1;
+  if (d->depth_format != t->depth_format ||
+      d->stencil_format != t->stencil_format ||
+      d->samples != samples)
     return FALSE;
+  for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
+    if (d->color[i].format != t->color_format[i])
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static BOOL same_program(const GlContext *ctx, const GlProgram *p,
+                         const GlVertexInput *in)
+{
+  const MimeGpuPipelineDesc *d = &ctx->pipeline_desc;
+  if (!ctx->pipeline_id || (ctx->dirty & DIRTY_PIPELINE) ||
+      d->program != p->id || d->program_serial != p->serial ||
+      d->provoking_last != in->provoking_last ||
+      ctx->pipeline_mask != in->mask)
+    return FALSE;
+  if ((ctx->dirty & DIRTY_TARGET) && !target_matches_pipeline(ctx))
+    return FALSE;
+  return TRUE;
+}
+
+static BOOL same_pipeline(const GlContext *ctx, const GlProgram *p,
+                          const GlVertexInput *in, const Source *src)
+{
+  if (!same_program(ctx, p, in))
+    return FALSE;
+  const MimeGpuPipelineDesc *d = &ctx->pipeline_desc;
+
+  for (uint32_t m = in->mask; m; m &= m - 1) {
+    uint32_t l = (uint32_t)__builtin_ctz(m);
+    uint32_t divisor = src[l].constant ? 0 : in->attribs[l].divisor;
+    if (d->attribs[l].format != src[l].format ||
+        d->layouts[l].stride != src[l].stride ||
+        d->layouts[l].instance_divisor != divisor)
+      return FALSE;
+  }
+
+  return TRUE;
 }
 
 static void emit_pipeline(GlContext *ctx, GlProgram *p, const GlVertexInput *in, const Source *src)
 {
+    if (same_pipeline(ctx, p, in, src))
+        return;
+
     MimeGpuPipelineDesc d;
     memset(&d, 0, sizeof(d));
     d.program = p->id;
@@ -855,15 +1030,16 @@ static void emit_pipeline(GlContext *ctx, GlProgram *p, const GlVertexInput *in,
     d.depth_format = t->depth_format;
     d.stencil_format = t->stencil_format;
     d.samples = t->samples ? t->samples : 1;
-    d.topology = gl_pipeline_topology(ctx, p);
-    for (int l = 0; l < MIME_GPU_MAX_ATTRIBS; l++) {
-        if (!src[l].used)
-            continue;
+    d.topology = (uint16_t)gl_pipeline_topology(ctx, p);
+    d.provoking_last = in->provoking_last;
+    for (uint32_t m = in->mask; m; m &= m - 1) {
+        uint32_t l = (uint32_t)__builtin_ctz(m);
         d.attribs[l].format = src[l].format;
         d.attribs[l].slot = (uint8_t)l;
         d.layouts[l].stride = src[l].constant ? 0 : src[l].stride;
         d.layouts[l].instance_divisor = src[l].constant ? 0 : in->attribs[l].divisor;
     }
+    ctx->pipeline_mask = in->mask;
     if (ctx->pipeline_id && !memcmp(&d, &ctx->pipeline_desc, sizeof(d)))
         return;
     BOOL created;
@@ -945,10 +1121,7 @@ static void emit_raster(GlContext *ctx)
 
 static void emit_textures(GlContext *ctx, GlProgram *p)
 {
-    for (uint32_t i = 0; i < p->uniform_count; i++) {
-        GlUniform *u = &p->uniforms[i];
-        if (!u->units || gl_is_image_type(u->type))
-            continue;
+    for (GlUniform *u = p->samplers; u; u = u->next) {
         for (GLint e = 0; e < u->size; e++) {
             GlTexture *t = gl_unit_texture(ctx, (GLuint)u->units[e], u->type);
             uint32_t id, sampler;
@@ -986,133 +1159,191 @@ static void emit_textures(GlContext *ctx, GlProgram *p)
     }
 }
 
-/* sends the state the host does not have yet, before a draw. */
-static BOOL prepare(GlContext *ctx, GlProgram *p, const GlVertexInput *in, const Source *src)
+static void emit_uniforms(GlContext *ctx, GlProgram *p)
 {
-    for (uint32_t i = 0; i < p->block_count; i++) {
-        GlUniformBlock *block = &p->blocks[i];
-        GlBufferBinding *binding = &ctx->uniform_bindings[block->binding];
-        GlBuffer *buffer = gl_buffer(ctx, binding->name);
-        if (!buffer || (buffer->mapped && !(buffer->map_access & GL_MAP_PERSISTENT_BIT)) || !buffer->mem.ptr ||
-            binding->offset > buffer->size ||
-            block->bytes > buffer->size - binding->offset || (!binding->whole && block->bytes > binding->size)) {
-            gl_error(ctx, GL_INVALID_OPERATION);
-            return FALSE;
-        }
-    }
-    uint32_t dirty = ctx->dirty;
-    emit_pipeline(ctx, p, in, src);
-    if ((dirty & DIRTY_DEPTH) || !ctx->depth_id)
-        emit_depth(ctx);
-    if (dirty & DIRTY_RASTER)
-        emit_raster(ctx);
-    if (dirty & DIRTY_VIEWPORT) {
-        MimeGpuSetViewport *v = gl_emit(MIME_GPU_SET_VIEWPORT, sizeof(MimeGpuSetViewport));
-        v->x = (float)ctx->viewport[0];
-        v->y = (float)ctx->viewport[1];
-        v->width = (float)ctx->viewport[2];
-        v->height = (float)ctx->viewport[3];
-        if (ctx->clip_upper_left && !ctx->ff.window_draw && v->height > 0) {
-            v->y += v->height;
-            v->height = -v->height;
-        }
-        v->znear = (float)ctx->depth_range[0];
-        v->zfar = (float)ctx->depth_range[1];
-    }
-    if (dirty & DIRTY_SCISSOR) {
-        MimeGpuRect *r = gl_emit(MIME_GPU_SET_SCISSOR, sizeof(MimeGpuRect));
-        if (ctx->scissor_test) {
-            r->x = ctx->scissor[0];
-            r->y = ctx->scissor[1];
-            r->width = (uint32_t)ctx->scissor[2];
-            r->height = (uint32_t)ctx->scissor[3];
-        } else {
-            r->width = ctx->target.width;
-            r->height = ctx->target.height;
-        }
-    }
-    gl_stage_emit_viewports(ctx, dirty);
-    gl_xfb_prepare(ctx);
-    if (dirty & DIRTY_BLEND_COLOR) {
-        MimeGpuSetBlendColor *b = gl_emit(MIME_GPU_SET_BLEND_COLOR, sizeof(MimeGpuSetBlendColor));
-        memcpy(b->rgba, ctx->blend_color, sizeof(b->rgba));
-    }
-    if (ctx->uniforms_of != p || ctx->uniforms_serial != p->serial || p->ublock_dirty) {
-        uint32_t n = p->ublock_size > 4096 ? 4096 : p->ublock_size;
-        if (n) {
-            MimeGpuSetUniforms *u = gl_emit(MIME_GPU_SET_UNIFORMS, (uint32_t)sizeof(MimeGpuSetUniforms) + n);
-            u->bytes = n;
-            memcpy(u + 1, p->ublock, n);
-        }
-        p->ublock_dirty = FALSE;
-        ctx->uniforms_of = p;
-        ctx->uniforms_serial = p->serial;
-    }
-    if (dirty & (DIRTY_TEXTURES | DIRTY_PIPELINE))
-        emit_textures(ctx, p);
-    for (uint32_t i = 0; i < p->block_count; i++) {
-        GlUniformBlock *block = &p->blocks[i];
-        GlBufferBinding *binding = &ctx->uniform_bindings[block->binding];
-        GlBuffer *buffer = gl_buffer(ctx, binding->name);
-        MimeGpuMem mem = gl_mem(&buffer->mem);
-        mem.offset += binding->offset;
-        buffer->last_use = gl_batch_fence();
-        if (i < MIME_GPU_MAX_UNIFORM_BLOCKS && ctx->bound_ub_stages[i] == block->stages &&
-            !memcmp(&ctx->bound_ub[i], &mem, sizeof(MimeGpuMem)))
-            continue;
-        MimeGpuSetUniformBuffer *command = gl_emit(MIME_GPU_SET_UNIFORM_BUFFER, sizeof(MimeGpuSetUniformBuffer));
-        command->slot = i;
-        command->stages = block->stages;
-        command->mem = mem;
-        if (i < MIME_GPU_MAX_UNIFORM_BLOCKS) {
-            ctx->bound_ub[i] = mem;
-            ctx->bound_ub_stages[i] = block->stages;
-        }
-    }
-    gl_emit_storage(ctx, p);
-    gl_emit_images(ctx, p);
-    for (int l = 0; l < MIME_GPU_MAX_ATTRIBS; l++) {
-        if (!src[l].used)
-            continue;
-        if (!src[l].copied && !src[l].constant && !memcmp(&ctx->bound_vb[l], &src[l].mem, sizeof(MimeGpuMem)))
-            continue;
-        MimeGpuSetVertexBuffer *v = gl_emit(MIME_GPU_SET_VERTEX_BUFFER, sizeof(MimeGpuSetVertexBuffer));
-        v->slot = (uint32_t)l;
-        v->mem = src[l].mem;
-        ctx->bound_vb[l] = src[l].mem;
-    }
-    ctx->dirty = 0;
-    return TRUE;
+  if (ctx->uniforms_of == p && ctx->uniforms_serial == p->serial &&
+      !p->ublock_dirty)
+    return;
+
+  uint32_t n = p->ublock_size > 4096 ? 4096 : p->ublock_size;
+  if (n) {
+    MimeGpuSetUniforms *u = gl_emit(MIME_GPU_SET_UNIFORMS, sizeof(*u) + n);
+    u->bytes = n;
+    memcpy(u + 1, p->ublock, n);
+  }
+
+  p->ublock_dirty = FALSE;
+  ctx->uniforms_of = p;
+  ctx->uniforms_serial = p->serial;
 }
 
-/* the state a dispatch needs: the loose uniforms, textures and uniform blocks of the compute program. */
+static BOOL emit_blocks(GlContext *ctx, GlProgram *p)
+{
+  for (uint32_t i = 0; i < p->block_count; i++) {
+    GlUniformBlock *block = &p->blocks[i];
+    GlBufferBinding *binding = &ctx->uniform_bindings[block->binding];
+    GlBuffer *buffer = gl_buffer(ctx, binding->name);
+    if (!buffer || !buffer->mem.ptr || binding->offset > buffer->size ||
+        block->bytes > buffer->size - binding->offset ||
+        (!p->compute &&
+         ((!binding->whole && block->bytes > binding->size) ||
+          (buffer->mapped && !(buffer->map_access & GL_MAP_PERSISTENT_BIT))))) {
+      if (p->compute)
+        continue;
+      gl_error(ctx, GL_INVALID_OPERATION);
+      return FALSE;
+    }
+
+    buffer->last_use = gl_batch_fence();
+    MimeGpuMem mem = gl_mem(&buffer->mem);
+    mem.offset += binding->offset;
+    MimeGpuSetUniformBuffer *last = &GlDev.blocks[i];
+    if (last->stages == block->stages && last->mem.block == mem.block &&
+        last->mem.offset == mem.offset)
+      continue;
+
+    MimeGpuSetUniformBuffer *cmd =
+        gl_emit(MIME_GPU_SET_UNIFORM_BUFFER, sizeof(*cmd));
+    cmd->slot = i;
+    cmd->stages = block->stages;
+    cmd->mem = mem;
+    *last = *cmd;
+  }
+  return TRUE;
+}
+
+static BOOL check_vertices(GlContext *ctx, const GlVertexInput *in,
+                           uint64_t fence)
+{
+  for (uint32_t m = in->mask; m; m &= m - 1) {
+    uint32_t l = (uint32_t)__builtin_ctz(m);
+    const GlVertexAttrib *a = &in->attribs[l];
+    GlBuffer *b = gl_buffer(ctx, a->buffer);
+    if (!b || !b->mem.ptr)
+      return FALSE;
+    MimeGpuMem mem = geometry(b, fence);
+    mem.offset += (ULONG_PTR)a->pointer;
+    if (memcmp(&ctx->bound_vb[l], &mem, sizeof(mem)))
+      return FALSE;
+  }
+  __atomic_store_n(&GlDev.vertex_fence, fence, __ATOMIC_RELEASE);
+  return TRUE;
+}
+
+FORCEINLINE BOOL reuse_vertices(GlContext *ctx, GlProgram *p,
+                                const GlVertexInput *in)
+{
+  if (!same_program(ctx, p, in))
+    return FALSE;
+  if (!in->mask)
+    return TRUE;
+  if (!ctx->direct_vertices || (ctx->dirty & DIRTY_VERTEX) ||
+      in->attribs != ctx->vao->attribs)
+    return FALSE;
+
+  /* The first draw in a batch marks each buffer in use until its fence. */
+  uint64_t fence = gl_batch_fence();
+  if (__atomic_load_n(&GlDev.vertex_fence, __ATOMIC_ACQUIRE) == fence)
+    return TRUE;
+  return check_vertices(ctx, in, fence);
+}
+
+static void prepare_state(GlContext *ctx, GlProgram *p,
+                          const GlVertexInput *in, const Source *src)
+{
+  uint32_t dirty = ctx->dirty;
+  if (src)
+    emit_pipeline(ctx, p, in, src);
+  if ((dirty & DIRTY_DEPTH) || !ctx->depth_id)
+    emit_depth(ctx);
+  if (dirty & DIRTY_RASTER)
+    emit_raster(ctx);
+  if (dirty & DIRTY_VIEWPORT) {
+    MimeGpuSetViewport *v =
+        gl_emit(MIME_GPU_SET_VIEWPORT, sizeof(MimeGpuSetViewport));
+    v->x = (float)ctx->viewport[0];
+    v->y = (float)ctx->viewport[1];
+    v->width = (float)ctx->viewport[2];
+    v->height = (float)ctx->viewport[3];
+    if (ctx->clip_upper_left && !ctx->ff.window_draw && v->height > 0) {
+      v->y += v->height;
+      v->height = -v->height;
+    }
+    v->znear = (float)ctx->depth_range[0];
+    v->zfar = (float)ctx->depth_range[1];
+  }
+  if (dirty & DIRTY_SCISSOR) {
+    MimeGpuRect *r = gl_emit(MIME_GPU_SET_SCISSOR, sizeof(MimeGpuRect));
+    if (ctx->scissor_test) {
+      r->x = ctx->scissor[0];
+      r->y = ctx->scissor[1];
+      r->width = (uint32_t)ctx->scissor[2];
+      r->height = (uint32_t)ctx->scissor[3];
+    }
+    else {
+      r->width = ctx->target.width;
+      r->height = ctx->target.height;
+    }
+  }
+  if (dirty & (DIRTY_VIEWPORT | DIRTY_SCISSOR))
+    gl_stage_emit_viewports(ctx, dirty);
+  if (ctx->st.xfb && ctx->st.xfb->active)
+    gl_xfb_prepare(ctx);
+  if (dirty & DIRTY_BLEND_COLOR) {
+    MimeGpuSetBlendColor *b =
+        gl_emit(MIME_GPU_SET_BLEND_COLOR, sizeof(MimeGpuSetBlendColor));
+    memcpy(b->rgba, ctx->blend_color, sizeof(b->rgba));
+  }
+  emit_uniforms(ctx, p);
+  if (dirty & (DIRTY_TEXTURES | DIRTY_PIPELINE))
+    emit_textures(ctx, p);
+  if (p->storage_count || p->counter_buffer_count)
+    gl_emit_storage(ctx, p);
+  if (p->images)
+    gl_emit_images(ctx, p);
+
+  if (src) {
+    __atomic_store_n(&GlDev.vertex_fence, 0, __ATOMIC_RELEASE);
+    ctx->direct_vertices = in->attribs == ctx->vao->attribs;
+    for (uint32_t m = in->mask; m; m &= m - 1) {
+      uint32_t l = (uint32_t)__builtin_ctz(m);
+      if (src[l].copied || src[l].constant)
+        ctx->direct_vertices = FALSE;
+      if (!memcmp(&ctx->bound_vb[l], &src[l].mem, sizeof(MimeGpuMem)))
+        continue;
+
+      MimeGpuSetVertexBuffer *v =
+          gl_emit(MIME_GPU_SET_VERTEX_BUFFER, sizeof(*v));
+      v->slot = l;
+      v->mem = src[l].mem;
+      ctx->bound_vb[l] = src[l].mem;
+    }
+  }
+  ctx->dirty = 0;
+}
+
+FORCEINLINE BOOL prepare(GlContext *ctx, GlProgram *p, const GlVertexInput *in,
+                         const Source *src)
+{
+  if (p->block_count && !emit_blocks(ctx, p))
+    return FALSE;
+
+  if (!(ctx->dirty & ~(DIRTY_UNIFORMS | DIRTY_TARGET)) && !src &&
+      ctx->depth_id && !p->images && !p->storage_count &&
+      !p->counter_buffer_count && !(ctx->st.xfb && ctx->st.xfb->active)) {
+    emit_uniforms(ctx, p);
+    ctx->dirty = 0;
+    return TRUE;
+  }
+  prepare_state(ctx, p, in, src);
+  return TRUE;
+}
+
 void gl_emit_compute_state(GlContext *ctx, GlProgram *p)
 {
-    if (ctx->uniforms_of != p || ctx->uniforms_serial != p->serial || p->ublock_dirty) {
-        uint32_t n = p->ublock_size > 4096 ? 4096 : p->ublock_size;
-        if (n) {
-            MimeGpuSetUniforms *u = gl_emit(MIME_GPU_SET_UNIFORMS, (uint32_t)sizeof(MimeGpuSetUniforms) + n);
-            u->bytes = n;
-            memcpy(u + 1, p->ublock, n);
-        }
-        p->ublock_dirty = FALSE;
-        ctx->uniforms_of = p;
-        ctx->uniforms_serial = p->serial;
-    }
-    emit_textures(ctx, p);
-    for (uint32_t i = 0; i < p->block_count; i++) {
-        GlUniformBlock *block = &p->blocks[i];
-        GlBufferBinding *binding = &ctx->uniform_bindings[block->binding];
-        GlBuffer *buffer = gl_buffer(ctx, binding->name);
-        if (!buffer || !buffer->mem.ptr || binding->offset > buffer->size || block->bytes > buffer->size - binding->offset)
-            continue;
-        MimeGpuSetUniformBuffer *command = gl_emit(MIME_GPU_SET_UNIFORM_BUFFER, sizeof(MimeGpuSetUniformBuffer));
-        command->slot = i;
-        command->stages = block->stages;
-        command->mem = gl_mem(&buffer->mem);
-        command->mem.offset += binding->offset;
-        buffer->last_use = gl_batch_fence();
-    }
+  emit_uniforms(ctx, p);
+  emit_textures(ctx, p);
+  emit_blocks(ctx, p);
 }
 
 /* ---------------------------------------------------------------- draws */
@@ -1148,280 +1379,268 @@ static uint32_t read_index(const void *indices, GLenum type, uint32_t i)
     }
 }
 
-/*
- * flat shading takes the color of the last vertex of lines, triangles and quads and the first vertex of polygons. Metal
- * takes the first vertex of each primitive, so flat draws list the vertex GL picks first, in an order that keeps the
- * winding.
- */
-static BOOL flat_mode(GLenum mode)
+static BOOL needs_conversion(GLenum mode, GlIndexOrder order)
 {
-    switch (mode) {
+  switch (mode) {
+    case GL_LINE_LOOP:
+    case GL_TRIANGLE_FAN:
+    case GL_POLYGON:
+    case GL_QUADS:
+      return TRUE;
     case GL_LINES:
     case GL_LINE_STRIP:
     case GL_TRIANGLES:
     case GL_TRIANGLE_STRIP:
     case GL_QUAD_STRIP:
-        return TRUE;
+      return order != INDEX_KEEP;
     default:
-        return FALSE;
-    }
+      return FALSE;
+  }
 }
 
-static BOOL needs_conversion(GLenum mode, BOOL flat)
+static uint64_t converted_count(GLenum mode, BOOL last, uint64_t count,
+                                uint32_t *primitive)
 {
-    return mode == GL_TRIANGLE_FAN || mode == GL_LINE_LOOP || mode == GL_QUADS || mode == GL_POLYGON ||
-           (flat && flat_mode(mode));
-}
-
-static uint32_t converted_count(GLenum mode, BOOL flat, uint32_t count, uint32_t *primitive)
-{
-    *primitive = 3;
-    switch (mode) {
+  *primitive = 3;
+  switch (mode) {
     case GL_TRIANGLE_FAN:
     case GL_POLYGON:
     case GL_TRIANGLE_STRIP:
-        return count >= 3 ? (count - 2) * 3 : 0;
+      return count >= 3 ? (count - 2) * 3 : 0;
     case GL_TRIANGLES:
-        return count / 3 * 3;
+      return count / 3 * 3;
     case GL_QUADS:
-        return count / 4 * 6;
+      return count / 4 * 6;
     case GL_QUAD_STRIP:
-        return count >= 4 ? (count / 2 - 1) * 6 : 0;
+      return count >= 4 ? (count / 2 - 1) * 6 : 0;
     case GL_LINES:
-        *primitive = 1;
-        return count / 2 * 2;
+      *primitive = 1;
+      return count / 2 * 2;
     case GL_LINE_STRIP:
-        *primitive = 1;
-        return count >= 2 ? (count - 1) * 2 : 0;
+      *primitive = 1;
+      return count >= 2 ? (count - 1) * 2 : 0;
     case GL_LINE_LOOP:
-        if (flat) {
-            *primitive = 1;
-            return count >= 2 ? count * 2 : 0;
-        }
-        *primitive = 2;
-        return count >= 2 ? count + 1 : 0;
+      *primitive = last ? 1 : 2;
+      return count < 2 ? 0 : last ? count * 2 : count + 1;
     default:
-        return 0;
-    }
+      return 0;
+  }
 }
 
-/*
- * lists fans, loops, quads and polygons, and every primitive when flat shading, as triangles, lines or a strip. NULL
- * indices count from first.
- */
-static BOOL convert_primitive(GLenum mode, BOOL flat, const void *indices, GLenum type, uint32_t first, uint32_t count,
-                              GlMem *out, uint32_t *out_count, uint32_t *primitive)
+/* Put the provoking vertex first without changing the winding. */
+static BOOL convert_primitive(GLenum mode, GlIndexOrder order,
+                              const void *indices, GLenum type,
+                              uint32_t first, uint32_t count, GlMem *out,
+                              uint32_t *out_count, uint32_t *primitive)
 {
-    uint32_t n = converted_count(mode, flat, count, primitive);
-    if (!n || !gl_stream_alloc((uint64_t)n * 4, 16, out))
-        return FALSE;
-    uint32_t *d = (uint32_t *)out->ptr;
+  BOOL last = order == INDEX_LAST;
+  uint64_t n = converted_count(mode, last, count, primitive);
+  if (!n || n > UINT32_MAX || !gl_stream_alloc(n * 4, 16, out))
+    return FALSE;
+  uint32_t *d = (uint32_t *)out->ptr;
 #define IDX(i) (indices ? read_index(indices, type, (i)) : first + (i))
-    uint32_t k = 0;
-    switch (mode) {
+  uint32_t k = 0;
+  switch (mode) {
     case GL_LINE_LOOP:
-        if (flat) {
-            for (uint32_t i = 0; i + 1 < count; i++) {
-                d[k++] = IDX(i + 1);
-                d[k++] = IDX(i);
-            }
-            d[k++] = IDX(0);
-            d[k++] = IDX(count - 1);
-        } else {
-            for (uint32_t i = 0; i < count; i++)
-                d[k++] = IDX(i);
-            d[k++] = IDX(0);
-        }
+      if (!last) {
+        for (uint32_t i = 0; i < count; i++)
+          d[k++] = IDX(i);
+        d[k++] = IDX(0);
         break;
+      }
+      for (uint32_t i = 0; i + 1 < count; i++) {
+        d[k++] = IDX(i + 1);
+        d[k++] = IDX(i);
+      }
+      d[k++] = IDX(0);
+      d[k++] = IDX(count - 1);
+      break;
     case GL_LINES:
-        for (uint32_t i = 0; i + 1 < count; i += 2) {
-            d[k++] = IDX(i + 1);
-            d[k++] = IDX(i);
-        }
-        break;
     case GL_LINE_STRIP:
-        for (uint32_t i = 0; i + 1 < count; i++) {
-            d[k++] = IDX(i + 1);
-            d[k++] = IDX(i);
-        }
-        break;
+      for (uint32_t i = 0; i + 1 < count; i += mode == GL_LINES ? 2 : 1) {
+        d[k++] = IDX(i + 1);
+        d[k++] = IDX(i);
+      }
+      break;
     case GL_TRIANGLES:
-        for (uint32_t i = 0; i + 2 < count; i += 3) {
-            d[k++] = IDX(i + 2);
-            d[k++] = IDX(i);
-            d[k++] = IDX(i + 1);
-        }
-        break;
+      for (uint32_t i = 0; i + 2 < count; i += 3) {
+        d[k++] = IDX(i + 2);
+        d[k++] = IDX(i);
+        d[k++] = IDX(i + 1);
+      }
+      break;
     case GL_TRIANGLE_STRIP:
-        for (uint32_t i = 0; i + 2 < count; i++) {
-            d[k++] = IDX(i + 2);
-            d[k++] = IDX(i + (i & 1 ? 1 : 0));
-            d[k++] = IDX(i + (i & 1 ? 0 : 1));
-        }
-        break;
+      for (uint32_t i = 0; i + 2 < count; i++) {
+        d[k++] = IDX(i + 2);
+        d[k++] = IDX(i + (i & 1 ? 1 : 0));
+        d[k++] = IDX(i + (i & 1 ? 0 : 1));
+      }
+      break;
     case GL_TRIANGLE_FAN:
-        for (uint32_t i = 1; i + 1 < count; i++) {
-            if (flat) {
-                d[k++] = IDX(i + 1);
-                d[k++] = IDX(0);
-                d[k++] = IDX(i);
-            } else {
-                d[k++] = IDX(0);
-                d[k++] = IDX(i);
-                d[k++] = IDX(i + 1);
-            }
-        }
-        break;
     case GL_POLYGON:
-        for (uint32_t i = 1; i + 1 < count; i++) {
-            d[k++] = IDX(0);
-            d[k++] = IDX(i);
-            d[k++] = IDX(i + 1);
+      for (uint32_t i = 1; i + 1 < count; i++) {
+        if (order == INDEX_FIRST) {
+          d[k++] = IDX(i);
+          d[k++] = IDX(i + 1);
+          d[k++] = IDX(0);
         }
-        break;
+        else if (last) {
+          d[k++] = IDX(i + 1);
+          d[k++] = IDX(0);
+          d[k++] = IDX(i);
+        }
+        else {
+          d[k++] = IDX(0);
+          d[k++] = IDX(i);
+          d[k++] = IDX(i + 1);
+        }
+      }
+      break;
     case GL_QUADS:
-        for (uint32_t q = 0; q + 3 < count; q += 4) {
-            if (flat) {
-                /* both triangles hold the last vertex, whose color GL takes. */
-                d[k++] = IDX(q + 3);
-                d[k++] = IDX(q);
-                d[k++] = IDX(q + 1);
-                d[k++] = IDX(q + 3);
-                d[k++] = IDX(q + 1);
-                d[k++] = IDX(q + 2);
-            } else {
-                d[k++] = IDX(q);
-                d[k++] = IDX(q + 1);
-                d[k++] = IDX(q + 2);
-                d[k++] = IDX(q);
-                d[k++] = IDX(q + 2);
-                d[k++] = IDX(q + 3);
-            }
-        }
-        break;
-    case GL_QUAD_STRIP:
-        for (uint32_t q = 0; q + 3 < count; q += 2) {
-            d[k++] = IDX(q + 3);
-            d[k++] = IDX(q);
-            d[k++] = IDX(q + 1);
-            d[k++] = IDX(q + 3);
-            d[k++] = IDX(q + 2);
-            d[k++] = IDX(q);
-        }
-        break;
-    default:
-        break;
+    case GL_QUAD_STRIP: {
+      /* Both triangles of a quad must share its provoking vertex. */
+      static const uint8_t quads[2][6] = {
+        {0, 1, 2, 0, 2, 3}, {3, 0, 1, 3, 1, 2}
+      };
+      static const uint8_t strips[2][6] = {
+        {0, 1, 3, 0, 3, 2}, {3, 0, 1, 3, 2, 0}
+      };
+      BOOL strip = mode == GL_QUAD_STRIP;
+      const uint8_t *corners = strip ? strips[last] : quads[last];
+      for (uint32_t q = 0; q + 3 < count; q += strip ? 2 : 4) {
+        for (unsigned j = 0; j < 6; j++)
+          d[k++] = IDX(q + corners[j]);
+      }
+      break;
     }
+  }
 #undef IDX
-    *out_count = k;
-    return TRUE;
+  *out_count = k;
+  return TRUE;
 }
 
-/* the program a draw uses and an open pass on its target, or NULL when it draws nothing. */
-static GlProgram *begin_draw(GlContext *ctx, GlVertexInput *in, BOOL immediate, GLenum mode)
+FORCEINLINE GlProgram *begin_draw(GlContext *ctx, GlVertexInput *in,
+                                  BOOL immediate, GLenum mode)
 {
-    GlProgram *p = ctx->current_program;
-    in->constant_mask = 0;
-    /* a program takes the draws of glBegin and glEnd only when it reads the built-in vertex variables, which they feed. */
-    if (p && immediate && (!gl_program_ready(p) || !p->cg_attribs))
-        return nullptr;
-    if (ctx->st.skip)
-        return nullptr;
-    if (!p && ctx->st.pipeline && !immediate)
-        p = gl_pipeline_resolve(ctx);
-    if (mode > GL_POLYGON && (!p || !gl_draw_mode_fits(ctx, p, mode))) {
-        if (!p)
-            gl_error(ctx, GL_INVALID_OPERATION);
-        return nullptr;
+  GlProgram *p = ctx->current_program;
+  if (ctx->st.skip)
+    return nullptr;
+  if (!p && ctx->st.pipeline && !immediate)
+    p = gl_pipeline_resolve(ctx);
+  if (!p && mode > GL_POLYGON) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return nullptr;
+  }
+
+  in->constant_mask = 0;
+  if (p) {
+    /* The linker supplies the stage and vertex masks. */
+    if (!gl_program_ready(p) || (immediate && !p->cg_attribs) ||
+        !gl_draw_mode_fits(ctx, p, mode))
+      return nullptr;
+    in->attribs = ctx->vao->attribs;
+    in->mask = p->attrib_mask;
+    in->constants = nullptr;
+    in->fixed = FALSE;
+    if (p->cg_attribs)
+      gl_cg_input(ctx, p, in);
+  }
+  else {
+    p = gl_ff_begin_draw(ctx, in, immediate, mode);
+    if (!p)
+      return nullptr;
+  }
+  /* Quads need one provoking vertex for both triangles. Polygons
+   * always take the first vertex. Other draws can use native selection. */
+  in->provoking_last = FALSE;
+  in->order = INDEX_KEEP;
+  BOOL flat = in->fixed ? ctx->ff.shade_model == GL_FLAT : p->flat_inputs;
+  if (flat && mode != GL_POLYGON) {
+    BOOL last = ctx->provoking_vertex == GL_LAST_VERTEX_CONVENTION;
+    BOOL quad = mode == GL_QUADS || mode == GL_QUAD_STRIP;
+    if (last && !quad && gl_host_has(MIME_GPU_FEATURE_PROVOKING_LAST))
+      in->provoking_last = TRUE;
+    else if (!p->stage.control_vertices && !p->stage.geometry_vertices) {
+      if (last)
+        in->order = INDEX_LAST;
+      else if (mode == GL_TRIANGLE_FAN || mode == GL_QUAD_STRIP)
+        in->order = INDEX_FIRST;
     }
-    if (p && mode <= GL_POLYGON && !gl_draw_mode_fits(ctx, p, mode))
-        return nullptr;
-    if (p) {
-        in->attribs = ctx->vao->attribs;
-        in->mask = p->attrib_mask;
-        in->constants = nullptr;
-        in->constant_mask = 0;
-        in->fixed = in->flat = FALSE;
-        if (!gl_program_ready(p))
-            return nullptr;
-        if (p->cg_attribs)
-            gl_cg_input(ctx, p, in);
-    } else {
-        p = gl_ff_begin_draw(ctx, in, immediate, mode);
-        if (!p)
-            return nullptr;
-    }
-    if (ctx->cull_face && ctx->cull_mode == GL_FRONT_AND_BACK)
-        return nullptr;
-    gl_begin_pass(ctx);
-    if (!ctx->pass_open)
-        return nullptr;
-    if (in->fixed)
-        gl_ff_prepare(ctx, p);
-    else if (p->cg_slots)
-        gl_cg_prepare(ctx, p);
-    return p;
+  }
+  if (ctx->cull_face && ctx->cull_mode == GL_FRONT_AND_BACK)
+    return nullptr;
+  gl_begin_pass(ctx);
+  if (!ctx->pass_open)
+    return nullptr;
+  if (in->fixed)
+    gl_ff_prepare(ctx, p);
+  else if (p->cg_slots)
+    gl_cg_prepare(ctx, p);
+  return p;
 }
 
-static void draw_arrays(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint base_instance)
+static void draw_arrays(GLenum mode, GLint first, GLsizei count,
+                        GLsizei instances, GLuint base_instance)
 {
-    GL_CONTEXT_OR_RETURN();
-    if (first < 0 || count < 0 || instances < 0) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return;
-    }
-    if (!gl_draw_mode_valid(ctx, mode)) {
-        gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
-    if (!count || !instances)
-        return;
-    if (gl_lines_wanted(ctx, mode)) {
-        gl_lines_draw_arrays(ctx, mode, first, count);
-        return;
-    }
-    gl_device_lock();
-    GlVertexInput in;
-    GlProgram *p = begin_draw(ctx, &in, FALSE, mode);
-    if (!p) {
-        gl_device_unlock();
-        return;
-    }
-    DrawRange r = {(uint32_t)first, (uint32_t)count, (uint32_t)instances, base_instance, 0};
-    BOOL copy = needs_copy(&in);
-    if (copy)
-        r.rebase = r.first;
-    Source src[MIME_GPU_MAX_ATTRIBS];
-    if (!setup_vertices(ctx, p, &in, &r, src)) {
-        gl_device_unlock();
-        return;
-    }
-    if (!prepare(ctx, p, &in, src)) {
-        gl_device_unlock();
-        return;
-    }
-    uint32_t start = copy ? 0 : r.first;
-    if (needs_conversion(mode, in.flat)) {
-        GlMem idx;
-        uint32_t n, prim;
-        if (convert_primitive(mode, in.flat, nullptr, 0, start, r.count, &idx, &n, &prim)) {
-            MimeGpuDrawIndexed *d = gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
-            d->primitive = prim;
-            d->count = n;
-            d->index_type = 1;
-            d->instances = r.instances;
-            d->base_instance = base_instance;
-            d->indices = gl_mem(&idx);
-        }
-    } else {
-        MimeGpuDraw *d = gl_emit(MIME_GPU_DRAW, sizeof(MimeGpuDraw));
-        d->primitive = mtl_primitive(mode);
-        d->first = start;
-        d->count = r.count;
-        d->instances = r.instances;
-        d->base_instance = base_instance;
-    }
+  GL_CONTEXT_OR_RETURN();
+  if (first < 0 || count < 0 || instances < 0) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  if (!gl_draw_mode_valid(ctx, mode)) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+  if (!count || !instances)
+    return;
+  if (gl_lines_wanted(ctx, mode)) {
+    gl_lines_draw_arrays(ctx, mode, first, count);
+    return;
+  }
+  gl_device_lock();
+  GlVertexInput in;
+  GlProgram *p = begin_draw(ctx, &in, FALSE, mode);
+  if (!p) {
     gl_device_unlock();
+    return;
+  }
+  DrawRange r = {(uint32_t)first, (uint32_t)count, (uint32_t)instances,
+                 base_instance, 0};
+  BOOL bound = reuse_vertices(ctx, p, &in);
+  BOOL copy = !bound && prepare_copies(ctx, &in);
+  if (copy)
+    r.rebase = r.first;
+  Source src[MIME_GPU_MAX_ATTRIBS];
+  if ((!bound && !setup_vertices(ctx, p, &in, &r, src)) ||
+      !prepare(ctx, p, &in, bound ? nullptr : src)) {
+    gl_device_unlock();
+    return;
+  }
+  uint32_t start = copy ? 0 : r.first;
+  if (needs_conversion(mode, in.order)) {
+    GlMem idx;
+    uint32_t n, prim;
+    if (convert_primitive(mode, in.order, nullptr, 0, start, r.count, &idx, &n,
+                          &prim)) {
+      MimeGpuDrawIndexed *d =
+          gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
+      d->primitive = prim;
+      d->count = n;
+      d->index_type = 1;
+      d->instances = r.instances;
+      d->base_instance = base_instance;
+      d->indices = gl_mem(&idx);
+    }
+  }
+  else {
+    MimeGpuDraw *d = gl_emit(MIME_GPU_DRAW, sizeof(MimeGpuDraw));
+    d->primitive = mtl_primitive(mode);
+    d->first = start;
+    d->count = r.count;
+    d->instances = r.instances;
+    d->base_instance = base_instance;
+  }
+  gl_device_unlock();
 }
 
 GLAPI void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
@@ -1440,10 +1659,170 @@ GLAPI void APIENTRY glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, 
     draw_arrays(mode, first, count, instances, base_instance);
 }
 
-GLAPI void APIENTRY glMultiDrawArrays(GLenum mode, const GLint *first, const GLsizei *count, GLsizei n)
+typedef struct DrawArraysCommand {
+  GLuint count, instances, first, base_instance;
+} DrawArraysCommand;
+
+typedef struct DrawElementsCommand {
+  GLuint count, instances, first_index;
+  GLint base_vertex;
+  GLuint base_instance;
+} DrawElementsCommand;
+
+typedef struct DrawList {
+  const GLint *first, *base;
+  const GLsizei *count;
+  const void *const *indices;
+  GlBuffer *commands, *parameter;
+  uint64_t offset, parameter_offset;
+  uint32_t stride;
+} DrawList;
+
+static BOOL upload_draws(GlMem *mem, const DrawList *list, uint32_t n,
+                         uint32_t size, uint32_t stride)
 {
+  if (!gl_stream_alloc((uint64_t)n * stride, 16, mem))
+    return FALSE;
+  if (size) {
+    DrawElementsCommand *cmd = (DrawElementsCommand *)mem->ptr;
+    for (uint32_t i = 0; i < n; i++) {
+      cmd[i].count = list->count[i];
+      cmd[i].instances = 1;
+      cmd[i].first_index = (uint32_t)(ULONG_PTR)list->indices[i] / size;
+      cmd[i].base_vertex = list->base ? list->base[i] : 0;
+      cmd[i].base_instance = 0;
+    }
+  }
+  else {
+    DrawArraysCommand *cmd = (DrawArraysCommand *)mem->ptr;
+    for (uint32_t i = 0; i < n; i++)
+      cmd[i] = (DrawArraysCommand){list->count[i], 1, list->first[i], 0};
+  }
+  return TRUE;
+}
+
+static MimeGpuMem draw_source(GlBuffer *b, uint64_t offset)
+{
+  b->last_use = gl_batch_fence();
+  MimeGpuMem mem = gl_mem(&b->mem);
+  mem.offset += offset;
+  return mem;
+}
+
+/* Indirect draws use the same command layout in OpenGL and Vulkan.
+ * Layouts that need client data still need per-draw vertex ranges. */
+static BOOL draw_list(GlContext *ctx, GLenum mode, GLenum type, GLsizei n,
+                      const DrawList *list)
+{
+  if (n <= 0 || !ctx->current_program ||
+      !gl_host_has(MIME_GPU_FEATURE_INDIRECT) ||
+      (uint32_t)n > GlDev.hdr->max_draws || !gl_draw_mode_valid(ctx, mode) ||
+      needs_conversion(mode, INDEX_KEEP) ||
+      (ctx->st.xfb && ctx->st.xfb->active))
+    return FALSE;
+  uint32_t stride = type ? sizeof(DrawElementsCommand) :
+                           sizeof(DrawArraysCommand);
+  if (list->commands) {
+    if (list->stride < stride)
+      return FALSE;
+    stride = list->stride;
+  }
+  else if (n < 16 || (uint64_t)n * stride > MIME_GPU_MAX_BLOCK_SIZE) {
+    return FALSE;
+  }
+
+  GlBuffer *eb = nullptr;
+  uint32_t size = 0;
+  if (type) {
+    if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)
+      return FALSE;
+    eb = gl_buffer(ctx, ctx->vao->element_buffer);
+    if (!eb || !eb->mem.ptr)
+      return FALSE;
+    size = type == GL_UNSIGNED_SHORT ? 2 : 4;
+  }
+  if (!list->commands) {
+    for (GLsizei i = 0; i < n; i++) {
+      if (list->count[i] < 0 || (!eb && list->first[i] < 0))
+        return FALSE;
+      if (eb) {
+        uint64_t off = (ULONG_PTR)list->indices[i];
+        if ((off & (size - 1)) || off > eb->size ||
+            (uint64_t)list->count[i] * size > eb->size - off)
+          return FALSE;
+      }
+    }
+  }
+
+  gl_device_lock();
+  GlVertexInput in;
+  GlProgram *p = begin_draw(ctx, &in, FALSE, mode);
+  if (!p)
+    goto done;
+  if (needs_conversion(mode, in.order))
+    goto fallback;
+  BOOL local = list->commands && gl_buffer_staged(list->commands) &&
+               (!eb || !gl_buffer_staged(eb)) && !p->storage_count &&
+               !p->block_count && !p->counter_buffer_count && !p->samplers &&
+               !p->images;
+  for (uint32_t m = in.mask; m; m &= m - 1) {
+    const GlVertexAttrib *a = &in.attribs[__builtin_ctz(m)];
+    if (!a->enabled || !direct_attrib(a) || a->divisor > 1)
+      goto fallback;
+    if (local) {
+      GlBuffer *b = gl_buffer(ctx, a->buffer);
+      if (!b || gl_buffer_staged(b))
+        local = FALSE;
+    }
+  }
+
+  DrawRange range = {.instances = 1};
+  Source src[MIME_GPU_MAX_ATTRIBS];
+  BOOL bound = reuse_vertices(ctx, p, &in);
+  if ((!bound && !setup_vertices(ctx, p, &in, &range, src)) ||
+      !prepare(ctx, p, &in, bound ? nullptr : src))
+    goto done;
+
+  GlMem upload;
+  if (!list->commands && !upload_draws(&upload, list, n, size, stride))
+    goto fallback;
+  MimeGpuMem mem = {};
+  if (eb)
+    mem = geometry(eb, gl_batch_fence());
+
+  MimeGpuDrawIndirect *d = gl_emit(MIME_GPU_DRAW_INDIRECT, sizeof(*d));
+  d->primitive = mtl_primitive(mode);
+  d->count = n;
+  d->stride = stride;
+  d->local = local;
+  d->commands = list->commands ? draw_source(list->commands, list->offset)
+                               : gl_mem(&upload);
+  if (eb) {
+    d->indices = mem;
+    d->index_size = size;
+    d->index_bytes = (uint32_t)eb->size;
+  }
+  if (list->parameter) {
+    d->counted = TRUE;
+    d->parameter = draw_source(list->parameter, list->parameter_offset);
+  }
+
+done:
+  gl_device_unlock();
+  return TRUE;
+fallback:
+  gl_device_unlock();
+  return FALSE;
+}
+
+GLAPI void APIENTRY glMultiDrawArrays(GLenum mode, const GLint *first,
+                                      const GLsizei *count, GLsizei n)
+{
+  GL_CONTEXT_OR_RETURN();
+  DrawList list = {.first = first, .count = count};
+  if (!draw_list(ctx, mode, 0, n, &list))
     for (GLsizei i = 0; i < n; i++)
-        draw_arrays(mode, first[i], count[i], 1, 0);
+      draw_arrays(mode, first[i], count[i], 1, 0);
 }
 
 static uint32_t index_size(GLenum type)
@@ -1451,121 +1830,136 @@ static uint32_t index_size(GLenum type)
     return type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
 }
 
-static void draw_elements(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances,
+static void draw_elements(GLenum mode, GLsizei count, GLenum type,
+                          const void *indices, GLsizei instances,
                           GLint base_vertex, GLuint base_instance)
 {
-    GL_CONTEXT_OR_RETURN();
-    if (count < 0 || instances < 0) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return;
-    }
-    if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
-        gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
-    if (!gl_draw_mode_valid(ctx, mode)) {
-        gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
-    if (!count || !instances)
-        return;
-    if (gl_lines_wanted(ctx, mode)) {
-        gl_lines_draw_elements(ctx, mode, count, type, indices, base_vertex);
-        return;
-    }
-    gl_device_lock();
-    GlVertexInput in;
-    GlProgram *p = begin_draw(ctx, &in, FALSE, mode);
-    if (!p) {
-        gl_device_unlock();
-        return;
-    }
-    /* the indices, as memory the cpu reads and maybe the gpu too. */
-    GlBuffer *eb = ctx->vao->element_buffer ? gl_buffer(ctx, ctx->vao->element_buffer) : nullptr;
-    const uint8_t *data;
-    if (eb) {
-        if (!eb->mem.ptr || (uint64_t)(ULONG_PTR)indices + (uint64_t)count * index_size(type) > eb->size) {
-            gl_device_unlock();
-            return;
-        }
-        data = eb->mem.ptr + (ULONG_PTR)indices;
-    } else {
-        data = indices;
-        if (!data) {
-            gl_device_unlock();
-            return;
-        }
-    }
-
-    DrawRange r = {0, 0, (uint32_t)instances, base_instance, 0};
-    BOOL copy = needs_copy(&in);
-    if (copy) {
-        uint32_t lo = 0xFFFFFFFF, hi = 0;
-        for (GLsizei i = 0; i < count; i++) {
-            uint32_t v = read_index(data, type, (uint32_t)i);
-            if ((type == GL_UNSIGNED_SHORT && v == 0xFFFF) || v == 0xFFFFFFFF)
-                continue;
-            lo = v < lo ? v : lo;
-            hi = v > hi ? v : hi;
-        }
-        if (lo > hi) {
-            gl_device_unlock();
-            return;
-        }
-        r.first = (uint32_t)((int64_t)lo + base_vertex);
-        r.count = hi - lo + 1;
-        r.rebase = r.first;
-    }
-    Source src[MIME_GPU_MAX_ATTRIBS];
-    if (!setup_vertices(ctx, p, &in, &r, src)) {
-        gl_device_unlock();
-        return;
-    }
-    if (!prepare(ctx, p, &in, src)) {
-        gl_device_unlock();
-        return;
-    }
-
-    MimeGpuMem mem;
-    uint32_t n = (uint32_t)count, itype, prim = mtl_primitive(mode);
-    if (needs_conversion(mode, in.flat)) {
-        GlMem idx;
-        if (!convert_primitive(mode, in.flat, data, type, 0, (uint32_t)count, &idx, &n, &prim)) {
-            gl_device_unlock();
-            return;
-        }
-        mem = gl_mem(&idx);
-        itype = 1;
-    } else if (type == GL_UNSIGNED_BYTE || !eb || ((ULONG_PTR)indices & 3)) {
-        /* bytes become shorts; client indices go to the stream. */
-        uint32_t size = type == GL_UNSIGNED_INT ? 4 : 2;
-        GlMem idx;
-        if (!gl_stream_alloc((uint64_t)count * size, 16, &idx)) {
-            gl_device_unlock();
-            return;
-        }
-        if (type == GL_UNSIGNED_BYTE)
-            for (GLsizei i = 0; i < count; i++)
-                ((uint16_t *)idx.ptr)[i] = data[i] == 0xFF ? 0xFF : data[i];
-        else
-            memcpy(idx.ptr, data, (SIZE_T)count * size);
-        mem = gl_mem(&idx);
-        itype = size == 4;
-    } else {
-        mem = gl_mem(&eb->mem);
-        mem.offset += (ULONG_PTR)indices;
-        eb->last_use = gl_batch_fence();
-        itype = type == GL_UNSIGNED_INT;
-    }
-    MimeGpuDrawIndexed *d = gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
-    d->primitive = prim;
-    d->count = n;
-    d->index_type = itype;
-    d->instances = r.instances;
-    d->base_vertex = (int32_t)((int64_t)base_vertex - (int64_t)r.rebase);
-    d->base_instance = base_instance;
-    d->indices = mem;
+  GL_CONTEXT_OR_RETURN();
+  if (count < 0 || instances < 0) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT &&
+      type != GL_UNSIGNED_INT) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+  if (!gl_draw_mode_valid(ctx, mode)) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+  if (!count || !instances)
+    return;
+  if (gl_lines_wanted(ctx, mode)) {
+    gl_lines_draw_elements(ctx, mode, count, type, indices, base_vertex);
+    return;
+  }
+  gl_device_lock();
+  GlVertexInput in;
+  GlProgram *p = begin_draw(ctx, &in, FALSE, mode);
+  if (!p) {
     gl_device_unlock();
+    return;
+  }
+  /* the indices, as memory the cpu reads and maybe the gpu too. */
+  GlBuffer *eb = ctx->vao->element_buffer
+                     ? gl_buffer(ctx, ctx->vao->element_buffer)
+                     : nullptr;
+  const uint8_t *data;
+  if (eb) {
+    if (!eb->mem.ptr ||
+        (uint64_t)(ULONG_PTR)indices + (uint64_t)count * index_size(type) >
+            eb->size) {
+      gl_device_unlock();
+      return;
+    }
+    data = eb->mem.ptr + (ULONG_PTR)indices;
+  }
+  else {
+    data = indices;
+    if (!data) {
+      gl_device_unlock();
+      return;
+    }
+  }
+
+  BOOL convert = needs_conversion(mode, in.order);
+  BOOL stream = type == GL_UNSIGNED_BYTE || !eb || ((ULONG_PTR)indices & 3);
+  if (eb && (convert || stream))
+    gl_buffer_read_ready(eb);
+
+  DrawRange r = {0, 0, (uint32_t)instances, base_instance, 0};
+  BOOL bound = reuse_vertices(ctx, p, &in);
+  BOOL copy = !bound && prepare_copies(ctx, &in);
+  if (copy) {
+    if (eb)
+      gl_buffer_read_ready(eb);
+    uint32_t lo = 0xFFFFFFFF, hi = 0;
+    for (GLsizei i = 0; i < count; i++) {
+      uint32_t v = read_index(data, type, (uint32_t)i);
+      if ((type == GL_UNSIGNED_SHORT && v == 0xFFFF) || v == 0xFFFFFFFF)
+        continue;
+      lo = v < lo ? v : lo;
+      hi = v > hi ? v : hi;
+    }
+    if (lo > hi) {
+      gl_device_unlock();
+      return;
+    }
+    r.first = (uint32_t)((int64_t)lo + base_vertex);
+    r.count = hi - lo + 1;
+    r.rebase = r.first;
+  }
+  Source src[MIME_GPU_MAX_ATTRIBS];
+  if ((!bound && !setup_vertices(ctx, p, &in, &r, src)) ||
+      !prepare(ctx, p, &in, bound ? nullptr : src)) {
+    gl_device_unlock();
+    return;
+  }
+
+  MimeGpuMem mem;
+  uint32_t n = (uint32_t)count, itype, prim = mtl_primitive(mode);
+  if (convert) {
+    GlMem idx;
+    if (!convert_primitive(mode, in.order, data, type, 0, (uint32_t)count, &idx,
+                           &n, &prim)) {
+      gl_device_unlock();
+      return;
+    }
+    mem = gl_mem(&idx);
+    itype = 1;
+  }
+  else if (stream) {
+    /* bytes become shorts; client indices go to the stream. */
+    uint32_t size = type == GL_UNSIGNED_INT ? 4 : 2;
+    GlMem idx;
+    if (!gl_stream_alloc((uint64_t)count * size, 16, &idx)) {
+      gl_device_unlock();
+      return;
+    }
+    if (type == GL_UNSIGNED_BYTE)
+      for (GLsizei i = 0; i < count; i++)
+        ((uint16_t *)idx.ptr)[i] = data[i] == 0xFF ? 0xFF : data[i];
+    else
+      memcpy(idx.ptr, data, (SIZE_T)count * size);
+    mem = gl_mem(&idx);
+    itype = size == 4;
+  }
+  else {
+    mem = geometry(eb, gl_batch_fence());
+    mem.offset += (ULONG_PTR)indices;
+    itype = type == GL_UNSIGNED_INT;
+  }
+  MimeGpuDrawIndexed *d =
+      gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
+  d->primitive = prim;
+  d->count = n;
+  d->index_type = itype;
+  d->instances = r.instances;
+  d->base_vertex = (int32_t)((int64_t)base_vertex - (int64_t)r.rebase);
+  d->base_instance = base_instance;
+  d->indices = mem;
+  gl_device_unlock();
 }
 
 GLAPI void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
@@ -1603,11 +1997,15 @@ GLAPI void APIENTRY glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count
     draw_elements(mode, count, type, indices, instances, base_vertex, 0);
 }
 
-GLAPI void APIENTRY glMultiDrawElements(GLenum mode, const GLsizei *count, GLenum type, const void *const *indices,
+GLAPI void APIENTRY glMultiDrawElements(GLenum mode, const GLsizei *count,
+                                        GLenum type, const void *const *indices,
                                         GLsizei n)
 {
+  GL_CONTEXT_OR_RETURN();
+  DrawList list = {.count = count, .indices = indices};
+  if (!type || !draw_list(ctx, mode, type, n, &list))
     for (GLsizei i = 0; i < n; i++)
-        draw_elements(mode, count[i], type, indices[i], 1, 0, 0);
+      draw_elements(mode, count[i], type, indices[i], 1, 0, 0);
 }
 
 GLAPI void APIENTRY glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void *indices,
@@ -1623,135 +2021,143 @@ GLAPI void APIENTRY glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, G
     draw_elements(mode, count, type, indices, instances, base_vertex, base_instance);
 }
 
-GLAPI void APIENTRY glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei *count, GLenum type,
-                                                  const void *const *indices, GLsizei n, const GLint *base_vertex)
+GLAPI void APIENTRY glMultiDrawElementsBaseVertex(
+    GLenum mode, const GLsizei *count, GLenum type, const void *const *indices,
+    GLsizei n, const GLint *base_vertex)
 {
+  GL_CONTEXT_OR_RETURN();
+  DrawList list = {.count = count, .indices = indices, .base = base_vertex};
+  if (!type || !draw_list(ctx, mode, type, n, &list))
     for (GLsizei i = 0; i < n; i++)
-        draw_elements(mode, count[i], type, indices[i], 1, base_vertex[i], 0);
+      draw_elements(mode, count[i], type, indices[i], 1, base_vertex[i], 0);
 }
 
 /* ---------------------------------------------------------------- indirect draws */
 
-/*
- * the commands are read here, once the gpu is done with a buffer a shader wrote, and become direct draws. the host needs
- * nothing for them, and a buffer written by a shader costs a wait.
- */
-typedef struct DrawArraysCommand {
-    GLuint count, instances, first, base_instance;
-} DrawArraysCommand;
-
-typedef struct DrawElementsCommand {
-    GLuint count, instances, first_index;
-    GLint base_vertex;
-    GLuint base_instance;
-} DrawElementsCommand;
-
-static GlBuffer *indirect_buffer(GlContext *ctx, GLintptr offset, GLsizei stride, GLsizei count, uint32_t size)
+static void indirect_draw(GlContext *ctx, GLenum mode, GLenum type,
+                          GLintptr offset, GLsizei n, GLsizei stride,
+                          BOOL counted, GLintptr parameter)
 {
-    GlBuffer *b = gl_buffer(ctx, ctx->draw_indirect_buffer);
-    if (!b || !b->mem.ptr) {
-        gl_error(ctx, GL_INVALID_OPERATION);
-        return nullptr;
+  GlBuffer *b = gl_buffer(ctx, ctx->draw_indirect_buffer);
+  GlBuffer *p = counted ? gl_buffer(ctx, ctx->parameter_buffer) : nullptr;
+  if (!b || !b->mem.ptr || (counted && (!p || !p->mem.ptr))) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return;
+  }
+  if (offset < 0 || (offset & 3) || stride < 0 || (stride & 3) || n < 0 ||
+      (p && (parameter < 0 || (parameter & 3) ||
+             (uint64_t)parameter + 4 > p->size))) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  if (!n)
+    return;
+
+  uint32_t size = type ? sizeof(DrawElementsCommand) :
+                         sizeof(DrawArraysCommand);
+  uint32_t step = stride ? (uint32_t)stride : size;
+  uint64_t end = (uint64_t)offset + (uint64_t)(n - 1) * step + size;
+  if (end <= b->size && (!p || gl_host_has(MIME_GPU_FEATURE_INDIRECT_COUNT))) {
+    DrawList list = {
+      .commands = b, .parameter = p, .stride = step,
+      .offset = offset, .parameter_offset = parameter
+    };
+    if (draw_list(ctx, mode, type, n, &list))
+      return;
+  }
+
+  /* Vulkan validates the maximum count. A shorter buffer can still fit
+   * the actual count read from the OpenGL parameter buffer. */
+  if (p) {
+    gl_buffer_read_ready(p);
+    GLuint actual;
+    memcpy(&actual, p->mem.ptr + parameter, sizeof(actual));
+    if (actual < (GLuint)n)
+      n = (GLsizei)actual;
+    if (!n)
+      return;
+    end = (uint64_t)offset + (uint64_t)(n - 1) * step + size;
+  }
+  if (end > b->size) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return;
+  }
+  gl_buffer_read_ready(b);
+  for (GLsizei i = 0; i < n; i++) {
+    const uint8_t *at = b->mem.ptr + offset + (uint64_t)i * step;
+    if (type) {
+      DrawElementsCommand c;
+      memcpy(&c, at, sizeof(c));
+      ULONG_PTR first = (ULONG_PTR)c.first_index * index_size(type);
+      draw_elements(mode, (GLsizei)c.count, type, (const void *)first,
+                    (GLsizei)c.instances, c.base_vertex, c.base_instance);
     }
-    if (offset < 0 || (offset & 3) || stride < 0 || (stride & 3) || count < 0) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return nullptr;
+    else {
+      DrawArraysCommand c;
+      memcpy(&c, at, sizeof(c));
+      draw_arrays(mode, (GLint)c.first, (GLsizei)c.count, (GLsizei)c.instances,
+                  c.base_instance);
     }
-    uint32_t step = stride ? (uint32_t)stride : size;
-    if (count && (uint64_t)offset + (uint64_t)(count - 1) * step + size > b->size) {
-        gl_error(ctx, GL_INVALID_OPERATION);
-        return nullptr;
-    }
-    gl_buffer_read_ready(b);
-    return b;
+  }
 }
 
-static void indirect_arrays(GlContext *ctx, GLenum mode, GLintptr offset, GLsizei count, GLsizei stride)
+static void indirect_elements(GlContext *ctx, GLenum mode, GLenum type,
+                              GLintptr offset, GLsizei n, GLsizei stride,
+                              BOOL counted, GLintptr parameter)
 {
-    GlBuffer *b = indirect_buffer(ctx, offset, stride, count, sizeof(DrawArraysCommand));
-    if (!b)
-        return;
-    uint32_t step = stride ? (uint32_t)stride : sizeof(DrawArraysCommand);
-    for (GLsizei i = 0; i < count; i++) {
-        DrawArraysCommand c;
-        memcpy(&c, b->mem.ptr + offset + (uint64_t)i * step, sizeof(c));
-        draw_arrays(mode, (GLint)c.first, (GLsizei)c.count, (GLsizei)c.instances, c.base_instance);
-    }
-}
-
-static void indirect_elements(GlContext *ctx, GLenum mode, GLenum type, GLintptr offset, GLsizei count, GLsizei stride)
-{
-    if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
-        gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
-    GlBuffer *b = indirect_buffer(ctx, offset, stride, count, sizeof(DrawElementsCommand));
-    if (!b)
-        return;
-    uint32_t step = stride ? (uint32_t)stride : sizeof(DrawElementsCommand);
-    for (GLsizei i = 0; i < count; i++) {
-        DrawElementsCommand c;
-        memcpy(&c, b->mem.ptr + offset + (uint64_t)i * step, sizeof(c));
-        draw_elements(mode, (GLsizei)c.count, type, (const void *)(ULONG_PTR)((uint64_t)c.first_index * index_size(type)),
-                      (GLsizei)c.instances, c.base_vertex, c.base_instance);
-    }
+  if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT &&
+      type != GL_UNSIGNED_INT) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+  indirect_draw(ctx, mode, type, offset, n, stride, counted, parameter);
 }
 
 GLAPI void APIENTRY glDrawArraysIndirect(GLenum mode, const void *indirect)
 {
-    GL_CONTEXT_OR_RETURN();
-    indirect_arrays(ctx, mode, (GLintptr)indirect, 1, 0);
+  GL_CONTEXT_OR_RETURN();
+  indirect_draw(ctx, mode, 0, (GLintptr)indirect, 1, 0, FALSE, 0);
 }
 
-GLAPI void APIENTRY glDrawElementsIndirect(GLenum mode, GLenum type, const void *indirect)
+GLAPI void APIENTRY glDrawElementsIndirect(GLenum mode, GLenum type,
+                                          const void *indirect)
 {
-    GL_CONTEXT_OR_RETURN();
-    indirect_elements(ctx, mode, type, (GLintptr)indirect, 1, 0);
+  GL_CONTEXT_OR_RETURN();
+  indirect_elements(ctx, mode, type, (GLintptr)indirect, 1, 0, FALSE, 0);
 }
 
-GLAPI void APIENTRY glMultiDrawArraysIndirect(GLenum mode, const void *indirect, GLsizei count, GLsizei stride)
+GLAPI void APIENTRY glMultiDrawArraysIndirect(GLenum mode, const void *indirect,
+                                              GLsizei count, GLsizei stride)
 {
-    GL_CONTEXT_OR_RETURN();
-    indirect_arrays(ctx, mode, (GLintptr)indirect, count, stride);
+  GL_CONTEXT_OR_RETURN();
+  indirect_draw(ctx, mode, 0, (GLintptr)indirect, count, stride, FALSE, 0);
 }
 
-GLAPI void APIENTRY glMultiDrawElementsIndirect(GLenum mode, GLenum type, const void *indirect, GLsizei count,
-                                                GLsizei stride)
+GLAPI void APIENTRY glMultiDrawElementsIndirect(
+    GLenum mode, GLenum type, const void *indirect, GLsizei count,
+    GLsizei stride)
 {
-    GL_CONTEXT_OR_RETURN();
-    indirect_elements(ctx, mode, type, (GLintptr)indirect, count, stride);
+  GL_CONTEXT_OR_RETURN();
+  indirect_elements(ctx, mode, type, (GLintptr)indirect, count, stride,
+                    FALSE, 0);
 }
 
-/* the count the parameter buffer holds at offset, capped by maxdrawcount. */
-static GLsizei parameter_count(GlContext *ctx, GLintptr offset, GLsizei max)
+GLAPI void APIENTRY glMultiDrawArraysIndirectCount(
+    GLenum mode, const void *indirect, GLintptr drawcount, GLsizei maxdrawcount,
+    GLsizei stride)
 {
-    GlBuffer *b = gl_buffer(ctx, ctx->parameter_buffer);
-    if (!b || !b->mem.ptr || offset < 0 || (offset & 3) || (uint64_t)offset + 4 > b->size) {
-        gl_error(ctx, !b ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
-        return -1;
-    }
-    gl_buffer_read_ready(b);
-    GLuint n;
-    memcpy(&n, b->mem.ptr + offset, sizeof(n));
-    return n < (GLuint)max ? (GLsizei)n : max;
+  GL_CONTEXT_OR_RETURN();
+  indirect_draw(ctx, mode, 0, (GLintptr)indirect, maxdrawcount, stride, TRUE,
+                drawcount);
 }
 
-GLAPI void APIENTRY glMultiDrawArraysIndirectCount(GLenum mode, const void *indirect, GLintptr drawcount,
-                                                   GLsizei maxdrawcount, GLsizei stride)
+GLAPI void APIENTRY glMultiDrawElementsIndirectCount(
+    GLenum mode, GLenum type, const void *indirect, GLintptr drawcount,
+    GLsizei maxdrawcount, GLsizei stride)
 {
-    GL_CONTEXT_OR_RETURN();
-    GLsizei n = parameter_count(ctx, drawcount, maxdrawcount);
-    if (n >= 0)
-        indirect_arrays(ctx, mode, (GLintptr)indirect, n, stride);
-}
-
-GLAPI void APIENTRY glMultiDrawElementsIndirectCount(GLenum mode, GLenum type, const void *indirect, GLintptr drawcount,
-                                                     GLsizei maxdrawcount, GLsizei stride)
-{
-    GL_CONTEXT_OR_RETURN();
-    GLsizei n = parameter_count(ctx, drawcount, maxdrawcount);
-    if (n >= 0)
-        indirect_elements(ctx, mode, type, (GLintptr)indirect, n, stride);
+  GL_CONTEXT_OR_RETURN();
+  indirect_elements(ctx, mode, type, (GLintptr)indirect, maxdrawcount, stride,
+                    TRUE, drawcount);
 }
 
 /* draws the vertices a transform feedback captured, as many as its byte counters say. */
@@ -1767,7 +2173,9 @@ void gl_draw_feedback(GlContext *ctx, GLenum mode, uint32_t object, uint32_t buf
     DrawRange r = {0, 0, (uint32_t)instances, 0, 0};
     Source src[MIME_GPU_MAX_ATTRIBS];
     /* the count is the host's to know, so nothing can be copied for it. */
-    if (needs_copy(&in) || !setup_vertices(ctx, p, &in, &r, src) || !prepare(ctx, p, &in, src)) {
+    if (prepare_copies(ctx, &in) ||
+        !setup_vertices(ctx, p, &in, &r, src) ||
+        !prepare(ctx, p, &in, src)) {
         gl_device_unlock();
         return;
     }
@@ -1837,18 +2245,22 @@ uint32_t gl_whole_primitives(GLenum mode, uint32_t count)
  * to 3. a program that reads the built-in inputs has them at the locations they alias, and gets the others from the current
  * values.
  */
-static void remap_stored(GlContext *ctx, GlProgram *p, Source *src)
+static uint32_t remap_stored(GlContext *ctx, GlProgram *p, Source *src)
 {
     Source stored[4];
     memcpy(stored, src, sizeof(stored));
     memset(src, 0, sizeof(Source) * MIME_GPU_MAX_ATTRIBS);
     static const uint8_t location[4] = {0, 3, 2, 8};
-    for (int i = 0; i < 4; i++)
-        if (p->attrib_mask >> location[i] & 1)
-            src[location[i]] = stored[i];
+    uint32_t mask = 0;
+    for (int i = 0; i < 4; i++) {
+      if (p->attrib_mask >> location[i] & 1) {
+        src[location[i]] = stored[i];
+        mask |= 1u << location[i];
+      }
+    }
     for (uint32_t m = p->attrib_mask, l; m; m &= m - 1) {
         l = (uint32_t)__builtin_ctz(m);
-        if (src[l].used)
+        if (mask >> l & 1)
             continue;
         GlMem mem;
         if (!gl_stream_alloc(16, 16, &mem))
@@ -1856,13 +2268,14 @@ static void remap_stored(GlContext *ctx, GlProgram *p, Source *src)
         GLfloat value[4];
         if (!gl_cg_current(ctx, l, value))
             for (int c = 0; c < 4; c++)
-                value[c] = ctx->generic[l][c];
+                value[c] = (GLfloat)ctx->generic[l][c];
         memcpy(mem.ptr, value, 16);
-        src[l].used = TRUE;
+        mask |= 1u << l;
         src[l].constant = TRUE;
         src[l].mem = gl_mem(&mem);
         src[l].format = 31;
     }
+    return mask;
 }
 
 /*
@@ -1876,7 +2289,6 @@ static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum 
     Source src[MIME_GPU_MAX_ATTRIBS];
     memset(src, 0, sizeof(src));
     for (int l = 0; l < 4; l++) {
-        src[l].used = TRUE;
         src[l].format = 31;
         if (l && !at[l]) {
             src[l].constant = TRUE;
@@ -1890,19 +2302,19 @@ static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum 
         src[l].stride = stride;
     }
     in->attribs = g_no_attribs;
-    if (p->cg_attribs)
-        remap_stored(ctx, p, src);
+    in->mask = p->cg_attribs ? remap_stored(ctx, p, src) : 0xf;
     if (!prepare(ctx, p, in, src))
         return;
-    if (needs_conversion(mode, in->flat)) {
+    if (needs_conversion(mode, in->order)) {
         GlMem idx = {};
         uint32_t n = 0, prim = 0;
         BOOL ok;
         if (batch) {
-            int slot = in->flat ? 1 : 0;
+            GlIndexOrder slot = in->order;
             if (!batch->idx[slot].size) {
                 GlMem temporary;
-                if (convert_primitive(mode, in->flat, nullptr, 0, 0, count, &temporary, &n, &prim) &&
+                if (convert_primitive(mode, slot, nullptr, 0, 0, count,
+                                      &temporary, &n, &prim) &&
                     gl_heap_alloc((uint64_t)n * 4, &batch->idx[slot])) {
                     memcpy(batch->idx[slot].ptr, temporary.ptr, (size_t)n * 4);
                     batch->idx_count[slot] = n;
@@ -1914,7 +2326,8 @@ static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum 
             n = batch->idx_count[slot];
             prim = batch->idx_prim[slot];
         } else {
-            ok = convert_primitive(mode, in->flat, nullptr, 0, 0, count, &idx, &n, &prim);
+            ok = convert_primitive(mode, in->order, nullptr, 0, 0, count,
+                                   &idx, &n, &prim);
         }
         if (ok) {
             MimeGpuDrawIndexed *d = gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
@@ -2036,8 +2449,8 @@ void gl_batch_free(GlDlBatch *b)
     if (!b)
         return;
     gl_heap_free(&b->vb, b->last_use);
-    gl_heap_free(&b->idx[0], b->last_use);
-    gl_heap_free(&b->idx[1], b->last_use);
+    for (unsigned i = 0; i < INDEX_ORDERS; i++)
+      gl_heap_free(&b->idx[i], b->last_use);
     gl_free(b->cpu);
     gl_free(b);
 }

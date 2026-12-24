@@ -29,10 +29,8 @@ typedef struct MIME_DXGI_VULKAN {
 #define MIME_VK_MAX_QUEUES 16
 #define MIME_VK_PROFILE_BYTES 1024
 
-/*
- * an adapter's vulkan device, shared by the process's direct3d 11 and 12 devices since the host serves one per
- * process. the first caller creates it with its queue family, the last release destroys it.
- */
+/* The first D3D11 or D3D12 caller creates the adapter's Vulkan device.
+ * The last release destroys it. */
 typedef struct MIME_DXGI_SHARED_VK {
     void *Device;
     void *GetDeviceProcAddr;

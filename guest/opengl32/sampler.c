@@ -39,7 +39,7 @@ uint32_t gl_unit_sampler(GlContext *ctx, GLuint unit, GlTexture *t)
     GlSamplerObject *s = unit < 32 && ctx->sampler_units[unit] ? sampler_of(ctx, ctx->sampler_units[unit]) : nullptr;
     if (!s)
         return gl_texture_sampler(t);
-    return gl_sampler_state_id(&s->state, t->levels, t->base_level, t->max_level);
+    return gl_sampler_state_id(&s->state, t);
 }
 
 GLAPI void APIENTRY glGenSamplers(GLsizei count, GLuint *samplers)

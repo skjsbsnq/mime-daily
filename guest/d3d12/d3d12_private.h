@@ -294,9 +294,11 @@ typedef struct D12SharedImage {
     struct D12SharedImage *next;
     struct D12Heap *heap;
     UINT64 offset;
+    UINT64 size;
     D3D12_RESOURCE_DESC1 desc;
     VkImage image;
     LONG refs;
+    BOOL aliased;
     /* the views of every texture that shares the image, since games place a new one alike each frame. */
     SRWLOCK views_lock;
     struct D12ImageView *views;
@@ -321,6 +323,8 @@ void D12MemoryDestroy(D12Device *device);
 /* the heap buffer behind a gpu virtual address, and the offset in it. */
 BOOL D12AddressLookup(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer *buffer, VkDeviceSize *offset,
                       UINT64 *available);
+BOOL D12AddressLookupRange(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer *buffer,
+                           D3D12_GPU_VIRTUAL_ADDRESS *va_base, UINT64 *heap_size);
 void D12AddressAdd(D12Device *device, D12Heap *heap);
 void D12AddressRemove(D12Device *device, D12Heap *heap);
 
@@ -507,6 +511,7 @@ typedef struct D12DescriptorHeap {
     VkDeviceMemory memory;
     VkBuffer buffer;
     VkDeviceAddress address;
+    BOOL direct;
     /*
      * a staged heap's descriptor buffer is memory the cpu cannot map, as radv keeps descriptor buffers in memory
      * types that cannot take guest ram. the cpu writes a copy in guest ram and marks the pages it wrote for every
@@ -547,6 +552,9 @@ void D12CreateDsv(D12Device *device, D12Resource *resource, const D3D12_DEPTH_ST
 void D12CreateSampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 void D12CopyDescriptors(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src,
                         UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type);
+void D12CopyDescriptorsBatch(D12Device *device, UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_starts,
+                             const UINT *dst_sizes, UINT src_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_starts,
+                             const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type);
 const D12TargetView *D12TargetFrom(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE handle);
 const D12DescriptorInfo *D12DescriptorInfoFrom(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE handle);
 VkSampler D12Sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, const BYTE **descriptor);
@@ -692,6 +700,12 @@ typedef struct D12Fence {
     volatile UINT64 completed;
     /* the highest value a submission or the cpu signals, so waits up to it only wait for the gpu. */
     volatile UINT64 queued;
+    /* the highest value a gpu submission signals and the vulkan queue that signaled it. */
+    UINT64 gpu_queued;
+    UINT64 gpu_overflow;
+    VkQueue last_signal_queue;
+    UINT64 *gpu_signals;
+    UINT gpu_signal_count, gpu_signal_capacity;
     SRWLOCK lock;
     D12FenceWait *waits;
     UINT wait_count, wait_capacity;
@@ -764,6 +778,7 @@ VkResult D12QueueWaitIdle(D12Queue *queue);
  * Pass the returned list (even NULL) to Unlock so fence references are released outside the lock. */
 D12QueueOp *D12QueueLock(D12Queue *queue, BOOL need_serial);
 void D12QueueUnlock(D12Queue *queue, D12QueueOp *done);
+void D12QueueBindSparse(D12Queue *queue, VkBindSparseInfo *bind);
 void D12UpdateTileMappings(D12Queue *queue, D12Resource *resource, UINT region_count,
                            const D3D12_TILED_RESOURCE_COORDINATE *starts, const D3D12_TILE_REGION_SIZE *sizes,
                            struct D12Heap *heap, UINT range_count, const D3D12_TILE_RANGE_FLAGS *flags,
@@ -829,6 +844,11 @@ typedef struct D12RootState {
     BOOL sets_dirty;
 } D12RootState;
 
+typedef struct D12CopyRange {
+  VkBuffer buffer;
+  VkDeviceSize first, end;
+} D12CopyRange;
+
 typedef struct D12CommandList {
     ID3D12GraphicsCommandList10 iface;
     /* the ray tracing pipeline set, and the one bound. */
@@ -860,6 +880,8 @@ typedef struct D12CommandList {
     BOOL heaps_dirty;
     /* a copy, fill or clear was recorded since the last draw, dispatch or barrier the list made after one. */
     BOOL copied;
+    UINT copy_range_count;
+    D12CopyRange copy_ranges[16];
 
     /* the input assembler. */
     D3D_PRIMITIVE_TOPOLOGY topology;
@@ -868,12 +890,23 @@ typedef struct D12CommandList {
     D3D12_INDEX_BUFFER_VIEW ib;
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
     BOOL ib_dirty, vertex_input_dirty, topology_dirty;
+    BOOL dyn_topo_valid;
+    VkPrimitiveTopology dyn_topology;
+    VkBool32 dyn_prim_restart;
+    UINT dyn_patch_points;
+    struct {
+        D3D12_GPU_VIRTUAL_ADDRESS va_base;
+        D3D12_GPU_VIRTUAL_ADDRESS va_end;
+        VkBuffer buffer;
+    } addr_cache[4];
+    LONG addr_cache_gen;
+    UINT addr_cache_next;
 
     /* the rasterizer and output merger. */
     UINT viewport_count, scissor_count;
     VkViewport viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     VkRect2D scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-    BOOL viewports_dirty;
+    BOOL vp_dirty, sc_dirty;
     FLOAT blend_factor[4];
     UINT stencil_ref[2];
     FLOAT depth_bounds[2];
@@ -906,6 +939,10 @@ typedef struct D12CommandList {
     UINT written_count;
     BOOL gfx_uav_dirty;
     BOOL cs_uav_needs_gfx;
+    D12QueryHeap *q_heap;
+    UINT q_base;
+    UINT64 q_mask;
+    BOOL query_barrier_needed;
     /* deferred memory and image-reinit barriers coalesced across consecutive barrier/discard calls. */
     VkMemoryBarrier2 pending_mem;
     BOOL has_pending_mem;
@@ -949,6 +986,15 @@ typedef struct D12Garbage {
     UINT64 handle;
     VkObjectType type;
 } D12Garbage;
+
+#define D12_INIT_SLOTS 16
+
+typedef struct D12InitBatch {
+    VkCommandBuffer cmd;
+    UINT64 serial;
+    D12Garbage *garbage;
+    UINT garbage_count, garbage_capacity;
+} D12InitBatch;
 
 /* a typed buffer descriptor, keyed by address, range and format. */
 typedef struct D12TexelEntry {
@@ -1045,7 +1091,7 @@ struct D12Device {
     BOOL has_native16, has_waves, has_mesh;
     /* 64-bit atomics of typed views and of shared memory. */
     BOOL has_atomic64, has_shared_atomic64;
-    BOOL has_barycentrics, has_maintenance5, has_maintenance8, has_compute_derivatives, has_msaa_storage;
+    BOOL has_barycentrics, has_maintenance5, has_maintenance8, has_compute_derivatives, has_mesh_derivatives, has_msaa_storage;
     UINT inf_nan_widths;
     /* variable rate shading: the Direct3D tier, rate image tile size, 4 pixel wide rates, per viewport rates. */
     UINT vrs_tier, vrs_tile;
@@ -1089,6 +1135,7 @@ struct D12Device {
     SRWLOCK address_lock;
     D12Heap **address_heaps;
     UINT address_count, address_capacity;
+    volatile LONG address_gen;
     /* what null descriptors' records read, never written. */
     D12Allocation null_buffer;
     D3D12_GPU_VIRTUAL_ADDRESS null_address;
@@ -1123,35 +1170,41 @@ struct D12Device {
 
     /* fences waited on with events. the waiter thread serves them and waiter_wake wakes it. */
     SRWLOCK fence_lock;
+    CONDITION_VARIABLE waiter_cv;
     D12Fence *waiting_fences;
     struct FenceGroup *waiting_groups;
     HANDLE waiter;
     HANDLE waiter_wake;
     volatile LONG waiter_stop;
+    BOOL waiter_in_vk;
+    BOOL waiter_woke;
     DWORD waiter_id;
     BOOL *waiter_exit;
 
-    SRWLOCK garbage_lock;
-    D12Garbage *garbage;
-    UINT garbage_count, garbage_capacity;
-    /* what was released while the last batch of the device's commands recorded, kept until it ran. */
-    D12Garbage *retired;
-    UINT retired_count;
-
-    /* the device's own commands: initial clears of resources. */
+    /* the device's own commands: initial clears of resources, pooled so streaming does not stall on the gpu. */
     CRITICAL_SECTION init_lock;
+    VkQueue init_queue;
+    SRWLOCK *init_queue_lock;
     VkCommandPool init_pool;
-    VkCommandBuffer init_cmd;
+    D12InitBatch init_batches[D12_INIT_SLOTS];
+    D12Garbage *init_swept[D12_INIT_SLOTS];
+    UINT init_swept_counts[D12_INIT_SLOTS];
+    UINT init_swept_n;
+    UINT init_batch_count;
+    INT init_active;
+    INT init_last;
     /* a full barrier before every ExecuteCommandLists, since resources decay between them. */
     VkCommandBuffer boundary_cmd;
     BOOL init_recording;
     VkSemaphore init_timeline;
     UINT64 init_serial;
+    UINT64 init_completed;
 
     /* descriptor heaps whose cpu copy submissions upload, and the queue slots they upload for. */
     SRWLOCK staged_lock;
     D12DescriptorHeap *staged;
     UINT stage_slots;
+    volatile UINT staged_dirty_mask;
     VkSemaphore stage_timelines[D12_STAGE_SLOTS];
     /* released staged heaps whose memory waits for the queues' last uploads of it. */
     struct D12StagedGrave *graves;
@@ -1196,6 +1249,7 @@ HRESULT D12VkError(VkResult result);
 HRESULT D12DeviceFail(D12Device *device, HRESULT error);
 HRESULT D12DeviceStatus(D12Device *device, BOOL drain);
 HRESULT D12WaitTimeline(D12Device *device, VkSemaphore semaphore, UINT64 value);
+void D12DeviceLost(D12Device *device, VkResult r);
 void D12Defer(D12Device *device, VkObjectType type, UINT64 handle);
 /* runs the device's own commands before the next submission of any queue. */
 VkCommandBuffer D12InitCommands(D12Device *device);

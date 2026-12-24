@@ -229,6 +229,8 @@ void mvk_share_export_semaphore(MvkCall *call)
         VkExportMetalObjectsInfoEXT info = {VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, &event};
         export_objects(c->device, &info);
         result = event.mtlSharedEvent ? keep_object(id, event.mtlSharedEvent, false) : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (result == VK_SUCCESS)
+          mvk_mirror_refresh(c, semaphore);
     }
     mvk_put_u32(e, (uint32_t)result);
     mvk_reply_end(call);
@@ -412,6 +414,8 @@ void mvk_share_export_semaphore(MvkCall *call)
         result = fn.get_semaphore_fd(fn.device, &info, &fd);
         if (result == VK_SUCCESS)
             result = keep(id, fd, false);
+        if (result == VK_SUCCESS)
+          mvk_mirror_refresh(c, semaphore);
     }
     mvk_put_u32(e, (uint32_t)result);
     mvk_reply_end(call);

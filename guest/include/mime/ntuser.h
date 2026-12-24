@@ -453,6 +453,7 @@ enum {
 #define MIME_PAL_SETDIBCOLORTABLE 5
 
 /* NtGdiGetCharWidthW and NtGdiGetCharABCWidthsW flags. */
+#define MIME_GCW_INT 0x0002          /* INT widths, else FLOAT. */
 #define MIME_GCW_INDICES 0x0008      /* chars are glyph indices. */
 #define MIME_GCABCW_INDICES 0x0002   /* chars are glyph indices. */
 #define MIME_GCABCW_FLOAT 0x0100     /* the buffer receives ABCFLOAT values. */

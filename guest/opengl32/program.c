@@ -10,7 +10,7 @@
 
 #define INFO_CAPACITY (128u << 10)
 
-void shape_of(GLenum type, int *cols, int *rows, int *class);
+static void shape(GLenum type, int *cols, int *rows, int *class);
 enum { VALUES_INT = 0, VALUES_FLOAT = 1, VALUES_DOUBLE = 2 };
 static void put_uniform(GlContext *ctx, GlProgram *p, GLint location, GLsizei count, int n, const void *values, int kind);
 
@@ -221,6 +221,7 @@ static void free_reflection(GlProgram *p)
     gl_free(p->log);
     gl_program_free_stages(p);
     p->uniforms = nullptr;
+    p->images = p->samplers = nullptr;
     p->attribs = nullptr;
     p->ublock = nullptr;
     p->log = nullptr;
@@ -466,7 +467,7 @@ void gl_program_copy_uniforms(GlProgram *dst, const GlProgram *src)
                 memcpy(b->units, a->units, (SIZE_T)a->size * sizeof(GLint));
             } else if (!a->units && !b->units) {
                 int cols, rows, class;
-                shape_of(a->type, &cols, &rows, &class);
+                shape(a->type, &cols, &rows, &class);
                 uint32_t size = class == 2 ? 8 : 4;
                 uint32_t mstride = a->matrix_stride ? a->matrix_stride : (uint32_t)rows * size;
                 uint32_t extent = cols > 1 ? (uint32_t)(cols - 1) * mstride + (uint32_t)rows * size : (uint32_t)rows * size;
@@ -652,6 +653,7 @@ static void take_reflection(GlProgram *p)
     const uint8_t *base = p->info.ptr;
     const MimeGpuProgramInfo *info = (const MimeGpuProgramInfo *)base;
     p->link_status = info->status == 0;
+    p->flat_inputs = info->flat_inputs != 0;
     if (info->log_bytes)
         p->log = gl_strdup((const char *)base + info->log_offset);
     if (!p->link_status) {
@@ -675,13 +677,10 @@ static void take_reflection(GlProgram *p)
         x->type = a[i].gl_type;
         x->size = (GLint)a[i].array_size;
         x->location = (GLint)a[i].location;
-        BOOL mat = (x->type >= GL_FLOAT_MAT2 && x->type <= GL_FLOAT_MAT4) ||
-                   (x->type >= GL_FLOAT_MAT2x3 && x->type <= GL_FLOAT_MAT4x3);
-        x->slots = (mat ? (x->type == GL_FLOAT_MAT2 || x->type == GL_FLOAT_MAT2x3 || x->type == GL_FLOAT_MAT2x4 ? 2
-                           : x->type == GL_FLOAT_MAT3 || x->type == GL_FLOAT_MAT3x2 || x->type == GL_FLOAT_MAT3x4 ? 3
-                                                                                                                  : 4)
-                        : 1) *
-                   (uint32_t)x->size;
+        int cols, rows, kind;
+        shape(x->type, &cols, &rows, &kind);
+        x->slots = (uint32_t)cols * (uint32_t)x->size;
+        x->doubles = kind == VALUES_DOUBLE ? (uint8_t)rows : 0;
         for (uint32_t s = 0; s < x->slots && x->location + s < MIME_GPU_MAX_ATTRIBS; s++)
             p->attrib_mask |= 1u << (x->location + s);
     }
@@ -716,6 +715,15 @@ static void take_reflection(GlProgram *p)
             for (GLint e = 0; x->units && x->binding >= 0 && e < x->size; e++)
                 x->units[e] = x->binding + e;
         }
+    }
+    /* Walk just the image or sampler uniforms on each draw. */
+    for (uint32_t i = p->uniform_count; i; i--) {
+      GlUniform *x = &p->uniforms[i - 1];
+      if (!x->units)
+        continue;
+      GlUniform **head = gl_is_image_type(x->type) ? &p->images : &p->samplers;
+      x->next = *head;
+      *head = x;
     }
     p->local_size[0] = info->local_size[0];
     p->local_size[1] = info->local_size[1];
@@ -1146,7 +1154,6 @@ static GlUniform *lookup(GlContext *ctx, GlProgram *p, GLint location, GLint *el
 }
 
 /* columns and rows of a uniform type and the class of its components: 0 integer, 1 float, 2 double. */
-void shape_of(GLenum type, int *cols, int *rows, int *class);
 static void shape(GLenum type, int *cols, int *rows, int *class)
 {
     *cols = 1;
@@ -1255,11 +1262,6 @@ static void shape(GLenum type, int *cols, int *rows, int *class)
         *class = 2;
 }
 
-void shape_of(GLenum type, int *cols, int *rows, int *class)
-{
-    shape(type, cols, rows, class);
-}
-
 /* the program a glUniform call without a program name writes: the one in use, else the active one of the pipeline. */
 static GlProgram *uniform_program(GlContext *ctx)
 {
@@ -1275,49 +1277,62 @@ static double value_at(const void *values, int kind, SIZE_T i)
                                   : (double)((const int *)values)[i];
 }
 
-/* writes count elements of n components each; samplers take units. */
-static void put_uniform(GlContext *ctx, GlProgram *p, GLint location, GLsizei count, int n, const void *values, int kind)
+static void put_uniform(GlContext *ctx, GlProgram *p, GLint location,
+                        GLsizei count, int n, const void *values, int kind)
 {
-    GLint element;
-    GlUniform *u = lookup(ctx, p, location, &element);
-    if (!u)
-        return;
-    if (count > u->size - element)
-        count = u->size - element;
-    if (u->units) {
-        for (GLsizei i = 0; i < count; i++)
-            u->units[element + i] = (GLint)value_at(values, kind, (SIZE_T)i);
-        p->uniform_version++;
-        ctx->dirty |= DIRTY_TEXTURES;
-        return;
-    }
-    int cols, rows, class;
-    shape(u->type, &cols, &rows, &class);
-    uint32_t size = class == 2 ? 8 : 4;
-    uint32_t stride = u->array_stride ? u->array_stride : (uint32_t)rows * size;
-    for (GLsizei i = 0; i < count; i++) {
-        uint8_t *dst = p->ublock + u->offset + (uint32_t)(element + i) * stride;
-        if (dst + (uint32_t)n * size > p->ublock + p->ublock_size)
-            break;
-        for (int c = 0; c < n; c++) {
-            SIZE_T at = (SIZE_T)i * (SIZE_T)n + (SIZE_T)c;
-            if (class == kind) {
-                memcpy(dst + c * size, (const uint8_t *)values + at * size, size);
-            } else if (class == 2) {
-                double v = value_at(values, kind, at);
-                memcpy(dst + c * 8, &v, 8);
-            } else if (class == 1) {
-                float v = (float)value_at(values, kind, at);
-                memcpy(dst + c * 4, &v, 4);
-            } else {
-                GLint v = (GLint)value_at(values, kind, at);
-                memcpy(dst + c * 4, &v, 4);
-            }
-        }
-    }
-    p->ublock_dirty = TRUE;
+  GLint element;
+  GlUniform *u = lookup(ctx, p, location, &element);
+  if (!u)
+    return;
+  if (count > u->size - element)
+    count = u->size - element;
+
+  if (u->units) {
+    for (GLsizei i = 0; i < count; i++)
+      u->units[element + i] = (GLint)value_at(values, kind, (SIZE_T)i);
     p->uniform_version++;
-    ctx->dirty |= DIRTY_UNIFORMS;
+    ctx->dirty |= DIRTY_TEXTURES;
+    return;
+  }
+
+  int cols, rows, class;
+  shape(u->type, &cols, &rows, &class);
+  uint32_t size = class == 2 ? 8 : 4;
+  uint32_t stride = u->array_stride ? u->array_stride : (uint32_t)rows * size;
+  uint32_t bytes = (uint32_t)n * size;
+  for (GLsizei i = 0; i < count; i++) {
+    uint8_t *dst = p->ublock + u->offset + (uint32_t)(element + i) * stride;
+    if (dst + bytes > p->ublock + p->ublock_size)
+      break;
+
+    if (class == kind) {
+      const uint8_t *src = (const uint8_t *)values + (SIZE_T)i * bytes;
+      if (bytes == 4)
+        __builtin_memcpy(dst, src, 4);
+      else
+        memcpy(dst, src, bytes);
+      continue;
+    }
+
+    for (int c = 0; c < n; c++) {
+      SIZE_T at = (SIZE_T)i * (SIZE_T)n + (SIZE_T)c;
+      if (class == 2) {
+        double v = value_at(values, kind, at);
+        memcpy(dst + c * 8, &v, 8);
+      }
+      else if (class == 1) {
+        float v = (float)value_at(values, kind, at);
+        memcpy(dst + c * 4, &v, 4);
+      }
+      else {
+        GLint v = (GLint)value_at(values, kind, at);
+        memcpy(dst + c * 4, &v, 4);
+      }
+    }
+  }
+  p->ublock_dirty = TRUE;
+  p->uniform_version++;
+  ctx->dirty |= DIRTY_UNIFORMS;
 }
 
 static void put_matrix(GlContext *ctx, GlProgram *p, GLint location, GLsizei count, int cols, int rows,

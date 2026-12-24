@@ -284,8 +284,8 @@ typedef struct Compiler {
     uint32_t static_samplers;
     uint32_t sampler_heap;
     uint32_t records;
-    uint32_t root_vec4_pointer, root_word_pointer, root_qword_pointer;
-    uint32_t root_vec4_ro_pointer, root_word_ro_pointer, root_qword_ro_pointer;
+    uint32_t root_vec4_pointer, root_word_pointer, root_qword_pointer, root_u64_pointer;
+    uint32_t root_vec4_ro_pointer, root_word_ro_pointer, root_qword_ro_pointer, root_u64_ro_pointer;
     uint32_t sample_positions;
     ImageVar images[64];
     uint32_t image_count;

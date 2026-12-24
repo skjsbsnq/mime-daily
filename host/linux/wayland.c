@@ -23,6 +23,7 @@
 #include "cutefish-window-hints-v1.h"
 #include "ext-background-effect-v1.h"
 #include "fractional-scale-v1.h"
+#include "linux-dmabuf-v1.h"
 #include "pointer-constraints-unstable-v1.h"
 #include "relative-pointer-unstable-v1.h"
 #include "text-input-unstable-v3.h"
@@ -67,6 +68,8 @@ typedef struct Output {
     uint32_t id;
     struct wl_output *output;
     struct zxdg_output_v1 *xdg;
+    struct wl_surface *probe_surface;
+    struct zwlr_layer_surface_v1 *probe_layer;
     int x, y, mode_w, mode_h, refresh, scale, transform;
     bool logical;
     int lx, ly, lw, lh;
@@ -163,6 +166,12 @@ static struct {
     struct wl_compositor *compositor;
     struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
+    struct zwp_linux_dmabuf_v1 *dmabuf;
+    struct {
+      uint32_t format;
+      uint64_t modifier;
+    } modifiers[256];
+    unsigned modifier_count;
     struct wl_seat *seat;
     uint32_t seat_version;
     struct xdg_wm_base *base;
@@ -2916,9 +2925,51 @@ static void hints_reveal(void *data, struct cutefish_window_hints_v1 *hints, str
                          int32_t offset, uint32_t duration) {}
 static const struct cutefish_window_hints_v1_listener hints_listener = {hints_resize, hints_work, hints_reveal};
 
+static void dma_format(void *data, struct zwp_linux_dmabuf_v1 *dma,
+                       uint32_t format)
+{
+  /* Only explicit modifiers can describe the exported Vulkan images. */
+}
+
+static void dma_modifier(void *data, struct zwp_linux_dmabuf_v1 *dma,
+                         uint32_t format, uint32_t high, uint32_t low)
+{
+  if (!g.synced &&
+      (format == MIME_WL_XRGB8888 || format == MIME_WL_XBGR8888) &&
+      g.modifier_count < sizeof(g.modifiers) / sizeof(*g.modifiers)) {
+    g.modifiers[g.modifier_count].format = format;
+    g.modifiers[g.modifier_count].modifier = ((uint64_t)high << 32) | low;
+    g.modifier_count++;
+  }
+}
+
+static const struct zwp_linux_dmabuf_v1_listener dma_formats = {
+  .format = dma_format,
+  .modifier = dma_modifier
+};
+
+struct zwp_linux_dmabuf_v1 *mime_wl_dmabuf(uint32_t format, uint64_t modifier)
+{
+  for (unsigned i = 0; i < g.modifier_count; i++) {
+    if (g.modifiers[i].format == format &&
+        g.modifiers[i].modifier == modifier)
+      return g.dmabuf;
+  }
+  return nullptr;
+}
+
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface,
                             uint32_t version)
 {
+    if (!g.synced && !g.dmabuf && version >= 3 &&
+        !strcmp(interface, zwp_linux_dmabuf_v1_interface.name)) {
+      /* Version three advertises the supported formats at bind time. */
+      g.dmabuf = wl_registry_bind(registry, name,
+                                   &zwp_linux_dmabuf_v1_interface, 3);
+      if (g.dmabuf)
+        zwp_linux_dmabuf_v1_add_listener(g.dmabuf, &dma_formats, nullptr);
+      return;
+    }
     if (!strcmp(interface, wl_compositor_interface.name)) {
         g.compositor = wl_registry_bind(registry, name, &wl_compositor_interface, MIME_MIN(version, 6u));
     } else if (!strcmp(interface, wl_subcompositor_interface.name)) {
@@ -2977,6 +3028,16 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     }
 }
 
+static void drop_output_probe(Output *o)
+{
+  if (o->probe_layer)
+    zwlr_layer_surface_v1_destroy(o->probe_layer);
+  if (o->probe_surface)
+    wl_surface_destroy(o->probe_surface);
+  o->probe_layer = nullptr;
+  o->probe_surface = nullptr;
+}
+
 static void registry_remove(void *data, struct wl_registry *registry, uint32_t name)
 {
     for (Output **at = &g.outputs; *at; at = &(*at)->next) {
@@ -2993,6 +3054,7 @@ static void registry_remove(void *data, struct wl_registry *registry, uint32_t n
             if (w->layer_output == name)
                 w->layer_output = 0;
         }
+        drop_output_probe(o);
         if (o->xdg)
             zxdg_output_v1_destroy(o->xdg);
         wl_output_destroy(o->output);
@@ -3077,27 +3139,44 @@ static const struct zwlr_layer_surface_v1_listener usable_listener = {usable_con
 
 static void probe_outputs_usable(void)
 {
-    if (!g.layer_shell || !g.compositor)
-        return;
-    for (Output *o = g.outputs; o; o = o->next) {
-        if (!o->listed || !o->output)
-            continue;
-        o->usable_w = o->usable_h = 0;
-        struct wl_surface *surface = wl_compositor_create_surface(g.compositor);
-        struct zwlr_layer_surface_v1 *ls = zwlr_layer_shell_v1_get_layer_surface(
-            g.layer_shell, surface, o->output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mime-probe");
-        zwlr_layer_surface_v1_add_listener(ls, &usable_listener, o);
-        zwlr_layer_surface_v1_set_anchor(ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-                                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_size(ls, 0, 0);
-        zwlr_layer_surface_v1_set_exclusive_zone(ls, 0);
-        wl_surface_commit(surface);
-        wl_display_roundtrip(g.display);
-        zwlr_layer_surface_v1_destroy(ls);
-        wl_surface_destroy(surface);
-        wl_display_roundtrip(g.display);
+  if (!g.layer_shell || !g.compositor)
+    return;
+
+  bool probing = false;
+  for (Output *o = g.outputs; o; o = o->next) {
+    if (!o->listed || !o->output)
+      continue;
+    o->usable_w = o->usable_h = 0;
+    o->probe_surface = wl_compositor_create_surface(g.compositor);
+    if (!o->probe_surface)
+      continue;
+    o->probe_layer = zwlr_layer_shell_v1_get_layer_surface(
+      g.layer_shell, o->probe_surface, o->output,
+      ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mime-probe"
+    );
+    if (!o->probe_layer) {
+      drop_output_probe(o);
+      continue;
     }
+    zwlr_layer_surface_v1_add_listener(o->probe_layer, &usable_listener, o);
+    zwlr_layer_surface_v1_set_anchor(
+      o->probe_layer,
+      ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+      ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
+    );
+    zwlr_layer_surface_v1_set_size(o->probe_layer, 0, 0);
+    zwlr_layer_surface_v1_set_exclusive_zone(o->probe_layer, 0);
+    wl_surface_commit(o->probe_surface);
+    probing = true;
+  }
+  if (!probing)
+    return;
+
+  /* A roundtrip can dispatch registry_remove and free any output. */
+  wl_display_roundtrip(g.display);
+  for (Output *o = g.outputs; o; o = o->next)
+    drop_output_probe(o);
+  wl_display_roundtrip(g.display);
 }
 
 static void probe_capabilities(void)
@@ -3188,6 +3267,8 @@ void mime_wl_quit(void)
         }
     }
     wl_display_flush(g.display);
+    if (g.dmabuf)
+      zwp_linux_dmabuf_v1_destroy(g.dmabuf);
     wl_display_disconnect(g.display);
     g.display = nullptr;
 }

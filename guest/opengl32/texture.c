@@ -333,17 +333,36 @@ static uint32_t block_bytes(uint32_t mtl)
     return mtl == 130 ? 8 : 16;
 }
 
-static uint32_t full_levels(uint32_t w, uint32_t h, uint32_t d)
+GlTextureExtent gl_texture_extent(const GlTexture *t, GLint level)
 {
-    uint32_t m = w > h ? w : h;
-    if (d > m)
-        m = d;
-    uint32_t n = 1;
-    while (m > 1) {
-        m >>= 1;
-        n++;
-    }
-    return n;
+  if ((uint32_t)level >= 16)
+    return (GlTextureExtent){0};
+
+  uint32_t w = t->width >> level;
+  uint32_t h = t->height >> level;
+  uint32_t d = t->depth;
+  if (t->target == GL_TEXTURE_1D_ARRAY)
+    h = t->height;
+  if (t->target == GL_TEXTURE_CUBE_MAP)
+    d = 6;
+  if (t->target == GL_TEXTURE_3D)
+    d >>= level;
+  return (GlTextureExtent){w ? w : 1, h ? h : 1, d ? d : 1};
+}
+
+static uint32_t full_levels(const GlTexture *t)
+{
+  uint32_t m = t->width;
+  if (t->target != GL_TEXTURE_1D_ARRAY && t->height > m)
+    m = t->height;
+  if (t->target == GL_TEXTURE_3D && t->depth > m)
+    m = t->depth;
+  uint32_t n = 1;
+  while (m > 1 && n < 16) {
+    m >>= 1;
+    n++;
+  }
+  return n;
 }
 
 /* ---------------------------------------------------------------- objects */
@@ -462,6 +481,40 @@ GLAPI void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures)
     ctx->dirty |= DIRTY_TEXTURES;
 }
 
+static void copy_level(const GlTexture *t, uint32_t dst, uint32_t level)
+{
+  GlTextureExtent size = gl_texture_extent(t, level);
+  BOOL volume = t->target == GL_TEXTURE_3D;
+  if (t->target == GL_TEXTURE_1D_ARRAY) {
+    size.depth = size.height;
+    size.height = 1;
+  }
+
+  if (gl_host_has(MIME_GPU_FEATURE_COMPUTE)) {
+    MimeGpuCopyImage *c = gl_emit(MIME_GPU_COPY_IMAGE, sizeof(*c));
+    c->src = t->id;
+    c->dst = dst;
+    c->src_level = c->dst_level = level;
+    c->src_3d = c->dst_3d = volume;
+    c->width = size.width;
+    c->height = size.height;
+    c->depth = size.depth;
+    return;
+  }
+
+  uint32_t slices = volume ? 1 : size.depth;
+  for (uint32_t s = 0; s < slices; s++) {
+    MimeGpuBlit *b = gl_emit(MIME_GPU_BLIT, sizeof(*b));
+    b->src.id = t->id;
+    b->dst.id = dst;
+    b->src.level = b->dst.level = level;
+    b->src.slice = b->dst.slice = s;
+    b->src_x1 = b->dst_x1 = (int32_t)size.width;
+    b->src_y1 = b->dst_y1 = (int32_t)size.height;
+    b->mask = MIME_GPU_CLEAR_COLOR;
+  }
+}
+
 static void create_host(GlTexture *t, uint32_t levels)
 {
     BOOL old = t->id != 0;
@@ -472,37 +525,24 @@ static void create_host(GlTexture *t, uint32_t levels)
     c->type = t->mtl_type;
     c->format = t->mtl_format;
     c->width = t->width;
-    c->height = t->height;
-    c->depth = t->depth;
+    BOOL array1d = t->target == GL_TEXTURE_1D_ARRAY;
+    c->height = array1d ? 1 : t->height;
+    c->depth = array1d ? t->height : t->depth;
     c->levels = levels;
     c->samples = t->samples ? t->samples : 1;
     c->usage = MIME_GPU_USAGE_SAMPLED | (t->compressed ? 0 : MIME_GPU_USAGE_TARGET);
     c->swizzle = sampling_swizzle(t);
     if (old) {
-        /* the levels it had move to the new texture. */
-        uint32_t slices = t->mtl_type == MTL_TEX_CUBE ? 6
-                          : t->mtl_type == MTL_TEX_2D_ARRAY || t->mtl_type == MTL_TEX_CUBE_ARRAY ? t->depth : 1;
-        for (uint32_t l = 0; l < t->levels && l < levels; l++) {
-            if (!(t->defined_levels & (1u << l)))
-                continue;
-            for (uint32_t s = 0; s < slices; s++) {
-                MimeGpuBlit *b = gl_emit(MIME_GPU_BLIT, sizeof(MimeGpuBlit));
-                b->src.id = t->id;
-                b->src.level = l;
-                b->src.slice = s;
-                b->dst.id = id;
-                b->dst.level = l;
-                b->dst.slice = s;
-                b->src_x1 = b->dst_x1 = (int32_t)(t->width >> l ? t->width >> l : 1);
-                b->src_y1 = b->dst_y1 = (int32_t)(t->height >> l ? t->height >> l : 1);
-                b->mask = MIME_GPU_CLEAR_COLOR;
-            }
-        }
+      for (uint32_t l = 0; l < t->levels && l < levels; l++) {
+        if (t->defined_levels & (1u << l))
+          copy_level(t, id, l);
+      }
     }
     gl_device_unlock();
     destroy_host(t);
     t->id = id;
     t->levels = levels;
+    t->invalidated = 0;
 }
 
 /* makes the host texture fit an image of level; returns FALSE on a bad size. */
@@ -523,6 +563,8 @@ static BOOL define(GlContext *ctx, GlTexture *t, GLint level, GLenum internal, G
         mtl = 70;
     }
     uint32_t bw = level ? w << level : w, bh = level ? h << level : h, bd = level && t->target == GL_TEXTURE_3D ? d << level : d;
+    if (t->target == GL_TEXTURE_1D_ARRAY)
+        bh = h;
     if (t->target == GL_TEXTURE_1D)
         bh = 1;
     BOOL same = t->id && t->mtl_format == mtl && t->internal_format == internal;
@@ -536,7 +578,7 @@ static BOOL define(GlContext *ctx, GlTexture *t, GLint level, GLenum internal, G
         t->height = h ? h : 1;
         t->depth = d ? d : 1;
         t->defined_levels = 0;
-        uint32_t levels = t->levels > 1 && t->id ? full_levels(t->width, t->height, t->mtl_type == MTL_TEX_3D ? t->depth : 1) : 1;
+        uint32_t levels = t->levels > 1 && t->id ? full_levels(t) : 1;
         destroy_host(t);
         create_host(t, levels);
     } else if (level > 0 && (!t->id || level >= (GLint)t->levels)) {
@@ -550,7 +592,7 @@ static BOOL define(GlContext *ctx, GlTexture *t, GLint level, GLenum internal, G
             t->height = bh;
             t->depth = bd;
         }
-        create_host(t, full_levels(t->width, t->height, t->mtl_type == MTL_TEX_3D ? t->depth : 1));
+        create_host(t, full_levels(t));
     }
     t->defined_levels |= (uint16_t)(1u << level);
     t->sampler_id = 0;
@@ -651,13 +693,88 @@ static void define_proxy(GlContext *ctx, GLenum target, GLint level, GLenum inte
 
 /* ---------------------------------------------------------------- uploads */
 
-static const uint8_t *unpack_source(GlContext *ctx, const void *pixels)
+enum PixelLayout { PIXEL_ROWS, PIXEL_LAYERS, PIXEL_BLOCKS };
+
+typedef struct PixelData {
+  GlBuffer *buffer;
+  uint8_t *ptr;
+  uint64_t stride, image, size;
+} PixelData;
+
+static BOOL pixel_data(GlContext *ctx, PixelData *data, const void *pixels,
+                       BOOL pack, uint32_t w, uint32_t h, uint32_t d,
+                       uint32_t bytes, enum PixelLayout layout)
 {
-    if (ctx->pixel_unpack) {
-        GlBuffer *b = gl_buffer(ctx, ctx->pixel_unpack);
-        return b && b->mem.ptr ? b->mem.ptr + (ULONG_PTR)pixels : nullptr;
+  GLuint name = pack ? ctx->pixel_pack : ctx->pixel_unpack;
+  GlBuffer *b = name ? gl_buffer(ctx, name) : nullptr;
+  if (name && (!b || !b->mem.ptr ||
+               (b->mapped && !(b->map_access & GL_MAP_PERSISTENT_BIT)))) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return FALSE;
+  }
+  if (!b && !pixels)
+    return FALSE;
+  if (!bytes) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return FALSE;
+  }
+
+  uint32_t length = w, align = 1, rows = h;
+  uint64_t skip = 0, left = 0;
+  if (layout != PIXEL_BLOCKS) {
+    uint32_t row = pack ? ctx->pack_row_length : ctx->unpack_row_length;
+    length = row ? row : w;
+    align = pack ? ctx->pack_alignment : ctx->unpack_alignment;
+    left = pack ? ctx->pack_skip_pixels : ctx->unpack_skip_pixels;
+    skip = pack ? ctx->pack_skip_rows : ctx->unpack_skip_rows;
+    if (layout == PIXEL_LAYERS) {
+      uint32_t height = pack ? ctx->pack_image_height :
+                               ctx->unpack_image_height;
+      uint64_t images = pack ? ctx->pack_skip_images : ctx->unpack_skip_images;
+      rows = height ? height : h;
+      skip += images * rows;
     }
-    return pixels;
+  }
+
+  uint64_t stride = ((uint64_t)length * bytes + align - 1) & -(uint64_t)align;
+  uint64_t last = skip + (uint64_t)(d - 1) * rows + h - 1;
+  uint64_t end = (left + w) * bytes;
+  uint64_t offset = (ULONG_PTR)pixels;
+  uint64_t limit = b ? b->size : (ULONG_PTR)-1;
+  if (offset > limit || end > limit - offset ||
+      (last && stride > (limit - offset - end) / last)) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return FALSE;
+  }
+
+  data->buffer = b;
+  data->ptr = b ? b->mem.ptr + offset : (uint8_t *)pixels;
+  data->ptr += skip * stride + left * bytes;
+  data->stride = stride;
+  data->image = rows * stride;
+  data->size = last * stride + end;
+  return TRUE;
+}
+
+/* Vulkan accepts padded rows but needs a whole number of aligned texels. */
+static BOOL pixel_copy(const PixelData *data, uint32_t texel, uint32_t row,
+                       uint32_t rows, uint32_t depth, MimeGpuMem *mem)
+{
+  GlBuffer *b = data->buffer;
+  if (!b || !gl_host_has(MIME_GPU_FEATURE_PIXEL_BUFFER))
+    return FALSE;
+
+  uint64_t offset = data->ptr - b->mem.ptr;
+  uint32_t align = texel < 4 ? 4 : texel;
+  if (offset % align || data->stride % texel || data->stride < row ||
+      data->image > b->size || data->image < data->stride * rows ||
+      data->image * depth > b->size - offset)
+    return FALSE;
+
+  b->last_use = gl_batch_fence();
+  *mem = gl_mem(&b->mem);
+  mem->offset += offset;
+  return TRUE;
 }
 
 /* everything recorded so far happens before the copies that follow. */
@@ -669,90 +786,170 @@ static void outside_pass(GlContext *ctx)
     gl_device_unlock();
 }
 
-static void upload(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, int32_t x, int32_t y, int32_t z,
-                   uint32_t w, uint32_t h, uint32_t d, GLenum format, GLenum type, const void *pixels)
+enum { MAX_COPY_STRIPS = 16 };
+
+static void emit_copy(uint32_t op, MimeGpuTextureCopy copy)
 {
-    GLenum error = gl_pixel_transfer_error(t->mtl_format, format, type);
-    if (error) {
-        gl_error(ctx, error);
-        return;
-    }
-    const uint8_t *src = unpack_source(ctx, pixels);
-    if (!src || !w || !h || !d || !t->id)
-        return;
-    uint32_t bpp = gl_format_bytes(t->mtl_format);
-    uint32_t row = w * bpp, image = row * h;
-    uint64_t total = (uint64_t)image * d;
-    GlMem mem;
-    BOOL temp = !gl_stream_alloc(total, 256, &mem);
-    if (temp && !gl_heap_alloc(total, &mem)) {
-        gl_error(ctx, GL_OUT_OF_MEMORY);
-        return;
-    }
-    uint32_t sbpp = gl_client_pixel_bytes(format, type);
-    uint32_t row_len = ctx->unpack_row_length ? (uint32_t)ctx->unpack_row_length : w;
-    uint32_t align = ctx->unpack_alignment ? (uint32_t)ctx->unpack_alignment : 1;
-    uint64_t stride = ((uint64_t)row_len * sbpp + align - 1) / align * align;
-    uint32_t image_rows = ctx->unpack_image_height ? (uint32_t)ctx->unpack_image_height : h;
-    src += (uint64_t)ctx->unpack_skip_images * image_rows * stride + (uint64_t)ctx->unpack_skip_rows * stride +
-           (uint64_t)ctx->unpack_skip_pixels * sbpp;
-    for (uint32_t k = 0; k < d; k++)
-        for (uint32_t r = 0; r < h; r++)
-            gl_unpack_row(t->mtl_format, mem.ptr + (uint64_t)k * image + (uint64_t)r * row, format, type,
-                          src + (uint64_t)k * image_rows * stride + (uint64_t)r * stride, w);
-    outside_pass(ctx);
-    gl_device_lock();
-    MimeGpuTextureCopy *c = gl_emit(MIME_GPU_TEXTURE_UPLOAD, sizeof(MimeGpuTextureCopy));
-    c->id = t->id;
-    c->level = (uint32_t)level;
-    c->slice = slice;
-    c->x = (uint32_t)x;
-    c->y = (uint32_t)y;
-    c->z = (uint32_t)z;
-    c->width = w;
-    c->height = h;
-    c->depth = d;
-    c->mem = gl_mem(&mem);
-    c->row_bytes = row;
-    c->image_bytes = image;
-    if (temp)
-        gl_heap_free(&mem, gl_batch_fence());
-    gl_device_unlock();
+  MimeGpuTextureCopy *cmd = gl_emit(op, sizeof(*cmd));
+  copy.cmd = cmd->cmd;
+  *cmd = copy;
 }
 
-static void upload_compressed(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, int32_t x, int32_t y, uint32_t z,
-                              uint32_t w, uint32_t h, GLsizei size, const void *data)
+/* On discrete GPUs the CPU can copy one strip while the GPU moves the
+ * next. Keep strip offsets aligned even on single channel textures. */
+static uint32_t strip_rows(uint32_t height, uint64_t bytes)
 {
-    const uint8_t *src = unpack_source(ctx, data);
-    if (!src || !t->id || size <= 0)
+  if (bytes < (2u << 20) || height < 32 ||
+      !gl_host_has(MIME_GPU_FEATURE_LOCAL_STORAGE))
+    return height;
+  uint32_t strips = bytes >= (16u << 20) ? MAX_COPY_STRIPS : 8;
+  uint32_t rows = (height + strips - 1) / strips;
+  return (rows + 3) & ~3u;
+}
+
+static void upload_rows(MimeGpuTextureCopy copy, uint8_t *dst,
+                        const uint8_t *src, GlPixelOp op, uint32_t rows)
+{
+  uint32_t left = copy.height;
+  while (left) {
+    copy.height = left < rows ? left : rows;
+    copy.image_bytes = copy.height * copy.row_bytes;
+    gl_copy_bytes(dst, src, copy.image_bytes, op, TRUE);
+    emit_copy(MIME_GPU_TEXTURE_UPLOAD, copy);
+    left -= copy.height;
+    if (left) {
+      gl_emit(MIME_GPU_FLUSH, sizeof(MimeGpuCmd));
+      gl_publish();
+      copy.y += copy.height;
+      copy.mem.offset += copy.image_bytes;
+      src += copy.image_bytes;
+      dst += copy.image_bytes;
+    }
+  }
+}
+
+static void upload_pixels(GlContext *ctx, GlTexture *t, GLint level,
+                          uint32_t slice, int32_t x, int32_t y, int32_t z,
+                          uint32_t w, uint32_t h, uint32_t d, GLenum format,
+                          GLenum type, const PixelData *src, BOOL compressed)
+{
+  uint32_t bpp = compressed ? block_bytes(t->mtl_format) :
+                              gl_format_bytes(t->mtl_format);
+  uint32_t row = (compressed ? (w + 3) / 4 : w) * bpp;
+  uint32_t rows = compressed ? (h + 3) / 4 : h;
+  uint64_t image = (uint64_t)row * rows;
+  GlPixelOp op = compressed ? PIXEL_COPY :
+                 gl_pixel_op(t->mtl_format, format, type);
+
+  gl_device_lock();
+  outside_pass(ctx);
+  t->invalidated = 0;
+  MimeGpuTextureCopy copy = {
+    .id = t->id, .level = level, .slice = slice,
+    .x = x, .y = y, .z = z, .width = w, .height = h, .depth = d
+  };
+  if (op == PIXEL_COPY && pixel_copy(src, bpp, row, rows, d, &copy.mem)) {
+    copy.row_bytes = (uint32_t)src->stride;
+    copy.image_bytes = (uint32_t)src->image;
+  }
+  else {
+    if (src->buffer)
+      gl_buffer_read_ready(src->buffer);
+    GlMem upload;
+    if (image > MIME_GPU_MAX_BLOCK_SIZE ||
+        !gl_stream_alloc(image * d, 256, &upload)) {
+      gl_device_unlock();
+      gl_error(ctx, GL_OUT_OF_MEMORY);
+      return;
+    }
+    copy.mem = gl_mem(&upload);
+    copy.row_bytes = row;
+    copy.image_bytes = (uint32_t)image;
+    if (op != PIXEL_CONVERT && src->stride == row && src->image == image) {
+      uint32_t step = strip_rows(h, image);
+      if (!compressed && d == 1 && step < h) {
+        upload_rows(copy, upload.ptr, src->ptr, op, step);
+        gl_device_unlock();
         return;
-    uint32_t bx = (w + 3) / 4, by = (h + 3) / 4, row = bx * block_bytes(t->mtl_format);
-    uint64_t total = (uint64_t)row * by;
-    if ((uint64_t)size < total)
-        return;
-    GlMem mem;
-    BOOL temp = !gl_stream_alloc(total, 256, &mem);
-    if (temp && !gl_heap_alloc(total, &mem))
-        return;
-    memcpy(mem.ptr, src, (SIZE_T)total);
-    outside_pass(ctx);
-    gl_device_lock();
-    MimeGpuTextureCopy *c = gl_emit(MIME_GPU_TEXTURE_UPLOAD, sizeof(MimeGpuTextureCopy));
-    c->id = t->id;
-    c->level = (uint32_t)level;
-    c->slice = slice;
-    c->x = (uint32_t)x;
-    c->y = (uint32_t)y;
-    c->z = z;
-    c->width = bx * 4 > (t->width >> level) ? w : bx * 4;
-    c->height = by * 4 > (t->height >> level) ? h : by * 4;
-    c->depth = 1;
-    c->mem = gl_mem(&mem);
-    c->row_bytes = row;
-    c->image_bytes = (uint32_t)total;
-    if (temp)
-        gl_heap_free(&mem, gl_batch_fence());
-    gl_device_unlock();
+      }
+      gl_copy_bytes(upload.ptr, src->ptr, (SIZE_T)(image * d), op, TRUE);
+    }
+    else {
+      for (uint32_t k = 0; k < d; k++) {
+        for (uint32_t r = 0; r < rows; r++) {
+          uint8_t *dst = upload.ptr + k * image + (uint64_t)r * row;
+          const uint8_t *at = src->ptr + k * src->image + r * src->stride;
+          if (op != PIXEL_CONVERT)
+            gl_copy_bytes(dst, at, row, op, TRUE);
+          else
+            gl_unpack_row(t->mtl_format, dst, format, type, at, w);
+        }
+      }
+    }
+  }
+
+  emit_copy(MIME_GPU_TEXTURE_UPLOAD, copy);
+  gl_device_unlock();
+}
+
+static void upload(GlContext *ctx, GlTexture *t, GLint level,
+                   enum PixelLayout layout, int32_t x, int32_t y, int32_t z,
+                   uint32_t w, uint32_t h, uint32_t d, GLenum format,
+                   GLenum type, const void *pixels)
+{
+  GLenum error = gl_pixel_transfer_error(t->mtl_format, format, type);
+  if (error) {
+    gl_error(ctx, error);
+    return;
+  }
+  BOOL volume = t->target == GL_TEXTURE_3D;
+  uint32_t slice = volume ? 0 : z;
+  if (!volume)
+    z = 0;
+  if (t->target == GL_TEXTURE_1D_ARRAY) {
+    slice = y;
+    d = h;
+    y = 0;
+    h = 1;
+  }
+  PixelData src;
+  if (!w || !h || !d || !t->id ||
+      !pixel_data(ctx, &src, pixels, FALSE, w, h, d,
+                  gl_client_pixel_bytes(format, type), layout))
+    return;
+  if (d > 1 &&
+      ((!volume && !gl_host_has(MIME_GPU_FEATURE_PIXEL_BUFFER)) ||
+       (uint64_t)w * h * gl_format_bytes(t->mtl_format) >
+         MIME_GPU_MAX_BLOCK_SIZE / d)) {
+    for (uint32_t k = 0; k < d; k++) {
+      PixelData layer = src;
+      layer.ptr += k * src.image;
+      upload_pixels(ctx, t, level, volume ? 0 : slice + k, x, y,
+                    volume ? z + k : 0, w, h, 1, format, type, &layer, FALSE);
+    }
+    return;
+  }
+  upload_pixels(ctx, t, level, slice, x, y, z, w, h, d, format, type,
+                &src, FALSE);
+}
+
+static void upload_compressed(GlContext *ctx, GlTexture *t, GLint level,
+                              uint32_t slice, int32_t x, int32_t y, uint32_t z,
+                              uint32_t w, uint32_t h, GLsizei size,
+                              const void *data)
+{
+  uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
+  uint32_t block = block_bytes(t->mtl_format);
+  PixelData src;
+  if (!t->id || !bx || !by || size <= 0 ||
+      (uint64_t)size < (uint64_t)bx * by * block ||
+      !pixel_data(ctx, &src, data, FALSE, bx, by, 1, block, PIXEL_BLOCKS))
+    return;
+  if (bx * 4 <= (t->width >> level))
+    w = bx * 4;
+  if (by * 4 <= (t->height >> level))
+    h = by * 4;
+  upload_pixels(ctx, t, level, slice, x, y, z, w, h, 1, 0, 0, &src, TRUE);
 }
 
 static BOOL face_of(GLenum target, uint32_t *slice)
@@ -768,7 +965,7 @@ static BOOL face_of(GLenum target, uint32_t *slice)
 /* builds a texture's mip chain on the host. */
 static void generate_mipmaps(GlContext *ctx, GlTexture *t)
 {
-    uint32_t want = full_levels(t->width, t->height, t->mtl_type == MTL_TEX_3D ? t->depth : 1);
+    uint32_t want = t->immutable_levels ? t->levels : full_levels(t);
     if (t->levels < want)
         create_host(t, want);
     t->defined_levels = (uint16_t)((1u << want) - 1);
@@ -778,6 +975,7 @@ static void generate_mipmaps(GlContext *ctx, GlTexture *t)
     o->id = t->id;
     gl_device_unlock();
     t->sampler_id = 0;
+    t->invalidated = 0;
 }
 
 GLAPI void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border,
@@ -801,7 +999,8 @@ GLAPI void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internal, GLs
         return;
     }
     if (pixels || ctx->pixel_unpack)
-        upload(ctx, t, level, slice, 0, 0, 0, (uint32_t)w, (uint32_t)h, 1, format, type, pixels);
+        upload(ctx, t, level, PIXEL_ROWS, 0, 0, slice, w, h, 1,
+               format, type, pixels);
     if (t->generate_mipmap && level == 0 && t->id && !t->compressed)
         generate_mipmaps(ctx, t);
 }
@@ -818,7 +1017,8 @@ GLAPI void APIENTRY glTexImage1D(GLenum target, GLint level, GLint internal, GLs
     if (!t || !define(ctx, t, level, (GLenum)internal, format, type, (uint32_t)w, 1, 1))
         return;
     if (pixels || ctx->pixel_unpack)
-        upload(ctx, t, level, 0, 0, 0, 0, (uint32_t)w, 1, 1, format, type, pixels);
+        upload(ctx, t, level, PIXEL_ROWS, 0, 0, 0, w, 1, 1,
+               format, type, pixels);
 }
 
 GLAPI void APIENTRY glTexImage3D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLsizei d,
@@ -831,7 +1031,8 @@ GLAPI void APIENTRY glTexImage3D(GLenum target, GLint level, GLint internal, GLs
         return;
     }
     GlTexture *t = bound(ctx, target);
-    if (t && t->target == GL_TEXTURE_CUBE_MAP_ARRAY && (d % 6 || w != h)) {
+    if (w < 0 || h < 0 || d < 0 ||
+        (t && t->target == GL_TEXTURE_CUBE_MAP_ARRAY && (d % 6 || w != h))) {
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -839,16 +1040,8 @@ GLAPI void APIENTRY glTexImage3D(GLenum target, GLint level, GLint internal, GLs
         return;
     if (!pixels && !ctx->pixel_unpack)
         return;
-    if (t->target == GL_TEXTURE_3D) {
-        upload(ctx, t, level, 0, 0, 0, 0, (uint32_t)w, (uint32_t)h, (uint32_t)d, format, type, pixels);
-        return;
-    }
-    /* array layers are slices, one upload each. */
-    uint32_t layer = (uint32_t)h * (uint32_t)(((uint64_t)w * gl_client_pixel_bytes(format, type) + ctx->unpack_alignment - 1) /
-                                              ctx->unpack_alignment * ctx->unpack_alignment);
-    for (GLsizei z = 0; z < d; z++)
-        upload(ctx, t, level, (uint32_t)z, 0, 0, 0, (uint32_t)w, (uint32_t)h, 1, format, type,
-               (const uint8_t *)pixels + (uint64_t)z * layer);
+    upload(ctx, t, level, PIXEL_LAYERS, 0, 0, 0, w, h, d,
+           format, type, pixels);
 }
 
 GLAPI void APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format,
@@ -862,7 +1055,8 @@ GLAPI void APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y
     }
     uint32_t slice;
     face_of(target, &slice);
-    upload(ctx, t, level, slice, x, y, 0, (uint32_t)w, (uint32_t)h, 1, format, type, pixels);
+    upload(ctx, t, level, PIXEL_ROWS, x, y, slice, w, h, 1,
+           format, type, pixels);
     if (t->generate_mipmap && level == 0 && !t->compressed)
         generate_mipmaps(ctx, t);
 }
@@ -873,7 +1067,8 @@ GLAPI void APIENTRY glTexSubImage1D(GLenum target, GLint level, GLint x, GLsizei
     GL_CONTEXT_OR_RETURN();
     GlTexture *t = bound(ctx, target);
     if (t && t->id)
-        upload(ctx, t, level, 0, x, 0, 0, (uint32_t)w, 1, 1, format, type, pixels);
+        upload(ctx, t, level, PIXEL_ROWS, x, 0, 0, w, 1, 1,
+               format, type, pixels);
 }
 
 GLAPI void APIENTRY glTexSubImage3D(GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
@@ -883,15 +1078,12 @@ GLAPI void APIENTRY glTexSubImage3D(GLenum target, GLint level, GLint x, GLint y
     GlTexture *t = bound(ctx, target);
     if (!t || !t->id)
         return;
-    if (t->target == GL_TEXTURE_3D) {
-        upload(ctx, t, level, 0, x, y, z, (uint32_t)w, (uint32_t)h, (uint32_t)d, format, type, pixels);
-        return;
+    if (x < 0 || y < 0 || z < 0 || w < 0 || h < 0 || d < 0) {
+      gl_error(ctx, GL_INVALID_VALUE);
+      return;
     }
-    uint32_t layer = (uint32_t)h * (uint32_t)(((uint64_t)w * gl_client_pixel_bytes(format, type) + ctx->unpack_alignment - 1) /
-                                              ctx->unpack_alignment * ctx->unpack_alignment);
-    for (GLsizei k = 0; k < d; k++)
-        upload(ctx, t, level, (uint32_t)(z + k), x, y, 0, (uint32_t)w, (uint32_t)h, 1, format, type,
-               (const uint8_t *)pixels + (uint64_t)k * layer);
+    upload(ctx, t, level, PIXEL_LAYERS, x, y, z, w, h, d,
+           format, type, pixels);
 }
 
 GLAPI void APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenum internal, GLsizei w, GLsizei h,
@@ -1076,6 +1268,7 @@ static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uin
     b->dst_x1 = dx + w;
     b->dst_y1 = dy + h;
     b->mask = MIME_GPU_CLEAR_COLOR;
+    t->invalidated = 0;
     gl_device_unlock();
 }
 
@@ -1499,10 +1692,12 @@ GLAPI void APIENTRY glGetTexLevelParameteriv(GLenum target, GLint level, GLenum 
         return;
     }
     BOOL defined = (t->defined_levels >> level) & 1;
-    uint32_t w = t->width >> level ? t->width >> level : 1, h = t->height >> level ? t->height >> level : 1;
+    GlTextureExtent extent = gl_texture_extent(t, level);
+    uint32_t w = extent.width, h = extent.height;
+    uint32_t d = t->target == GL_TEXTURE_CUBE_MAP ? 1 : extent.depth;
     if (t->target == GL_TEXTURE_BUFFER && gl_texbuffer_param(ctx, t, pname, params))
         return;
-    query_level_param(defined, t->internal_format, w, h, t->depth, t->samples, t->compressed, FALSE, pname, params);
+    query_level_param(defined, t->internal_format, w, h, d, t->samples, t->compressed, FALSE, pname, params);
 }
 
 GLAPI void APIENTRY glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat *params)
@@ -1552,12 +1747,11 @@ static uint8_t compare_function(GLenum func)
     }
 }
 
-/* the host sampler state of sampling parameters over a texture of the levels. */
-uint32_t gl_sampler_state_id(const GlSamplerState *s, uint32_t levels, GLint base_level, GLint max_level)
+uint32_t gl_sampler_state_id(const GlSamplerState *s, const GlTexture *t)
 {
     MimeGpuSamplerCreate d;
     memset(&d, 0, sizeof(d));
-    BOOL mips = levels > 1;
+    BOOL mips = t->levels > 1;
     switch (s->min_filter) {
     case GL_NEAREST:
         d.min_filter = 0;
@@ -1592,10 +1786,18 @@ uint32_t gl_sampler_state_id(const GlSamplerState *s, uint32_t levels, GLint bas
     d.max_anisotropy = (uint8_t)(s->max_anisotropy < 1 ? 1 : s->max_anisotropy > 16 ? 16 : s->max_anisotropy);
     if (d.max_anisotropy > 1 && !d.mip_filter)
         d.max_anisotropy = 1;
-    d.lod_min = s->min_lod < (GLfloat)base_level ? (GLfloat)base_level : s->min_lod;
+    /* Even texelFetch needs a sampler compatible with the image view. */
+    if (t->internal_format == GL_R32UI || t->internal_format == GL_RGBA8UI ||
+        t->internal_format == GL_STENCIL_INDEX8) {
+      d.integer = 1;
+      d.min_filter = d.mag_filter = d.compare = 0;
+      d.mip_filter = d.mip_filter != 0;
+      d.max_anisotropy = 1;
+    }
+    d.lod_min = s->min_lod < t->base_level ? t->base_level : s->min_lod;
     if (d.lod_min < 0)
         d.lod_min = 0;
-    d.lod_max = s->max_lod > (GLfloat)max_level ? (GLfloat)max_level : s->max_lod;
+    d.lod_max = s->max_lod > t->max_level ? t->max_level : s->max_lod;
     if (d.lod_max < d.lod_min)
         d.lod_max = d.lod_min;
     BOOL created;
@@ -1615,7 +1817,7 @@ uint32_t gl_sampler_state_id(const GlSamplerState *s, uint32_t levels, GLint bas
 uint32_t gl_texture_sampler(GlTexture *t)
 {
     if (!t->sampler_id)
-        t->sampler_id = gl_sampler_state_id(&t->sampler, t->levels, t->base_level, t->max_level);
+        t->sampler_id = gl_sampler_state_id(&t->sampler, t);
     return t->sampler_id;
 }
 
@@ -1639,11 +1841,13 @@ uint32_t gl_dummy_texture(GlContext *ctx)
         return id;
     id = gl_new_id(ID_TEXTURE);
     GlMem mem;
-    if (!gl_stream_alloc(4, 256, &mem))
-        return id;
+    gl_device_lock();
+    if (!gl_stream_alloc(4, 256, &mem)) {
+      gl_device_unlock();
+      return id;
+    }
     static const uint8_t black[4] = {0, 0, 0, 255};
     memcpy(mem.ptr, black, 4);
-    gl_device_lock();
     MimeGpuTextureCreate *c = gl_emit(MIME_GPU_TEXTURE_CREATE, sizeof(MimeGpuTextureCreate));
     c->id = id;
     c->type = MTL_TEX_2D;
@@ -1660,113 +1864,238 @@ uint32_t gl_dummy_texture(GlContext *ctx)
     return id;
 }
 
-/* the blocks of a region of a compressed level of a layer, rows packed, into dst. */
-BOOL gl_texture_read_compressed(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, GLint x, GLint y, GLsizei w,
-                                GLsizei h, uint8_t *dst)
-{
-    if (!t->id || !t->compressed || w <= 0 || h <= 0)
-        return FALSE;
-    uint32_t bx = ((uint32_t)w + 3) / 4, by = ((uint32_t)h + 3) / 4, row = bx * block_bytes(t->mtl_format);
-    uint64_t total = (uint64_t)row * by;
-    GlMem mem;
-    BOOL temp = !gl_stream_alloc(total, 256, &mem);
-    if (temp && !gl_heap_alloc(total, &mem))
-        return FALSE;
-    outside_pass(ctx);
-    gl_device_lock();
-    MimeGpuTextureCopy *c = gl_emit(MIME_GPU_TEXTURE_READ, sizeof(MimeGpuTextureCopy));
-    c->id = t->id;
-    c->surface = MIME_GPU_COPY_TEXTURE;
-    c->level = (uint32_t)level;
-    c->slice = slice;
-    c->x = (uint32_t)x;
-    c->y = (uint32_t)y;
-    c->width = (uint32_t)w;
-    c->height = (uint32_t)h;
-    c->depth = 1;
-    c->mem = gl_mem(&mem);
-    c->row_bytes = row;
-    c->image_bytes = (uint32_t)total;
-    uint64_t fence = gl_fence();
-    gl_device_unlock();
-    gl_wait(fence);
-    memcpy(dst, mem.ptr, (SIZE_T)total);
-    if (temp)
-        gl_heap_free(&mem, fence);
-    return TRUE;
-}
-
 /* ---------------------------------------------------------------- readback */
 
-BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
-                         void *pixels)
+static BOOL read_pixels(GlContext *ctx, PixelData *dst, uint32_t mtl,
+                        GLenum format, GLenum type, MimeGpuTextureCopy copy)
 {
-    MimeGpuAttachment src;
-    uint32_t mtl, sw, sh, flags = MIME_GPU_COPY_TEXTURE;
-    if (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX) {
-        if (!gl_read_depth_source(ctx, format == GL_STENCIL_INDEX, &src, &mtl, &flags, &sw, &sh)) {
-            gl_error(ctx, GL_INVALID_OPERATION);
-            return TRUE;
-        }
-    } else if (!gl_read_source(ctx, &src, &mtl, &sw, &sh)) {
-        return FALSE;
-    } else if (src.surface) {
-        flags = MIME_GPU_COPY_SURFACE;
+  BOOL compressed = !format;
+  GlPixelOp op = compressed ? PIXEL_COPY : gl_pixel_op(mtl, format, type);
+  uint32_t bpp = compressed ? block_bytes(mtl) : gl_format_bytes(mtl);
+  uint32_t columns = compressed ? (copy.width + 3) / 4 : copy.width;
+  uint32_t rows = compressed ? (copy.height + 3) / 4 : copy.height;
+  uint32_t row = columns * bpp;
+  uint64_t image = (uint64_t)row * rows;
+  uint64_t total = image * copy.depth;
+  BOOL packed = row == dst->stride && image == dst->image;
+  GlMem mem;
+
+  gl_device_lock();
+  outside_pass(ctx);
+  GlBuffer *b = dst->buffer;
+  BOOL direct = op == PIXEL_COPY &&
+    pixel_copy(dst, bpp, row, rows, copy.depth, &copy.mem);
+  if (b) {
+    /* A copy buffer can stay in VRAM between a read and an upload.
+     * A padded row would also replace pixels outside the rectangle. */
+    if (direct && packed && total >= (64u << 10) &&
+        !(total & 3) && !(b->storage_flags & GL_MAP_PERSISTENT_BIT) &&
+        (b->usage == GL_STREAM_COPY || b->usage == GL_STATIC_COPY ||
+         b->usage == GL_DYNAMIC_COPY) &&
+        gl_host_has(MIME_GPU_FEATURE_LOCAL_STORAGE)) {
+      copy.surface |= MIME_GPU_COPY_LOCAL;
+      b->staged = GlDev.resolved + 1;
     }
+    else {
+      gl_buffer_resolve(b, FALSE);
+    }
+    gl_buffer_changed(b);
+    ctx->dirty |= DIRTY_VERTEX;
+  }
+
+  if (direct) {
+    b->gpu_write = TRUE;
+    copy.row_bytes = (uint32_t)dst->stride;
+    copy.image_bytes = (uint32_t)dst->image;
+  }
+  else {
+    if (!gl_heap_alloc(total, &mem)) {
+      gl_device_unlock();
+      return FALSE;
+    }
+    copy.mem = gl_mem(&mem);
+    copy.row_bytes = row;
+    copy.image_bytes = (uint32_t)image;
+  }
+
+  if (direct) {
+    emit_copy(MIME_GPU_TEXTURE_READ, copy);
+    gl_device_unlock();
+    return TRUE;
+  }
+
+  uint64_t fence;
+  uint32_t step = strip_rows(rows, image);
+  if (op != PIXEL_CONVERT && packed && !compressed && copy.depth == 1 &&
+      step < rows) {
+    uint64_t fences[MAX_COPY_STRIPS];
+    unsigned count = 0;
+    for (uint32_t i = 0; i < rows; i += step) {
+      copy.height = rows - i < step ? rows - i : step;
+      copy.image_bytes = copy.height * row;
+      emit_copy(MIME_GPU_TEXTURE_READ, copy);
+      fences[count++] = gl_fence();
+      copy.y += copy.height;
+      copy.mem.offset += copy.image_bytes;
+    }
+    fence = fences[count - 1];
+    gl_want(fence);
+    gl_device_unlock();
+    for (unsigned i = 0; i < count; i++) {
+      gl_wait(fences[i]);
+      uint32_t start = i * step;
+      uint32_t n = rows - start < step ? rows - start : step;
+      uint32_t offset = start * row;
+      gl_copy_bytes(dst->ptr + offset, mem.ptr + offset, n * row, op, FALSE);
+    }
+    gl_heap_free(&mem, fence);
+    return TRUE;
+  }
+
+  emit_copy(MIME_GPU_TEXTURE_READ, copy);
+  fence = gl_fence();
+  gl_device_unlock();
+  gl_wait(fence);
+
+  if (op != PIXEL_CONVERT && packed) {
+    gl_copy_bytes(dst->ptr, mem.ptr, (SIZE_T)total, op, FALSE);
+  }
+  else {
+    for (uint32_t k = 0; k < copy.depth; k++) {
+      for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *src = mem.ptr + k * image + (uint64_t)r * row;
+        uint8_t *at = dst->ptr + k * dst->image + r * dst->stride;
+        if (op != PIXEL_CONVERT)
+          gl_copy_bytes(at, src, row, op, FALSE);
+        else
+          gl_pack_row(mtl, src, format, type, at, copy.width);
+      }
+    }
+  }
+  gl_heap_free(&mem, fence);
+  return TRUE;
+}
+
+BOOL gl_texture_read(GlContext *ctx, GlTexture *t, GLint level,
+                     GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
+                     GLsizei d, GLenum format, GLenum type, GLsizei size,
+                     void *pixels)
+{
+  if (!t->id || !w || !h || !d)
+    return FALSE;
+
+  uint32_t mtl = t->mtl_format;
+  BOOL volume = t->target == GL_TEXTURE_3D;
+  BOOL layers = volume || t->target == GL_TEXTURE_2D_ARRAY ||
+                t->target == GL_TEXTURE_CUBE_MAP_ARRAY ||
+                t->target == GL_TEXTURE_CUBE_MAP;
+  if (t->target == GL_TEXTURE_1D_ARRAY) {
+    z = y;
+    d = h;
+    y = 0;
+    h = 1;
+  }
+  MimeGpuTextureCopy copy = {
+    .id = t->id, .level = level, .x = x, .y = y,
+    .width = w, .height = h, .depth = d
+  };
+  if (volume)
+    copy.z = z;
+  else
+    copy.slice = z;
+
+  PixelData dst;
+  uint64_t image;
+  if (!format) {
+    uint32_t cols = (w + 3u) / 4, rows = (h + 3u) / 4;
+    if (!pixel_data(ctx, &dst, pixels, TRUE, cols, rows, d,
+                    block_bytes(mtl), PIXEL_BLOCKS))
+      return FALSE;
+    image = dst.image;
+  }
+  else {
     GLenum error = gl_pixel_transfer_error(mtl, format, type);
     if (error) {
-        gl_error(ctx, error);
-        return FALSE;
+      gl_error(ctx, error);
+      return FALSE;
     }
-    /* the part inside the source; the rest of the destination is left alone. */
-    GLint x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    GLint x1 = x + w > (GLint)sw ? (GLint)sw : x + w, y1 = y + h > (GLint)sh ? (GLint)sh : y + h;
-    if (x1 <= x0 || y1 <= y0)
-        return TRUE;
-    uint32_t cw = (uint32_t)(x1 - x0), ch = (uint32_t)(y1 - y0);
-    uint32_t bpp = gl_format_bytes(mtl), row = cw * bpp;
-    uint64_t total = (uint64_t)row * ch;
-    GlMem mem;
-    BOOL temp = !gl_stream_alloc(total, 256, &mem);
-    if (temp && !gl_heap_alloc(total, &mem))
-        return FALSE;
-    outside_pass(ctx);
-    gl_device_lock();
-    MimeGpuTextureCopy *c = gl_emit(MIME_GPU_TEXTURE_READ, sizeof(MimeGpuTextureCopy));
-    c->id = src.id;
-    c->surface = flags;
-    c->level = src.level;
-    c->slice = src.slice;
-    c->x = (uint32_t)x0;
-    c->y = (uint32_t)y0;
-    c->width = cw;
-    c->height = ch;
-    c->depth = 1;
-    c->mem = gl_mem(&mem);
-    c->row_bytes = row;
-    c->image_bytes = (uint32_t)total;
-    uint64_t fence = gl_fence();
-    gl_device_unlock();
-    gl_wait(fence);
+    if (mtl == 260 && format == GL_STENCIL_INDEX) {
+      mtl = 253;
+      copy.surface = MIME_GPU_COPY_STENCIL;
+    }
+    else if (mtl == 260 && format == GL_DEPTH_COMPONENT) {
+      mtl = 252;
+    }
+    if (!pixel_data(ctx, &dst, pixels, TRUE, w, h, d,
+                    gl_client_pixel_bytes(format, type),
+                    layers ? PIXEL_LAYERS : PIXEL_ROWS))
+      return FALSE;
+    image = (uint64_t)w * h * gl_format_bytes(mtl);
+  }
+  if (size < 0 || dst.size > (uint64_t)size) {
+    gl_error(ctx, GL_INVALID_OPERATION);
+    return FALSE;
+  }
 
-    uint8_t *dst = pixels;
-    if (ctx->pixel_pack) {
-        GlBuffer *b = gl_buffer(ctx, ctx->pixel_pack);
-        dst = b && b->mem.ptr ? b->mem.ptr + (ULONG_PTR)pixels : nullptr;
+  if (d > 1 && (!gl_host_has(MIME_GPU_FEATURE_PIXEL_BUFFER) ||
+                image > MIME_GPU_MAX_BLOCK_SIZE / (uint32_t)d)) {
+    copy.depth = 1;
+    for (GLsizei k = 0; k < d; k++) {
+      PixelData layer = dst;
+      layer.ptr += k * dst.image;
+      if (!read_pixels(ctx, &layer, mtl, format, type, copy))
+        return FALSE;
+      if (volume)
+        copy.z++;
+      else
+        copy.slice++;
     }
-    if (dst) {
-        uint32_t dbpp = gl_client_pixel_bytes(format, type);
-        uint32_t row_len = ctx->pack_row_length ? (uint32_t)ctx->pack_row_length : (uint32_t)w;
-        uint32_t align = ctx->pack_alignment ? (uint32_t)ctx->pack_alignment : 1;
-        uint64_t stride = ((uint64_t)row_len * dbpp + align - 1) / align * align;
-        dst += (uint64_t)ctx->pack_skip_rows * stride + (uint64_t)ctx->pack_skip_pixels * dbpp;
-        for (uint32_t r = 0; r < ch; r++)
-            gl_pack_row(mtl, mem.ptr + (uint64_t)r * row, format, type,
-                        dst + (uint64_t)(r + (uint32_t)(y0 - y)) * stride + (uint64_t)(x0 - x) * dbpp, cw);
-    }
-    if (temp)
-        gl_heap_free(&mem, fence);
     return TRUE;
+  }
+  return read_pixels(ctx, &dst, mtl, format, type, copy);
+}
+
+BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w,
+                         GLsizei h, GLenum format, GLenum type, void *pixels)
+{
+  MimeGpuAttachment src;
+  uint32_t mtl, sw, sh, flags = MIME_GPU_COPY_TEXTURE;
+  if (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX) {
+    if (!gl_read_depth_source(ctx, format == GL_STENCIL_INDEX,
+                              &src, &mtl, &flags, &sw, &sh)) {
+      gl_error(ctx, GL_INVALID_OPERATION);
+      return TRUE;
+    }
+  }
+  else if (!gl_read_source(ctx, &src, &mtl, &sw, &sh)) {
+    return FALSE;
+  }
+  else if (src.surface) {
+    flags = MIME_GPU_COPY_SURFACE;
+  }
+  GLenum error = gl_pixel_transfer_error(mtl, format, type);
+  if (error) {
+    gl_error(ctx, error);
+    return TRUE;
+  }
+
+  GLint x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+  GLint x1 = (int64_t)x + w > sw ? (GLint)sw : x + w;
+  GLint y1 = (int64_t)y + h > sh ? (GLint)sh : y + h;
+  if (x1 <= x0 || y1 <= y0)
+    return TRUE;
+
+  PixelData dst;
+  uint32_t bpp = gl_client_pixel_bytes(format, type);
+  if (!pixel_data(ctx, &dst, pixels, TRUE, w, h, 1, bpp, PIXEL_ROWS))
+    return TRUE;
+  dst.ptr += (uint64_t)(y0 - y) * dst.stride + (uint64_t)(x0 - x) * bpp;
+  dst.image = (y1 - y0) * dst.stride;
+  MimeGpuTextureCopy copy = {
+    .id = src.id, .surface = flags, .level = src.level, .slice = src.slice,
+    .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0, .depth = 1
+  };
+  return read_pixels(ctx, &dst, mtl, format, type, copy);
 }
 
 GLAPI void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *pixels)
@@ -1780,25 +2109,12 @@ GLAPI void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum 
         gl_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION);
 }
 
-GLAPI void APIENTRY glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *pixels)
+GLAPI void APIENTRY glGetTexImage(GLenum target, GLint level, GLenum format,
+                                  GLenum type, void *pixels)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlTexture *t = bound(ctx, target);
-    if (!t || !t->id)
-        return;
-    /* reads through a temporary framebuffer over the texture. */
-    GLuint saved = ctx->read_fbo, fbo;
-    extern void APIENTRY glGenFramebuffers(GLsizei, GLuint *);
-    extern void APIENTRY glDeleteFramebuffers(GLsizei, const GLuint *);
-    extern void APIENTRY glBindFramebuffer(GLenum, GLuint);
-    extern void APIENTRY glFramebufferTexture2D(GLenum, GLenum, GLenum, GLuint, GLint);
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->name, level);
-    uint32_t w = t->width >> level ? t->width >> level : 1, h = t->height >> level ? t->height >> level : 1;
-    gl_read_pixels_into(ctx, 0, 0, (GLsizei)w, (GLsizei)h, format, type, pixels);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, saved);
-    glDeleteFramebuffers(1, &fbo);
+  extern void APIENTRY glGetnTexImage(GLenum, GLint, GLenum, GLenum, GLsizei,
+                                     void *);
+  glGetnTexImage(target, level, format, type, 0x7fffffff, pixels);
 }
 
 /* ---------------------------------------------------------------- bindings and storage of OpenGL 4.4 and 4.5 */
@@ -1965,7 +2281,8 @@ static void compressed_image(GlContext *ctx, GlTexture *t, GLint level, GLint x,
     if (!data && !ctx->pixel_unpack)
         return;
     for (GLsizei k = 0; k < d; k++) {
-        const uint8_t *src = (const uint8_t *)data + (uint64_t)k * layer;
+        ULONG_PTR offset = (ULONG_PTR)data + (ULONG_PTR)k * layer;
+        const uint8_t *src = (const uint8_t *)offset;
         if (t->target == GL_TEXTURE_3D)
             upload_compressed(ctx, t, level, 0, x, y, (uint32_t)(z + k), (uint32_t)w, (uint32_t)h, (GLsizei)layer, src);
         else
@@ -2046,34 +2363,11 @@ GLAPI void APIENTRY glCompressedTexSubImage1D(GLenum target, GLint level, GLint 
     compressed_image(ctx, t, level, x, 0, 0, w, 1, 1, size, data);
 }
 
-GLAPI void APIENTRY glGetCompressedTexImage(GLenum target, GLint level, void *image)
+GLAPI void APIENTRY glGetCompressedTexImage(GLenum target, GLint level,
+                                            void *image)
 {
-    GL_CONTEXT_OR_RETURN();
-    GlTexture *t = bound(ctx, target);
-    uint32_t slice = 0;
-    face_of(target, &slice);
-    if (!t || !t->id || !t->compressed || level < 0 || level >= (GLint)t->levels) {
-        gl_error(ctx, t && t->id && !t->compressed ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
-        return;
-    }
-    uint32_t w = t->width >> level ? t->width >> level : 1, h = t->height >> level ? t->height >> level : 1;
-    uint32_t layer = ((w + 3) / 4) * ((h + 3) / 4) * block_bytes(t->mtl_format);
-    uint8_t *dst = image;
-    if (ctx->pixel_pack) {
-        GlBuffer *b = gl_buffer(ctx, ctx->pixel_pack);
-        dst = b && b->mem.ptr ? b->mem.ptr + (ULONG_PTR)image : nullptr;
-    }
-    if (!dst)
-        return;
-    uint32_t count = 1;
-    if (t->target == GL_TEXTURE_CUBE_MAP && target == GL_TEXTURE_CUBE_MAP)
-        count = 6;
-    else if (t->target == GL_TEXTURE_2D_ARRAY || t->target == GL_TEXTURE_CUBE_MAP_ARRAY)
-        count = t->depth;
-    else if (t->target == GL_TEXTURE_3D)
-        count = t->depth >> level ? t->depth >> level : 1;
-    for (uint32_t k = 0; k < count; k++)
-        gl_texture_read_compressed(ctx, t, level, count == 1 ? slice : k, 0, 0, (GLsizei)w, (GLsizei)h, dst + (uint64_t)k * layer);
+  extern void APIENTRY glGetnCompressedTexImage(GLenum, GLint, GLsizei, void *);
+  glGetnCompressedTexImage(target, level, 0x7fffffff, image);
 }
 
 GLAPI void APIENTRY glCopyTexSubImage3D(GLenum target, GLint level, GLint dx, GLint dy, GLint dz, GLint x, GLint y, GLsizei w,

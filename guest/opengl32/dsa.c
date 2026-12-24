@@ -327,21 +327,12 @@ GLAPI void APIENTRY glTextureSubImage3D(GLuint texture, GLint level, GLint x, GL
 {
     GL_CONTEXT_OR_RETURN();
     BIND_OR_RETURN(, GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_ARRAY);
-    if (b.t->target != GL_TEXTURE_CUBE_MAP) {
-        glTexSubImage3D(b.t->target, level, x, y, z, w, h, d, format, type, pixels);
-    } else {
-        /* the faces are the layers, one upload each, in the pixels one after the other. */
-        if (z < 0 || z + d > 6 || d < 0) {
-            tex_unbind(ctx, &b);
-            gl_error(ctx, GL_INVALID_VALUE);
-            return;
-        }
-        uint32_t row = ((uint32_t)w * gl_client_pixel_bytes(format, type) + (uint32_t)ctx->unpack_alignment - 1) /
-                       (uint32_t)ctx->unpack_alignment * (uint32_t)ctx->unpack_alignment;
-        for (GLsizei k = 0; k < d; k++)
-            glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)(z + k), level, x, y, w, h, format, type,
-                            (const uint8_t *)pixels + (uint64_t)k * row * (uint32_t)h);
-    }
+    if (b.t->target == GL_TEXTURE_CUBE_MAP &&
+        (z < 0 || d < 0 || (int64_t)z + d > 6))
+      gl_error(ctx, GL_INVALID_VALUE);
+    else
+      glTexSubImage3D(b.t->target, level, x, y, z, w, h, d, format, type,
+                      pixels);
     tex_unbind(ctx, &b);
 }
 
@@ -577,21 +568,6 @@ GLAPI void APIENTRY glGetTextureLevelParameterfv(GLuint texture, GLint level, GL
 
 /* ---------------------------------------------------------------- reading an image back */
 
-static uint32_t level_size(uint32_t base, GLint level)
-{
-    return base >> level ? base >> level : 1;
-}
-
-static BOOL layered(GLenum target)
-{
-    return target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_CUBE_MAP ||
-           target == GL_TEXTURE_CUBE_MAP_ARRAY || target == GL_TEXTURE_1D_ARRAY;
-}
-
-/*
- * the region of a level, layer by layer through a framebuffer over the texture, into the pixels in the order the pixel
- * store packs them. returns FALSE after raising the error.
- */
 static BOOL read_region(GlContext *ctx, GlTexture *t, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
                         GLsizei d, GLenum format, GLenum type, GLsizei buf_size, void *pixels, BOOL compressed)
 {
@@ -603,67 +579,20 @@ static BOOL read_region(GlContext *ctx, GlTexture *t, GLint level, GLint x, GLin
         gl_error(ctx, GL_INVALID_OPERATION);
         return FALSE;
     }
-    uint32_t lw = level_size(t->width, level), lh = t->target == GL_TEXTURE_1D ? 1 : level_size(t->height, level);
-    uint32_t layers = t->target == GL_TEXTURE_3D ? level_size(t->depth, level)
-                      : t->target == GL_TEXTURE_CUBE_MAP ? 6 : layered(t->target) ? t->depth : 1;
-    if (t->target == GL_TEXTURE_1D_ARRAY) {
-        layers = t->height;
-        lh = 1;
-    }
-    if (x < 0 || y < 0 || z < 0 || (uint64_t)x + (uint64_t)w > lw || (uint64_t)y + (uint64_t)h > lh ||
-        (uint64_t)z + (uint64_t)d > layers) {
+    GlTextureExtent extent = gl_texture_extent(t, level);
+    if (x < 0 || y < 0 || z < 0 || (uint64_t)x + w > extent.width ||
+        (uint64_t)y + h > extent.height || (uint64_t)z + d > extent.depth) {
         gl_error(ctx, GL_INVALID_VALUE);
         return FALSE;
     }
     if (!w || !h || !d)
         return TRUE;
-    uint32_t bpp = 0, row = 0;
-    if (compressed) {
-        row = ((uint32_t)w + 3) / 4 * (t->mtl_format == 130 ? 8 : 16);
-    } else {
-        bpp = gl_client_pixel_bytes(format, type);
-        if (!bpp) {
-            gl_error(ctx, GL_INVALID_ENUM);
-            return FALSE;
-        }
-        uint32_t row_len = ctx->pack_row_length ? (uint32_t)ctx->pack_row_length : (uint32_t)w;
-        uint32_t align = ctx->pack_alignment ? (uint32_t)ctx->pack_alignment : 1;
-        row = (row_len * bpp + align - 1) / align * align;
+    if (!compressed && !format) {
+      gl_error(ctx, GL_INVALID_ENUM);
+      return FALSE;
     }
-    uint64_t image = compressed ? (uint64_t)row * (((uint32_t)h + 3) / 4) : (uint64_t)row * (uint32_t)h;
-    uint64_t need = image * (uint32_t)(d - 1) + (compressed ? image : (uint64_t)row * (uint32_t)(h - 1) + (uint64_t)w * bpp);
-    if (!ctx->pixel_pack && (uint64_t)buf_size < need) {
-        gl_error(ctx, GL_INVALID_OPERATION);
-        return FALSE;
-    }
-    GLuint saved = ctx->read_fbo, fbo;
-    BOOL depth = !compressed && gl_format_is_depth(t->mtl_format) && (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX ||
-                                                                       format == GL_DEPTH_STENCIL);
-    GLenum point = depth ? (format == GL_STENCIL_INDEX ? GL_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT) : GL_COLOR_ATTACHMENT0;
-    if (!compressed) {
-        glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-        if (point == GL_STENCIL_ATTACHMENT && gl_format_has_stencil(t->mtl_format) && gl_format_is_depth(t->mtl_format))
-            point = GL_DEPTH_STENCIL_ATTACHMENT;
-    }
-    BOOL ok = TRUE;
-    for (GLsizei k = 0; k < d && ok; k++) {
-        uint8_t *dst = (uint8_t *)pixels + (uint64_t)k * image;
-        if (compressed) {
-            ok = gl_texture_read_compressed(ctx, t, level, (uint32_t)(z + k), x, y, w, h, dst);
-            continue;
-        }
-        if (layered(t->target) && t->target != GL_TEXTURE_1D_ARRAY)
-            glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, point, t->name, level, z + k);
-        else
-            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, point, t->target, t->name, level);
-        ok = gl_read_pixels_into(ctx, x, y, w, h, format, type, dst);
-    }
-    if (!compressed) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, saved);
-        glDeleteFramebuffers(1, &fbo);
-    }
-    return ok;
+    return gl_texture_read(ctx, t, level, x, y, z, w, h, d, format, type,
+                           buf_size, pixels);
 }
 
 static void get_image(GLuint texture, GLint level, GLenum format, GLenum type, GLsizei size, void *pixels, BOOL compressed)
@@ -674,15 +603,9 @@ static void get_image(GLuint texture, GLint level, GLenum format, GLenum type, G
         gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    uint32_t layers = t->target == GL_TEXTURE_3D ? level_size(t->depth, level)
-                      : t->target == GL_TEXTURE_CUBE_MAP ? 6 : layered(t->target) ? t->depth : 1;
-    uint32_t h = t->target == GL_TEXTURE_1D ? 1 : level_size(t->height, level);
-    if (t->target == GL_TEXTURE_1D_ARRAY) {
-        layers = t->height;
-        h = 1;
-    }
-    read_region(ctx, t, level, 0, 0, 0, (GLsizei)level_size(t->width, level), (GLsizei)h, (GLsizei)layers, format, type,
-                size, pixels, compressed);
+    GlTextureExtent extent = gl_texture_extent(t, level);
+    read_region(ctx, t, level, 0, 0, 0, extent.width, extent.height,
+                extent.depth, format, type, size, pixels, compressed);
 }
 
 GLAPI void APIENTRY glGetTextureImage(GLuint texture, GLint level, GLenum format, GLenum type, GLsizei size, void *pixels)
@@ -717,8 +640,9 @@ GLAPI void APIENTRY glGetCompressedTextureSubImage(GLuint texture, GLint level, 
         return;
     }
     /* whole blocks only. */
-    if ((x & 3) || (y & 3) || ((w & 3) && (uint32_t)(x + w) != level_size(t->width, level)) ||
-        ((h & 3) && (uint32_t)(y + h) != level_size(t->height, level))) {
+    GlTextureExtent extent = gl_texture_extent(t, level);
+    if ((x & 3) || (y & 3) || ((w & 3) && (int64_t)x + w != extent.width) ||
+        ((h & 3) && (int64_t)y + h != extent.height)) {
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -749,35 +673,38 @@ GLAPI void APIENTRY glReadnPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum
     glReadPixels(x, y, w, h, format, type, pixels);
 }
 
-GLAPI void APIENTRY glGetnTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLsizei size, void *pixels)
+static void read_bound(GLenum target, GLint level, GLenum format, GLenum type,
+                       GLsizei size, void *pixels, BOOL compressed)
 {
-    GL_CONTEXT_OR_RETURN();
-    GLuint *slot = gl_texture_slot(ctx, target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z
-                                            ? GL_TEXTURE_CUBE_MAP : target);
-    GlTexture *t = slot ? gl_texture(ctx, *slot) : nullptr;
-    if (!t) {
-        gl_error(ctx, slot ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
-        return;
-    }
-    if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
-        read_region(ctx, t, level, 0, 0, (GLint)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X),
-                    (GLsizei)level_size(t->width, level), (GLsizei)level_size(t->height, level), 1, format, type, size, pixels,
-                    FALSE);
-        return;
-    }
-    get_image(t->name, level, format, type, size, pixels, FALSE);
+  GL_CONTEXT_OR_RETURN();
+  BOOL cube = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+              target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+  GLuint *slot = gl_texture_slot(ctx, cube ? GL_TEXTURE_CUBE_MAP : target);
+  GlTexture *t = slot ? gl_texture(ctx, *slot) : nullptr;
+  if (!t) {
+    gl_error(ctx, slot ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
+    return;
+  }
+  if (cube) {
+    GLint face = (GLint)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+    GlTextureExtent extent = gl_texture_extent(t, level);
+    read_region(ctx, t, level, 0, 0, face, extent.width, extent.height, 1,
+                format, type, size, pixels, compressed);
+    return;
+  }
+  get_image(t->name, level, format, type, size, pixels, compressed);
 }
 
-GLAPI void APIENTRY glGetnCompressedTexImage(GLenum target, GLint level, GLsizei size, void *pixels)
+GLAPI void APIENTRY glGetnTexImage(GLenum target, GLint level, GLenum format,
+                                   GLenum type, GLsizei size, void *pixels)
 {
-    GL_CONTEXT_OR_RETURN();
-    GLuint *slot = gl_texture_slot(ctx, target);
-    GlTexture *t = slot ? gl_texture(ctx, *slot) : nullptr;
-    if (!t) {
-        gl_error(ctx, slot ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
-        return;
-    }
-    get_image(t->name, level, 0, 0, size, pixels, TRUE);
+  read_bound(target, level, format, type, size, pixels, FALSE);
+}
+
+GLAPI void APIENTRY glGetnCompressedTexImage(GLenum target, GLint level,
+                                             GLsizei size, void *pixels)
+{
+  read_bound(target, level, 0, 0, size, pixels, TRUE);
 }
 
 /* ---------------------------------------------------------------- renderbuffers */
@@ -1318,9 +1245,9 @@ static void query_buffer_object(GLuint id, GLuint buffer, GLenum pname, GLintptr
         value = 0xffffffffu;
     if (bytes == 4 && is_signed && value > 0x7fffffffu)
         value = 0x7fffffffu;
-    gl_buffer_read_ready(b);
+    gl_buffer_wait(b);
     memcpy(b->mem.ptr + offset, &value, (SIZE_T)bytes);
-    b->dirty_index_range = TRUE;
+    gl_buffer_changed(b);
     ctx->dirty |= DIRTY_VERTEX;
 }
 

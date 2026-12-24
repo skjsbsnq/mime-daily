@@ -119,37 +119,8 @@ static void destroy_object(D12Device *device, VkObjectType type, UINT64 handle)
 
 /*
  * Direct3D 12 programs keep what their own work uses alive until it is done, so released objects can go at once,
- * but for the device's own commands: a texture made and released at once is named in those, so what is released
- * while they record waits until they ran.
+ * except when the device's own init commands may still reference them while recording or in flight on the gpu.
  */
-void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
-{
-    if (!handle)
-        return;
-    EnterCriticalSection(&device->init_lock);
-    if (device->init_recording) {
-        if (device->garbage_count == device->garbage_capacity) {
-            UINT capacity = device->garbage_capacity ? device->garbage_capacity * 2 : 64;
-            D12Garbage *grown = device->garbage
-                                    ? HeapReAlloc(GetProcessHeap(), 0, device->garbage, capacity * sizeof(*grown))
-                                    : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*grown));
-            if (grown) {
-                device->garbage = grown;
-                device->garbage_capacity = capacity;
-            }
-        }
-        if (device->garbage_count < device->garbage_capacity) {
-            device->garbage[device->garbage_count++] = (D12Garbage){handle, type};
-            LeaveCriticalSection(&device->init_lock);
-            return;
-        }
-        /* with no room to keep it, the batch goes first. */
-        D12Log("d3d12: no room to keep a released object until the device's commands run");
-    }
-    LeaveCriticalSection(&device->init_lock);
-    destroy_object(device, type, handle);
-}
-
 static void destroy_garbage(D12Device *device, D12Garbage *garbage, UINT count)
 {
     for (UINT i = 0; i < count; i++)
@@ -158,44 +129,203 @@ static void destroy_garbage(D12Device *device, D12Garbage *garbage, UINT count)
         HeapFree(GetProcessHeap(), 0, garbage);
 }
 
+static BOOL batch_push_garbage(D12InitBatch *batch, VkObjectType type, UINT64 handle)
+{
+    if (batch->garbage_count == batch->garbage_capacity) {
+        UINT capacity = batch->garbage_capacity ? batch->garbage_capacity * 2 : 64;
+        D12Garbage *grown = batch->garbage
+                                ? HeapReAlloc(GetProcessHeap(), 0, batch->garbage, capacity * sizeof(*grown))
+                                : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*grown));
+        if (!grown)
+            return FALSE;
+        batch->garbage = grown;
+        batch->garbage_capacity = capacity;
+    }
+    batch->garbage[batch->garbage_count++] = (D12Garbage){handle, type};
+    return TRUE;
+}
+
+static void init_refresh_completed(D12Device *device)
+{
+    if (device->init_completed >= device->init_serial)
+        return;
+    UINT64 done = device->init_completed;
+    if (device->vk.vkGetSemaphoreCounterValue(device->vk.device, device->init_timeline, &done) == VK_SUCCESS &&
+        done > device->init_completed)
+        device->init_completed = done;
+}
+
+static void init_sweep_locked(
+  D12Device *device,
+  D12Garbage **out_lists,
+  UINT *out_counts,
+  UINT *out_n
+)
+{
+  UINT n = *out_n;
+
+  for (UINT i = 0; i < device->init_batch_count && n < D12_INIT_SLOTS; i++) {
+    D12InitBatch *b = &device->init_batches[i];
+    if ((INT)i == device->init_active && device->init_recording)
+      continue;
+    if (b->serial <= device->init_completed && b->garbage_count) {
+      out_lists[n] = b->garbage;
+      out_counts[n++] = b->garbage_count;
+      b->garbage = nullptr;
+      b->garbage_count = b->garbage_capacity = 0;
+    }
+  }
+
+  *out_n = n;
+}
+
+void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
+{
+  if (!handle)
+    return;
+
+  D12Garbage *free_lists[D12_INIT_SLOTS];
+  UINT free_counts[D12_INIT_SLOTS];
+  UINT free_n = 0;
+  BOOL deferred = FALSE;
+
+  EnterCriticalSection(&device->init_lock);
+
+  D12InitBatch *target = nullptr;
+  if (device->init_recording && device->init_active >= 0) {
+    target = &device->init_batches[device->init_active];
+  }
+  else if (
+    device->init_last >= 0 &&
+    device->init_batches[device->init_last].serial > device->init_completed
+  ) {
+    init_refresh_completed(device);
+    if (device->init_batches[device->init_last].serial > device->init_completed)
+      target = &device->init_batches[device->init_last];
+  }
+
+  if (target) {
+    if (batch_push_garbage(target, type, handle)) {
+      deferred = TRUE;
+    }
+    else {
+      D12Log("d3d12: no room to defer released object");
+    }
+  }
+
+  init_sweep_locked(device, free_lists, free_counts, &free_n);
+  LeaveCriticalSection(&device->init_lock);
+
+  for (UINT i = 0; i < free_n; i++)
+    destroy_garbage(device, free_lists[i], free_counts[i]);
+
+  if (!deferred)
+    destroy_object(device, type, handle);
+}
+
 /* ------------------------------------------------------------------ the device's own commands */
 
 /*
- * images start in the undefined layout and live in the general one. the device records their transitions and the
- * next queue to submit runs them first; the init timeline orders them before every other queue's later work.
+ * images start in the undefined layout and live in the general one. the device records their transitions into a
+ * pool of init command buffers so streaming does not stall on earlier gpu work; the init timeline orders them
+ * before every other queue's later work.
  */
 VkCommandBuffer D12InitCommands(D12Device *device)
 {
-    D12Vk *vk = &device->vk;
-    EnterCriticalSection(&device->init_lock);
-    if (!device->init_recording) {
-        if (device->init_cmd) {
-            /* the previous batch must be done before its command buffer is reused. */
-            VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-            wait.semaphoreCount = 1;
-            wait.pSemaphores = &device->init_timeline;
-            wait.pValues = &device->init_serial;
-            vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX);
-            destroy_garbage(device, device->retired, device->retired_count);
-            device->retired = nullptr;
-            device->retired_count = 0;
-        } else {
-            VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            alloc.commandPool = device->init_pool;
-            alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            alloc.commandBufferCount = 1;
-            vk->vkAllocateCommandBuffers(vk->device, &alloc, &device->init_cmd);
-        }
-        vk->vkResetCommandBuffer(device->init_cmd, 0);
-        VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk->vkBeginCommandBuffer(device->init_cmd, &begin);
-        device->init_recording = TRUE;
+  D12Vk *vk = &device->vk;
+
+  EnterCriticalSection(&device->init_lock);
+
+  if (!device->init_recording) {
+    init_refresh_completed(device);
+    INT slot = -1;
+    for (UINT i = 0; i < device->init_batch_count; i++) {
+      if (device->init_batches[i].serial <= device->init_completed) {
+        slot = (INT)i;
+        break;
+      }
     }
-    return device->init_cmd;
+
+    if (slot < 0 && device->init_batch_count < D12_INIT_SLOTS) {
+      VkCommandBuffer cmd = VK_NULL_HANDLE;
+      VkCommandBufferAllocateInfo alloc = {
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+      };
+      alloc.commandPool = device->init_pool;
+      alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      alloc.commandBufferCount = 1;
+      if (
+        vk->vkAllocateCommandBuffers(vk->device, &alloc, &cmd) == VK_SUCCESS &&
+        cmd
+      ) {
+        slot = (INT)device->init_batch_count++;
+        device->init_batches[slot] = (D12InitBatch){.cmd = cmd};
+      }
+    }
+
+    if (slot < 0) {
+      UINT oldest = 0;
+      for (UINT i = 1; i < device->init_batch_count; i++) {
+        if (
+          device->init_batches[i].serial < device->init_batches[oldest].serial
+        ) {
+          oldest = i;
+        }
+      }
+      UINT64 wait_val = device->init_batches[oldest].serial;
+      VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+      wait.semaphoreCount = 1;
+      wait.pSemaphores = &device->init_timeline;
+      wait.pValues = &wait_val;
+      if (
+        vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX) == VK_SUCCESS &&
+        wait_val > device->init_completed
+      ) {
+        device->init_completed = wait_val;
+      }
+      slot = (INT)oldest;
+    }
+
+    init_sweep_locked(
+      device,
+      device->init_swept,
+      device->init_swept_counts,
+      &device->init_swept_n
+    );
+
+    D12InitBatch *batch = &device->init_batches[slot];
+    vk->vkResetCommandBuffer(batch->cmd, 0);
+    VkCommandBufferBeginInfo begin = {
+      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    };
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk->vkBeginCommandBuffer(batch->cmd, &begin);
+    device->init_active = slot;
+    device->init_recording = TRUE;
+  }
+
+  return device->init_batches[device->init_active].cmd;
 }
 
-void D12InitDone(D12Device *device) { LeaveCriticalSection(&device->init_lock); }
+void D12InitDone(D12Device *device)
+{
+  D12Garbage *free_lists[D12_INIT_SLOTS];
+  UINT free_counts[D12_INIT_SLOTS];
+  UINT free_n = device->init_swept_n;
+
+  for (UINT i = 0; i < free_n; i++) {
+    free_lists[i] = device->init_swept[i];
+    free_counts[i] = device->init_swept_counts[i];
+    device->init_swept[i] = nullptr;
+    device->init_swept_counts[i] = 0;
+  }
+  device->init_swept_n = 0;
+
+  LeaveCriticalSection(&device->init_lock);
+
+  for (UINT i = 0; i < free_n; i++)
+    destroy_garbage(device, free_lists[i], free_counts[i]);
+}
 
 /* A recorded batch keeps the init lock until its submission has a result.
  * No caller can reuse its command buffer before the serial is published. */
@@ -203,16 +333,16 @@ VkCommandBuffer D12TakeInitCommands(D12Device *device, UINT64 *serial)
 {
     EnterCriticalSection(&device->init_lock);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (device->init_recording) {
-        /* a batch records only once the one before ran, which freed what that one kept. */
-        device->retired = device->garbage;
-        device->retired_count = device->garbage_count;
-        device->garbage = nullptr;
-        device->garbage_count = device->garbage_capacity = 0;
-        D12Barrier(device, device->init_cmd);
-        device->vk.vkEndCommandBuffer(device->init_cmd);
+    if (device->init_recording && device->init_active >= 0) {
+        D12InitBatch *batch = &device->init_batches[device->init_active];
+        D12Barrier(device, batch->cmd);
+        device->vk.vkEndCommandBuffer(batch->cmd);
         device->init_recording = FALSE;
-        cmd = device->init_cmd;
+        device->init_serial++;
+        batch->serial = device->init_serial;
+        device->init_last = device->init_active;
+        device->init_active = -1;
+        cmd = batch->cmd;
     }
     *serial = device->init_serial + !!cmd;
     if (!cmd)
@@ -315,6 +445,7 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
     COPY(has_maintenance8);
     COPY(inf_nan_widths);
     COPY(has_compute_derivatives);
+    COPY(has_mesh_derivatives);
     COPY(has_msaa_storage);
     COPY(vrs_tier);
     COPY(vrs_tile);
@@ -336,6 +467,9 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
     device->queue_count = shared.vk->QueueCount;
     for (UINT i = 0; i < device->queue_count; i++)
         device->queues[i] = (VkQueue)shared.vk->Queues[i];
+    UINT init_index = device->queue_count > 2 ? 1 : 0;
+    device->init_queue = device->queues[init_index];
+    device->init_queue_lock = &shared.vk->QueueLocks[init_index];
     return S_OK;
 }
 
@@ -373,6 +507,8 @@ static HRESULT init_device(D12Device *device, IDXGIAdapter *adapter)
     if (!(d24.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
         D3dFormatsUseD32();
 
+    device->init_active = -1;
+    device->init_last = -1;
     VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
@@ -417,8 +553,22 @@ static void destroy_device(D12Device *device)
         CloseHandle(device->waiter_wake);
     if (vk->device) {
         vk->vkDeviceWaitIdle(vk->device);
-        destroy_garbage(device, device->retired, device->retired_count);
-        destroy_garbage(device, device->garbage, device->garbage_count);
+        for (UINT i = 0; i < device->init_swept_n; i++) {
+            destroy_garbage(device, device->init_swept[i], device->init_swept_counts[i]);
+            device->init_swept[i] = nullptr;
+            device->init_swept_counts[i] = 0;
+        }
+        device->init_swept_n = 0;
+        for (UINT i = 0; i < device->init_batch_count; i++) {
+            destroy_garbage(device, device->init_batches[i].garbage, device->init_batches[i].garbage_count);
+            device->init_batches[i].garbage = nullptr;
+            device->init_batches[i].garbage_count = 0;
+            device->init_batches[i].garbage_capacity = 0;
+        }
+        device->init_recording = FALSE;
+        device->init_active = -1;
+        device->init_last = -1;
+        device->init_completed = device->init_serial;
         D12AccelerationStructuresDestroy(device);
         D12RaysDestroy(device);
         D12DescriptorsDestroy(device);
@@ -525,8 +675,16 @@ UINT D12FormatSupport(D12Device *device, DXGI_FORMAT format, UINT *support2)
 
 /* ------------------------------------------------------------------ feature support */
 
-/* the highest feature level reported: 12_1, without tiled resources and rasterizer ordered views. */
-#define MAX_FEATURE_LEVEL D3D_FEATURE_LEVEL_12_1
+static D3D_FEATURE_LEVEL max_feature_level(const D12Device *device)
+{
+    if (device->has_rt_pipeline && device->has_mesh &&
+        device->vrs_tier >= D3D12_VARIABLE_SHADING_RATE_TIER_2 &&
+        device->tiled_tier >= D3D12_TILED_RESOURCES_TIER_3 &&
+        device->conservative_tier >= D3D12_CONSERVATIVE_RASTERIZATION_TIER_3) {
+        return D3D_FEATURE_LEVEL_12_2;
+    }
+    return D3D_FEATURE_LEVEL_12_1;
+}
 
 static UINT plane_count(DXGI_FORMAT format)
 {
@@ -570,7 +728,8 @@ static void fixed_features(D12Device *device, FeatureWords *list, UINT *count)
     /* sampler feedback at tier 0.9; its maps are storage images of dwords. */
     FEATURE(D3D12_FEATURE_D3D12_OPTIONS7, 8, device->has_mesh ? D3D12_MESH_SHADER_TIER_1 : 0, 90);
     FEATURE(D3D12_FEATURE_D3D12_OPTIONS8, 4, TRUE);
-    FEATURE(D3D12_FEATURE_D3D12_OPTIONS9, 24, FALSE, FALSE, device->has_atomic64, device->has_shared_atomic64, FALSE, 0);
+    FEATURE(D3D12_FEATURE_D3D12_OPTIONS9, 24, FALSE, device->has_mesh, device->has_atomic64, device->has_shared_atomic64,
+            device->has_mesh_derivatives, 0);
     FEATURE(D3D12_FEATURE_D3D12_OPTIONS10, 8, 0);
     FEATURE(D3D12_FEATURE_D3D12_OPTIONS11, 4, device->has_atomic64);
     /* enhanced barriers are memory barriers of their scopes; relaxed format casting is what typeless images do. */
@@ -612,7 +771,8 @@ static HRESULT STDMETHODCALLTYPE device_check_feature_support(ID3D12Device14 *if
         memset(d, 0, sizeof(*d));
         d->DoublePrecisionFloatShaderOps = f.shaderFloat64;
         d->OutputMergerLogicOp = device->has_logic_op;
-        d->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_NONE;
+        d->MinPrecisionSupport = device->has_native16 ? D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT
+                                                      : D3D12_SHADER_MIN_PRECISION_SUPPORT_NONE;
         d->TiledResourcesTier = device->tiled_tier;
         d->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
         d->TypedUAVLoadAdditionalFormats = f.shaderStorageImageReadWithoutFormat;
@@ -649,10 +809,10 @@ static HRESULT STDMETHODCALLTYPE device_check_feature_support(ID3D12Device14 *if
         d->MaxSupportedFeatureLevel = 0;
         for (UINT i = 0; i < d->NumFeatureLevels; i++) {
             D3D_FEATURE_LEVEL level = d->pFeatureLevelsRequested[i];
-            if (level <= MAX_FEATURE_LEVEL && level > d->MaxSupportedFeatureLevel)
+            if (level <= device->feature_level && level > d->MaxSupportedFeatureLevel)
                 d->MaxSupportedFeatureLevel = level;
         }
-        return S_OK;
+        return d->MaxSupportedFeatureLevel ? S_OK : DXGI_ERROR_UNSUPPORTED;
     }
     case D3D12_FEATURE_FORMAT_SUPPORT: {
         CHECK(D3D12_FEATURE_DATA_FORMAT_SUPPORT)
@@ -1040,27 +1200,7 @@ static void STDMETHODCALLTYPE device_copy_descriptors(ID3D12Device14 *iface, UIN
                                                       const D3D12_CPU_DESCRIPTOR_HANDLE *src_starts,
                                                       const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
-    D12Device *device = impl(iface);
-    UINT di = 0, si = 0, d_done = 0, s_done = 0;
-    while (di < dst_count && si < src_count) {
-        UINT d_size = dst_sizes ? dst_sizes[di] : 1, s_size = src_sizes ? src_sizes[si] : 1;
-        UINT n = D12_MIN(d_size - d_done, s_size - s_done);
-        if (n) {
-            D3D12_CPU_DESCRIPTOR_HANDLE d = {dst_starts[di].ptr + (SIZE_T)d_done * D12_INCREMENT};
-            D3D12_CPU_DESCRIPTOR_HANDLE s = {src_starts[si].ptr + (SIZE_T)s_done * D12_INCREMENT};
-            D12CopyDescriptors(device, d, s, n, type);
-        }
-        d_done += n;
-        s_done += n;
-        if (d_done >= d_size) {
-            di++;
-            d_done = 0;
-        }
-        if (s_done >= s_size) {
-            si++;
-            s_done = 0;
-        }
-    }
+    D12CopyDescriptorsBatch(impl(iface), dst_count, dst_starts, dst_sizes, src_count, src_starts, src_sizes, type);
 }
 
 static void STDMETHODCALLTYPE device_copy_descriptors_simple(ID3D12Device14 *iface, UINT count,
@@ -1479,6 +1619,18 @@ static HRESULT STDMETHODCALLTYPE device_get_device_removed_reason(ID3D12Device14
     return D12DeviceStatus(impl(iface), TRUE);
 }
 
+void D12DeviceLost(D12Device *device, VkResult r)
+{
+    if (r != VK_ERROR_DEVICE_LOST)
+        return;
+    if (__atomic_load_n(&device->removed, __ATOMIC_ACQUIRE) != S_OK)
+        return;
+    if (D12DeviceFail(device, DXGI_ERROR_DEVICE_REMOVED) == DXGI_ERROR_DEVICE_REMOVED) {
+        D12Log("d3d12: device lost");
+        D12FenceWake(device);
+    }
+}
+
 static void STDMETHODCALLTYPE device_remove_device(ID3D12Device14 *iface)
 {
     D12Device *device = impl(iface);
@@ -1786,7 +1938,7 @@ static const struct ID3D12Device14Vtbl g_device_vtbl = {
 
 HRESULT D12CreateDevice(IDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, D12Device **out)
 {
-    if (level > MAX_FEATURE_LEVEL)
+    if (level > D3D_FEATURE_LEVEL_12_2)
         return DXGI_ERROR_UNSUPPORTED;
     D12Device *device = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*device));
     if (!device)
@@ -1794,7 +1946,7 @@ HRESULT D12CreateDevice(IDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, D12Devic
     device->iface.lpVtbl = &g_device_vtbl;
     device->refs = 1;
     device->submit_slot = MVK_D12_NO_SLOT;
-    device->feature_level = MAX_FEATURE_LEVEL;
+    device->feature_level = D3D_FEATURE_LEVEL_12_1;
     device->adapter = adapter;
     adapter->lpVtbl->AddRef(adapter);
     InitializeCriticalSection(&device->init_lock);
@@ -1802,6 +1954,11 @@ HRESULT D12CreateDevice(IDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, D12Devic
     if (FAILED(hr)) {
         destroy_device(device);
         return hr;
+    }
+    device->feature_level = max_feature_level(device);
+    if (level > device->feature_level) {
+        destroy_device(device);
+        return DXGI_ERROR_UNSUPPORTED;
     }
     *out = device;
     return S_OK;

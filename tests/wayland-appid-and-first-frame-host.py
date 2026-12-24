@@ -103,6 +103,7 @@ typedef struct UiWindow {{
 }} UiWindow;
 
 static UiWindow *g_active;
+static void reset_placeholder(UiWindow *w) {{ (void)w; }}
 static int g_app_id_calls;
 static int g_vk_shown_calls;
 static int g_draw_calls;

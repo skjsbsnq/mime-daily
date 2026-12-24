@@ -254,7 +254,7 @@ void gl_cg_input(GlContext *ctx, GlProgram *p, GlVertexInput *in)
     in->mask = p->attrib_mask;
     in->constants = ctx->cg.constants;
     in->constant_mask = p->cg_attribs;
-    in->fixed = in->flat = FALSE;
+    in->fixed = FALSE;
 }
 
 /* ---------------------------------------------------------------- the core profile */

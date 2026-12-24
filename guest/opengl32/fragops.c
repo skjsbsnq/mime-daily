@@ -132,6 +132,7 @@ static void unpack_mask(GlContext *ctx, const GLubyte *mask, GLubyte *out)
         GlBuffer *b = gl_buffer(ctx, ctx->pixel_unpack);
         if (!b || !b->mem.ptr)
             return;
+        gl_buffer_read_ready(b);
         src = b->mem.ptr + (ULONG_PTR)mask;
     }
     uint64_t row_length = ctx->unpack_row_length > 0 ? (uint64_t)ctx->unpack_row_length : 32;
@@ -168,6 +169,7 @@ GLAPI void APIENTRY glGetPolygonStipple(GLubyte *mask)
         GlBuffer *b = gl_buffer(ctx, ctx->pixel_pack);
         if (!b || !b->mem.ptr)
             return;
+        gl_buffer_wait(b);
         dst = b->mem.ptr + (ULONG_PTR)mask;
     }
     if (!dst)

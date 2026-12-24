@@ -289,7 +289,6 @@ GlProgram *gl_ff_begin_draw(GlContext *ctx, GlVertexInput *in, BOOL immediate, G
     in->mask = 0xF;
     in->constants = f->constants;
     in->fixed = TRUE;
-    in->flat = f->shade_model == GL_FLAT;
     f->polygon_draw = mode >= GL_TRIANGLES;
     return p;
 }

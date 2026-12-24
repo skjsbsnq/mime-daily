@@ -153,6 +153,8 @@ static const uint8_t *unpack_source(GlContext *ctx, const void *pixels)
 {
     if (ctx->pixel_unpack) {
         GlBuffer *b = gl_buffer(ctx, ctx->pixel_unpack);
+        if (b)
+          gl_buffer_read_ready(b);
         return b && b->mem.ptr ? b->mem.ptr + (ULONG_PTR)pixels : nullptr;
     }
     return pixels;

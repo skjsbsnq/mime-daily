@@ -20,7 +20,7 @@ GlRenderbuffer *gl_renderbuffer(GlContext *ctx, GLuint name)
 }
 
 /* the context whose state the host holds; another one starts from nothing. */
-static void take_channel(GlContext *ctx)
+void gl_take_channel(GlContext *ctx)
 {
     if (GlDev.owner == ctx)
         return;
@@ -130,6 +130,7 @@ GLAPI void APIENTRY glRenderbufferStorageMultisample(GLenum target, GLsizei samp
     r->width = (uint32_t)w;
     r->height = (uint32_t)h;
     r->samples = s;
+    r->invalidated = 0;
     if (ctx->target_owner)
         ctx->target_serial = ~0u;
 }
@@ -200,7 +201,7 @@ GLAPI void APIENTRY glBindFramebuffer(GLenum target, GLuint name)
     if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) {
         if (ctx->draw_fbo != name) {
             ctx->draw_fbo = name;
-            ctx->dirty |= DIRTY_PIPELINE | DIRTY_SCISSOR | DIRTY_VIEWPORT;
+            ctx->dirty |= DIRTY_TARGET | DIRTY_SCISSOR | DIRTY_VIEWPORT;
         }
     }
     if (target == GL_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER)
@@ -215,12 +216,14 @@ GLAPI void APIENTRY glDeleteFramebuffers(GLsizei n, const GLuint *names)
         if (!o)
             continue;
         if (o != GL_RESERVED) {
-            if (ctx->target_owner == o) {
+            if (ctx->target_owner == o || ctx->pending_clear.owner == o) {
                 gl_device_lock();
                 gl_flush_clears(ctx);
-                gl_end_pass(ctx);
+                if (ctx->target_owner == o) {
+                    gl_end_pass(ctx);
+                    ctx->target_owner = nullptr;
+                }
                 gl_device_unlock();
-                ctx->target_owner = nullptr;
             }
             gl_free(o);
         }
@@ -230,7 +233,7 @@ GLAPI void APIENTRY glDeleteFramebuffers(GLsizei n, const GLuint *names)
         if (ctx->read_fbo == names[i])
             ctx->read_fbo = 0;
     }
-    ctx->dirty |= DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_TARGET;
 }
 
 GLAPI GLboolean APIENTRY glIsFramebuffer(GLuint name)
@@ -276,7 +279,7 @@ static void set_attachment(GlContext *ctx, GLenum target, GLenum point, int type
     if (second)
         *second = v;
     f->serial++;
-    ctx->dirty |= DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_TARGET;
 }
 
 GLAPI void APIENTRY glFramebufferTexture2D(GLenum target, GLenum point, GLenum textarget, GLuint texture, GLint level)
@@ -520,7 +523,7 @@ GLAPI void APIENTRY glDrawBuffers(GLsizei n, const GLenum *bufs)
     for (int i = 0; i < MIME_GPU_MAX_COLORS; i++)
         f->draw_buffers[i] = i < n ? bufs[i] : GL_NONE;
     f->serial++;
-    ctx->dirty |= DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_TARGET;
 }
 
 GLAPI void APIENTRY glDrawBuffer(GLenum buf)
@@ -625,8 +628,59 @@ static void check_surface(GlContext *ctx)
         gl_surface_refresh(ctx->surface, ctx->dc);
 }
 
-static void begin(GlContext *ctx, const GlTarget *t, BOOL clear_pending)
+static void mark_invalid(GlContext *ctx, const GlAttachment *a, uint8_t bit)
 {
+  if (a->type == ATTACH_TEXTURE) {
+    GlTexture *t = gl_texture(ctx, a->name);
+    if (!t || !t->id)
+      return;
+    if (t->invalidated &&
+        (t->invalidated_level != a->level || t->invalidated_layer != a->layer))
+      t->invalidated = bit;
+    else
+      t->invalidated |= bit;
+    t->invalidated_level = a->level;
+    t->invalidated_layer = a->layer;
+    t->invalidated_serial = GlDev.image_write_serial;
+  }
+  else if (a->type == ATTACH_RENDERBUFFER) {
+    GlRenderbuffer *r = gl_renderbuffer(ctx, a->name);
+    if (!r || !r->id)
+      return;
+    r->invalidated |= bit;
+    r->invalidated_serial = GlDev.image_write_serial;
+  }
+}
+
+static BOOL consume_invalid(GlContext *ctx, const GlAttachment *a, uint8_t bit)
+{
+  if (a->type == ATTACH_TEXTURE) {
+    GlTexture *t = gl_texture(ctx, a->name);
+    if (!t || !(t->invalidated & bit))
+      return FALSE;
+    if (t->invalidated_level != a->level || t->invalidated_layer != a->layer)
+      return FALSE;
+    BOOL valid = t->invalidated_serial == GlDev.image_write_serial;
+    t->invalidated &= ~bit;
+    return valid;
+  }
+  if (a->type == ATTACH_RENDERBUFFER) {
+    GlRenderbuffer *r = gl_renderbuffer(ctx, a->name);
+    if (!r || !(r->invalidated & bit))
+      return FALSE;
+    BOOL valid = r->invalidated_serial == GlDev.image_write_serial;
+    r->invalidated &= ~bit;
+    return valid;
+  }
+  return FALSE;
+}
+
+static void begin(GlContext *ctx, const GlTarget *t, const void *owner,
+                  BOOL surface, BOOL clear_pending)
+{
+    GlSurface *s = surface ? (GlSurface *)owner : nullptr;
+    GlFramebuffer *f = !surface ? (GlFramebuffer *)owner : nullptr;
+    BOOL check_f = f && (!clear_pending || f->serial == ctx->pending_clear.serial);
     MimeGpuPass *p = gl_emit(MIME_GPU_PASS_BEGIN, sizeof(MimeGpuPass));
     p->width = t->width;
     p->height = t->height;
@@ -634,37 +688,78 @@ static void begin(GlContext *ctx, const GlTarget *t, BOOL clear_pending)
     for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
         if (!t->color[i].id)
             continue;
+        BOOL invalid = FALSE;
+        if (s) {
+            invalid = (s->invalidated & GL_INVALID_COLOR) != 0;
+            s->invalidated &= ~GL_INVALID_COLOR;
+        }
+        else if (check_f) {
+            GLenum db = f->draw_buffers[i];
+            if (db >= GL_COLOR_ATTACHMENT0 &&
+                db < GL_COLOR_ATTACHMENT0 + MIME_GPU_MAX_COLORS)
+              invalid = consume_invalid(ctx,
+                                        &f->color[db - GL_COLOR_ATTACHMENT0],
+                                        GL_INVALID_COLOR);
+        }
         p->color[i] = t->color[i];
-        p->color[i].load = (mask & GL_COLOR_BUFFER_BIT) ? 2 : 1;
+        p->color[i].load = (mask & GL_COLOR_BUFFER_BIT) ? 2 : invalid ? 0 : 1;
         p->color[i].store = 1;
         memcpy(p->clear_color[i], ctx->pending_clear.color, sizeof(p->clear_color[i]));
     }
     if (t->depth.id) {
+        BOOL invalid = FALSE;
+        if (s) {
+            invalid = (s->invalidated & GL_INVALID_DEPTH) != 0;
+            s->invalidated &= ~GL_INVALID_DEPTH;
+        }
+        else if (check_f) {
+            invalid = consume_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
+        }
         p->depth = t->depth;
-        p->depth.load = (mask & GL_DEPTH_BUFFER_BIT) ? 2 : 1;
+        p->depth.load = (mask & GL_DEPTH_BUFFER_BIT) ? 2 : invalid ? 0 : 1;
         p->depth.store = 1;
     }
     if (t->stencil.id) {
+        BOOL invalid = FALSE;
+        if (s) {
+            invalid = (s->invalidated & GL_INVALID_STENCIL) != 0;
+            s->invalidated &= ~GL_INVALID_STENCIL;
+        }
+        else if (check_f) {
+            invalid = consume_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
+        }
         p->stencil = t->stencil;
-        p->stencil.load = (mask & GL_STENCIL_BUFFER_BIT) ? 2 : 1;
+        p->stencil.load = (mask & GL_STENCIL_BUFFER_BIT) ? 2 : invalid ? 0 : 1;
         p->stencil.store = 1;
     }
     p->clear_depth = ctx->pending_clear.depth;
     p->clear_stencil = (uint32_t)ctx->pending_clear.stencil;
     ctx->pass_open = TRUE;
-    ctx->dirty |= DIRTY_VIEWPORT | DIRTY_SCISSOR;
+    ctx->dirty |= DIRTY_TARGET | DIRTY_VIEWPORT | DIRTY_SCISSOR;
 }
 
 /* opens a pass on the draw target, using a pending clear of it as the load action. */
 void gl_begin_pass(GlContext *ctx)
 {
-    take_channel(ctx);
+    gl_take_channel(ctx);
+    if (ctx->pass_open && !GlDev.attachments_dirty) {
+      if (ctx->draw_fbo) {
+        GlFramebuffer *f = gl_framebuffer(ctx, ctx->draw_fbo);
+        if (f && f == ctx->target_owner && f->serial == ctx->target_serial)
+          return;
+      }
+      else if (ctx->surface == ctx->target_owner) {
+        return;
+      }
+    }
+
     const void *owner;
     uint32_t serial;
     GlTarget t;
     if (!ctx->pass_open)
         check_surface(ctx);
     gl_resolve_target(ctx, TRUE, &t, &owner, &serial);
+    GlDev.attachments_dirty = FALSE;
     if (ctx->pass_open && owner == ctx->target_owner && serial == ctx->target_serial &&
         !memcmp(&t, &ctx->target, sizeof(t)))
         return;
@@ -675,15 +770,19 @@ void gl_begin_pass(GlContext *ctx)
         gl_flush_clears(ctx);
         gl_end_pass(ctx);
     }
+    if (!ctx->target.depth_format != !t.depth_format ||
+        !ctx->target.stencil_format != !t.stencil_format)
+      ctx->dirty |= DIRTY_DEPTH;
     ctx->target = t;
     ctx->target_owner = owner;
     ctx->target_serial = serial;
     if (!t.valid)
         return;
-    begin(ctx, &t, pending);
-    if (pending)
+    begin(ctx, &t, owner, !ctx->draw_fbo, pending);
+    if (pending) {
         ctx->pending_clear.mask = 0;
-    ctx->dirty |= DIRTY_PIPELINE;
+        ctx->pending_clear.owner = nullptr;
+    }
 }
 
 /* runs a clear still waiting for its pass, on the target it was made for. */
@@ -691,17 +790,23 @@ void gl_flush_clears(GlContext *ctx)
 {
     if (!ctx->pending_clear.mask)
         return;
-    take_channel(ctx);
+    gl_take_channel(ctx);
     if (ctx->pass_open)
         gl_end_pass(ctx);
     GlTarget t = ctx->pending_clear.target;
     if (t.valid) {
-        begin(ctx, &t, TRUE);
+        const void *owner = ctx->pending_clear.owner;
+        if (!ctx->target.depth_format != !t.depth_format ||
+            !ctx->target.stencil_format != !t.stencil_format)
+          ctx->dirty |= DIRTY_DEPTH;
+        begin(ctx, &t, owner, ctx->pending_clear.surface, TRUE);
+        GlDev.attachments_dirty = TRUE;
         ctx->target = t;
-        ctx->target_owner = ctx->pending_clear.owner;
+        ctx->target_owner = owner;
         ctx->target_serial = ctx->pending_clear.serial;
     }
     ctx->pending_clear.mask = 0;
+    ctx->pending_clear.owner = nullptr;
 }
 
 static BOOL scissor_covers(GlContext *ctx, const GlTarget *t)
@@ -721,7 +826,7 @@ GLAPI void APIENTRY glClear(GLbitfield mask)
     if (ctx->st.skip)
         return;
     gl_device_lock();
-    take_channel(ctx);
+    gl_take_channel(ctx);
     GlTarget t;
     const void *owner;
     uint32_t serial;
@@ -744,6 +849,7 @@ GLAPI void APIENTRY glClear(GLbitfield mask)
         ctx->pending_clear.depth = (GLfloat)ctx->clear_depth;
         ctx->pending_clear.stencil = ctx->clear_stencil;
         ctx->pending_clear.owner = owner;
+        ctx->pending_clear.surface = !ctx->draw_fbo;
         ctx->pending_clear.serial = serial;
         ctx->pending_clear.target = t;
         gl_device_unlock();
@@ -775,7 +881,6 @@ GLAPI void APIENTRY glClear(GLbitfield mask)
         c->depth = (float)ctx->clear_depth;
         c->stencil = (uint32_t)ctx->clear_stencil;
         c->stencil_write_mask = ctx->stencil_write_mask[0];
-        ctx->dirty |= DIRTY_PIPELINE | DIRTY_DEPTH | DIRTY_RASTER | DIRTY_VIEWPORT | DIRTY_UNIFORMS;
     }
     gl_device_unlock();
 }
@@ -856,7 +961,7 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     if (ctx->st.skip)
         return;
     gl_device_lock();
-    take_channel(ctx);
+    gl_take_channel(ctx);
     gl_flush_clears(ctx);
     gl_end_pass(ctx);
     if ((!ctx->read_fbo || !ctx->draw_fbo) && ctx->surface && ctx->dc)
@@ -886,6 +991,19 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
         return;
     }
     if (mask & GL_COLOR_BUFFER_BIT) {
+        if (!ctx->draw_fbo && ctx->surface) {
+            ctx->surface->invalidated &= ~GL_INVALID_COLOR;
+        }
+        else if (ctx->draw_fbo) {
+            GlFramebuffer *f = gl_framebuffer(ctx, ctx->draw_fbo);
+            for (int i = 0; f && i < MIME_GPU_MAX_COLORS; i++) {
+                GLenum db = f->draw_buffers[i];
+                if (dst.color[i].id && db >= GL_COLOR_ATTACHMENT0 &&
+                    db < GL_COLOR_ATTACHMENT0 + MIME_GPU_MAX_COLORS)
+                  consume_invalid(ctx, &f->color[db - GL_COLOR_ATTACHMENT0],
+                                  GL_INVALID_COLOR);
+            }
+        }
         for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
             if (!dst.color[i].id)
                 continue;
@@ -905,6 +1023,19 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
         }
     }
     if ((mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && src.depth.id && dst.depth.id) {
+        if (!ctx->draw_fbo && ctx->surface) {
+            if (mask & GL_DEPTH_BUFFER_BIT)
+              ctx->surface->invalidated &= ~GL_INVALID_DEPTH;
+            if (mask & GL_STENCIL_BUFFER_BIT)
+              ctx->surface->invalidated &= ~GL_INVALID_STENCIL;
+        }
+        else if (ctx->draw_fbo) {
+            GlFramebuffer *f = gl_framebuffer(ctx, ctx->draw_fbo);
+            if (f && (mask & GL_DEPTH_BUFFER_BIT))
+              consume_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
+            if (f && (mask & GL_STENCIL_BUFFER_BIT))
+              consume_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
+        }
         MimeGpuBlit *b = gl_emit(MIME_GPU_BLIT, sizeof(MimeGpuBlit));
         b->src = src.depth;
         b->dst = dst.depth;
@@ -921,10 +1052,154 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     gl_device_unlock();
 }
 
-GLAPI void APIENTRY glInvalidateFramebuffer(GLenum target, GLsizei n, const GLenum *attachments)
+static void invalidate_framebuffer(GlContext *ctx, GLenum target, GLsizei n,
+                                   const GLenum *attachments)
 {
+  if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER &&
+      target != GL_READ_FRAMEBUFFER) {
+    gl_error(ctx, GL_INVALID_ENUM);
+    return;
+  }
+  if (n < 0 || (n > 0 && !attachments)) {
+    gl_error(ctx, GL_INVALID_VALUE);
+    return;
+  }
+  if (!n)
+    return;
+
+  GlFramebuffer *f = bound_fb(ctx, target);
+  for (GLsizei i = 0; i < n; i++) {
+    GLenum a = attachments[i];
+    if (f) {
+      BOOL color = a >= GL_COLOR_ATTACHMENT0 &&
+                   a < GL_COLOR_ATTACHMENT0 + MIME_GPU_MAX_COLORS;
+      BOOL ds = a == GL_DEPTH_ATTACHMENT || a == GL_STENCIL_ATTACHMENT ||
+                a == GL_DEPTH_STENCIL_ATTACHMENT;
+      if (!color && !ds) {
+        gl_error(ctx, GL_INVALID_ENUM);
+        return;
+      }
+    }
+    else {
+      BOOL ok = a == GL_COLOR || a == GL_DEPTH || a == GL_STENCIL ||
+                a == GL_FRONT_LEFT || a == GL_BACK_LEFT ||
+                a == GL_FRONT_RIGHT || a == GL_BACK_RIGHT ||
+                a == GL_FRONT || a == GL_BACK;
+      if (!ok) {
+        gl_error(ctx, GL_INVALID_ENUM);
+        return;
+      }
+    }
+  }
+
+  const void *owner = f ? (const void *)f : (const void *)ctx->surface;
+  if (!owner)
+    return;
+
+  if (!f) {
+    uint8_t bits = 0;
+    for (GLsizei i = 0; i < n; i++) {
+      switch (attachments[i]) {
+        case GL_DEPTH:
+          bits |= GL_INVALID_DEPTH;
+          break;
+        case GL_STENCIL:
+          bits |= GL_INVALID_STENCIL;
+          break;
+        case GL_FRONT_RIGHT:
+        case GL_BACK_RIGHT:
+          break;
+        default:
+          bits |= GL_INVALID_COLOR;
+          break;
+      }
+    }
+    if (!bits)
+      return;
+    if (ctx->pass_open && ctx->target_owner == owner) {
+      gl_device_lock();
+      gl_end_pass(ctx);
+      gl_device_unlock();
+    }
+    ctx->surface->invalidated |= bits;
+    if (ctx->pending_clear.mask && ctx->pending_clear.owner == owner) {
+      if (bits & GL_INVALID_COLOR)
+        ctx->pending_clear.mask &= ~GL_COLOR_BUFFER_BIT;
+      if (bits & GL_INVALID_DEPTH)
+        ctx->pending_clear.mask &= ~GL_DEPTH_BUFFER_BIT;
+      if (bits & GL_INVALID_STENCIL)
+        ctx->pending_clear.mask &= ~GL_STENCIL_BUFFER_BIT;
+      if (!ctx->pending_clear.mask)
+        ctx->pending_clear.owner = nullptr;
+    }
+    return;
+  }
+
+  if (ctx->pass_open && ctx->target_owner == owner) {
+    gl_device_lock();
+    gl_end_pass(ctx);
+    gl_device_unlock();
+  }
+
+  uint32_t color_mask = 0;
+  uint8_t ds_bits = 0;
+  for (GLsizei i = 0; i < n; i++) {
+    GLenum a = attachments[i];
+    if (a >= GL_COLOR_ATTACHMENT0 &&
+        a < GL_COLOR_ATTACHMENT0 + MIME_GPU_MAX_COLORS) {
+      uint32_t idx = (uint32_t)(a - GL_COLOR_ATTACHMENT0);
+      mark_invalid(ctx, &f->color[idx], GL_INVALID_COLOR);
+      color_mask |= 1u << idx;
+    }
+    else if (a == GL_DEPTH_ATTACHMENT) {
+      mark_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
+      ds_bits |= GL_INVALID_DEPTH;
+    }
+    else if (a == GL_STENCIL_ATTACHMENT) {
+      mark_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
+      ds_bits |= GL_INVALID_STENCIL;
+    }
+    else if (a == GL_DEPTH_STENCIL_ATTACHMENT) {
+      mark_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
+      mark_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
+      ds_bits |= GL_INVALID_DEPTH | GL_INVALID_STENCIL;
+    }
+  }
+
+  if (ctx->pending_clear.mask && ctx->pending_clear.owner == f) {
+    if (ds_bits & GL_INVALID_DEPTH)
+      ctx->pending_clear.mask &= ~GL_DEPTH_BUFFER_BIT;
+    if (ds_bits & GL_INVALID_STENCIL)
+      ctx->pending_clear.mask &= ~GL_STENCIL_BUFFER_BIT;
+    if ((ctx->pending_clear.mask & GL_COLOR_BUFFER_BIT) && color_mask) {
+      BOOL all = TRUE;
+      for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
+        if (!ctx->pending_clear.target.color[i].id)
+          continue;
+        GLenum db = f->draw_buffers[i];
+        if (db < GL_COLOR_ATTACHMENT0 ||
+            db >= GL_COLOR_ATTACHMENT0 + MIME_GPU_MAX_COLORS ||
+            !(color_mask & (1u << (db - GL_COLOR_ATTACHMENT0))))
+          all = FALSE;
+      }
+      if (all)
+        ctx->pending_clear.mask &= ~GL_COLOR_BUFFER_BIT;
+    }
+    if (!ctx->pending_clear.mask)
+      ctx->pending_clear.owner = nullptr;
+  }
 }
 
-GLAPI void APIENTRY glDiscardFramebufferEXT(GLenum target, GLsizei n, const GLenum *attachments)
+GLAPI void APIENTRY glInvalidateFramebuffer(GLenum target, GLsizei n,
+                                            const GLenum *attachments)
 {
+  GL_CONTEXT_OR_RETURN();
+  invalidate_framebuffer(ctx, target, n, attachments);
+}
+
+GLAPI void APIENTRY glDiscardFramebufferEXT(GLenum target, GLsizei n,
+                                            const GLenum *attachments)
+{
+  GL_CONTEXT_OR_RETURN();
+  invalidate_framebuffer(ctx, target, n, attachments);
 }

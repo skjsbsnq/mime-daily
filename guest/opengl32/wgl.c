@@ -643,11 +643,13 @@ GLAPI BOOL WINAPI wglSwapBuffers(HDC dc)
 {
     GlContext *ctx = gl_current();
     GlSurface *s = nullptr;
-    int format = dc_pixel_format(dc);
     if (ctx && ctx->dc == dc)
-        s = ctx->surface;
-    else if (format)
+      s = ctx->surface;
+    else {
+      int format = dc_pixel_format(dc);
+      if (format)
         s = gl_surface_for(dc, format);
+    }
     if (!s)
         return FALSE;
     if (s->memory) {

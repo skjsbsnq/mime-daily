@@ -37,6 +37,7 @@ struct D3dSwapChain {
     BOOL fullscreen_state;
     /* the output a fullscreen swap chain owns and controls the gamma of. */
     IDXGIOutput *owned;
+    IDXGIOutput *restrict_to;
     /* window placement saved before going fullscreen. */
     BOOL windowed_saved;
     RECT windowed_rect;
@@ -90,6 +91,7 @@ struct D3dSwapChain {
     HANDLE surface_handle;
     CRITICAL_SECTION frame_lock;
     D3dResource *front;
+    BOOL front_valid;
     UINT64 frame_serial;
     DXGI_MATRIX_3X2_F matrix;
     struct {
@@ -101,8 +103,9 @@ struct D3dSwapChain {
         UINT id;
         UINT64 blank;
     } shown[SHOWN_FRAMES];
-    UINT64 last_blank;
-    UINT last_interval;
+  UINT shown_index;
+  UINT64 last_blank;
+  UINT last_interval;
     UINT present_duration;
 };
 
@@ -207,8 +210,12 @@ static void destroy_swapchain(D3dSwapChain *sc)
         sc->current_image = sc->last_direct = MAX_IMAGES;
         sc->direct_showing = FALSE;
     }
-    for (UINT i = 0; i < sc->image_count; i++)
-        vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
+    for (UINT i = 0; i < sc->image_count; i++) {
+        if (sc->present[i]) {
+            vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
+            sc->present[i] = VK_NULL_HANDLE;
+        }
+    }
     vk->vkDestroySwapchainKHR(vk->device, sc->swapchain, nullptr);
     sc->swapchain = VK_NULL_HANDLE;
     sc->image_count = 0;
@@ -649,9 +656,12 @@ static LONGLONG fifo_pacing_delay(D3dSwapChain *sc)
 static VkResult queue_image(D3dSwapChain *sc, UINT index, PFN_vkQueuePresentKHR compositor, D11PresentSample *sample)
 {
     D3dDevice *device = sc->device;
+    VkSemaphore sem = sc->present[index];
     VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    info.waitSemaphoreCount = 1;
-    info.pWaitSemaphores = &sc->present[index];
+    if (sem) {
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = &sem;
+    }
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
@@ -777,6 +787,7 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags, D11PresentSa
         vk->vkCmdPipelineBarrier2(cmd, &dep);
         VkImage source = sc->back->tex.image;
         if (resolve) {
+            D3dContextSyncTransfer(c, cmd, nullptr, sc->resolved, ~0u, VK_PIPELINE_STAGE_2_RESOLVE_BIT);
             VkImageResolve region = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                      {0, 0, 0}, {sc->back->tex.width, sc->back->tex.height, 1}};
             vk->vkCmdResolveImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->resolved->tex.image, VK_IMAGE_LAYOUT_GENERAL,
@@ -801,6 +812,9 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags, D11PresentSa
             vk->vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
         }
+        D3dContextMarkTransfer(c, sc->back, nullptr, ~0u, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
+        if (sc->back->tex.samples > 1)
+            D3dContextMarkTransfer(c, sc->resolved, nullptr, ~0u, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
         barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         barrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
@@ -816,11 +830,13 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags, D11PresentSa
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     wait.semaphore = sc->acquire[slot];
     wait.stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    VkSemaphore present_sem =
+      index < sc->image_count ? sc->present[index] : VK_NULL_HANDLE;
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signal.semaphore = sc->present[index];
+    signal.semaphore = present_sem;
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     const VkSemaphoreSubmitInfo *acquire = sc->direct ? nullptr : &wait;
-    UINT64 serial = D3dContextSubmitChecked(c, acquire, &signal, checked);
+    UINT64 serial = D3dContextSubmitChecked(c, acquire, present_sem ? &signal : nullptr, checked);
     if (!serial)
         return DXGI_ERROR_DEVICE_REMOVED;
     if (!sc->direct)
@@ -849,6 +865,22 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags, D11PresentSa
                                          device->vsync_low_latency, sc->fullscreen_state, interval, flags);
     sc->frame_serials[sc->present_count % 16] = serial;
     sc->present_count++;
+    MIME_VBLANK vblank;
+    MimeVblankInfo(&vblank);
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    UINT64 blank = MimeVblankIndex(&vblank, (UINT64)counter.QuadPart);
+    if (interval && sc->present_count > 1) {
+      UINT64 held = sc->last_blank + interval;
+      if (held > blank)
+        blank = held;
+    }
+    UINT shown_idx = sc->present_count % SHOWN_FRAMES;
+    sc->shown[shown_idx].blank = blank;
+    __atomic_store_n(&sc->shown[shown_idx].id, sc->present_count,
+                     __ATOMIC_RELEASE);
+    sc->last_blank = blank;
+    sc->last_interval = interval;
     latency = D3D_MAX(1, D3D_MIN(latency, 15));
     if (sample)
         sample->latency = latency;
@@ -931,22 +963,118 @@ static HRESULT create_front(D3dSwapChain *sc)
     EnterCriticalSection(&sc->frame_lock);
     D3dResource *old = sc->front;
     sc->front = front;
+    sc->front_valid = FALSE;
     LeaveCriticalSection(&sc->frame_lock);
     if (old)
         D3dResourceRelease(old);
     return S_OK;
 }
 
-/* the blank for the next present: once the previous frame had its intervals, and never before the coming blank. */
-static UINT64 schedule(D3dSwapChain *sc, const MIME_VBLANK *vblank, UINT interval, UINT64 now)
+static void copy_dirty_rects(D3dContext *c, D3dResource *dst, D3dResource *src,
+                             const DXGI_PRESENT_PARAMETERS *params)
 {
-    UINT64 slot = MimeVblankIndex(vblank, now) + 1;
-    if (sc->present_count) {
-        UINT64 held = sc->last_blank + D3D_MAX(sc->last_interval, 1);
-        if (held > slot)
-            slot = held;
+  if (!params || !params->DirtyRectsCount || params->DirtyRectsCount > 32 ||
+      params->pScrollRect || params->pScrollOffset ||
+      ((src->tex.fmt->flags | dst->tex.fmt->flags) & D3D_FORMAT_PLANAR) ||
+      !dst->tex.image || !src->tex.image) {
+    D3dCtxCopyResource(c, dst->iface, src->iface);
+    return;
+  }
+
+  UINT64 total = (UINT64)dst->tex.width * (UINT64)dst->tex.height;
+  UINT64 dirty = 0;
+  VkImageCopy copies[32];
+  VkImageAspectFlags aspect = src->tex.aspect & dst->tex.aspect;
+  if (!aspect)
+    aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+  for (UINT i = 0; i < params->DirtyRectsCount; i++) {
+    RECT r = params->pDirtyRects[i];
+    if (r.left < 0 || r.top < 0 || (UINT)r.right > dst->tex.width ||
+        (UINT)r.bottom > dst->tex.height) {
+      D3dCtxCopyResource(c, dst->iface, src->iface);
+      return;
     }
-    return slot;
+    UINT w = (UINT)(r.right - r.left);
+    UINT h = (UINT)(r.bottom - r.top);
+    dirty += (UINT64)w * (UINT64)h;
+    if (dirty * 4 >= total * 3) {
+      D3dCtxCopyResource(c, dst->iface, src->iface);
+      return;
+    }
+    copies[i] = (VkImageCopy){
+      {aspect, 0, 0, 1}, {r.left, r.top, 0},
+      {aspect, 0, 0, 1}, {r.left, r.top, 0},
+      {w, h, 1}
+    };
+  }
+
+  VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
+  if (!cmd)
+    return;
+  D3dContextSyncTransfer(c, cmd, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+  c->child.device->vk.vkCmdCopyImage(
+    cmd, src->tex.image, VK_IMAGE_LAYOUT_GENERAL, dst->tex.image,
+    VK_IMAGE_LAYOUT_GENERAL, params->DirtyRectsCount, copies
+  );
+  D3dContextMarkTransfer(c, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+  D3dContextUse(c, src);
+  D3dContextUse(c, dst);
+}
+
+static HRESULT wait_for_frame(D3dSwapChain *sc, const MIME_VBLANK *clock,
+                              UINT flags)
+{
+  D3dDevice *device = sc->device;
+  D3dContext *c = device->immediate;
+  BOOL waitable = sc->desc.Flags &
+                  DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+  UINT latency = waitable ? sc->max_latency
+      : D11DeviceFrameLatency(__atomic_load_n(&device->requested_frame_latency, __ATOMIC_RELAXED));
+  latency = D3D_MAX(1, D3D_MIN(latency, ARRAYSIZE(sc->frame_serials)));
+
+  /* Replacing a pending frame still consumes GPU time. */
+  if (sc->present_count >= latency) {
+    UINT slot = (sc->present_count - latency) % ARRAYSIZE(sc->frame_serials);
+    UINT64 serial = sc->frame_serials[slot];
+    UINT64 done = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+    if (serial > done && serial > D3dCompleted(device)) {
+      if (flags & DXGI_PRESENT_DO_NOT_WAIT)
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+      LeaveCriticalSection(&c->lock);
+      D3dWaitSerial(device, serial);
+      EnterCriticalSection(&c->lock);
+      if (device->removed != S_OK)
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+  }
+
+  /* An unsynchronized frame can be replaced until its blank arrives. */
+  if (!sc->last_interval)
+    return S_OK;
+
+  for (;;) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    UINT64 current = MimeVblankIndex(clock, (UINT64)now.QuadPart);
+    UINT64 oldest = UINT64_MAX;
+    UINT ahead = 0;
+    for (UINT i = 0; i < SHOWN_FRAMES; i++) {
+      if (sc->shown[i].blank > current) {
+        oldest = D3D_MIN(oldest, sc->shown[i].blank);
+        ahead++;
+      }
+    }
+    if (ahead < latency)
+      return S_OK;
+    if (flags & DXGI_PRESENT_DO_NOT_WAIT)
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    UINT64 wake = MimeVblankTime(clock, oldest);
+    LeaveCriticalSection(&c->lock);
+    MimeSleepUntil(wake);
+    EnterCriticalSection(&c->lock);
+    if (device->removed != S_OK)
+      return DXGI_ERROR_DEVICE_REMOVED;
+  }
 }
 
 static BOOL snapshot_direct_frame(D3dSwapChain *sc)
@@ -1026,7 +1154,7 @@ static BOOL composition_direct_allowed(D3dSwapChain *sc, HWND hwnd)
     return listeners == 1 && identity;
 }
 
-static BOOL present_composition_direct(D3dSwapChain *sc)
+static BOOL present_composition_direct(D3dSwapChain *sc, UINT64 *out_serial)
 {
     D3dDevice *device = sc->device;
     D3dVk *vk = &device->vk;
@@ -1046,10 +1174,13 @@ static BOOL present_composition_direct(D3dSwapChain *sc)
         VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         signal.semaphore = sc->present[index];
         signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        if (!D3dContextSubmitChecked(device->immediate, nullptr, &signal, TRUE))
+        UINT64 serial = D3dContextSubmitChecked(device->immediate, nullptr, &signal, TRUE);
+        if (!serial)
             r = VK_ERROR_DEVICE_LOST;
-        else
+        else {
+            *out_serial = serial;
             r = queue_image(sc, index, checked, nullptr);
+        }
     }
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
         /* Preserve the older front on any failure until the next frame is published. */
@@ -1065,6 +1196,34 @@ static BOOL present_composition_direct(D3dSwapChain *sc)
     if (r == VK_ERROR_DEVICE_LOST)
         D3dCheckResult(device, r);
     return FALSE;
+}
+
+static void queue_frame(D3dSwapChain *sc, const MIME_VBLANK *clock,
+                        UINT interval, UINT64 serial, BOOL direct)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    UINT64 slot = MimeVblankIndex(clock, (UINT64)now.QuadPart) + 1;
+
+    /* A zero interval ends the prior frame after its first blank. */
+    UINT hold = interval ? sc->last_interval : D3D_MIN(sc->last_interval, 1u);
+    slot = D3D_MAX(slot, sc->last_blank + hold);
+    if (slot != sc->last_blank)
+        sc->shown_index = (sc->shown_index + 1) % SHOWN_FRAMES;
+
+    sc->frame_serials[sc->present_count % ARRAYSIZE(sc->frame_serials)] = serial;
+    sc->present_count++;
+    sc->last_blank = slot;
+    sc->last_interval = interval;
+
+    EnterCriticalSection(&sc->frame_lock);
+    sc->shown[sc->shown_index].blank = slot;
+    sc->shown[sc->shown_index].id = sc->present_count;
+    sc->frame_serial++;
+    sc->direct_showing = direct;
+    if (!direct)
+        sc->front_serial = sc->frame_serial;
+    LeaveCriticalSection(&sc->frame_lock);
 }
 
 /* publishes the back buffer as the frame, paced to the display. */
@@ -1110,33 +1269,13 @@ static HRESULT present_composition(D3dSwapChain *sc, UINT interval, UINT flags, 
     if (flags & DXGI_PRESENT_TEST)
         return S_OK;
 
-    /* keep the display at most the latency's worth of frames behind. */
+    if (!sc->back)
+        return DXGI_ERROR_INVALID_CALL;
     MIME_VBLANK vblank;
     MimeVblankInfo(&vblank);
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    UINT64 now = (UINT64)counter.QuadPart;
-    UINT latency = sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT ? sc->max_latency
-        : D11DeviceFrameLatency(__atomic_load_n(&device->requested_frame_latency, __ATOMIC_RELAXED));
-    latency = D3D_MAX(1, D3D_MIN(latency, 15));
-    for (;;) {
-        UINT64 current = MimeVblankIndex(&vblank, now), oldest = 0;
-        UINT ahead = 0;
-        for (UINT i = 0; i < SHOWN_FRAMES; i++)
-            if (sc->shown[i].id && sc->shown[i].blank > current) {
-                if (!ahead++ || sc->shown[i].blank < oldest)
-                    oldest = sc->shown[i].blank;
-            }
-        if (ahead < latency)
-            break;
-        if (flags & DXGI_PRESENT_DO_NOT_WAIT)
-            return DXGI_ERROR_WAS_STILL_DRAWING;
-        /* wait for the oldest pending frame to show to make room. */
-        UINT64 until = MimeVblankTime(&vblank, oldest);
-        MimeSleepUntil(until);
-        QueryPerformanceCounter(&counter);
-        now = (UINT64)counter.QuadPart;
-    }
+    HRESULT ready = wait_for_frame(sc, &vblank, flags);
+    if (FAILED(ready))
+        return ready;
 
     if (!sc->front || sc->front->tex.width != sc->back->tex.width || sc->front->tex.height != sc->back->tex.height) {
         HRESULT hr = create_front(sc);
@@ -1145,27 +1284,24 @@ static HRESULT present_composition(D3dSwapChain *sc, UINT interval, UINT flags, 
     }
     BOOL plain = !flags && !(params && (params->DirtyRectsCount || params->pScrollRect || params->pScrollOffset));
     BOOL direct = FALSE;
+    UINT64 serial = 0;
     if (plain && composition_direct_allowed(sc, sc->direct_window))
-        direct = present_composition_direct(sc);
+        direct = present_composition_direct(sc, &serial);
     else if (sc->direct)
         stop_composition_direct(sc);
-    if (!direct && device->removed == S_OK) {
-        D3dCtxCopyResource(c, sc->front->iface, sc->back->iface);
-        D3dContextSubmit(c, nullptr, nullptr);
+    if (direct) {
+        sc->front_valid = FALSE;
+    } else if (device->removed == S_OK) {
+        if (sc->front_valid &&
+            sc->desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
+            params && params->DirtyRectsCount)
+            copy_dirty_rects(c, sc->front, sc->back, params);
+        else
+            D3dCtxCopyResource(c, sc->front->iface, sc->back->iface);
+        sc->front_valid = TRUE;
+        serial = D3dContextSubmit(c, nullptr, nullptr);
     }
-
-    UINT64 slot = schedule(sc, &vblank, interval, now);
-    sc->present_count++;
-    sc->shown[sc->present_count % SHOWN_FRAMES].id = sc->present_count;
-    sc->shown[sc->present_count % SHOWN_FRAMES].blank = slot;
-    sc->last_blank = slot;
-    sc->last_interval = interval;
-    EnterCriticalSection(&sc->frame_lock);
-    sc->frame_serial++;
-    sc->direct_showing = direct;
-    if (!direct)
-        sc->front_serial = sc->frame_serial;
-    LeaveCriticalSection(&sc->frame_lock);
+    queue_frame(sc, &vblank, interval, serial, direct);
     if (sc->latency)
         ReleaseSemaphore(sc->latency, 1, nullptr);
     return device->removed != S_OK ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
@@ -1255,6 +1391,10 @@ static void sc_destroy(D3dSwapChain *sc)
         CloseHandle(sc->surface_handle);
     if (sc->latency)
         CloseHandle(sc->latency);
+    if (sc->restrict_to) {
+      sc->restrict_to->lpVtbl->Release(sc->restrict_to);
+      sc->restrict_to = nullptr;
+    }
     MimePrivateClear(&sc->data);
     D11PresentProfileDestroy(sc->present_profile, sc);
     sc->factory->lpVtbl->Release(sc->factory);
@@ -1543,6 +1683,7 @@ static HRESULT resize_buffers(D3dSwapChain *sc, UINT count, UINT width, UINT hei
     }
     sc->rejected_window = nullptr;
     attach_back_buffer(sc);
+    sc->front_valid = FALSE;
     if (old)
         D3dResourceRelease(old);
     if (sc->resolved) {
@@ -1589,30 +1730,38 @@ static HRESULT STDMETHODCALLTYPE sc_resize_target(IDXGISwapChain4 *iface, const 
  * the last present that reached the display, the blank it showed at and the latest blank. until a frame has shown
  * the statistics are disjoint, like dxgi's.
  */
-static HRESULT frame_statistics(D3dSwapChain *sc, UINT *present_count, UINT *present_refresh, UINT *sync_refresh,
+static HRESULT frame_statistics(D3dSwapChain *sc, UINT *present_count,
+                                UINT *present_refresh, UINT *sync_refresh,
                                 LARGE_INTEGER *sync_time)
 {
-    MIME_VBLANK vblank;
-    MimeVblankInfo(&vblank);
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    UINT64 current = MimeVblankIndex(&vblank, (UINT64)counter.QuadPart);
-    UINT found = 0;
-    UINT64 blank = 0;
-    for (UINT i = 0; i < SHOWN_FRAMES; i++)
-        if (sc->shown[i].id && sc->shown[i].blank <= current && sc->shown[i].id > found) {
-            found = sc->shown[i].id;
-            blank = sc->shown[i].blank;
-        }
-    *present_count = *present_refresh = *sync_refresh = 0;
-    sync_time->QuadPart = 0;
-    if (!sc->composition || !found)
-        return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    *present_count = found;
-    *present_refresh = (UINT)blank;
-    *sync_refresh = (UINT)current;
-    sync_time->QuadPart = (LONGLONG)MimeVblankTime(&vblank, current);
-    return S_OK;
+  MIME_VBLANK vblank;
+  MimeVblankInfo(&vblank);
+  LARGE_INTEGER counter;
+  QueryPerformanceCounter(&counter);
+  UINT64 current = MimeVblankIndex(&vblank, (UINT64)counter.QuadPart);
+  UINT found = 0;
+  UINT64 blank = 0;
+  if (sc->composition)
+    EnterCriticalSection(&sc->frame_lock);
+  for (UINT i = 0; i < SHOWN_FRAMES; i++) {
+    UINT id = __atomic_load_n(&sc->shown[i].id, __ATOMIC_ACQUIRE);
+    UINT64 b = sc->shown[i].blank;
+    if (id && b <= current && id > found) {
+      found = id;
+      blank = b;
+    }
+  }
+  if (sc->composition)
+    LeaveCriticalSection(&sc->frame_lock);
+  *present_count = *present_refresh = *sync_refresh = 0;
+  sync_time->QuadPart = 0;
+  if (!found)
+    return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+  *present_count = found;
+  *present_refresh = (UINT)blank;
+  *sync_refresh = (UINT)current;
+  sync_time->QuadPart = (LONGLONG)MimeVblankTime(&vblank, current);
+  return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE sc_get_frame_statistics(IDXGISwapChain4 *iface, DXGI_FRAME_STATISTICS *stats)
@@ -1676,12 +1825,27 @@ static HRESULT STDMETHODCALLTYPE sc_present1(IDXGISwapChain4 *iface, UINT interv
 
 static BOOL STDMETHODCALLTYPE sc_is_temporary_mono_supported(IDXGISwapChain4 *iface) { return FALSE; }
 
-static HRESULT STDMETHODCALLTYPE sc_get_restrict_to_output(IDXGISwapChain4 *iface, IDXGIOutput **output)
+void D3dSwapChainSetRestrictToOutput(IDXGISwapChain1 *swapchain,
+                                     IDXGIOutput *output)
 {
-    if (!output)
-        return E_INVALIDARG;
-    *output = nullptr;
-    return S_OK;
+  D3dSwapChain *sc = impl((IDXGISwapChain4 *)swapchain);
+  if (sc->restrict_to)
+    sc->restrict_to->lpVtbl->Release(sc->restrict_to);
+  sc->restrict_to = output;
+  if (output)
+    output->lpVtbl->AddRef(output);
+}
+
+static HRESULT STDMETHODCALLTYPE sc_get_restrict_to_output(
+    IDXGISwapChain4 *iface, IDXGIOutput **output)
+{
+  if (!output)
+    return E_INVALIDARG;
+  D3dSwapChain *sc = impl(iface);
+  *output = sc->restrict_to;
+  if (sc->restrict_to)
+    sc->restrict_to->lpVtbl->AddRef(sc->restrict_to);
+  return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE sc_set_background_color(IDXGISwapChain4 *iface, const DXGI_RGBA *color)

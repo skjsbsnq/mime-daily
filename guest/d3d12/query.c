@@ -202,13 +202,22 @@ void D12EndQuery(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type
         vk->vkCmdEndQueryIndexedEXT(list->cmd, pool, index, stream);
     else
         vk->vkCmdEndQuery(list->cmd, pool, index);
+    list->query_barrier_needed = TRUE;
+    if (type < D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 || type > D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
+        if (list->q_heap != heap || index < list->q_base || index >= list->q_base + 64) {
+            list->q_heap = heap;
+            list->q_base = index & ~63u;
+            list->q_mask = 0;
+        }
+        list->q_mask |= 1ull << (index - list->q_base);
+    }
 }
 
 /*
  * copies results in Direct3D's layout, then resets the queries for reuse. Direct3D lets a program resolve queries it
  * never ended, or resolved already, and gets whatever is there. a vulkan copy that waits for those would wait for
- * good, so the copy does not wait: the barrier before it makes every query ended earlier on the queue available, and
- * the others leave their place in the buffer as it was.
+ * good, so only queries ended earlier on this command list use WAIT_BIT without a pipeline drain; others emit a
+ * coalesced ALL_COMMANDS->COPY barrier and copy without waiting.
  */
 void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT count,
                        D12Resource *dst, UINT64 offset)
@@ -225,15 +234,43 @@ void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYP
     else if (type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
         stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
     D12FlushBarriers(list);
-    VkMemoryBarrier2 qb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    qb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    qb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    VkDependencyInfo qdep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    qdep.memoryBarrierCount = 1;
-    qdep.pMemoryBarriers = &qb;
-    vk->vkCmdPipelineBarrier2(list->cmd, &qdep);
-    vk->vkCmdCopyQueryPoolResults(list->cmd, pool, start, count, dst->buffer, dst->offset + offset, stride,
-                                  VK_QUERY_RESULT_64_BIT);
+    BOOL is_so = type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
+    BOOL all_local = FALSE;
+    UINT64 local_bits = 0;
+    if (!is_so && heap == list->q_heap && count && count <= 64 &&
+        start >= list->q_base && start + count <= list->q_base + 64) {
+        local_bits = count == 64 ? ~0ull : (((1ull << count) - 1ull) << (start - list->q_base));
+        all_local = (list->q_mask & local_bits) == local_bits;
+    }
+    if (all_local) {
+        vk->vkCmdCopyQueryPoolResults(list->cmd, pool, start, count, dst->buffer, dst->offset + offset, stride,
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        list->q_mask &= ~local_bits;
+    }
+    else {
+        if (list->query_barrier_needed) {
+            VkMemoryBarrier2 qb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            qb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            qb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            VkDependencyInfo qdep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            qdep.memoryBarrierCount = 1;
+            qdep.pMemoryBarriers = &qb;
+            vk->vkCmdPipelineBarrier2(list->cmd, &qdep);
+            list->query_barrier_needed = FALSE;
+        }
+        vk->vkCmdCopyQueryPoolResults(list->cmd, pool, start, count, dst->buffer, dst->offset + offset, stride,
+                                      VK_QUERY_RESULT_64_BIT);
+        if (!is_so && heap == list->q_heap && list->q_mask) {
+            UINT end = start + count;
+            UINT lo = start > list->q_base ? start : list->q_base;
+            UINT hi = end < list->q_base + 64 ? end : list->q_base + 64;
+            if (lo < hi) {
+                UINT n = hi - lo;
+                UINT64 clear = n == 64 ? ~0ull : (((1ull << n) - 1ull) << (lo - list->q_base));
+                list->q_mask &= ~clear;
+            }
+        }
+    }
     vk->vkCmdResetQueryPool(list->cmd, pool, start, count);
     /* binary occlusion should give 0 or 1, but nonzero counts are not clamped to 1. */
 }

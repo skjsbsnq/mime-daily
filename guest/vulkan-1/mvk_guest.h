@@ -77,6 +77,7 @@ struct VkCommandBuffer_T {
     int recording;
     /* the record being encoded is in the stream's last chunk or in scratch memory. */
     struct Stream *stream;
+    MvkStreamChunk *cur_chunk;
     MvkEncoder enc;
     int in_place;
     uint8_t *scratch;
@@ -95,6 +96,8 @@ void mvk_call_done(MvkDecoder *d);
 uint64_t mvk_last_serial(void);
 void mvk_wait_serial(uint64_t serial);
 uint64_t mvk_events(void);
+void mvk_wait_events_enter(void);
+void mvk_wait_events_leave(void);
 /* header slots of mirrored timeline semaphores. */
 volatile uint64_t *mvk_mirrors(void);
 volatile uint64_t *mvk_mirror_wake(void);
@@ -103,6 +106,17 @@ BOOL mvk_lost(void);
 /* the process allocated or freed device memory, so a budget read before is stale. */
 void mvk_memory_changed(void);
 NTSTATUS mvk_wait_events(uint64_t seen, ULONG timeout_ms, BOOL spin, HANDLE interrupt);
+static inline void mvk_spin(unsigned round)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    if (round % 64 == 63) {
+        for (uint64_t since = __builtin_ia32_rdtsc(); __builtin_ia32_rdtsc() - since < 512;)
+            ;
+        return;
+    }
+#endif
+    YieldProcessor();
+}
 void *mvk_block_alloc(SIZE_T size, ULONG64 *pa);
 void mvk_block_free(void *base);
 void mvk_block_free_after(void *base, uint64_t serial);
@@ -118,8 +132,50 @@ void mvk_skip_pointer(MvkDecoder *d);
 uint64_t mvk_dispatch_id(const void *object);
 
 /* commands go to the command buffer's stream. */
-MvkEncoder *mvk_cmd_begin(VkCommandBuffer buffer, uint32_t op);
-void mvk_cmd_end(VkCommandBuffer buffer, MvkEncoder *e);
+int mvk_cmd_spill(MvkEncoder *e, size_t n);
+MvkEncoder *mvk_cmd_begin_slow(VkCommandBuffer buffer, uint32_t op);
+void mvk_cmd_end_slow(VkCommandBuffer buffer, MvkEncoder *e);
+
+static inline MvkEncoder *mvk_cmd_begin(VkCommandBuffer buffer, uint32_t op)
+{
+    MvkStreamChunk *mem;
+    if (__builtin_expect(buffer && buffer->recording && (mem = buffer->cur_chunk) != nullptr, 1)) {
+        uint32_t used = mem->used;
+        size_t room = (MVK_STREAM_CHUNK - sizeof(MvkStreamChunk)) - used;
+        if (__builtin_expect(room >= 256u, 1)) {
+            uint8_t *at = (uint8_t *)(mem + 1) + used;
+            MvkEncoder *e = &buffer->enc;
+            e->start = at;
+            e->p = at + sizeof(MvkStreamCommand);
+            e->end = at + room;
+            e->overflow = 0;
+            e->owner = buffer;
+            e->grow = mvk_cmd_spill;
+            buffer->in_place = 1;
+            ((MvkStreamCommand *)at)->op = op;
+            return e;
+        }
+    }
+    return mvk_cmd_begin_slow(buffer, op);
+}
+
+static inline void mvk_cmd_end(VkCommandBuffer buffer, MvkEncoder *e)
+{
+    if (__builtin_expect(buffer->in_place && !e->overflow, 1)) {
+        size_t len = (size_t)(e->p - e->start);
+        size_t pad = (size_t)(-(uintptr_t)len) & 7u;
+        if (__builtin_expect((size_t)(e->end - e->p) >= pad, 1)) {
+            for (size_t i = 0; i < pad; i++)
+                e->p[i] = 0;
+            uint32_t size = (uint32_t)(len + pad);
+            ((MvkStreamCommand *)e->start)->size = size;
+            buffer->cur_chunk->used += size;
+            buffer->bytes += size;
+            return;
+        }
+    }
+    mvk_cmd_end_slow(buffer, e);
+}
 
 typedef struct MvkProc {
     const char *name;

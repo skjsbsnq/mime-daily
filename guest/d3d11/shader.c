@@ -101,6 +101,9 @@ static const ID3D11VertexShaderVtbl shader_vtbl = {
 
 static const DxbcProgram PROGRAMS[D3D_STAGES] = {DXBC_VERTEX, DXBC_HULL,  DXBC_DOMAIN,
                                                  DXBC_GEOMETRY, DXBC_PIXEL, DXBC_COMPUTE};
+static const char *const STAGE_NAMES[D3D_STAGES] = {
+  "vertex", "hull", "domain", "geometry", "pixel", "compute"
+};
 static const VkShaderStageFlagBits VK_STAGES[D3D_STAGES] = {
     VK_SHADER_STAGE_VERTEX_BIT,   VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
     VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,             VK_SHADER_STAGE_COMPUTE_BIT,
@@ -211,8 +214,11 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
     create.setLayoutCount = device->cb_layout ? 3 : 2;
     create.pSetLayouts = sets;
     VkShaderEXT shader = VK_NULL_HANDLE;
-    if (device->vk.vkCreateShadersEXT(device->vk.device, 1, &create, nullptr, &shader) != VK_SUCCESS) {
-        D3dLog("d3d11: vkCreateShadersEXT failed for a stage %u shader", stage);
+    VkResult result = device->vk.vkCreateShadersEXT(
+      device->vk.device, 1, &create, nullptr, &shader);
+    if (result != VK_SUCCESS) {
+        D3dLog("d3d11: %s shader creation failed with Vulkan error %d",
+               STAGE_NAMES[stage], result);
         return VK_NULL_HANDLE;
     }
     return shader;
@@ -400,7 +406,9 @@ HRESULT D3dCreateShader(D3dDevice *device, D3dStage stage, const void *bytecode,
         code = passthrough;
     }
     if (!code || dxbc_compile(code, code_length, &options, &shader->info, &g_d3d_allocator)) {
-        D3dLog("d3d11: shader compilation failed: %s", shader->info.error);
+        D3dLog("d3d11: %s shader compilation failed, %llu bytes: %s",
+               STAGE_NAMES[stage], (ULONGLONG)length,
+               code ? shader->info.error : "stream output conversion failed");
         g_d3d_allocator.free(nullptr, passthrough);
         free_shader(shader);
         return E_INVALIDARG;

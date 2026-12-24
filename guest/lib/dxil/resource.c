@@ -399,11 +399,6 @@ static uint32_t record_word_const(Compiler *c, uint32_t byte_offset)
 }
 
 /* a root argument dword, from push constants or, for local root signatures, the shader record. */
-static uint32_t root_word(Compiler *c, const DxbcRootBinding *b, uint32_t byte_offset)
-{
-    return b->record ? record_word(c, byte_offset) : push_word(c, byte_offset);
-}
-
 static uint32_t root_word_const(Compiler *c, const DxbcRootBinding *b, uint32_t byte_offset)
 {
     return b->record ? record_word_const(c, byte_offset) : push_word_const(c, byte_offset);
@@ -620,9 +615,15 @@ static uint32_t image_pointer(Compiler *c, const Handle *h, uint32_t type)
                                    w, 2));
 }
 
+static inline int block_dominates(Compiler *c, uint32_t blk)
+{
+    return blk && (blk == c->b.block ||
+                   (c->labels && c->cfg && blk == c->labels[c->cfg->entry]));
+}
+
 static uint32_t load_image(Compiler *c, Handle *h, uint32_t type)
 {
-    if (h->img_id && h->img_type == type && h->img_block == c->b.block)
+    if (h->img_id && h->img_type == type && block_dominates(c, h->img_block))
         return h->img_id;
     uint32_t ptr = image_pointer(c, h, type);
     uint32_t img = ptr ? nonuniform(c, h, spv_load(&c->b, type, ptr)) : 0;
@@ -637,7 +638,7 @@ static uint32_t load_image(Compiler *c, Handle *h, uint32_t type)
 /* a heap sampler, or one of the root signature's static samplers. */
 static uint32_t load_sampler(Compiler *c, Handle *h)
 {
-    if (h->smp_id && h->smp_block == c->b.block)
+    if (h->smp_id && block_dominates(c, h->smp_block))
         return h->smp_id;
     uint32_t type = spv_type_sampler(&c->b);
     uint32_t ptr_type = spv_type_pointer(&c->b, SpvStorageClassUniformConstant, type);
@@ -723,8 +724,12 @@ static uint32_t uvec2_of(Compiler *c, uint32_t v, uint32_t first)
 static uint32_t root_array_pointer(Compiler *c, uint32_t element, uint32_t stride, int readonly)
 {
     uint32_t *cached = readonly
-        ? (stride == 16 ? &c->root_vec4_ro_pointer : stride == 8 ? &c->root_qword_ro_pointer : &c->root_word_ro_pointer)
-        : (stride == 16 ? &c->root_vec4_pointer : stride == 8 ? &c->root_qword_pointer : &c->root_word_pointer);
+        ? (stride == 16 ? &c->root_vec4_ro_pointer
+           : stride == 8 ? (element == c->t_u64 ? &c->root_u64_ro_pointer : &c->root_qword_ro_pointer)
+                         : &c->root_word_ro_pointer)
+        : (stride == 16 ? &c->root_vec4_pointer
+           : stride == 8 ? (element == c->t_u64 ? &c->root_u64_pointer : &c->root_qword_pointer)
+                         : &c->root_word_pointer);
     if (*cached)
         return *cached;
     uint32_t array = spv_type_runtime_array_unique(&c->b, element);
@@ -763,7 +768,7 @@ static int memory_of(Compiler *c, Handle *h, Memory *out)
         out->record = b->record;
         return 0;
     }
-    if (h->mem_address && h->mem_block == c->b.block) {
+    if (h->mem_address && block_dominates(c, h->mem_block)) {
         out->address = h->mem_address;
         out->size = h->mem_size;
         out->counter = h->mem_counter;
