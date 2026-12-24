@@ -763,18 +763,15 @@ NTSTATUS NTAPI NtQueryTimer(HANDLE handle, ULONG klass, PVOID info, ULONG length
     if (!NT_SUCCESS(status))
         return status;
     LARGE_INTEGER remaining = {0};
+    ULONG64 s = KiAcquireDispatcherLock();
     BOOLEAN state = KeReadStateTimer(&t->Timer);
-    if (state)
+    if (!state && t->Timer.TimerListEntry.Flink)
     {
-        ULONG64 s = KiAcquireDispatcherLock();
-        if (t->Timer.TimerListEntry.Flink)
-        {
-            ULONG64 now = KiQueryInterruptTime();
-            ULONG64 due = t->Timer.DueTime.QuadPart;
-            remaining.QuadPart = due > now ? (LONGLONG)(due - now) : 0;
-        }
-        KiReleaseDispatcherLock(s);
+        ULONG64 now = KiQueryInterruptTime();
+        ULONG64 due = t->Timer.DueTime.QuadPart;
+        remaining.QuadPart = due > now ? (LONGLONG)(due - now) : 0;
     }
+    KiReleaseDispatcherLock(s);
     ObDereferenceObject(t);
     struct
     {

@@ -320,6 +320,10 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
                 LONG dx_off = src_rect->left - dst_rect->left;
                 LONG dy_off = src_rect->top - dst_rect->top;
                 SIZE_T bytes = (SIZE_T)(r.right - r.left) * 4;
+                BOOLEAN reverse_y = src == dst && dy_off < 0;
+                LONG y_start = reverse_y ? r.bottom - 1 : r.top;
+                LONG y_end = reverse_y ? r.top - 1 : r.bottom;
+                LONG y_step = reverse_y ? -1 : 1;
                 if (!force_alpha && src != dst) {
                     for (LONG y = r.top; y < r.bottom; y++) {
                         PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
@@ -328,19 +332,26 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
                         memcpy(d_row, s_row, bytes);
                     }
                 } else if (!force_alpha) {
-                    for (LONG y = r.top; y < r.bottom; y++) {
+                    for (LONG y = y_start; y != y_end; y += y_step) {
                         PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                         const ULONG *s_row =
                             (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride) + (r.left + dx_off);
                         memmove(d_row, s_row, bytes);
                     }
                 } else {
-                    for (LONG y = r.top; y < r.bottom; y++) {
+                    BOOLEAN forward_x = src == dst && dy_off == 0 && dx_off > 0;
+                    LONG width = r.right - r.left;
+                    for (LONG y = y_start; y != y_end; y += y_step) {
                         PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                         const ULONG *s_row =
                             (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride) + (r.left + dx_off);
-                        for (LONG x = r.right - r.left - 1; x >= 0; x--)
-                            d_row[x] = s_row[x] | force_alpha;
+                        if (forward_x) {
+                            for (LONG x = 0; x < width; x++)
+                                d_row[x] = s_row[x] | force_alpha;
+                        } else {
+                            for (LONG x = width - 1; x >= 0; x--)
+                                d_row[x] = s_row[x] | force_alpha;
+                        }
                     }
                 }
                 continue;

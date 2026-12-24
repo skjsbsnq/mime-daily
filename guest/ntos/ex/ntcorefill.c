@@ -121,28 +121,27 @@ NTSTATUS NTAPI NtPrivilegeCheck(HANDLE handle, PVOID set, PBOOLEAN result)
 
     /* Use SePrivilegeCheck against a caller-captured privilege set so local token policy decides. */
     ULONG need = sizeof(PRIVILEGE_SET) + (count ? (count - 1) * sizeof(LUID_AND_ATTRIBUTES) : 0);
+    ULONG copy_len = count ? need : (ULONG)offsetof(PRIVILEGE_SET, Privilege);
     PUCHAR buf = ExAllocatePool2(POOL_FLAG_PAGED, need, KI_TAG('S', 'e', 'P', 'c'));
     if (!buf) {
         ObDereferenceObject(token);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    status = KiCopyFromUser(buf, set, need);
+    status = KiCopyFromUser(buf, set, copy_len);
     BOOLEAN answer = FALSE;
     if (NT_SUCCESS(status)) {
+        PRIVILEGE_SET *in_set = (PPRIVILEGE_SET)buf;
+        /* Re-pin PrivilegeCount to the validated value to prevent TOCTOU out-of-bounds reads. */
+        in_set->PrivilegeCount = count;
         SECURITY_SUBJECT_CONTEXT ctx;
         memset(&ctx, 0, sizeof(ctx));
         ctx.ClientToken = token;
         ctx.ImpersonationLevel = token->ImpersonationLevel;
-        answer = SePrivilegeCheck((PPRIVILEGE_SET)buf, &ctx, UserMode);
-        /* Preserve the caller's PrivilegeCount and report USED_FOR_ACCESS flags like SePrivilegeCheck. */
-        if (count > 0) {
-            PRIVILEGE_SET *in_set = (PPRIVILEGE_SET)buf;
-            in_set->PrivilegeCount = count;
-            (void)in_set;
-        }
+        answer = SePrivilegeCheck(in_set, &ctx, UserMode);
+        in_set->PrivilegeCount = count;
     }
     if (NT_SUCCESS(status))
-        status = KiCopyToUser(set, buf, need);
+        status = KiCopyToUser(set, buf, copy_len);
     ExFreePool(buf);
     ObDereferenceObject(token);
     if (!NT_SUCCESS(status))

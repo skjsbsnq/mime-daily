@@ -48,29 +48,57 @@ typedef struct Module {
 
 static const char *literal(const uint32_t *w) { return (const char *)w; }
 
+static const uint32_t *inst_of(const Module *m, uint32_t id)
+{
+    return id <= m->bound ? m->inst[id] : nullptr;
+}
+
+static void module_close(Module *m)
+{
+    if (m->name) {
+        for (uint32_t i = 0; i <= m->bound; i++)
+            free(m->name[i]);
+    }
+    free(m->name);
+    free(m->inst);
+    free(m->block);
+    memset(m, 0, sizeof(*m));
+}
+
 static bool module_open(Module *m, const uint32_t *w, size_t n)
 {
     memset(m, 0, sizeof(*m));
     if (n < 5 || w[0] != 0x07230203)
         return false;
+    uint32_t bound = w[3];
+    if (bound > (1u << 24))
+        return false;
     m->w = w;
     m->n = n;
-    m->bound = w[3];
-    m->inst = calloc(m->bound + 1, sizeof(*m->inst));
-    m->name = calloc(m->bound + 1, sizeof(*m->name));
-    m->block = calloc(m->bound + 1, 1);
+    m->bound = bound;
+    m->inst = calloc((size_t)m->bound + 1, sizeof(*m->inst));
+    m->name = calloc((size_t)m->bound + 1, sizeof(*m->name));
+    m->block = calloc((size_t)m->bound + 1, 1);
+    if (!m->inst || !m->name || !m->block) {
+        module_close(m);
+        return false;
+    }
     for (size_t i = 5; i < n;) {
         uint32_t count = w[i] >> 16, op = w[i] & 0xFFFF;
-        if (!count || i + count > n)
+        if (!count || i + count > n) {
+            module_close(m);
             return false;
+        }
         const uint32_t *x = w + i;
         switch (op) {
         case OpName:
-            if (x[1] <= m->bound)
+            if (count >= 3 && x[1] <= m->bound && memchr(x + 2, 0, (size_t)(count - 2) * sizeof(uint32_t))) {
+                free(m->name[x[1]]);
                 m->name[x[1]] = strdup(literal(x + 2));
+            }
             break;
         case OpDecorate:
-            if (x[1] <= m->bound && x[2] == DecBlock)
+            if (count >= 3 && x[1] <= m->bound && x[2] == DecBlock)
                 m->block[x[1]] = 1;
             break;
         case OpTypeBool:
@@ -81,15 +109,12 @@ static bool module_open(Module *m, const uint32_t *w, size_t n)
         case OpTypeArray:
         case OpTypeStruct:
         case OpTypePointer:
-            if (x[1] <= m->bound)
+            if (count >= 2 && x[1] <= m->bound)
                 m->inst[x[1]] = x;
             break;
         case OpConstant:
-            if (x[2] <= m->bound)
-                m->inst[x[2]] = x;
-            break;
         case OpVariable:
-            if (x[2] <= m->bound)
+            if (count >= 3 && x[2] <= m->bound)
                 m->inst[x[2]] = x;
             break;
         default:
@@ -98,15 +123,6 @@ static bool module_open(Module *m, const uint32_t *w, size_t n)
         i += count;
     }
     return true;
-}
-
-static void module_close(Module *m)
-{
-    for (uint32_t i = 0; i <= m->bound; i++)
-        free(m->name[i]);
-    free(m->name);
-    free(m->inst);
-    free(m->block);
 }
 
 static const char *member_name(const Module *m, uint32_t type, uint32_t index)
@@ -179,7 +195,7 @@ static bool measure(const Module *m, uint32_t id, uint32_t *bytes, uint32_t *gl_
         return true;
     }
     case OpTypeMatrix: {
-        const uint32_t *col = m->inst[t[2]];
+        const uint32_t *col = inst_of(m, t[2]);
         uint32_t b, g, e, a;
         if (!col || !measure(m, t[2], &b, &g, &e, &a))
             return false;
@@ -192,7 +208,7 @@ static bool measure(const Module *m, uint32_t id, uint32_t *bytes, uint32_t *gl_
     }
     case OpTypeArray: {
         uint32_t b, g, e, a;
-        const uint32_t *len = m->inst[t[3]];
+        const uint32_t *len = inst_of(m, t[3]);
         if (!len || !measure(m, t[2], &b, &g, &e, &a))
             return false;
         *bytes = b * len[3];
@@ -298,14 +314,14 @@ static bool find_target(const Module *m, const char *want, Target *out)
         const uint32_t *v = m->inst[id];
         if (!v || (v[0] & 0xFFFF) != OpVariable || v[3] != 3)
             continue;
-        const uint32_t *ptr = m->inst[v[1]];
+        const uint32_t *ptr = inst_of(m, v[1]);
         if (!ptr || (ptr[0] & 0xFFFF) != OpTypePointer)
             continue;
         uint32_t type = ptr[3];
-        const uint32_t *t = m->inst[type];
+        const uint32_t *t = inst_of(m, type);
         if (t && (t[0] & 0xFFFF) == OpTypeArray) {
             /* the per vertex arrays of a block belong to the stages before this one. */
-            const uint32_t *e = m->inst[t[2]];
+            const uint32_t *e = inst_of(m, t[2]);
             if (e && (e[0] & 0xFFFF) == OpTypeStruct)
                 continue;
         }
@@ -372,7 +388,7 @@ static uint32_t double_width(const Module *m, uint32_t id, uint32_t *slots)
     const uint32_t *t = m->inst[id];
     switch (t[0] & 0xffff) {
     case OpTypeArray: {
-      const uint32_t *length = m->inst[t[3]];
+      const uint32_t *length = inst_of(m, t[3]);
       if (!length || (length[0] & 0xffff) != OpConstant ||
           !length[3] || length[3] > MIME_GPU_MAX_ATTRIBS / *slots) {
         *slots = 0;
@@ -382,6 +398,10 @@ static uint32_t double_width(const Module *m, uint32_t id, uint32_t *slots)
       break;
     }
     case OpTypeMatrix:
+      if (!t[3] || t[3] > MIME_GPU_MAX_ATTRIBS / *slots) {
+        *slots = 0;
+        return 0;
+      }
       *slots *= t[3];
       break;
     case OpTypeVector:
@@ -399,10 +419,13 @@ static uint32_t double_width(const Module *m, uint32_t id, uint32_t *slots)
 
 static uint32_t double_input(const Module *m, uint32_t id)
 {
-  const uint32_t *v = m->inst[id];
+  const uint32_t *v = inst_of(m, id);
   if (!v || (v[0] & 0xffff) != OpVariable || v[3] != SpvStorageClassInput)
     return 0;
-  uint32_t type = m->inst[v[1]][3], slots;
+  const uint32_t *ptr = inst_of(m, v[1]);
+  if (!ptr || (ptr[0] & 0xffff) != OpTypePointer)
+    return 0;
+  uint32_t type = ptr[3], slots;
   return double_width(m, type, &slots) ? type : 0;
 }
 

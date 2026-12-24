@@ -4227,17 +4227,27 @@ static void *watcher_main(void *arg)
         uint64_t n = 0;
         if (need_wait) {
             if (c->watch_count + 1 > capacity) {
-                capacity = (c->watch_count + 1) * 2;
-                semaphores = realloc(semaphores, capacity * sizeof(*semaphores));
-                values = realloc(values, capacity * sizeof(*values));
+                uint32_t next_cap = (c->watch_count + 1) * 2;
+                VkSemaphore *next_sems = realloc(semaphores, next_cap * sizeof(*semaphores));
+                if (next_sems)
+                    semaphores = next_sems;
+                uint64_t *next_vals = next_sems ? realloc(values, next_cap * sizeof(*values)) : nullptr;
+                if (next_vals) {
+                    values = next_vals;
+                    capacity = next_cap;
+                }
             }
-            for (uint32_t i = 0; i < c->watch_count; i++, n++) {
-                semaphores[n] = c->watches[i].semaphore;
-                values[n] = c->watches[i].value;
+            if (c->watch_count + 1 > capacity) {
+                need_wait = false;
+            } else {
+                for (uint32_t i = 0; i < c->watch_count; i++, n++) {
+                    semaphores[n] = c->watches[i].semaphore;
+                    values[n] = c->watches[i].value;
+                }
+                semaphores[n] = c->wake;
+                values[n++] = seen_wake + 1;
+                c->watch_waiting = true;
             }
-            semaphores[n] = c->wake;
-            values[n++] = seen_wake + 1;
-            c->watch_waiting = true;
         } else {
             seen_wake = c->wake_value;
         }

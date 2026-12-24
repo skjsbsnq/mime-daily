@@ -165,8 +165,12 @@ static BOOL sid_string(const BYTE *sid, PWSTR out, DWORD chars)
     for (int i = 0; i < 6; i++)
         authority = authority << 8 | sid[2 + i];
     int n = _snwprintf(out, chars, authority >> 32 ? L"S-1-0x%012llX" : L"S-1-%llu", authority);
-    for (BYTE i = 0; i < sid[1] && n > 0 && (DWORD)n < chars; i++)
-        n += _snwprintf(out + n, chars - n, L"-%lu", ((const DWORD *)(sid + 8))[i]);
+    for (BYTE i = 0; i < sid[1] && n > 0 && (DWORD)n < chars; i++) {
+        int k = _snwprintf(out + n, chars - n, L"-%lu", ((const DWORD *)(sid + 8))[i]);
+        if (k < 0)
+            return FALSE;
+        n += k;
+    }
     return n > 0 && (DWORD)n < chars;
 }
 
