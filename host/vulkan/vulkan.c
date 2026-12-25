@@ -636,6 +636,9 @@ static bool load_library(MvkConnection *c)
 {
     if (c->library)
         return true;
+    /* keep NVIDIA's shader disk cache from evicting large UE5 games at its default cap. */
+    setenv("__GL_SHADER_DISK_CACHE_SIZE", "2000000000", 0);
+    setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 0);
     c->library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!c->library) {
         mime_warn("vulkan: no vulkan loader on the host (%s)", dlerror());
@@ -2571,6 +2574,7 @@ static bool records_waited_for(MvkCall *call, uint32_t op)
     case MVK_OP_vkDestroyQueryPool:
     case MVK_OP_vkDestroyFramebuffer:
     case MVK_OP_vkDestroyRenderPass:
+    case MVK_OP_vkDestroyShaderEXT:
     case MVK_OP_vkDestroyAccelerationStructureKHR:
     case MVK_OP_vkDestroyIndirectCommandsLayoutEXT:
         return true;
@@ -3248,7 +3252,7 @@ static void signal_semaphore(MvkCall *call)
             if (call->conn->mirrors[i].semaphore == info.semaphore) {
                 bool wake = false;
                 mirror_publish(call->conn, i, info.value, &wake);
-                if (wake)
+                if (wake || __atomic_load_n(&call->conn->header->wait_events, __ATOMIC_SEQ_CST))
                     notify_semaphore_events(call->conn);
                 if (info.value > call->conn->mirrors[i].target)
                     call->conn->mirrors[i].target = info.value;
@@ -4541,20 +4545,37 @@ static void mirror_semaphore(MvkCall *call)
 /* importing another device semaphore payload invalidates the cached value; refresh both mirror and watch. */
 void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore)
 {
-    if (!c->watching)
-        return;
-    pthread_mutex_lock(&c->watch_lock);
     uint64_t value = 0;
+    bool refreshed = false;
+    if (!c->watching) {
+        if (c->mirror_count && c->device &&
+            c->fn.vkGetSemaphoreCounterValue(c->device, semaphore, &value) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < MVK_MIRRORS; i++) {
+                if (c->mirrors[i].semaphore == semaphore) {
+                    __atomic_store_n(&c->header->mirror[i], value, __ATOMIC_RELEASE);
+                    refreshed = true;
+                    break;
+                }
+            }
+        }
+        if (refreshed && __atomic_load_n(&c->header->wait_events, __ATOMIC_SEQ_CST))
+            notify_semaphore_events(c);
+        return;
+    }
+    pthread_mutex_lock(&c->watch_lock);
     if (c->fn.vkGetSemaphoreCounterValue(c->device, semaphore, &value) == VK_SUCCESS) {
         for (uint32_t i = 0; i < c->watch_count; i++) {
             if (c->watches[i].semaphore == semaphore && c->watches[i].slot >= 0) {
                 __atomic_store_n(&c->header->mirror[c->watches[i].slot], value, __ATOMIC_RELEASE);
                 c->watches[i].value = value + 1;
+                refreshed = true;
             }
         }
     }
     wake_watcher(c);
     pthread_mutex_unlock(&c->watch_lock);
+    if (refreshed && __atomic_load_n(&c->header->wait_events, __ATOMIC_SEQ_CST))
+        notify_semaphore_events(c);
 }
 
 /* used by video and external semaphore paths to arm a mirrored signal value. */

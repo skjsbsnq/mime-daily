@@ -910,6 +910,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t count, cons
                          last->waitSemaphoreCount <= 16 && last->signalSemaphoreCount <= 15;
     uint32_t unmodified = count - (inline_signal ? 1 : 0);
     MvkEncoder *e = mvk_call_begin(MVK_OP_QUEUE_SUBMIT);
+    if (!e)
+        return VK_ERROR_DEVICE_LOST;
     mvk_put_u64(e, queue->obj.id);
     mvk_put_u32(e, unmodified + (tracked ? 1 : 0));
     for (uint32_t i = 0; i < unmodified; i++)
@@ -944,7 +946,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t count, cons
         }
     }
     mvk_put_u64(e, tracked ? 0 : (uint64_t)fence);
+    BOOL overflow = e->overflow;
     mvk_call_end(e);
+    if (overflow)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (tracked)
         fence_submitted(fence, queue, value);
     else if (fence)
@@ -1477,17 +1482,19 @@ static void mirror(uint64_t semaphore, uint64_t initial, BOOL lazy)
         if (!g_mirrors[i].semaphore && g_mirrors[i].freed <= done)
             slot = i;
     if (slot >= 0) {
-        __atomic_add_fetch(&g_mirror_seq, 1, __ATOMIC_RELEASE);
-        g_mirrors[slot] = (Mirror){semaphore, 0, initial};
+        __atomic_add_fetch(&g_mirror_seq, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slots[slot], initial, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_mirrors[slot].freed, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_mirrors[slot].signaled, initial, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_mirrors[slot].semaphore, semaphore, __ATOMIC_RELEASE);
         uint64_t bit = UINT64_C(1) << (slot % 64);
         __atomic_fetch_and(&mvk_mirror_wake()[slot / 64], ~bit, __ATOMIC_RELAXED);
         if (slot + 1 > g_mirror_high)
             g_mirror_high = slot + 1;
         uint32_t h = (uint32_t)(semaphore & 63u);
-        g_mirror_hint[h].sem = semaphore;
-        g_mirror_hint[h].slot = slot;
-        __atomic_add_fetch(&g_mirror_seq, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&slots[slot], initial, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_mirror_hint[h].sem, semaphore, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_mirror_hint[h].slot, slot, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_mirror_seq, 1, __ATOMIC_SEQ_CST);
         MvkEncoder *e = mvk_call_begin(MVK_OP_MIRROR_SEMAPHORE);
         mvk_put_u64(e, semaphore);
         mvk_put_u32(e, (uint32_t)slot | (lazy ? MVK_MIRROR_LAZY : 0u));
@@ -1738,13 +1745,15 @@ static VkResult get_semaphore_value(VkDevice device, VkSemaphore semaphore, uint
     if (__builtin_expect(semaphore && host != nullptr, 1)) {
         uint64_t sem = (uint64_t)semaphore;
         uint32_t h = (uint32_t)(sem & 63u);
-        uint64_t s1 = __atomic_load_n(&g_mirror_seq, __ATOMIC_ACQUIRE);
-        if (__builtin_expect(!(s1 & 1u) && g_mirror_hint[h].sem == sem, 1)) {
-            int slot = g_mirror_hint[h].slot;
-            if (__builtin_expect((unsigned)slot < MVK_MIRRORS && g_mirrors[slot].semaphore == sem, 1)) {
+        uint64_t s1 = __atomic_load_n(&g_mirror_seq, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(!(s1 & 1u) && __atomic_load_n(&g_mirror_hint[h].sem, __ATOMIC_RELAXED) == sem, 1)) {
+            int slot = __atomic_load_n(&g_mirror_hint[h].slot, __ATOMIC_RELAXED);
+            if (__builtin_expect((unsigned)slot < MVK_MIRRORS &&
+                                 __atomic_load_n(&g_mirrors[slot].semaphore, __ATOMIC_RELAXED) == sem, 1)) {
                 uint64_t v = __atomic_load_n(&host[slot], __ATOMIC_ACQUIRE);
                 uint64_t sig = __atomic_load_n(&g_mirrors[slot].signaled, __ATOMIC_ACQUIRE);
-                if (__builtin_expect(__atomic_load_n(&g_mirror_seq, __ATOMIC_ACQUIRE) == s1, 1)) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (__builtin_expect(__atomic_load_n(&g_mirror_seq, __ATOMIC_SEQ_CST) == s1, 1)) {
                     *value = v > sig ? v : sig;
                     return VK_SUCCESS;
                 }

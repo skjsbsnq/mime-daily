@@ -226,7 +226,7 @@ void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYP
     D12Vk *vk = &device->vk;
     UINT stream;
     VkQueryPool pool = query_pool(heap, type, &stream);
-    if (!pool || !dst || !dst->buffer || start + count > heap->desc.Count)
+    if (!pool || !dst || !dst->buffer || start > heap->desc.Count || count > heap->desc.Count - start)
         return;
     UINT stride = 8;
     if (type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS)

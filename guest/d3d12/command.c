@@ -3273,6 +3273,7 @@ static void STDMETHODCALLTYPE list_resolve_query_data(
       d->offset + offset,
       d->offset + offset + (VkDeviceSize)count * stride
     );
+    list->copied = TRUE;
   }
   D12ResolveQueries(list, D12QueryHeapFrom(heap), type, start, count, d, offset);
 }

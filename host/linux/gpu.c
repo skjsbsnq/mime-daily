@@ -1321,11 +1321,16 @@ static Channel *find_channel(uint64_t id_)
 
 static void *slot(void **table, uint32_t *cap, uint32_t id_, size_t size)
 {
+    if (id_ >= 0x40000000u)
+        return nullptr;
     if (id_ >= *cap) {
         uint32_t n = *cap ? *cap : 64;
         while (n <= id_)
             n *= 2;
-        *table = realloc(*table, (size_t)n * size);
+        void *grown = realloc(*table, (size_t)n * size);
+        if (!grown)
+            return nullptr;
+        *table = grown;
         memset((uint8_t *)*table + (size_t)*cap * size, 0, (size_t)(n - *cap) * size);
         *cap = n;
     }
@@ -1778,6 +1783,8 @@ static void push_image_barrier(Channel *c, ImageBarrierBatch *list,
     c->st.dirty |= DIRTY_SET;
   img->layout = dst_layout;
   if (read_only) {
+    img->write_stage = 0;
+    img->write_access = 0;
     img->read_stages = dst_stage;
   }
   else {
@@ -2204,6 +2211,21 @@ static VkImageView storage_view(Texture *t, uint32_t level, uint32_t layer, bool
     VkImageViewType type = single ? VK_IMAGE_VIEW_TYPE_2D
                            : t->type == TEXTURE_CUBE || t->type == TEXTURE_CUBE_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
                                                                                      : t->view_type;
+    VkFormat view_format = t->format;
+    VkFormatProperties props;
+    g_vk.fn.vkGetPhysicalDeviceFormatProperties(g_vk.physical_device, view_format, &props);
+    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        VkFormat twin = srgb_twin(view_format);
+        if (twin != VK_FORMAT_UNDEFINED) {
+            g_vk.fn.vkGetPhysicalDeviceFormatProperties(g_vk.physical_device, twin, &props);
+            if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+                view_format = twin;
+            else
+                return VK_NULL_HANDLE;
+        } else {
+            return VK_NULL_HANDLE;
+        }
+    }
     VkImageViewUsageCreateInfo usage = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
       .usage = VK_IMAGE_USAGE_STORAGE_BIT |
@@ -2214,7 +2236,7 @@ static VkImageView storage_view(Texture *t, uint32_t level, uint32_t layer, bool
         .pNext = &usage,
         .image = t->image,
         .viewType = type,
-        .format = t->format,
+        .format = view_format,
         .subresourceRange = {t->aspect, t->base_level + level, 1, t->base_layer + (single ? layer : 0),
                              single ? 1 : (t->is_view ? t->layers : VK_REMAINING_ARRAY_LAYERS)},
     };
@@ -2335,8 +2357,9 @@ static bool image_alloc(uint32_t type, VkFormat format,
         g_vk.fn.vkGetPhysicalDeviceFormatProperties(
           g_vk.physical_device, twin, &twin_props
         );
-        if (twin_props.optimalTilingFeatures &
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
+        if (extended_usage ||
+            (twin_props.optimalTilingFeatures &
+             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
           view_formats[1] = twin;
           flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
           pnext = &list_info;
@@ -7787,7 +7810,7 @@ void mime_gpu_close(uint64_t channel)
 
     end_rendering(c);
     for (uint32_t i = 0; i < c->surfaces_cap; i++)
-        if (c->surfaces[i].live)
+        if (c->surfaces[i].live || c->surfaces[i].rendered || c->surfaces[i].chain)
             surface_destroy(c, i);
     commit(c, 0);
     wait_value(c, c->submitted);

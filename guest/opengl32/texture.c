@@ -2032,7 +2032,7 @@ BOOL gl_texture_read(GlContext *ctx, GlTexture *t, GLint level,
       return FALSE;
     image = (uint64_t)w * h * gl_format_bytes(mtl);
   }
-  if (size < 0 || dst.size > (uint64_t)size) {
+  if (!dst.buffer && (size < 0 || dst.size > (uint64_t)size)) {
     gl_error(ctx, GL_INVALID_OPERATION);
     return FALSE;
   }

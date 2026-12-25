@@ -264,6 +264,8 @@ VkCommandBuffer D12InitCommands(D12Device *device)
     }
 
     if (slot < 0) {
+      if (!device->init_batch_count)
+        return VK_NULL_HANDLE;
       UINT oldest = 0;
       for (UINT i = 1; i < device->init_batch_count; i++) {
         if (
@@ -277,12 +279,13 @@ VkCommandBuffer D12InitCommands(D12Device *device)
       wait.semaphoreCount = 1;
       wait.pSemaphores = &device->init_timeline;
       wait.pValues = &wait_val;
-      if (
-        vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX) == VK_SUCCESS &&
-        wait_val > device->init_completed
-      ) {
-        device->init_completed = wait_val;
+      VkResult wr = vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX);
+      if (wr != VK_SUCCESS) {
+        D12DeviceFail(device, D12VkError(wr));
+        return VK_NULL_HANDLE;
       }
+      if (wait_val > device->init_completed)
+        device->init_completed = wait_val;
       slot = (INT)oldest;
     }
 
@@ -338,13 +341,15 @@ VkCommandBuffer D12TakeInitCommands(D12Device *device, UINT64 *serial)
         D12Barrier(device, batch->cmd);
         device->vk.vkEndCommandBuffer(batch->cmd);
         device->init_recording = FALSE;
-        device->init_serial++;
-        batch->serial = device->init_serial;
+        UINT64 next = device->init_serial + 1;
+        batch->serial = next;
         device->init_last = device->init_active;
         device->init_active = -1;
         cmd = batch->cmd;
+        *serial = next;
+    } else {
+        *serial = device->init_serial;
     }
-    *serial = device->init_serial + !!cmd;
     if (!cmd)
         LeaveCriticalSection(&device->init_lock);
     return cmd;

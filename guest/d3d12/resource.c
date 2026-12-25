@@ -381,7 +381,8 @@ static void zero_heap(D12Device *device, D12Heap *heap)
         buffer = heap->zero_buffer;
     }
     VkCommandBuffer cmd = D12InitCommands(device);
-    vk->vkCmdFillBuffer(cmd, buffer, 0, VK_WHOLE_SIZE, 0);
+    if (cmd)
+        vk->vkCmdFillBuffer(cmd, buffer, 0, VK_WHOLE_SIZE, 0);
     D12InitDone(device);
 }
 
@@ -1190,28 +1191,30 @@ static const struct ID3D12Resource2Vtbl g_resource_vtbl = {
 static void init_image(D12Device *device, D12Resource *resource, BOOL clear)
 {
     VkCommandBuffer cmd = D12InitCommands(device);
-    VkImageSubresourceRange range = {resource->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-    VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.srcAccessMask = resource->import_blob ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    barrier.oldLayout = resource->import_blob ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
-    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = resource->image;
-    barrier.subresourceRange = range;
-    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep.imageMemoryBarrierCount = 1;
-    dep.pImageMemoryBarriers = &barrier;
-    device->vk.vkCmdPipelineBarrier2(cmd, &dep);
-    if (clear) {
-        if (resource->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-            VkClearDepthStencilValue zero = {};
-            device->vk.vkCmdClearDepthStencilImage(cmd, resource->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
-        } else {
-            VkClearColorValue zero = {};
-            device->vk.vkCmdClearColorImage(cmd, resource->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+    if (cmd) {
+        VkImageSubresourceRange range = {resource->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.srcAccessMask = resource->import_blob ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barrier.oldLayout = resource->import_blob ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = resource->image;
+        barrier.subresourceRange = range;
+        VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &barrier;
+        device->vk.vkCmdPipelineBarrier2(cmd, &dep);
+        if (clear) {
+            if (resource->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                VkClearDepthStencilValue zero = {};
+                device->vk.vkCmdClearDepthStencilImage(cmd, resource->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            } else {
+                VkClearColorValue zero = {};
+                device->vk.vkCmdClearColorImage(cmd, resource->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            }
         }
     }
     D12InitDone(device);
@@ -1448,7 +1451,8 @@ static HRESULT create_buffer(D12Device *device, D12Resource *resource, D12Heap *
         memset(resource->mapped, 0, (SIZE_T)size);
     else {
         VkCommandBuffer cmd = D12InitCommands(device);
-        device->vk.vkCmdFillBuffer(cmd, resource->buffer, resource->offset, D12_ALIGN(size, 4), 0);
+        if (cmd)
+            device->vk.vkCmdFillBuffer(cmd, resource->buffer, resource->offset, D12_ALIGN(size, 4), 0);
         D12InitDone(device);
     }
     return S_OK;

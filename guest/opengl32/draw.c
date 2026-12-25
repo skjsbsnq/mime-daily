@@ -743,7 +743,6 @@ static MimeGpuMem geometry(GlBuffer *b, uint64_t fence)
       if (++GlDev.next_geometry == UINT32_MAX)
         GlDev.next_geometry = 1;
       b->geometry = GlDev.next_geometry;
-      b->stage_fence = fence;
 
       MimeGpuBufferRange *cmd =
         gl_emit(MIME_GPU_CACHE_GEOMETRY, sizeof(*cmd));
@@ -2081,6 +2080,14 @@ static void indirect_draw(GlContext *ctx, GLenum mode, GLenum type,
   if (end > b->size) {
     gl_error(ctx, GL_INVALID_OPERATION);
     return;
+  }
+  if (type) {
+    GlBuffer *eb = ctx->vao->element_buffer ?
+                     gl_buffer(ctx, ctx->vao->element_buffer) : nullptr;
+    if (!eb || !eb->mem.ptr) {
+      gl_error(ctx, GL_INVALID_OPERATION);
+      return;
+    }
   }
   gl_buffer_read_ready(b);
   for (GLsizei i = 0; i < n; i++) {

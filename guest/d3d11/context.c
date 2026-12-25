@@ -1441,6 +1441,7 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
     ref_view(c, &c->dsv, d);
     c->targets_dirty = TRUE;
     c->outputs_dirty = TRUE;
+    c->om_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
 }
 
@@ -1655,7 +1656,7 @@ static void STDMETHODCALLTYPE so_set_targets(ID3D11DeviceContext4 *iface, UINT c
     D3D_SYNC(impl(iface));
     D3dContext *c = impl(iface);
     D3dDevice *device = c->child.device;
-    if (c->xfb_active || c->rp_wrote_so)
+    if (c->rendering || c->xfb_active || c->rp_wrote_so)
         end_rendering(c);
     c->draw_hazards_clean = FALSE;
     for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++) {

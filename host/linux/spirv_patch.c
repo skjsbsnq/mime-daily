@@ -102,19 +102,25 @@ static bool module_open(Module *m, const uint32_t *w, size_t n)
                 m->block[x[1]] = 1;
             break;
         case OpTypeBool:
-        case OpTypeInt:
+        case OpTypeStruct:
+            if (count >= 2 && x[1] <= m->bound)
+                m->inst[x[1]] = x;
+            break;
         case OpTypeFloat:
+            if (count >= 3 && x[1] <= m->bound)
+                m->inst[x[1]] = x;
+            break;
+        case OpTypeInt:
         case OpTypeVector:
         case OpTypeMatrix:
         case OpTypeArray:
-        case OpTypeStruct:
         case OpTypePointer:
-            if (count >= 2 && x[1] <= m->bound)
+            if (count >= 4 && x[1] <= m->bound)
                 m->inst[x[1]] = x;
             break;
         case OpConstant:
         case OpVariable:
-            if (count >= 3 && x[2] <= m->bound)
+            if (count >= 4 && x[2] <= m->bound)
                 m->inst[x[2]] = x;
             break;
         default:
@@ -555,20 +561,24 @@ static bool fetch_inputs(Fetch *f, bool native, uint32_t limit)
   uint32_t used = 0, wide = 0, inputs[MIME_GPU_MAX_ATTRIBS] = {};
   for (size_t i = 5; i < m->n; i += m->w[i] >> 16) {
     const uint32_t *x = m->w + i;
-    if ((x[0] & 0xffff) != OpDecorate)
+    uint32_t count = x[0] >> 16;
+    if ((x[0] & 0xffff) != OpDecorate || count < 4)
       continue;
-    if (x[2] == SpvDecorationSpecId && (x[0] >> 16) >= 4 &&
+    if (x[2] == SpvDecorationSpecId &&
         x[3] >= f->map->spec_base) {
       f->map->spec_base = x[3] + 1;
       continue;
     }
     if (x[2] != SpvDecorationLocation)
       continue;
-    const uint32_t *v = m->inst[x[1]];
+    const uint32_t *v = inst_of(m, x[1]);
     if (!v || (v[0] & 0xffff) != OpVariable || v[3] != SpvStorageClassInput)
       continue;
+    const uint32_t *pt = inst_of(m, v[1]);
+    if (!pt || (pt[0] & 0xffff) != OpTypePointer)
+      continue;
     uint32_t loc = x[3], slots;
-    uint32_t width = double_width(m, m->inst[v[1]][3], &slots);
+    uint32_t width = double_width(m, pt[3], &slots);
     if (loc >= MIME_GPU_MAX_ATTRIBS || !slots ||
         slots > MIME_GPU_MAX_ATTRIBS - loc)
       return false;
@@ -625,6 +635,22 @@ bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
   Module m;
   if (!module_open(&m, w, n))
     return false;
+  uint32_t entry_count = 0;
+  for (size_t i = 5; i < n; i += w[i] >> 16) {
+    const uint32_t *x = w + i;
+    uint32_t op = x[0] & 0xffff, count = x[0] >> 16;
+    if (op == OpEntryPoint) {
+      if (count < 4 || !memchr(x + 3, 0, (size_t)(count - 3) * sizeof(uint32_t))) {
+        module_close(&m);
+        return false;
+      }
+      entry_count++;
+    }
+  }
+  if (entry_count != 1) {
+    module_close(&m);
+    return true;
+  }
   Fetch f = {.m = &m, .map = fetch, .next = m.bound};
   bool ok = fetch_inputs(&f, native, limit);
   if (!ok || !fetch->packed) {

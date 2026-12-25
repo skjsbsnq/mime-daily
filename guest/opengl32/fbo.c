@@ -675,6 +675,19 @@ static BOOL consume_invalid(GlContext *ctx, const GlAttachment *a, uint8_t bit)
   return FALSE;
 }
 
+static uint32_t attachment_id(GlContext *ctx, const GlAttachment *a)
+{
+    if (a->type == ATTACH_TEXTURE) {
+        GlTexture *t = gl_texture(ctx, a->name);
+        return t ? t->id : 0;
+    }
+    if (a->type == ATTACH_RENDERBUFFER) {
+        GlRenderbuffer *r = gl_renderbuffer(ctx, a->name);
+        return r ? r->id : 0;
+    }
+    return 0;
+}
+
 static void begin(GlContext *ctx, const GlTarget *t, const void *owner,
                   BOOL surface, BOOL clear_pending)
 {
@@ -701,6 +714,12 @@ static void begin(GlContext *ctx, const GlTarget *t, const void *owner,
                                         &f->color[db - GL_COLOR_ATTACHMENT0],
                                         GL_INVALID_COLOR);
         }
+        else if (f && clear_pending && (mask & GL_COLOR_BUFFER_BIT)) {
+            for (int j = 0; j < MIME_GPU_MAX_COLORS; j++) {
+                if (attachment_id(ctx, &f->color[j]) == t->color[i].id)
+                    consume_invalid(ctx, &f->color[j], GL_INVALID_COLOR);
+            }
+        }
         p->color[i] = t->color[i];
         p->color[i].load = (mask & GL_COLOR_BUFFER_BIT) ? 2 : invalid ? 0 : 1;
         p->color[i].store = 1;
@@ -715,6 +734,10 @@ static void begin(GlContext *ctx, const GlTarget *t, const void *owner,
         else if (check_f) {
             invalid = consume_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
         }
+        else if (f && clear_pending && (mask & GL_DEPTH_BUFFER_BIT) &&
+                 attachment_id(ctx, &f->depth) == t->depth.id) {
+            consume_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
+        }
         p->depth = t->depth;
         p->depth.load = (mask & GL_DEPTH_BUFFER_BIT) ? 2 : invalid ? 0 : 1;
         p->depth.store = 1;
@@ -727,6 +750,10 @@ static void begin(GlContext *ctx, const GlTarget *t, const void *owner,
         }
         else if (check_f) {
             invalid = consume_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
+        }
+        else if (f && clear_pending && (mask & GL_STENCIL_BUFFER_BIT) &&
+                 attachment_id(ctx, &f->stencil) == t->stencil.id) {
+            consume_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
         }
         p->stencil = t->stencil;
         p->stencil.load = (mask & GL_STENCIL_BUFFER_BIT) ? 2 : invalid ? 0 : 1;

@@ -944,7 +944,7 @@ static void drop_swapchain(MvkConnection *c, Presenter *p)
         MvkQueueGuard guard = MvkQueueEnter(c, p->retirement_present_queue);
         VkResult idle = c->fn.vkQueueWaitIdle(p->retirement_present_queue);
         MvkQueueLeave(&guard);
-        if (idle != VK_SUCCESS && p->retirement_present_queue == c->queue_sync->present_queue)
+        if (idle != VK_SUCCESS && c->queue_sync && p->retirement_present_queue == c->queue_sync->present_queue)
             early_acquire_failed(c, w->early_acquire, idle, "presentation queue retirement");
         p->retirement_present_queue = VK_NULL_HANDLE;
     }
@@ -3469,6 +3469,7 @@ static bool show_ex_body(MvkConnection *c, Presenter *p, VkQueue render, uint32_
             p->retirement_present_queue = present;
             guard = MvkQueueEnter(c, present);
         }
+        p->retirement_present_queue = present;
         VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &p->done[target], 1, &p->swapchain,
                                  &target, nullptr};
         wsi_show_next(sample, WSP_SWAPCHAIN_LOCK);

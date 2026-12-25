@@ -614,6 +614,34 @@ static BOOL submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, 
     VkCommandBufferSubmitInfo init_cmd = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
     VkSemaphoreSubmitInfo init_signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, device->init_timeline,
                                          init_serial, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    /* Always submit device init batches on the dedicated init_queue so init_timeline signals strictly in order. */
+    if (init && device->init_queue && device->init_queue != queue->queue) {
+        VkSubmitInfo2 init_batch = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        init_batch.commandBufferInfoCount = 1;
+        init_batch.pCommandBufferInfos = &init_cmd;
+        init_batch.signalSemaphoreInfoCount = 1;
+        init_batch.pSignalSemaphoreInfos = &init_signal;
+        AcquireSRWLockExclusive(device->init_queue_lock);
+        VkResult ir = device->submit_slot != MVK_D12_NO_SLOT
+            ? device->vk.submit2(device->init_queue, 1, &init_batch, device->submit_slot, FALSE)
+            : device->vk.vkQueueSubmit2(device->init_queue, 1, &init_batch, VK_NULL_HANDLE);
+        ReleaseSRWLockExclusive(device->init_queue_lock);
+        if (ir != VK_SUCCESS) {
+            if (device->init_last >= 0)
+                device->init_batches[device->init_last].serial = 0;
+            D12DeviceFail(device, D12VkError(ir));
+            D12Log("d3d12: init vkQueueSubmit2 failed");
+            D12InitDone(device);
+            if (upload)
+                D12DescriptorsRejectUpload(queue);
+            if (out_serial)
+                *out_serial = 0;
+            return FALSE;
+        }
+        device->init_serial = init_serial;
+        D12InitDone(device);
+        init = VK_NULL_HANDLE;
+    }
     if (upload) {
         cmds[n++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, upload};
         need_serial = TRUE;
@@ -685,6 +713,8 @@ static BOOL submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, 
     if (init) {
         if (ok)
             device->init_serial = init_serial;
+        else if (device->init_last >= 0)
+            device->init_batches[device->init_last].serial = 0;
         D12InitDone(device);
     }
     if (!ok && upload)
@@ -1191,9 +1221,10 @@ HRESULT D12CreateQueue(D12Device *device, const D3D12_COMMAND_QUEUE_DESC *desc, 
     if (!queue->desc.NodeMask)
         queue->desc.NodeMask = 1;
     /* round robin over the family's queues so the program's queues run side by side where possible. */
-    /* the first queue is left to Direct3D 11, which shares the device, unless it is the only one. */
-    UINT spare = device->queue_count > 1 ? device->queue_count - 1 : 1;
-    UINT index = (UINT)InterlockedIncrement(&device->next_queue) % spare + (device->queue_count > 1 ? 1 : 0);
+    /* the first queue is left to Direct3D 11, and when >2 queues exist the second is dedicated to D3D12 init batches. */
+    UINT base = device->queue_count > 2 ? 2 : (device->queue_count > 1 ? 1 : 0);
+    UINT spare = device->queue_count > base ? device->queue_count - base : 1;
+    UINT index = (UINT)InterlockedIncrement(&device->next_queue) % spare + base;
     queue->queue = device->queues[index];
     queue->queue_lock = &device->shared.vk->QueueLocks[index];
     queue->family = device->family;

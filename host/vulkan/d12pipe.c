@@ -153,6 +153,7 @@ typedef struct HotGfxEntry {
     VkPipelineCreateFlags flags;
     int state;
     bool busy;
+    bool queued;
     struct HotGfxEntry *qnext;
 
     /* borrowed SPIR-V pointers into pc->stages (live until mvk_d12pipe_close). */
@@ -1212,7 +1213,7 @@ static bool hot_put_locked(MvkD12PipeCache *pc, HotGfxEntry *e)
             HotGfxEntry *old = pc->hot_tab[i];
             if (!old)
                 continue;
-            if (old->state == HOT_CANCELLED && !old->busy) {
+            if (old->state == HOT_CANCELLED && !old->busy && !old->queued) {
                 free(old);
                 continue;
             }
@@ -1233,8 +1234,17 @@ static bool hot_put_locked(MvkD12PipeCache *pc, HotGfxEntry *e)
     size_t j = hot_hash(e->pipeline_id) & mask;
     while (pc->hot_tab[j]) {
         if (pc->hot_tab[j]->pipeline_id == e->pipeline_id) {
-            pc->hot_tab[j] = e;
-            return true;
+            HotGfxEntry *old = pc->hot_tab[j];
+            if (old->state == HOT_IDLE)
+                __atomic_sub_fetch(&pc->hot_idle, 1, __ATOMIC_RELAXED);
+            old->state = HOT_CANCELLED;
+            if (!old->busy && !old->queued) {
+                free(old);
+                pc->hot_tab[j] = e;
+                return true;
+            }
+            /* Keep old entry addressable until LTO worker finishes/drains it. */
+            return false;
         }
         j = (j + 1) & mask;
     }
@@ -1383,6 +1393,7 @@ static void *lto_worker_main(void *arg)
         if (!pc->lto_head)
             pc->lto_tail = nullptr;
         e->qnext = nullptr;
+        e->queued = false;
         if (e->state != HOT_QUEUED) {
             pthread_mutex_unlock(&pc->hot_lock);
             continue;
@@ -1565,6 +1576,7 @@ void mvk_d12pipe_touch(MvkConnection *c, uint64_t pipeline_id)
     HotGfxEntry *e = hot_find_locked(pc, pipeline_id);
     if (e && e->state == HOT_IDLE && !pc->stopping) {
         e->state = HOT_QUEUED;
+        e->queued = true;
         __atomic_sub_fetch(&pc->hot_idle, 1, __ATOMIC_RELAXED);
         e->qnext = nullptr;
         if (pc->lto_tail)

@@ -401,7 +401,7 @@ VkSampler D12Sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, const B
         if (descriptor)
             *descriptor = e->descriptor;
     } else if (descriptor) {
-        *descriptor = device->sampler_count ? device->samplers[0].descriptor : device->null_descriptors[D12_DESC_NONE];
+        *descriptor = device->null_sampler_descriptor;
     }
     ReleaseSRWLockExclusive(&device->sampler_lock);
     return sampler;
@@ -498,24 +498,26 @@ static HRESULT null_views(D12Device *device)
                      device->null_views[1][D3D12_UAV_DIMENSION_BUFFER]);
     /* the images enter the general layout, and the buffer the texel views read is zeroed. */
     VkCommandBuffer cmd = D12InitCommands(device);
-    VkImageMemoryBarrier2 barriers[D12_NULL_IMAGES];
-    for (UINT i = 0; i < D12_NULL_IMAGES; i++) {
-        barriers[i] = (VkImageMemoryBarrier2){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        barriers[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        barriers[i].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
-        barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barriers[i].srcQueueFamilyIndex = barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barriers[i].image = device->null_images[i];
-        barriers[i].subresourceRange =
-            (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+    if (cmd) {
+        VkImageMemoryBarrier2 barriers[D12_NULL_IMAGES];
+        for (UINT i = 0; i < D12_NULL_IMAGES; i++) {
+            barriers[i] = (VkImageMemoryBarrier2){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            barriers[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barriers[i].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+            barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barriers[i].srcQueueFamilyIndex = barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barriers[i].image = device->null_images[i];
+            barriers[i].subresourceRange =
+                (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+        }
+        VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.imageMemoryBarrierCount = D12_NULL_IMAGES;
+        dependency.pImageMemoryBarriers = barriers;
+        vk->vkCmdPipelineBarrier2(cmd, &dependency);
+        vk->vkCmdFillBuffer(cmd, device->null_buffer.heap->buffer, device->null_buffer.offset, 65536, 0);
     }
-    VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dependency.imageMemoryBarrierCount = D12_NULL_IMAGES;
-    dependency.pImageMemoryBarriers = barriers;
-    vk->vkCmdPipelineBarrier2(cmd, &dependency);
-    vk->vkCmdFillBuffer(cmd, device->null_buffer.heap->buffer, device->null_buffer.offset, 65536, 0);
     D12InitDone(device);
-    return S_OK;
+    return cmd ? S_OK : E_OUTOFMEMORY;
 }
 
 HRESULT D12DescriptorsInit(D12Device *device)
@@ -585,12 +587,19 @@ HRESULT D12DescriptorsInit(D12Device *device)
         binding.descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
         binding.descriptorCount = count;
         VkDeviceSize atomic_size = 0;
-        if (vk->vkCreateDescriptorSetLayout(vk->device, &info, nullptr, &device->atomic_layout) != VK_SUCCESS)
-            return E_FAIL;
-        vk->vkGetDescriptorSetLayoutSizeEXT(vk->device, device->atomic_layout, &atomic_size);
-        device->atomic_stride = (UINT)(atomic_size / count);
-        if (!device->atomic_stride || device->atomic_stride > 64)
-            return DXGI_ERROR_UNSUPPORTED;
+        if (vk->vkCreateDescriptorSetLayout(vk->device, &info, nullptr, &device->atomic_layout) == VK_SUCCESS) {
+            vk->vkGetDescriptorSetLayoutSizeEXT(vk->device, device->atomic_layout, &atomic_size);
+            device->atomic_stride = (UINT)(atomic_size / count);
+        }
+        if (!device->atomic_layout || !device->atomic_stride || device->atomic_stride > 64) {
+            if (device->atomic_layout) {
+                vk->vkDestroyDescriptorSetLayout(vk->device, device->atomic_layout, nullptr);
+                device->atomic_layout = VK_NULL_HANDLE;
+            }
+            device->atomic_stride = 0;
+            device->has_atomic64 = FALSE;
+            device->has_shared_atomic64 = FALSE;
+        }
     }
 
     info.pNext = nullptr;
@@ -624,6 +633,14 @@ HRESULT D12DescriptorsInit(D12Device *device)
     address_descriptor(device, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 0, 0, VK_FORMAT_UNDEFINED,
                        device->null_descriptors[D12_DESC_STORAGE_TEXEL]);
     memcpy(device->null_descriptors[D12_DESC_NONE], device->null_descriptors[D12_DESC_SAMPLED_IMAGE], 64);
+
+    VkSamplerCreateInfo null_samp = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    if (vk->vkCreateSampler(vk->device, &null_samp, nullptr, &device->null_sampler) == VK_SUCCESS) {
+        VkDescriptorGetInfoEXT sinfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+        sinfo.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+        sinfo.data.pSampler = &device->null_sampler;
+        vk->vkGetDescriptorEXT(vk->device, &sinfo, device->sampler_size, device->null_sampler_descriptor);
+    }
 
     /* what null views' records point to: 64 KiB of zeros so constant CBV loads need no per-load bounds check. */
     HRESULT hr = D12Alloc(device, D12_MEMORY_DEVICE, ~0u, 65536, 256, FALSE, &device->null_buffer);
@@ -704,6 +721,8 @@ void D12DescriptorsDestroy(D12Device *device)
     sweep(device, TRUE);
     for (UINT i = 0; i < device->sampler_count; i++)
         vk->vkDestroySampler(vk->device, device->samplers[i].sampler, nullptr);
+    if (device->null_sampler)
+        vk->vkDestroySampler(vk->device, device->null_sampler, nullptr);
     HeapFree(GetProcessHeap(), 0, device->samplers);
     HeapFree(GetProcessHeap(), 0, device->texels);
     vk->vkDestroyDescriptorSetLayout(vk->device, device->resource_layout, nullptr);
@@ -1172,7 +1191,8 @@ static VkCommandBuffer upload_commands(D12Queue *queue, UINT64 serial)
     /* wait for prior shader reads of descriptor buffers on this queue before overwriting dirty pages. */
     VkMemoryBarrier2 pre = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     pre.srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                       (device->has_rt_pipeline ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
+                       (device->has_rt_pipeline ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0) |
+                       (device->has_dgc ? VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT : 0);
     pre.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     pre.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     VkDependencyInfo pre_dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -1200,19 +1220,25 @@ static BOOL record_copies(
   VkBufferCopy large[64];
   UINT large_count = 0;
 
-  /* Inline small descriptor updates into the command stream via vkCmdUpdateBuffer
-   * because heap->shadow is shared (not double-buffered) and later CPU writes can
-   * race with an in-flight GPU vkCmdCopyBuffer from heap->shadow. */
+  /* Inline aligned descriptor updates into the command stream via vkCmdUpdateBuffer
+   * (chunked <= 32 KiB) so later CPU writes into the single shared heap->shadow
+   * can never race with an in-flight GPU vkCmdCopyBuffer. */
   for (UINT i = 0; i < *count; i++) {
     const VkBufferCopy *c = &copies[i];
-    if (c->size <= 4096 && !(c->dstOffset & 3) && !(c->size & 3)) {
-      vk->vkCmdUpdateBuffer(
-        *cmd,
-        heap->buffer,
-        c->dstOffset,
-        c->size,
-        heap->base + (SIZE_T)c->srcOffset
-      );
+    if (!(c->dstOffset & 3) && !(c->size & 3)) {
+      VkDeviceSize off = 0;
+      while (off < c->size) {
+        VkDeviceSize left = c->size - off;
+        VkDeviceSize step = left > 32768 ? 32768 : left;
+        vk->vkCmdUpdateBuffer(
+          *cmd,
+          heap->buffer,
+          c->dstOffset + off,
+          step,
+          heap->base + (SIZE_T)(c->srcOffset + off)
+        );
+        off += step;
+      }
     } else {
       large[large_count++] = *c;
     }
@@ -1250,13 +1276,34 @@ static BOOL upload(D12Queue *queue, D12DescriptorHeap *heap, UINT64 serial, VkCo
                                                  D12_MIN(page * STAGE_PAGE, heap->size) - run * STAGE_PAGE};
                 run = UINT64_MAX;
             }
-            if (count == RTL_NUMBER_OF(copies) && !record_copies(queue, heap, serial, cmd, copies, &count))
+            if (count == RTL_NUMBER_OF(copies) && !record_copies(queue, heap, serial, cmd, copies, &count)) {
+                if (w < heap->dirty_words && bits)
+                    __atomic_or_fetch(&dirty[w], (LONG64)bits, __ATOMIC_RELEASE);
+                for (UINT r = 0; r < count; r++) {
+                    UINT64 p0 = copies[r].dstOffset / STAGE_PAGE;
+                    UINT64 p1 = (copies[r].dstOffset + copies[r].size + STAGE_PAGE - 1) / STAGE_PAGE;
+                    for (UINT64 p = p0; p < p1; p++)
+                        __atomic_or_fetch(&dirty[p / 64], (LONG64)(1ull << (p & 63)), __ATOMIC_RELEASE);
+                }
+                if (run != UINT64_MAX)
+                    for (UINT64 p = run; p < page; p++)
+                        __atomic_or_fetch(&dirty[p / 64], (LONG64)(1ull << (p & 63)), __ATOMIC_RELEASE);
                 return FALSE;
+            }
             if (run == UINT64_MAX && !(bits >> b))
                 break;
         }
     }
-    return record_copies(queue, heap, serial, cmd, copies, &count);
+    if (!record_copies(queue, heap, serial, cmd, copies, &count)) {
+        for (UINT r = 0; r < count; r++) {
+            UINT64 p0 = copies[r].dstOffset / STAGE_PAGE;
+            UINT64 p1 = (copies[r].dstOffset + copies[r].size + STAGE_PAGE - 1) / STAGE_PAGE;
+            for (UINT64 p = p0; p < p1; p++)
+                __atomic_or_fetch(&dirty[p / 64], (LONG64)(1ull << (p & 63)), __ATOMIC_RELEASE);
+        }
+        return FALSE;
+    }
+    return TRUE;
 }
 
 VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
@@ -1274,11 +1321,16 @@ VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
         return VK_NULL_HANDLE;
     __atomic_and_fetch(&device->staged_dirty_mask, ~slot_bit, __ATOMIC_SEQ_CST);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    BOOL ok = TRUE;
     AcquireSRWLockShared(&device->staged_lock);
     for (D12DescriptorHeap *heap = device->staged; heap; heap = heap->next_staged)
-        if (!upload(queue, heap, serial, &cmd))
+        if (!upload(queue, heap, serial, &cmd)) {
+            ok = FALSE;
             break;
+        }
     ReleaseSRWLockShared(&device->staged_lock);
+    if (!ok)
+        __atomic_or_fetch(&device->staged_dirty_mask, slot_bit, __ATOMIC_RELEASE);
     if (!cmd)
         return VK_NULL_HANDLE;
     /* the copies before every read of the descriptors in the submission. */
@@ -1286,7 +1338,8 @@ VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                           (device->has_rt_pipeline ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
+                           (device->has_rt_pipeline ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0) |
+                           (device->has_dgc ? VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT : 0);
     barrier.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT | VK_ACCESS_2_SHADER_READ_BIT;
     VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.memoryBarrierCount = 1;

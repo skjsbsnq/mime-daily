@@ -1153,6 +1153,8 @@ struct D12Device {
     VkDescriptorSetLayout atomic_layout;
     UINT atomic_stride;
     UINT sampler_size;
+    VkSampler null_sampler;
+    BYTE null_sampler_descriptor[64];
     BYTE null_descriptors[D12_DESC_RECORD][64];
     /* the null views of each dimension, shader resource then unordered access: stand ins of it without null descriptors. */
     BYTE null_views[2][D12_NULL_DIMENSIONS][64];
