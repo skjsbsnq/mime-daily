@@ -232,11 +232,13 @@ typedef struct SC_REPLY {
     SCM_READER R;
     DWORD Error; /* the manager's answer. */
     BOOL Body;   /* the answer carries more than its header. */
+    BYTE Inline[512];
 } SC_REPLY;
 
 static void reply_free(SC_REPLY *r)
 {
-    AdvFree(r->Data);
+    if (r->Data && r->Data != r->Inline)
+        AdvFree(r->Data);
     r->Data = nullptr;
 }
 
@@ -245,9 +247,12 @@ static DWORD transact(SCM_WRITER *w, SC_REPLY *reply)
 {
     UINT32 size;
     UCHAR *message = ScmWriterFinish(w, &size);
-    memset(reply, 0, sizeof(*reply));
+    reply->Data = nullptr;
+    reply->R = (SCM_READER){0};
+    reply->Error = 0;
+    reply->Body = FALSE;
     if (!message) {
-        AdvFree(w->Data);
+        ScmWriterFree(w);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     DWORD error = ERROR_SUCCESS;
@@ -255,28 +260,47 @@ static DWORD transact(SCM_WRITER *w, SC_REPLY *reply)
         HANDLE pipe = take_connection(&error);
         if (!pipe)
             break;
-        SCM_HEADER header;
         error = pipe_write(pipe, message, size);
-        if (!error)
-            error = pipe_read(pipe, &header, sizeof(header));
-        if (!error && (header.Magic != SCM_MAGIC || header.Size < sizeof(header) || header.Size > SCM_MAX_MESSAGE))
-            error = ERROR_INVALID_DATA;
+        DWORD got = 0;
+        while (!error && got < sizeof(SCM_HEADER)) {
+            DWORD done = 0;
+            if (!ReadFile(pipe, reply->Inline + got, (DWORD)sizeof(reply->Inline) - got, &done, nullptr) || !done) {
+                error = GetLastError();
+                if (!error)
+                    error = ERROR_BROKEN_PIPE;
+                break;
+            }
+            got += done;
+        }
+        SCM_HEADER header;
         if (!error) {
-            BYTE *data = AdvAlloc(header.Size);
-            if (!data) {
-                error = ERROR_NOT_ENOUGH_MEMORY;
+            memcpy(&header, reply->Inline, sizeof(header));
+            if (header.Magic != SCM_MAGIC || header.Size < sizeof(header) || header.Size > SCM_MAX_MESSAGE)
+                error = ERROR_INVALID_DATA;
+        }
+        if (!error) {
+            BYTE *data;
+            if (header.Size <= sizeof(reply->Inline)) {
+                data = reply->Inline;
+                if (got < header.Size)
+                    error = pipe_read(pipe, data + got, header.Size - got);
             } else {
-                memcpy(data, &header, sizeof(header));
-                if (header.Size > sizeof(header))
-                    error = pipe_read(pipe, data + sizeof(header), header.Size - (DWORD)sizeof(header));
-                if (error) {
-                    AdvFree(data);
+                data = AdvAlloc(header.Size);
+                if (!data) {
+                    error = ERROR_NOT_ENOUGH_MEMORY;
                 } else {
-                    reply->Data = data;
-                    reply->Error = header.Code;
-                    reply->Body = header.Size > sizeof(header);
-                    ScmReaderInit(&reply->R, data, header.Size);
+                    memcpy(data, reply->Inline, got);
+                    if (got < header.Size)
+                        error = pipe_read(pipe, data + got, header.Size - got);
+                    if (error)
+                        AdvFree(data);
                 }
+            }
+            if (!error) {
+                reply->Data = data;
+                reply->Error = header.Code;
+                reply->Body = header.Size > sizeof(header);
+                ScmReaderInit(&reply->R, data, header.Size);
             }
         }
         if (!error) {
@@ -288,7 +312,7 @@ static DWORD transact(SCM_WRITER *w, SC_REPLY *reply)
         if (error != ERROR_BROKEN_PIPE && error != ERROR_PIPE_NOT_CONNECTED && error != ERROR_NO_DATA)
             break;
     }
-    AdvFree(w->Data);
+    ScmWriterFree(w);
     if (error && error != ERROR_NOT_ENOUGH_MEMORY && error != RPC_S_SERVER_UNAVAILABLE)
         error = RPC_S_SERVER_UNAVAILABLE;
     return error;
@@ -676,7 +700,7 @@ ADVAPI BOOL WINAPI ChangeServiceConfig2W(SC_HANDLE service, DWORD level, LPVOID 
     case SERVICE_CONFIG_FAILURE_ACTIONS: {
         SERVICE_FAILURE_ACTIONSW *a = info;
         if (a->cActions && !a->lpsaActions) {
-            AdvFree(w.Data);
+            ScmWriterFree(&w);
             return fail(ERROR_INVALID_PARAMETER);
         }
         ScmPutU32(&w, a->dwResetPeriod);
@@ -2212,7 +2236,7 @@ static DWORD start_notifications(void)
     UCHAR *message = ScmWriterFinish(&w, &size);
     SCM_HEADER header = {};
     error = message ? pipe_write(pipe, message, size) : ERROR_NOT_ENOUGH_MEMORY;
-    AdvFree(w.Data);
+    ScmWriterFree(&w);
     if (!error)
         error = pipe_read(pipe, &header, sizeof(header));
     if (!error && (header.Magic != SCM_MAGIC || header.Code))
@@ -2426,7 +2450,7 @@ static HANDLE open_channel(DWORD *error)
     UCHAR *message = ScmWriterFinish(&w, &size);
     SCM_HEADER header = {};
     *error = message ? pipe_write(pipe, message, size) : ERROR_NOT_ENOUGH_MEMORY;
-    AdvFree(w.Data);
+    ScmWriterFree(&w);
     if (!*error)
         *error = pipe_read(pipe, &header, sizeof(header));
     if (!*error && header.Magic != SCM_MAGIC)

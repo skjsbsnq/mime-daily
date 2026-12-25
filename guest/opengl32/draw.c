@@ -20,6 +20,8 @@ void gl_invalidate_bindings(GlContext *ctx)
     memset(&ctx->pipeline_desc, 0, sizeof(ctx->pipeline_desc));
     ctx->pipeline_id = 0;
     ctx->depth_id = 0;
+    ctx->depth_sent_valid = FALSE;
+    memset(ctx->image_sent, 0, sizeof(ctx->image_sent));
     ctx->uniforms_of = nullptr;
 }
 
@@ -1075,6 +1077,13 @@ static void emit_depth(GlContext *ctx)
             faces[f]->write_mask = (uint8_t)ctx->stencil_write_mask[f];
         }
     }
+    uint32_t front_ref = (uint32_t)ctx->stencil_ref[0];
+    uint32_t back_ref = (uint32_t)ctx->stencil_ref[1];
+    if (ctx->depth_sent_valid && ctx->depth_id == ctx->depth_sent_id &&
+        front_ref == ctx->depth_sent_front_ref && back_ref == ctx->depth_sent_back_ref &&
+        memcmp((uint8_t *)&d + sizeof(MimeGpuCmd), (uint8_t *)&ctx->depth_sent_key + sizeof(MimeGpuCmd),
+               sizeof(d) - sizeof(MimeGpuCmd)) == 0)
+        return;
     BOOL created;
     uint32_t id = (uint32_t)gl_cache_lookup(ID_DEPTH_STENCIL, (uint8_t *)&d + sizeof(MimeGpuCmd),
                                             sizeof(d) - sizeof(MimeGpuCmd), &created);
@@ -1085,9 +1094,14 @@ static void emit_depth(GlContext *ctx)
     }
     MimeGpuSetDepthStencil *s = gl_emit(MIME_GPU_SET_DEPTH_STENCIL, sizeof(MimeGpuSetDepthStencil));
     s->id = id;
-    s->front_ref = (uint32_t)ctx->stencil_ref[0];
-    s->back_ref = (uint32_t)ctx->stencil_ref[1];
+    s->front_ref = front_ref;
+    s->back_ref = back_ref;
     ctx->depth_id = id;
+    ctx->depth_sent_key = d;
+    ctx->depth_sent_id = id;
+    ctx->depth_sent_front_ref = front_ref;
+    ctx->depth_sent_back_ref = back_ref;
+    ctx->depth_sent_valid = TRUE;
 }
 
 static void emit_raster(GlContext *ctx)

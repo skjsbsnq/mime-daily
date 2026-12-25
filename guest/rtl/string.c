@@ -52,17 +52,31 @@ WCHAR NTAPI RtlDowncaseUnicodeChar(WCHAR c)
     return towlower(c);
 }
 
+static inline WCHAR upcase_fast(WCHAR c)
+{
+    if (c < 0x80)
+        return (c >= 'a' && c <= 'z') ? (WCHAR)(c - ('a' - 'A')) : c;
+    return towupper(c);
+}
+
 LONG NTAPI RtlCompareUnicodeStrings(PCWCH a, SIZE_T alen, PCWCH b, SIZE_T blen, BOOLEAN case_insensitive)
 {
     SIZE_T n = alen < blen ? alen : blen;
+    if (!case_insensitive) {
+        for (SIZE_T i = 0; i < n; i++) {
+            if (a[i] != b[i])
+                return (LONG)a[i] - (LONG)b[i];
+        }
+        return (LONG)alen - (LONG)blen;
+    }
     for (SIZE_T i = 0; i < n; i++) {
         WCHAR x = a[i], y = b[i];
-        if (case_insensitive) {
-            x = towupper(x);
-            y = towupper(y);
+        if (x != y) {
+            x = upcase_fast(x);
+            y = upcase_fast(y);
+            if (x != y)
+                return (LONG)x - (LONG)y;
         }
-        if (x != y)
-            return (LONG)x - (LONG)y;
     }
     return (LONG)alen - (LONG)blen;
 }
@@ -137,7 +151,7 @@ NTSTATUS NTAPI RtlUpcaseUnicodeString(PUNICODE_STRING dst, PCUNICODE_STRING src,
         return STATUS_BUFFER_OVERFLOW;
     }
     for (USHORT i = 0; i < src->Length / sizeof(WCHAR); i++)
-        dst->Buffer[i] = towupper(src->Buffer[i]);
+        dst->Buffer[i] = upcase_fast(src->Buffer[i]);
     dst->Length = src->Length;
     return STATUS_SUCCESS;
 }
@@ -407,9 +421,12 @@ NTSTATUS NTAPI RtlHashUnicodeString(PCUNICODE_STRING s, BOOLEAN case_insensitive
 {
     /* x65599, as HASH_STRING_ALGORITHM_X65599 and the loader use. */
     ULONG h = 0;
-    for (USHORT i = 0; i < s->Length / sizeof(WCHAR); i++) {
-        WCHAR c = case_insensitive ? towupper(s->Buffer[i]) : s->Buffer[i];
-        h = h * 65599 + c;
+    if (case_insensitive) {
+        for (USHORT i = 0; i < s->Length / sizeof(WCHAR); i++)
+            h = h * 65599 + upcase_fast(s->Buffer[i]);
+    } else {
+        for (USHORT i = 0; i < s->Length / sizeof(WCHAR); i++)
+            h = h * 65599 + s->Buffer[i];
     }
     *hash = h;
     return STATUS_SUCCESS;

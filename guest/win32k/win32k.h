@@ -493,7 +493,15 @@ struct MimeTtfHinter *FontHinter(FONT_INSTANCE *fi);
 struct MimeTtfHinter *FontHinterAliased(FONT_INSTANCE *fi);
 struct MimeTtfHinter *FontHinterClearType(FONT_INSTANCE *fi);
 /* blends a glyph in a color, with ClearType when the glyph has it and the surface can take it. */
+typedef struct GLYPH_SMOOTHING {
+    UINT Type;
+    UINT Gamma;
+    UINT Orientation;
+} GLYPH_SMOOTHING;
+void DrawPrepareSmoothing(GLYPH_SMOOTHING *st);
 void DrawGlyph(SURFACE *s, const REGION *clip, LONG x, LONG y, const GLYPH *glyph, ULONG pixel);
+void DrawGlyphSmooth(SURFACE *s, const REGION *clip, LONG x, LONG y, const GLYPH *glyph, ULONG pixel,
+                     const GLYPH_SMOOTHING *st);
 LONG FontGlyphAdvance(FONT_INSTANCE *fi, USHORT index);
 UCHAR *FontRenderTransformed(FONT_INSTANCE *fi, USHORT index, const XFORM *m, LONG *left, LONG *top, LONG *width,
                              LONG *height);

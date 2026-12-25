@@ -49,9 +49,8 @@ SURFACE *SurfaceCreate(LONG width, LONG height, UCHAR bpp, ULONG flags)
     if (flags & SURF_CONTIGUOUS) {
         PHYSICAL_ADDRESS highest;
         highest.QuadPart = -1;
+        /* Mime backs this with zeroed nonpaged pool, just like W32Alloc. */
         s->Bits = MmAllocateContiguousMemory(size, highest);
-        if (s->Bits)
-            memset(s->Bits, 0, size);
     } else if (!(flags & SURF_LAZY_BITS)) {
         s->Bits = W32Alloc(size);
     }
@@ -702,6 +701,55 @@ NTSTATUS NTAPI NtGdiDdDDIDestroyDCFromMemory(const D3DKMT_DESTROYDCFROMMEMORY *u
     return status;
 }
 
+/* At equal 24/32-bit depth GetPixel/PutPixel preserve all the color bytes,
+ * including the high byte at 32 bpp. Never expose the source's row padding. */
+static int get_rgb_bits(const SURFACE *s, const DIB_DESC *d, UINT start, UINT lines, PUCHAR bits)
+{
+    SIZE_T bytes = (SIZE_T)d->Stride * lines;
+    SIZE_T row = (SIZE_T)d->Width * (d->Bpp / 8);
+    LONG first = s->Height - (LONG)start - (d->TopDown ? (LONG)lines : 1);
+    const UCHAR *src = s->Bits + (LONG_PTR)first * s->Stride;
+    LONG_PTR step = d->TopDown ? s->Stride : -(LONG_PTR)s->Stride;
+    BOOLEAN packed = row == (SIZE_T)d->Stride;
+    UINT count = lines;
+    if (packed && step == d->Stride) {
+        row = bytes;
+        count = 1;
+    }
+
+    /* Pool-owned pixels cannot alias a user buffer. Validate its entire
+     * range before a bottom-up read starts writing individual rows. */
+    if (packed && (s->Flags & SURF_OWNS_BITS) && !(s->Flags & SURF_USER_BITS)) {
+        if ((ULONG_PTR)bits > MIME_USER_ADDRESS_LIMIT + 1 - bytes)
+            return 0;
+        for (UINT i = 0; i < count; i++)
+            if (!NT_SUCCESS(MimeCopyToUser(bits + (SIZE_T)i * d->Stride, src + (LONG_PTR)i * step, row)))
+                return 0;
+        return (int)lines;
+    }
+
+    /* DIB sections can alias the destination through a second mapping.
+     * Snapshot before writing anything. W32Alloc zeros any padding. */
+    PUCHAR copy = W32Alloc(bytes);
+    if (!copy)
+        return 0;
+    for (UINT i = 0; i < count; i++) {
+        PUCHAR dst = copy + (SIZE_T)i * d->Stride;
+        const UCHAR *from = src + (LONG_PTR)i * step;
+        if (s->Flags & SURF_USER_BITS) {
+            if (!NT_SUCCESS(MimeCopyFromUser(dst, from, row))) {
+                W32Free(copy);
+                return 0;
+            }
+        } else {
+            memcpy(dst, from, row);
+        }
+    }
+    int result = NT_SUCCESS(MimeCopyToUser(bits, copy, bytes)) ? (int)lines : 0;
+    W32Free(copy);
+    return result;
+}
+
 int NTAPI NtGdiGetDIBitsInternal(HDC hdc, HBITMAP bitmap, UINT start, UINT lines, PVOID bits, BITMAPINFO *user_info,
                                  UINT usage, UINT max_bits, UINT max_info)
 {
@@ -747,6 +795,12 @@ int NTAPI NtGdiGetDIBitsInternal(HDC hdc, HBITMAP bitmap, UINT start, UINT lines
         h.biSizeImage = (DWORD)((SIZE_T)d.Stride * d.Height);
         UserLeave();
         return NT_SUCCESS(MimeCopyToUser(user_info, &h, sizeof(h))) ? (int)lines : 0;
+    }
+    if (lines && s->Bits && s->Bpp == d.Bpp && (d.Bpp == 32 || d.Bpp == 24) && d.Compression == BI_RGB &&
+        !(s->Flags & SURF_FOREIGN)) {
+        result = get_rgb_bits(s, &d, start, lines, bits);
+        UserLeave();
+        return result;
     }
     PUCHAR buffer = W32Alloc((SIZE_T)d.Stride * lines);
     if (buffer) {

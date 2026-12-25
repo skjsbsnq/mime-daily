@@ -41,9 +41,7 @@ typedef struct Module {
     size_t n;
     uint32_t bound;
     const uint32_t **inst; /* the instruction defining each id, null when none. */
-    char **name;
-    const uint32_t **type_inst;
-    uint8_t *block;
+    const char **name;     /* borrows NUL-validated strings directly from w. */
 } Module;
 
 static const char *literal(const uint32_t *w) { return (const char *)w; }
@@ -55,13 +53,8 @@ static const uint32_t *inst_of(const Module *m, uint32_t id)
 
 static void module_close(Module *m)
 {
-    if (m->name) {
-        for (uint32_t i = 0; i <= m->bound; i++)
-            free(m->name[i]);
-    }
     free(m->name);
     free(m->inst);
-    free(m->block);
     memset(m, 0, sizeof(*m));
 }
 
@@ -78,8 +71,7 @@ static bool module_open(Module *m, const uint32_t *w, size_t n)
     m->bound = bound;
     m->inst = calloc((size_t)m->bound + 1, sizeof(*m->inst));
     m->name = calloc((size_t)m->bound + 1, sizeof(*m->name));
-    m->block = calloc((size_t)m->bound + 1, 1);
-    if (!m->inst || !m->name || !m->block) {
+    if (!m->inst || !m->name) {
         module_close(m);
         return false;
     }
@@ -92,14 +84,8 @@ static bool module_open(Module *m, const uint32_t *w, size_t n)
         const uint32_t *x = w + i;
         switch (op) {
         case OpName:
-            if (count >= 3 && x[1] <= m->bound && memchr(x + 2, 0, (size_t)(count - 2) * sizeof(uint32_t))) {
-                free(m->name[x[1]]);
-                m->name[x[1]] = strdup(literal(x + 2));
-            }
-            break;
-        case OpDecorate:
-            if (count >= 3 && x[1] <= m->bound && x[2] == DecBlock)
-                m->block[x[1]] = 1;
+            if (count >= 3 && x[1] <= m->bound && memchr(x + 2, 0, (size_t)(count - 2) * sizeof(uint32_t)))
+                m->name[x[1]] = literal(x + 2);
             break;
         case OpTypeBool:
         case OpTypeStruct:
@@ -879,8 +865,7 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
         module_close(&m);
         return false;
     }
-    uint32_t *copy = malloc(n * 4);
-    memcpy(copy, w, n * 4);
+    uint32_t *copy = nullptr;
     Out decorations = {};
     const char *p = table, *end = table + table_len;
     while (p < end) {
@@ -902,6 +887,15 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
         }
         if (!id)
             continue;
+        if (!copy) {
+            copy = malloc(n * 4);
+            if (!copy) {
+                free(decorations.w);
+                module_close(&m);
+                return false;
+            }
+            memcpy(copy, w, n * 4);
+        }
         bool has_location = false, has_index = false;
         for (size_t i = 5; i < n;) {
             uint32_t count = w[i] >> 16, op = w[i] & 0xFFFF;
@@ -928,6 +922,18 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
             out_add(&decorations, d, 4);
         }
     }
+    if (!copy) {
+        free(decorations.w);
+        module_close(&m);
+        return false;
+    }
+    if (!decorations.n) {
+        free(decorations.w);
+        module_close(&m);
+        *out_w = copy;
+        *out_n = n;
+        return true;
+    }
     size_t deco_at = n;
     for (size_t i = 5; i < n;) {
         uint32_t count = w[i] >> 16, op = w[i] & 0xFFFF;
@@ -938,10 +944,18 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
         i += count;
     }
     Out r = {};
-    out_add(&r, copy, deco_at);
-    if (decorations.n)
-        out_add(&r, decorations.w, decorations.n);
-    out_add(&r, copy + deco_at, n - deco_at);
+    r.cap = n + decorations.n;
+    r.w = malloc(r.cap * 4);
+    if (!r.w) {
+        free(copy);
+        free(decorations.w);
+        module_close(&m);
+        return false;
+    }
+    memcpy(r.w, copy, deco_at * 4);
+    memcpy(r.w + deco_at, decorations.w, decorations.n * 4);
+    memcpy(r.w + deco_at + decorations.n, copy + deco_at, (n - deco_at) * 4);
+    r.n = n + decorations.n;
     free(copy);
     free(decorations.w);
     module_close(&m);

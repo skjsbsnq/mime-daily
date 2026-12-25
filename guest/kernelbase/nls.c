@@ -338,8 +338,28 @@ static BOOL utf8_to_wide(const UCHAR *s, int n, WIDE_OUT *o, BOOL strict)
     while (i < n && !o->Overflow) {
         UCHAR b = s[i];
         if (b < 0x80) {
-            put_wide(o, b);
-            i++;
+            if (o->Size == 0) {
+                int j = i;
+                while (j < n && s[j] < 0x80)
+                    j++;
+                o->Count += j - i;
+                i = j;
+                continue;
+            }
+            int avail = o->Size - o->Count;
+            int lim = i + avail;
+            if (lim > n)
+                lim = n;
+            WCHAR *dst = o->Buffer + o->Count;
+            int j = i;
+            while (j < lim && s[j] < 0x80) {
+                dst[j - i] = s[j];
+                j++;
+            }
+            o->Count += j - i;
+            i = j;
+            if (i < n && s[i] < 0x80)
+                o->Overflow = TRUE;
             continue;
         }
         ULONG cp;
@@ -402,6 +422,33 @@ static BOOL wide_to_utf8(const WCHAR *s, int n, BYTE_OUT *o, BOOL strict)
 {
     for (int i = 0; i < n && !o->Overflow; i++) {
         ULONG cp = s[i];
+        if (cp < 0x80) {
+            if (o->Size == 0) {
+                int j = i + 1;
+                while (j < n && s[j] < 0x80)
+                    j++;
+                o->Count += j - i;
+                i = j - 1;
+                continue;
+            }
+            int avail = o->Size - o->Count;
+            int lim = i + avail;
+            if (lim > n)
+                lim = n;
+            CHAR *dst = o->Buffer + o->Count;
+            int j = i;
+            while (j < lim && s[j] < 0x80) {
+                dst[j - i] = (CHAR)s[j];
+                j++;
+            }
+            o->Count += j - i;
+            if (j < n && j == lim && s[j] < 0x80) {
+                o->Overflow = TRUE;
+                break;
+            }
+            i = j - 1;
+            continue;
+        }
         if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
             cp = 0x10000 + ((cp - 0xD800) << 10) + (s[i + 1] - 0xDC00);
             i++;
@@ -845,7 +892,8 @@ int WINAPI MultiByteToWideChar(UINT cp, DWORD flags, LPCCH src, int src_len, LPW
         return 0;
     }
     UINT resolved = resolve_code_page(cp);
-    const NLS_CPDATA *page = find_table_page(resolved);
+    const NLS_CPDATA *page =
+        (resolved == CP_UTF8 || resolved == CP_UTF7 || resolved == CP_SYMBOL) ? nullptr : find_table_page(resolved);
     if (!page && resolved != CP_UTF8 && resolved != CP_UTF7 && resolved != CP_SYMBOL) {
         KbSetError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -905,7 +953,8 @@ int WINAPI WideCharToMultiByte(UINT cp, DWORD flags, LPCWCH src, int src_len, LP
         return 0;
     }
     UINT resolved = resolve_code_page(cp);
-    const NLS_CPDATA *page = find_table_page(resolved);
+    const NLS_CPDATA *page =
+        (resolved == CP_UTF8 || resolved == CP_UTF7 || resolved == CP_SYMBOL) ? nullptr : find_table_page(resolved);
     if (!page && resolved != CP_UTF8 && resolved != CP_UTF7 && resolved != CP_SYMBOL) {
         KbSetError(ERROR_INVALID_PARAMETER);
         return 0;

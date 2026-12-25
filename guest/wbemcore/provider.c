@@ -824,25 +824,29 @@ static BOOL os_enum(WNs *ns, WObj *c, WEmit emit, void *context)
     put_str(o, L"RegisteredUser", owner);
     put_str(o, L"Organization", org);
     ULONG needed = 0, procs = 1;
-    NtQuerySystemInformation(SystemProcessInformation, nullptr, 0, &needed);
-    if (needed) {
+    BYTE stack_buf[16384];
+    BYTE *buf = stack_buf;
+    NTSTATUS qst = NtQuerySystemInformation(SystemProcessInformation, stack_buf, sizeof(stack_buf), &needed);
+    if (qst == STATUS_INFO_LENGTH_MISMATCH && needed) {
         ULONG cap = needed + 4096;
-        BYTE *buf = wb_alloc(cap);
-        if (buf && NT_SUCCESS(NtQuerySystemInformation(SystemProcessInformation, buf, cap, &needed))) {
-            procs = 0;
-            SIZE_T off = 0;
-            while (off + sizeof(ULONG) <= needed) {
-                procs++;
-                ULONG step = *(const ULONG *)(buf + off);
-                if (!step || off + step > needed)
-                    break;
-                off += step;
-            }
-            if (!procs)
-                procs = 1;
-        }
-        wb_free(buf);
+        buf = wb_alloc(cap);
+        qst = buf ? NtQuerySystemInformation(SystemProcessInformation, buf, cap, &needed) : STATUS_NO_MEMORY;
     }
+    if (buf && NT_SUCCESS(qst)) {
+        procs = 0;
+        SIZE_T off = 0;
+        while (off + sizeof(ULONG) <= needed) {
+            procs++;
+            ULONG step = *(const ULONG *)(buf + off);
+            if (!step || off + step > needed)
+                break;
+            off += step;
+        }
+        if (!procs)
+            procs = 1;
+    }
+    if (buf != stack_buf)
+        wb_free(buf);
     put_uint(o, L"NumberOfProcesses", procs);
     BOOL more = emit(context, o);
     wo_free(o);
@@ -2463,39 +2467,47 @@ static void fill_service(WObj *o, SC_HANDLE service, const WCHAR *name, const WC
     put_bool(o, L"AcceptPause", (status->dwControlsAccepted & SERVICE_ACCEPT_PAUSE_CONTINUE) != 0);
     put_bool(o, L"DesktopInteract", (status->dwServiceType & SERVICE_INTERACTIVE_PROCESS) != 0);
     DWORD need = 0;
-    QueryServiceConfigW(service, nullptr, 0, &need);
-    if (need) {
-        QUERY_SERVICE_CONFIGW *config = wb_alloc(need);
-        if (QueryServiceConfigW(service, config, need, &need)) {
-            static const WCHAR *const START[] = {L"Boot", L"System", L"Auto", L"Manual", L"Disabled"};
-            static const WCHAR *const ERRORS[] = {L"Ignore", L"Normal", L"Severe", L"Critical"};
-            put_str(o, L"PathName", config->lpBinaryPathName);
-            put_str(o, L"StartName", config->lpServiceStartName);
-            put_str(o, L"StartMode", config->dwStartType < 5 ? START[config->dwStartType] : L"Unknown");
-            put_str(o, L"ErrorControl", config->dwErrorControl < 4 ? ERRORS[config->dwErrorControl] : L"Unknown");
-            put_uint(o, L"TagId", config->dwTagId);
-            const WCHAR *kind = L"Unknown";
-            DWORD t = config->dwServiceType & ~SERVICE_INTERACTIVE_PROCESS;
-            if (t == SERVICE_WIN32_OWN_PROCESS)
-                kind = L"Own Process";
-            else if (t == SERVICE_WIN32_SHARE_PROCESS)
-                kind = L"Share Process";
-            else if (t == SERVICE_KERNEL_DRIVER)
-                kind = L"Kernel Driver";
-            else if (t == SERVICE_FILE_SYSTEM_DRIVER)
-                kind = L"File System Driver";
-            put_str(o, L"ServiceType", kind);
-        }
+    alignas(8) BYTE cfg_stack[2048];
+    QUERY_SERVICE_CONFIGW *config = (QUERY_SERVICE_CONFIGW *)cfg_stack;
+    BOOL cfg_ok = QueryServiceConfigW(service, config, sizeof(cfg_stack), &need);
+    if (!cfg_ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > sizeof(cfg_stack)) {
+        config = wb_alloc(need);
+        cfg_ok = config && QueryServiceConfigW(service, config, need, &need);
+    }
+    if (cfg_ok) {
+        static const WCHAR *const START[] = {L"Boot", L"System", L"Auto", L"Manual", L"Disabled"};
+        static const WCHAR *const ERRORS[] = {L"Ignore", L"Normal", L"Severe", L"Critical"};
+        put_str(o, L"PathName", config->lpBinaryPathName);
+        put_str(o, L"StartName", config->lpServiceStartName);
+        put_str(o, L"StartMode", config->dwStartType < 5 ? START[config->dwStartType] : L"Unknown");
+        put_str(o, L"ErrorControl", config->dwErrorControl < 4 ? ERRORS[config->dwErrorControl] : L"Unknown");
+        put_uint(o, L"TagId", config->dwTagId);
+        const WCHAR *kind = L"Unknown";
+        DWORD t = config->dwServiceType & ~SERVICE_INTERACTIVE_PROCESS;
+        if (t == SERVICE_WIN32_OWN_PROCESS)
+            kind = L"Own Process";
+        else if (t == SERVICE_WIN32_SHARE_PROCESS)
+            kind = L"Share Process";
+        else if (t == SERVICE_KERNEL_DRIVER)
+            kind = L"Kernel Driver";
+        else if (t == SERVICE_FILE_SYSTEM_DRIVER)
+            kind = L"File System Driver";
+        put_str(o, L"ServiceType", kind);
+    }
+    if ((BYTE *)config != cfg_stack)
         wb_free(config);
-    }
     need = 0;
-    QueryServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, nullptr, 0, &need);
-    if (need) {
-        BYTE *buffer = wb_alloc(need);
-        if (QueryServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, buffer, need, &need))
-            put_str(o, L"Description", ((SERVICE_DESCRIPTIONW *)buffer)->lpDescription);
-        wb_free(buffer);
+    alignas(8) BYTE desc_stack[1024];
+    BYTE *buffer = desc_stack;
+    BOOL desc_ok = QueryServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, buffer, sizeof(desc_stack), &need);
+    if (!desc_ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > sizeof(desc_stack)) {
+        buffer = wb_alloc(need);
+        desc_ok = buffer && QueryServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, buffer, need, &need);
     }
+    if (desc_ok)
+        put_str(o, L"Description", ((SERVICE_DESCRIPTIONW *)buffer)->lpDescription);
+    if (buffer != desc_stack)
+        wb_free(buffer);
     SERVICE_DELAYED_AUTO_START_INFO delayed;
     need = sizeof(delayed);
     if (QueryServiceConfig2W(service, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (BYTE *)&delayed, need, &need))
@@ -2512,13 +2524,9 @@ static BOOL enum_scm_services(
     return TRUE;
   }
   DWORD need = 0, count = 0, resume = 0;
-  EnumServicesStatusExW(
-    manager, SC_ENUM_PROCESS_INFO, svc_type, SERVICE_STATE_ALL, nullptr, 0,
-    &need, &count, &resume, nullptr);
-  DWORD cap = need ? need + 4096 : 65536;
+  DWORD cap = 65536;
   BYTE *buffer = wb_alloc(cap);
   BOOL more = TRUE;
-  resume = 0;
   for (int iter = 0; buffer && more && iter < 256; iter++) {
     need = 0;
     count = 0;

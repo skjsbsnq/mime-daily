@@ -12,6 +12,7 @@
 
 typedef struct _WS_SOCKET {
     struct _WS_SOCKET *next;
+    struct _WS_SOCKET *hash_next;
     SOCKET handle;
     LONG refs;
     BOOL closed;
@@ -30,8 +31,11 @@ typedef struct _WS_SOCKET {
     UINT msg;
 } WS_SOCKET;
 
+#define WS_SOCKET_BUCKETS 256
+
 static CRITICAL_SECTION lock;
 static WS_SOCKET *sockets;
+static WS_SOCKET *socket_buckets[WS_SOCKET_BUCKETS];
 static HANDLE helper;
 
 /* WSAAsyncSelect: one thread turns the recorded events of every socket into window messages. */
@@ -61,10 +65,15 @@ static HANDLE afd_open(void)
 /* non-socket AFD file for select, WSAPoll and name queries. */
 static HANDLE helper_handle(void)
 {
+    HANDLE h = __atomic_load_n(&helper, __ATOMIC_ACQUIRE);
+    if (h)
+        return h;
     EnterCriticalSection(&lock);
-    if (!helper)
-        helper = afd_open();
-    HANDLE h = helper;
+    if (!helper) {
+        HANDLE opened = afd_open();
+        __atomic_store_n(&helper, opened, __ATOMIC_RELEASE);
+    }
+    h = helper;
     LeaveCriticalSection(&lock);
     return h;
 }
@@ -90,6 +99,19 @@ static DWORD wait_alertable(HANDLE event, DWORD timeout)
         if (result != WAIT_IO_COMPLETION)
             return result;
     }
+}
+
+/* guaranteed-synchronous AFD control: never returns STATUS_PENDING, needs no event object. */
+static NTSTATUS afd_call_sync(HANDLE h, ULONG code, void *in, ULONG in_len, void *out, ULONG out_len,
+                              ULONG_PTR *information)
+{
+    IO_STATUS_BLOCK io;
+    io.Status = STATUS_PENDING;
+    io.Information = 0;
+    NTSTATUS status = NtDeviceIoControlFile(h, nullptr, nullptr, nullptr, &io, code, in, in_len, out, out_len);
+    if (information)
+        *information = io.Information;
+    return status;
 }
 
 /* waits for a blocking request, cancelling after timeout milliseconds. */
@@ -172,13 +194,28 @@ static int afd_overlapped(HANDLE h, ULONG code, void *in, ULONG in_len, LPWSAOVE
 
 /* ------------------------------------------------------------------ the socket records */
 
+static inline ULONG socket_bucket(SOCKET s)
+{
+    ULONG_PTR v = (ULONG_PTR)s >> 2;
+    return (ULONG)((v * 0x9E3779B1u) >> 24) & (WS_SOCKET_BUCKETS - 1);
+}
+
 static WS_SOCKET *find(SOCKET s)
 {
-    for (WS_SOCKET *sock = sockets; sock; sock = sock->next) {
+    for (WS_SOCKET *sock = socket_buckets[socket_bucket(s)]; sock; sock = sock->hash_next) {
         if (sock->handle == s)
             return sock;
     }
     return nullptr;
+}
+
+static void insert_record(WS_SOCKET *sock)
+{
+    ULONG b = socket_bucket(sock->handle);
+    sock->hash_next = socket_buckets[b];
+    socket_buckets[b] = sock;
+    sock->next = sockets;
+    sockets = sock;
 }
 
 static WS_SOCKET *new_record(SOCKET s, int family, int type, int protocol)
@@ -231,8 +268,7 @@ static WS_SOCKET *acquire(SOCKET s, int *error)
         WsFree(fresh);
     } else {
         sock = fresh;
-        sock->next = sockets;
-        sockets = sock;
+        insert_record(sock);
     }
     sock->refs++;
     LeaveCriticalSection(&lock);
@@ -281,7 +317,7 @@ static int host_option(WS_SOCKET *sock, ULONG option, BOOL set, ULONG value, ULO
 {
     MIME_AFD_OPTION o = {option, set != 0, value};
     ULONG out = 0;
-    NTSTATUS status = socket_call(sock, IOCTL_AFD_OPTION, &o, sizeof(o), &out, sizeof(out), nullptr);
+    NTSTATUS status = afd_call_sync((HANDLE)sock->handle, IOCTL_AFD_OPTION, &o, sizeof(o), &out, sizeof(out), nullptr);
     if (result)
         *result = out;
     return MimeAfdError(status);
@@ -350,7 +386,7 @@ static int open_socket(int af, int type, int protocol, HANDLE *out)
     if (!h)
         return WSAENETDOWN;
     MIME_AFD_CREATE c = {(ULONG)af, (ULONG)type, (ULONG)protocol};
-    NTSTATUS status = afd_call(h, IOCTL_AFD_CREATE, &c, sizeof(c), nullptr, 0, 0, nullptr);
+    NTSTATUS status = afd_call_sync(h, IOCTL_AFD_CREATE, &c, sizeof(c), nullptr, 0, nullptr);
     if (!NT_SUCCESS(status)) {
         NtClose(h);
         return MimeAfdError(status);
@@ -365,8 +401,7 @@ static WS_SOCKET *register_socket(HANDLE h, int af, int type, int protocol)
     if (!sock)
         return nullptr;
     EnterCriticalSection(&lock);
-    sock->next = sockets;
-    sockets = sock;
+    insert_record(sock);
     LeaveCriticalSection(&lock);
     return sock;
 }
@@ -484,6 +519,13 @@ SOCKET WSAAPI WSASocketA(int af, int type, int protocol, LPWSAPROTOCOL_INFOA inf
 
 static void unlink_record(WS_SOCKET *sock)
 {
+    ULONG b = socket_bucket(sock->handle);
+    for (WS_SOCKET **p = &socket_buckets[b]; *p; p = &(*p)->hash_next) {
+        if (*p == sock) {
+            *p = sock->hash_next;
+            break;
+        }
+    }
     for (WS_SOCKET **p = &sockets; *p; p = &(*p)->next) {
         if (*p == sock) {
             *p = sock->next;
@@ -512,6 +554,7 @@ int WSAAPI closesocket(SOCKET s)
 void WsCloseAllSockets(void)
 {
     EnterCriticalSection(&lock);
+    memset(socket_buckets, 0, sizeof(socket_buckets));
     while (sockets) {
         WS_SOCKET *sock = sockets;
         sockets = sock->next;
@@ -534,7 +577,7 @@ int WSAAPI bind(SOCKET s, const struct sockaddr *name, int namelen)
     MIME_AFD_ADDRESS a;
     if ((error = to_address(sock, name, namelen, &a)))
         return fail(sock, error);
-    error = MimeAfdError(socket_call(sock, IOCTL_AFD_BIND, &a, sizeof(a), nullptr, 0, nullptr));
+    error = MimeAfdError(afd_call_sync((HANDLE)sock->handle, IOCTL_AFD_BIND, &a, sizeof(a), nullptr, 0, nullptr));
     if (error == WSAEADDRINUSE && sock->exclusive)
         error = WSAEACCES;
     return error ? fail(sock, error) : succeed(sock);
@@ -551,7 +594,7 @@ int WSAAPI listen(SOCKET s, int backlog)
     if (backlog == SOMAXCONN || backlog > 4096)
         backlog = 4096;
     ULONG b = (ULONG)backlog;
-    error = MimeAfdError(socket_call(sock, IOCTL_AFD_LISTEN, &b, sizeof(b), nullptr, 0, nullptr));
+    error = MimeAfdError(afd_call_sync((HANDLE)sock->handle, IOCTL_AFD_LISTEN, &b, sizeof(b), nullptr, 0, nullptr));
     return error ? fail(sock, error) : succeed(sock);
 }
 
@@ -618,9 +661,9 @@ SOCKET WSAAPI accept(SOCKET s, struct sockaddr *addr, int *addrlen)
         fail(sock, WSAEFAULT);
         return INVALID_SOCKET;
     }
-    HANDLE h;
-    if ((error = open_socket(sock->family, sock->type, sock->protocol, &h))) {
-        fail(sock, error);
+    HANDLE h = afd_open();
+    if (!h) {
+        fail(sock, WSAENETDOWN);
         return INVALID_SOCKET;
     }
     MIME_AFD_ADDRESS both[2];
@@ -1223,7 +1266,7 @@ static int run_poll(MIME_AFD_POLL *p, ULONG count)
     LONGLONG timeout = p->Timeout;
     ULONGLONG deadline = timeout < 0 ? 0 : GetTickCount64() + (ULONGLONG)timeout;
     for (;;) {
-        NTSTATUS status = afd_call(h, IOCTL_AFD_POLL, p, size, p, size, 0, nullptr);
+        NTSTATUS status = afd_call_sync(h, IOCTL_AFD_POLL, p, size, p, size, nullptr);
         if (status != STATUS_USER_APC && status != STATUS_ALERTED)
             return MimeAfdError(status);
         if (timeout >= 0) {
@@ -1247,9 +1290,13 @@ int WSAAPI select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds
         return WsFail(WSAEINVAL);
     if (count > WS_MAX_POLL)
         return WsFail(WSAENOBUFS);
-    MIME_AFD_POLL *p = WsAllocZero(sizeof(*p) + count * sizeof(MIME_AFD_POLL_ENTRY));
+    alignas(8) UCHAR stack_poll[sizeof(MIME_AFD_POLL) + 64 * sizeof(MIME_AFD_POLL_ENTRY)];
+    SIZE_T poll_bytes = sizeof(MIME_AFD_POLL) + count * sizeof(MIME_AFD_POLL_ENTRY);
+    MIME_AFD_POLL *p = count <= 64 ? (MIME_AFD_POLL *)stack_poll : WsAllocZero(poll_bytes);
     if (!p)
         return WsFail(WSAENOBUFS);
+    if (count <= 64)
+        memset(p, 0, poll_bytes);
     p->Timeout = -1;
     if (timeout)
         p->Timeout = (LONGLONG)(timeout->tv_sec > 0 ? timeout->tv_sec : 0) * 1000 +
@@ -1271,7 +1318,8 @@ int WSAAPI select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds
         }
     }
     if (error) {
-        WsFree(p);
+        if ((UCHAR *)p != stack_poll)
+            WsFree(p);
         return WsFail(error);
     }
     int total = 0;
@@ -1287,7 +1335,8 @@ int WSAAPI select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds
         sets[k]->fd_count = out;
         total += (int)out;
     }
-    WsFree(p);
+    if ((UCHAR *)p != stack_poll)
+        WsFree(p);
     SetLastError(0);
     return total;
 }
@@ -1305,9 +1354,14 @@ int WSAAPI WSAPoll(LPWSAPOLLFD fds, ULONG count, INT timeout)
         if (fds[i].events & ~(POLLRDNORM | POLLRDBAND | POLLWRNORM | POLLWRBAND))
             return WsFail(WSAEINVAL);
     }
-    MIME_AFD_POLL *p = WsAllocZero(sizeof(*p) + (count ? count : 1) * sizeof(MIME_AFD_POLL_ENTRY));
+    alignas(8) UCHAR stack_poll[sizeof(MIME_AFD_POLL) + 64 * sizeof(MIME_AFD_POLL_ENTRY)];
+    ULONG alloc_count = count ? count : 1;
+    SIZE_T poll_bytes = sizeof(MIME_AFD_POLL) + alloc_count * sizeof(MIME_AFD_POLL_ENTRY);
+    MIME_AFD_POLL *p = alloc_count <= 64 ? (MIME_AFD_POLL *)stack_poll : WsAllocZero(poll_bytes);
     if (!p)
         return WsFail(WSAENOBUFS);
+    if (alloc_count <= 64)
+        memset(p, 0, poll_bytes);
     p->Timeout = timeout < 0 ? -1 : timeout;
     ULONG n = 0;
     for (ULONG i = 0; i < count; i++) {
@@ -1327,7 +1381,8 @@ int WSAAPI WSAPoll(LPWSAPOLLFD fds, ULONG count, INT timeout)
     }
     p->Count = n;
     if (n && (error = run_poll(p, n))) {
-        WsFree(p);
+        if ((UCHAR *)p != stack_poll)
+            WsFree(p);
         return WsFail(error);
     }
     if (!n && timeout)
@@ -1356,7 +1411,8 @@ int WSAAPI WSAPoll(LPWSAPOLLFD fds, ULONG count, INT timeout)
         if (revents)
             total++;
     }
-    WsFree(p);
+    if ((UCHAR *)p != stack_poll)
+        WsFree(p);
     SetLastError(0);
     return total;
 }

@@ -2552,7 +2552,6 @@ static bool records_waited_for(MvkCall *call, uint32_t op)
                 return true;
         return false;
     }
-    case MVK_OP_QUEUE_SUBMIT:
     case MVK_OP_ALLOCATE_COMMAND_BUFFERS:
     case MVK_OP_FREE_COMMAND_BUFFERS:
     case MVK_OP_DESTROY_COMMAND_POOL:
@@ -2878,6 +2877,24 @@ static void queue_submit(MvkCall *call)
         mvk_get_VkSubmitInfo(d, &submits[i]);
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     if (!d->error && queue) {
+        MvkConnection *c = call->conn;
+        /* wait only for background recordings of command buffers actually referenced in this submission. */
+        if (c->records) {
+            for (uint32_t i = 0; i < count; i++) {
+                for (uint32_t j = 0; j < submits[i].commandBufferCount; j++) {
+                    VkCommandBuffer cb = submits[i].pCommandBuffers[j];
+                    for (MvkRecord *r = c->records; r; r = r->next) {
+                        if (r->buffer == cb) {
+                            if (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
+                                wait_record(c, r);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
+                drain_records(c);
+        }
         uint64_t lock_begin = call->conn->profile ? mime_now_ns() : 0;
         MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
         uint64_t driver_begin = call->conn->profile ? mime_now_ns() : 0;
@@ -3248,7 +3265,10 @@ static void signal_semaphore(MvkCall *call)
     VkResult result = call->in.error || !call->conn->device ? VK_ERROR_DEVICE_LOST
                      : call->fn->vkSignalSemaphore(call->conn->device, &info);
     if (result == VK_SUCCESS && call->conn->mirror_count) {
-        for (uint32_t i = 0; i < MVK_MIRRORS; i++) {
+        uint32_t hi = call->conn->mirror_hi;
+        if (hi > MVK_MIRRORS)
+            hi = MVK_MIRRORS;
+        for (uint32_t i = 0; i < hi; i++) {
             if (call->conn->mirrors[i].semaphore == info.semaphore) {
                 bool wake = false;
                 mirror_publish(call->conn, i, info.value, &wake);
@@ -4758,7 +4778,11 @@ static void run_call(MvkCall *call)
 {
     uint32_t op = call->header.op;
     MvkConnection *c = call->conn;
-    uint64_t began = mime_now_ns();
+    static int op_stats = -1;
+    if (op_stats < 0)
+        op_stats = getenv("MIME_VK_STATS") != nullptr || getenv("MIME_DEBUG") != nullptr;
+    bool track_stats = op_stats || c->profile != nullptr;
+    uint64_t began = track_stats ? mime_now_ns() : 0;
     mvk_video_enter(c);
     if (c->jobs) {
         uint32_t finished = __atomic_load_n(&c->jobs_finished, __ATOMIC_ACQUIRE);
@@ -4821,18 +4845,20 @@ static void run_call(MvkCall *call)
         bind(c, destroy_pid, 0);
     if (call->in.error)
         mime_warn("vulkan: malformed call %#x", op);
-    uint64_t took = mime_now_ns() - began;
-    /* per-call host time for the machine dump; replies also cost a guest round trip. */
-    uint32_t slot = op >= MVK_OP_HAND ? MVK_OP_GENERATED_COUNT + (op - MVK_OP_HAND) : op;
-    if (slot < sizeof(g_op_stats) / sizeof(g_op_stats[0])) {
-        __atomic_fetch_add(&g_op_stats[slot].calls, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_op_stats[slot].ns, took, __ATOMIC_RELAXED);
-        if (call->header.reply != MVK_NO_REPLY)
-            __atomic_fetch_add(&g_op_stats[slot].replies, 1, __ATOMIC_RELAXED);
+    if (track_stats) {
+        uint64_t took = mime_now_ns() - began;
+        /* per-call host time for the machine dump; replies also cost a guest round trip. */
+        uint32_t slot = op >= MVK_OP_HAND ? MVK_OP_GENERATED_COUNT + (op - MVK_OP_HAND) : op;
+        if (slot < sizeof(g_op_stats) / sizeof(g_op_stats[0])) {
+            __atomic_fetch_add(&g_op_stats[slot].calls, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_op_stats[slot].ns, took, __ATOMIC_RELAXED);
+            if (call->header.reply != MVK_NO_REPLY)
+                __atomic_fetch_add(&g_op_stats[slot].replies, 1, __ATOMIC_RELAXED);
+        }
+        /* slow driver calls for MIME_DEBUG. */
+        if (took > 2000000)
+            mime_debug("vulkan: connection %u call %#x took %llu us", c->index, op, (unsigned long long)(took / 1000));
     }
-    /* slow driver calls for MIME_DEBUG. */
-    if (took > 2000000)
-        mime_debug("vulkan: connection %u call %#x took %llu us", c->index, op, (unsigned long long)(took / 1000));
 }
 
 /* dumps call counts and durations, then resets them. */

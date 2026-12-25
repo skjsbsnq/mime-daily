@@ -1654,6 +1654,7 @@ static VkResult wait_semaphores(VkDevice device, const VkSemaphoreWaitInfo *info
         return VK_SUCCESS;
     }
     ULONGLONG start = GetTickCount64();
+    ULONG poll_cap = 2;
     for (BOOL ask = !mirrored;;) {
         if (interrupt && WaitForSingleObject(interrupt, 0) == WAIT_OBJECT_0)
             return VK_NOT_READY;
@@ -1707,9 +1708,15 @@ static VkResult wait_semaphores(VkDevice device, const VkSemaphoreWaitInfo *info
             mvk_put_u64(e, info->pValues[i]);
         }
         mvk_call_end(e);
-        /* poll at least every 100 ms in case a wake up is lost. */
+        /* poll adaptively (2 ms -> 100 ms) so any lost wake edge bounds tail latency without busy-waiting. */
+        ULONG wait_ms = left < poll_cap ? left : poll_cap;
+        if (poll_cap < 100) {
+            poll_cap *= 2;
+            if (poll_cap > 100)
+                poll_cap = 100;
+        }
         mvk_wait_events_enter();
-        NTSTATUS news = mvk_wait_events(seen, left < 100 ? left : 100, !mirrored, interrupt);
+        NTSTATUS news = mvk_wait_events(seen, wait_ms, !mirrored, interrupt);
         mvk_wait_events_leave();
         if (interrupt && news == STATUS_ALERTED)
             return VK_NOT_READY;

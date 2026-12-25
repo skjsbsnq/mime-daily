@@ -38,18 +38,10 @@ NTSTATUS IphDeviceControl(ULONG code, void *output, ULONG out_len, ULONG_PTR *in
     HANDLE h = IphDevice();
     if (!h)
         return STATUS_UNSUCCESSFUL;
-    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!event)
-        return STATUS_INSUFFICIENT_RESOURCES;
     IO_STATUS_BLOCK io;
     io.Status = STATUS_PENDING;
     io.Information = 0;
-    NTSTATUS status = NtDeviceIoControlFile(h, event, nullptr, nullptr, &io, code, nullptr, 0, output, out_len);
-    if (status == STATUS_PENDING) {
-        WaitForSingleObject(event, INFINITE);
-        status = io.Status;
-    }
-    CloseHandle(event);
+    NTSTATUS status = NtDeviceIoControlFile(h, nullptr, nullptr, nullptr, &io, code, nullptr, 0, output, out_len);
     *information = io.Information;
     return status;
 }

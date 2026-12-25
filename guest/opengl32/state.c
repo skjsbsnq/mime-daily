@@ -150,9 +150,16 @@ static void set_capability(GLenum cap, BOOL on)
     GL_CONTEXT_OR_RETURN();
     uint32_t dirty = 0;
     if (cap == GL_BLEND) {
-        for (unsigned i = 0; i < MIME_GPU_MAX_COLORS; i++)
-            gl_blend_at(ctx, i)->enabled = on;
-        ctx->dirty |= DIRTY_PIPELINE;
+        BOOL changed = FALSE;
+        for (unsigned i = 0; i < MIME_GPU_MAX_COLORS; i++) {
+            GlBlend *b = gl_blend_at(ctx, i);
+            if (b->enabled != on) {
+                b->enabled = on;
+                changed = TRUE;
+            }
+        }
+        if (changed)
+            ctx->dirty |= DIRTY_PIPELINE;
         return;
     }
     BOOL *p = capability(ctx, cap, &dirty);
@@ -203,8 +210,11 @@ static void set_indexed(GLenum cap, GLuint index, BOOL on)
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
-    gl_blend_at(ctx, index)->enabled = on;
-    ctx->dirty |= DIRTY_PIPELINE;
+    GlBlend *b = gl_blend_at(ctx, index);
+    if (b->enabled != on) {
+        b->enabled = on;
+        ctx->dirty |= DIRTY_PIPELINE;
+    }
 }
 
 GLAPI void APIENTRY glEnablei(GLenum cap, GLuint index)
@@ -369,6 +379,9 @@ GLAPI void APIENTRY glBlendEquationSeparatei(GLuint buf, GLenum rgb, GLenum alph
 GLAPI void APIENTRY glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 {
     GL_CONTEXT_OR_RETURN();
+    if (ctx->blend_color[0] == r && ctx->blend_color[1] == g &&
+        ctx->blend_color[2] == b && ctx->blend_color[3] == a)
+        return;
     ctx->blend_color[0] = r;
     ctx->blend_color[1] = g;
     ctx->blend_color[2] = b;
@@ -379,20 +392,27 @@ GLAPI void APIENTRY glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 GLAPI void APIENTRY glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 {
     GL_CONTEXT_OR_RETURN();
+    BOOL changed = FALSE;
     for (unsigned i = 0; i < MIME_GPU_MAX_COLORS; i++) {
         GLboolean *m = gl_color_mask_at(ctx, i);
-        m[0] = r;
-        m[1] = g;
-        m[2] = b;
-        m[3] = a;
+        if (m[0] != r || m[1] != g || m[2] != b || m[3] != a) {
+            m[0] = r;
+            m[1] = g;
+            m[2] = b;
+            m[3] = a;
+            changed = TRUE;
+        }
     }
-    ctx->dirty |= DIRTY_PIPELINE;
+    if (changed)
+        ctx->dirty |= DIRTY_PIPELINE;
 }
 
 GLAPI void APIENTRY glColorMaski(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 {
     BUFFER_OR_RETURN();
     GLboolean *m = gl_color_mask_at(ctx, buf);
+    if (m[0] == r && m[1] == g && m[2] == b && m[3] == a)
+        return;
     m[0] = r;
     m[1] = g;
     m[2] = b;
@@ -409,6 +429,8 @@ GLAPI void APIENTRY glDepthFunc(GLenum func)
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
+    if (ctx->depth_func == func)
+        return;
     ctx->depth_func = func;
     ctx->dirty |= DIRTY_DEPTH;
 }
@@ -416,6 +438,8 @@ GLAPI void APIENTRY glDepthFunc(GLenum func)
 GLAPI void APIENTRY glDepthMask(GLboolean flag)
 {
     GL_CONTEXT_OR_RETURN();
+    if (ctx->depth_mask == flag)
+        return;
     ctx->depth_mask = flag;
     ctx->dirty |= DIRTY_DEPTH;
 }
@@ -475,12 +499,17 @@ GLAPI void APIENTRY glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, G
     }
     int a, b;
     stencil_faces(face, &a, &b);
+    BOOL changed = FALSE;
     for (int f = a; f <= b; f++) {
-        ctx->stencil_func[f] = func;
-        ctx->stencil_ref[f] = ref;
-        ctx->stencil_value_mask[f] = mask;
+        if (ctx->stencil_func[f] != func || ctx->stencil_ref[f] != ref || ctx->stencil_value_mask[f] != mask) {
+            ctx->stencil_func[f] = func;
+            ctx->stencil_ref[f] = ref;
+            ctx->stencil_value_mask[f] = mask;
+            changed = TRUE;
+        }
     }
-    ctx->dirty |= DIRTY_DEPTH;
+    if (changed)
+        ctx->dirty |= DIRTY_DEPTH;
 }
 
 GLAPI void APIENTRY glStencilFunc(GLenum func, GLint ref, GLuint mask)
@@ -498,12 +527,17 @@ GLAPI void APIENTRY glStencilOpSeparate(GLenum face, GLenum fail, GLenum zfail, 
     }
     int a, b;
     stencil_faces(face, &a, &b);
+    BOOL changed = FALSE;
     for (int f = a; f <= b; f++) {
-        ctx->stencil_fail[f] = fail;
-        ctx->stencil_zfail[f] = zfail;
-        ctx->stencil_zpass[f] = zpass;
+        if (ctx->stencil_fail[f] != fail || ctx->stencil_zfail[f] != zfail || ctx->stencil_zpass[f] != zpass) {
+            ctx->stencil_fail[f] = fail;
+            ctx->stencil_zfail[f] = zfail;
+            ctx->stencil_zpass[f] = zpass;
+            changed = TRUE;
+        }
     }
-    ctx->dirty |= DIRTY_DEPTH;
+    if (changed)
+        ctx->dirty |= DIRTY_DEPTH;
 }
 
 GLAPI void APIENTRY glStencilOp(GLenum fail, GLenum zfail, GLenum zpass)
@@ -520,9 +554,15 @@ GLAPI void APIENTRY glStencilMaskSeparate(GLenum face, GLuint mask)
     }
     int a, b;
     stencil_faces(face, &a, &b);
-    for (int f = a; f <= b; f++)
-        ctx->stencil_write_mask[f] = mask;
-    ctx->dirty |= DIRTY_DEPTH;
+    BOOL changed = FALSE;
+    for (int f = a; f <= b; f++) {
+        if (ctx->stencil_write_mask[f] != mask) {
+            ctx->stencil_write_mask[f] = mask;
+            changed = TRUE;
+        }
+    }
+    if (changed)
+        ctx->dirty |= DIRTY_DEPTH;
 }
 
 GLAPI void APIENTRY glStencilMask(GLuint mask)
@@ -539,6 +579,8 @@ GLAPI void APIENTRY glCullFace(GLenum mode)
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
+    if (ctx->cull_mode == mode)
+        return;
     ctx->cull_mode = mode;
     ctx->dirty |= DIRTY_RASTER;
 }
@@ -550,6 +592,8 @@ GLAPI void APIENTRY glFrontFace(GLenum mode)
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
+    if (ctx->front_face == mode)
+        return;
     ctx->front_face = mode;
     ctx->dirty |= DIRTY_RASTER;
 }
@@ -562,6 +606,8 @@ GLAPI void APIENTRY glPolygonMode(GLenum face, GLenum mode)
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
+    if (ctx->polygon_mode == mode)
+        return;
     ctx->polygon_mode = mode;
     ctx->dirty |= DIRTY_RASTER;
 }
@@ -569,6 +615,8 @@ GLAPI void APIENTRY glPolygonMode(GLenum face, GLenum mode)
 GLAPI void APIENTRY glPolygonOffset(GLfloat factor, GLfloat units)
 {
     GL_CONTEXT_OR_RETURN();
+    if (ctx->offset_factor == factor && ctx->offset_units == units && ctx->offset_clamp == 0)
+        return;
     ctx->offset_factor = factor;
     ctx->offset_units = units;
     ctx->offset_clamp = 0;
@@ -582,6 +630,8 @@ GLAPI void APIENTRY glLineWidth(GLfloat width)
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
+    if (ctx->line_width == width)
+        return;
     ctx->line_width = width;
     ctx->dirty |= DIRTY_RASTER;
 }
@@ -703,6 +753,8 @@ GLAPI void APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
+    if (ctx->viewport[0] == x && ctx->viewport[1] == y && ctx->viewport[2] == w && ctx->viewport[3] == h)
+        return;
     ctx->viewport[0] = x;
     ctx->viewport[1] = y;
     ctx->viewport[2] = w;
@@ -718,6 +770,8 @@ GLAPI void APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
+    if (ctx->scissor[0] == x && ctx->scissor[1] == y && ctx->scissor[2] == w && ctx->scissor[3] == h)
+        return;
     ctx->scissor[0] = x;
     ctx->scissor[1] = y;
     ctx->scissor[2] = w;

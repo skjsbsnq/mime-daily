@@ -827,6 +827,9 @@ struct D3dDevice {
     SRWLOCK cbv_lock;
     struct D3dCbvEntry *cbv;
     UINT cbv_count, cbv_capacity;
+    volatile UINT64 cbv_sweep_completed;
+    /* bumped whenever any buffer resource is renamed, allowing O(1) table_stale skip. */
+    volatile UINT64 buffer_binding_epoch;
 
     /* the reason GetDeviceRemovedReason gives once the gpu lost the device, and the events that hear of it. */
     volatile HRESULT removed;
@@ -922,6 +925,9 @@ typedef struct D3dStageState {
      */
     D3dResource *table_resources[DXBC_TABLE_DWORDS];
     UINT table_versions[DXBC_TABLE_DWORDS];
+    UCHAR table_buf_idx[DXBC_TABLE_DWORDS];
+    UINT table_buf_count;
+    UINT64 table_checked_epoch;
     /* the submission or command list the table's resources were last marked used for. */
     UINT64 table_epoch;
     D3dResource *cb[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
@@ -1101,6 +1107,19 @@ struct D3dContext {
     UINT so_offset[D3D11_SO_BUFFER_SLOT_COUNT];
     ID3D11Predicate *predicate;
     BOOL predicate_value;
+
+    /* Exact RGBA8 clear conversions observed on this device. No resource references. */
+    struct {
+        VkClearColorValue color;
+        UINT pixel;
+    } clear_pixels[4];
+    UINT clear_pixel_count, clear_pixel_next;
+    struct {
+        UINT64 id;
+        LONG64 write_serial;
+        VkClearColorValue color;
+        BOOL mapped, ready, learn;
+    } clear_readback;
 };
 
 extern const MimeAllocator g_d3d_allocator;

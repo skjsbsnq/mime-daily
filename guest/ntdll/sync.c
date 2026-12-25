@@ -563,14 +563,16 @@ NTDLL_EXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockExclusive(PRTL_SRWLOCK lock)
 
 NTDLL_EXPORT void NTAPI RtlAcquireSRWLockExclusive(PRTL_SRWLOCK lock)
 {
+    if (RtlTryAcquireSRWLockExclusive(lock))
+        return;
     ULONG limit = srw_spin_limit();
     for (ULONG spins = 0;; spins++) {
-        if (RtlTryAcquireSRWLockExclusive(lock))
-            return;
         if (spins < limit)
             YieldProcessor();
         else
             srw_sleep(lock, ~SRW_WAIT_BITS, SRW_WAITING);
+        if (RtlTryAcquireSRWLockExclusive(lock))
+            return;
     }
 }
 
@@ -597,14 +599,16 @@ NTDLL_EXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockShared(PRTL_SRWLOCK lock)
 
 NTDLL_EXPORT void NTAPI RtlAcquireSRWLockShared(PRTL_SRWLOCK lock)
 {
+    if (RtlTryAcquireSRWLockShared(lock))
+        return;
     ULONG limit = srw_spin_limit();
     for (ULONG spins = 0;; spins++) {
-        if (RtlTryAcquireSRWLockShared(lock))
-            return;
         if (spins < limit)
             YieldProcessor();
         else
             srw_sleep(lock, SRW_EXCLUSIVE, SRW_WAIT_BITS);
+        if (RtlTryAcquireSRWLockShared(lock))
+            return;
     }
 }
 

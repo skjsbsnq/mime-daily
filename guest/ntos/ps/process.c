@@ -12,22 +12,33 @@ static PVOID *g_cid_table;
 static ULONG g_cid_capacity;
 /* sharded real locks: threads are looked up by id without the kernel lock on many cpus at once. */
 #define CID_LOCK_SHARDS 16
+#define CID_SHARD_WORDS 16 /* 16 * 64 = 1024 slots/shard -> 16384 total ids. */
 static struct {
     volatile LONG lock;
-    UCHAR pad[64 - sizeof(LONG)];
+    ULONG64 free_bits[CID_SHARD_WORDS]; /* 1 = free slot. */
 } g_cid_locks[CID_LOCK_SHARDS] __attribute__((aligned(64)));
+static volatile ULONG g_cid_next_shard;
 static USHORT g_next_asid = 1;
 static ULONG64 g_system_root;
 
 
 NTSTATUS PspAllocateId(PVOID object, PHANDLE id)
 {
-    for (ULONG i = 2; i < g_cid_capacity; i++) {
-        if (__atomic_load_n(&g_cid_table[i], __ATOMIC_RELAXED))
-            continue;
-        volatile LONG *lock = &g_cid_locks[i & (CID_LOCK_SHARDS - 1)].lock;
+    ULONG start_shard = __atomic_fetch_add(&g_cid_next_shard, 1, __ATOMIC_RELAXED) & (CID_LOCK_SHARDS - 1);
+    for (ULONG s = 0; s < CID_LOCK_SHARDS; s++) {
+        ULONG shard = (start_shard + s) & (CID_LOCK_SHARDS - 1);
+        volatile LONG *lock = &g_cid_locks[shard].lock;
         ULONG64 state = KiAcquireRawLock(lock);
-        if (!g_cid_table[i]) {
+        ULONG64 *bits = g_cid_locks[shard].free_bits;
+        for (ULONG w = 0; w < CID_SHARD_WORDS; w++) {
+            ULONG64 mask = bits[w];
+            if (!mask)
+                continue;
+            ULONG bit = (ULONG)__builtin_ctzll(mask);
+            ULONG i = ((w * 64u + bit) * CID_LOCK_SHARDS) + shard;
+            if (i >= g_cid_capacity)
+                break;
+            bits[w] = mask & ~(1ull << bit);
             g_cid_table[i] = object;
             KiReleaseRawLock(lock, state);
             *id = (HANDLE)(ULONG_PTR)(i * 4);
@@ -41,11 +52,14 @@ NTSTATUS PspAllocateId(PVOID object, PHANDLE id)
 void PspFreeId(HANDLE id)
 {
     ULONG i = (ULONG)((ULONG_PTR)id / 4);
-    if (i >= g_cid_capacity)
+    if (i < 2 || i >= g_cid_capacity)
         return;
-    volatile LONG *lock = &g_cid_locks[i & (CID_LOCK_SHARDS - 1)].lock;
+    ULONG shard = i & (CID_LOCK_SHARDS - 1);
+    ULONG slot = i / CID_LOCK_SHARDS;
+    volatile LONG *lock = &g_cid_locks[shard].lock;
     ULONG64 state = KiAcquireRawLock(lock);
     g_cid_table[i] = nullptr;
+    g_cid_locks[shard].free_bits[slot >> 6] |= 1ull << (slot & 63u);
     KiReleaseRawLock(lock, state);
 }
 
@@ -1188,6 +1202,13 @@ void PsInitialize(void)
     InitializeListHead(&PsActiveProcessHead);
     g_cid_capacity = 65536 / 4;
     g_cid_table = ExAllocatePool2(POOL_FLAG_NON_PAGED, g_cid_capacity * sizeof(PVOID), KI_TAG('P', 's', 'C', 'i'));
+    for (ULONG shard = 0; shard < CID_LOCK_SHARDS; shard++) {
+        for (ULONG w = 0; w < CID_SHARD_WORDS; w++)
+            g_cid_locks[shard].free_bits[w] = ~0ull;
+    }
+    /* reserve index 0 (null) and index 1 (system id = 4). */
+    g_cid_locks[0].free_bits[0] &= ~1ull;
+    g_cid_locks[1].free_bits[0] &= ~1ull;
 
     OBJECT_TYPE_INITIALIZER init = {};
     init.ValidAccessMask = PROCESS_ALL_ACCESS;

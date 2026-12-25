@@ -810,6 +810,42 @@ NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes, PVOID acces
 NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS target_process, PHANDLE target,
                            ACCESS_MASK access, ULONG attributes, ULONG options)
 {
+    if (source_process == target_process && target && source &&
+        source != NtCurrentProcess() && source != NtCurrentThread() &&
+        (options & DUPLICATE_SAME_ACCESS) && !(options & DUPLICATE_CLOSE_SOURCE)) {
+        PHANDLE_TABLE table = &source_process->HandleTable;
+        ULONG_PTR src_index = HANDLE_TO_INDEX(source);
+        ULONG64 state = ObLockHandleTable(table);
+        if (!table->Entries || src_index >= table->Capacity || !table->Entries[src_index].Object) {
+            ObUnlockHandleTable(table, state);
+            return STATUS_INVALID_HANDLE;
+        }
+        PVOID obj = table->Entries[src_index].Object;
+        OBJECT_HEADER *header = OBJECT_TO_HEADER(obj);
+        if (!ObpObjectCallbacksPresent(obj) && !header->Type->Init.ImplyAccess) {
+            ULONG dst_index = table->FirstFree;
+            while (dst_index < table->Capacity && table->Entries[dst_index].Object)
+                dst_index++;
+            if (dst_index < table->Capacity) {
+                ACCESS_MASK src_granted = table->Entries[src_index].GrantedAccess;
+                ObReferenceObject(obj);
+                __atomic_add_fetch(&header->HandleCount, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&header->Type->TotalHandles, 1, __ATOMIC_RELAXED);
+                table->Entries[dst_index].Object = obj;
+                table->Entries[dst_index].GrantedAccess = src_granted;
+                table->Entries[dst_index].Attributes = attributes & OBJ_INHERIT;
+                table->Count++;
+                table->FirstFree = dst_index + 1;
+                ObUnlockHandleTable(table, state);
+                HANDLE value = INDEX_TO_HANDLE(dst_index);
+                if (source_process == PsInitialSystemProcess && (attributes & OBJ_KERNEL_HANDLE))
+                    value = (HANDLE)((ULONG_PTR)value | KERNEL_HANDLE_BIT);
+                *target = value;
+                return STATUS_SUCCESS;
+            }
+        }
+        ObUnlockHandleTable(table, state);
+    }
     PVOID object;
     ACCESS_MASK granted = access;
     NTSTATUS status;
@@ -885,15 +921,26 @@ NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HA
                                  PHANDLE target, ACCESS_MASK access, ULONG attributes, ULONG options)
 {
     PEPROCESS sp, tp = nullptr;
-    NTSTATUS status = PsReferenceProcessHandle(source_process_handle, PROCESS_DUP_HANDLE, &sp);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (target_process_handle) {
+    BOOLEAN sp_ref = FALSE, tp_ref = FALSE;
+    NTSTATUS status;
+    if (source_process_handle == NtCurrentProcess()) {
+        sp = PsCurrentProcess();
+    } else {
+        status = PsReferenceProcessHandle(source_process_handle, PROCESS_DUP_HANDLE, &sp);
+        if (!NT_SUCCESS(status))
+            return status;
+        sp_ref = TRUE;
+    }
+    if (target_process_handle == NtCurrentProcess()) {
+        tp = PsCurrentProcess();
+    } else if (target_process_handle) {
         status = PsReferenceProcessHandle(target_process_handle, PROCESS_DUP_HANDLE, &tp);
         if (!NT_SUCCESS(status)) {
-            ObDereferenceObject(sp);
+            if (sp_ref)
+                ObDereferenceObject(sp);
             return status;
         }
+        tp_ref = TRUE;
     }
     HANDLE h = nullptr;
     status = ObDuplicateHandle(sp, source, tp, target ? &h : nullptr, access, attributes, options);
@@ -903,8 +950,9 @@ NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HA
         else
             *target = h;
     }
-    ObDereferenceObject(sp);
-    if (tp)
+    if (sp_ref)
+        ObDereferenceObject(sp);
+    if (tp_ref)
         ObDereferenceObject(tp);
     return status;
 }

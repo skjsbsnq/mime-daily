@@ -75,7 +75,9 @@ KiAcquireKernelLock:
     leal    1(%rax), %ecx
     lock cmpxchgl %ecx, (%r8)
     je      4f
-1:  rdtsc
+1:  cmpb    $0, KiProfileStats(%rip)
+    je      2f
+    rdtsc
     shlq    $32, %rdx
     orq     %rdx, %rax
     movq    %rax, %r11
@@ -106,20 +108,21 @@ KiAcquireKernelLock:
 6:  leal    1(%rax), %ecx
     lock cmpxchgl %ecx, (%r8)
     jne     2b
-4:  rdtsc
-    shlq    $32, %rdx
-    orq     %rdx, %rax
-    movq    %rax, LOCK_SINCE(%r8)
-    movl    %gs:KPCR_NUMBER, %eax
+4:  movl    %gs:KPCR_NUMBER, %eax
     movl    %eax, LOCK_OWNER(%r8)
+    cmpb    $0, KiProfileStats(%rip)
+    je      7f
     /* lock statistics: KiLockStats has eight counters per processor. */
     shll    $6, %eax
     leaq    KiLockStats(%rip), %rcx
     addq    %rax, %rcx
+    rdtsc
+    shlq    $32, %rdx
+    orq     %rdx, %rax
+    movq    %rax, LOCK_SINCE(%r8)
     incq    (%rcx)
     testq   %r11, %r11
     jz      7f
-    movq    LOCK_SINCE(%r8), %rax
     subq    %r11, %rax
     incq    8(%rcx)
     addq    %rax, 16(%rcx)
@@ -158,7 +161,9 @@ KiReleaseKernelLock:
     cmpl    %gs:KPCR_NUMBER, %eax
     je      1f
     ud2
-1:  /* hold time, counted overall and, for long holds, by holder. */
+1:  cmpb    $0, KiProfileStats(%rip)
+    je      3f
+    /* hold time, counted overall and, for long holds, by holder. */
     rdtsc
     shlq    $32, %rdx
     orq     %rdx, %rax

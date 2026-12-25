@@ -342,18 +342,47 @@ PDEVICE_OBJECT NTAPI IoGetRelatedDeviceObject(PFILE_OBJECT file)
     return IoGetAttachedDevice(file->DeviceObject);
 }
 
+#define IRP_LOOKASIDE_MAX_STACK 8
+#define IRP_LOOKASIDE_DEPTH 8
+#define IRP_LOOKASIDE_OWNED 0x80
+
+typedef struct {
+    void *Head[IRP_LOOKASIDE_MAX_STACK + 1];
+    UCHAR Count[IRP_LOOKASIDE_MAX_STACK + 1];
+} IOP_IRP_LOOKASIDE;
+
+static IOP_IRP_LOOKASIDE g_irp_lookaside[MAXIMUM_PROCESSORS] __attribute__((aligned(64)));
+
 PIRP NTAPI IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota)
 {
     if (stack_size <= 0 || stack_size >= 127)
         return nullptr;
     ULONG size = sizeof(IRP) + (ULONG)stack_size * sizeof(IO_STACK_LOCATION);
-    PIRP irp = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, KI_TAG('I', 'r', 'p', ' '));
-    if (!irp)
-        return nullptr;
+    PIRP irp = nullptr;
+    if (stack_size <= IRP_LOOKASIDE_MAX_STACK && !MmVerifyPool) {
+        ULONG64 state = KiDisableInterrupts();
+        IOP_IRP_LOOKASIDE *la = &g_irp_lookaside[KeGetCurrentPrcb()->Number];
+        void *head = la->Head[stack_size];
+        if (head) {
+            la->Head[stack_size] = *(void **)head;
+            la->Count[stack_size]--;
+            irp = head;
+        }
+        KiRestoreInterrupts(state);
+        if (irp)
+            memset(irp, 0, size);
+    }
+    if (!irp) {
+        irp = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, KI_TAG('I', 'r', 'p', ' '));
+        if (!irp)
+            return nullptr;
+    }
     irp->Type = IO_TYPE_IRP;
     irp->Size = (USHORT)size;
     irp->StackCount = stack_size;
     irp->CurrentLocation = (CHAR)(stack_size + 1);
+    if (stack_size <= IRP_LOOKASIDE_MAX_STACK && !MmVerifyPool)
+        irp->AllocationFlags = IRP_LOOKASIDE_OWNED;
     InitializeListHead(&irp->ThreadListEntry);
     irp->Tail.Overlay.CurrentStackLocation = (PIO_STACK_LOCATION)(irp + 1) + stack_size;
     return irp;
@@ -496,6 +525,21 @@ void NTAPI IoFreeIrp(PIRP irp)
                 ExQueueWorkItem(&requestor->ReleaseWork, 1);
             }
         }
+    }
+    if (!MmVerifyPool && (irp->AllocationFlags & IRP_LOOKASIDE_OWNED) &&
+        irp->Type == IO_TYPE_IRP && irp->StackCount >= 1 && irp->StackCount <= IRP_LOOKASIDE_MAX_STACK &&
+        irp->Size == (USHORT)(sizeof(IRP) + (ULONG)irp->StackCount * sizeof(IO_STACK_LOCATION))) {
+        CCHAR s = irp->StackCount;
+        ULONG64 state = KiDisableInterrupts();
+        IOP_IRP_LOOKASIDE *la = &g_irp_lookaside[KeGetCurrentPrcb()->Number];
+        if (la->Count[s] < IRP_LOOKASIDE_DEPTH) {
+            *(void **)irp = la->Head[s];
+            la->Head[s] = irp;
+            la->Count[s]++;
+            KiRestoreInterrupts(state);
+            return;
+        }
+        KiRestoreInterrupts(state);
     }
     ExFreePool(irp);
 }

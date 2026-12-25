@@ -2072,29 +2072,41 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
     /* pages the section already holds are mapped now. the rest, and writable image pages that need a private copy, on first touch. */
     SIZE_T mapped_private = 0;
     BOOLEAN section_reserved = !image && !s->File && (s->Flags & SEC_RESERVE);
+    ULONG64 *tbl = nullptr;
+    ULONG_PTR tbl_base = ~(ULONG_PTR)0;
+    ULONG_PTR flush_start = 0, flush_end = 0;
     for (SIZE_T i = 0; i < pages && NT_SUCCESS(status); i++) {
         ULONG_PTR pva = va + (i << PAGE_SHIFT);
+        ULONG_PTR base = pva & ~((ULONG_PTR)0x1FFFFF);
+        if (base != tbl_base) {
+            tbl = MiWalk(as->Root, base, TRUE, 3);
+            if (!tbl) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            tbl_base = base;
+        }
+        ULONG64 *pte = &tbl[(pva >> PAGE_SHIFT) & 0x1FF];
         ULONG prot = image ? s->PageProtect[first_page + i] : protect;
         BOOLEAN writable = (prot & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
         if (lazy) {
             ULONG64 ready = MiSectionReadyPage(vad, first_page + i, prot);
             if (ready) {
-                if (!MiMapPage(as->Root, pva, ready, MiSectionPteAttrs(s, prot, ready, TRUE)))
-                    status = STATUS_INSUFFICIENT_RESOURCES;
+                ULONG64 old = *pte;
+                *pte = (ready & MM_PTE_ADDR_MASK) | MiSectionPteAttrs(s, prot, ready, TRUE) | MM_PTE_VALID;
+                if (old & MM_PTE_VALID) {
+                    if (!flush_end || pva < flush_start)
+                        flush_start = pva;
+                    if (pva + PAGE_SIZE > flush_end)
+                        flush_end = pva + PAGE_SIZE;
+                }
             } else {
-                ULONG64 *pte = MiWalk(as->Root, pva, TRUE, 3);
-                if (!pte)
-                    status = STATUS_INSUFFICIENT_RESOURCES;
-                else
-                    *pte = MiSectionSwPte(prot);
+                *pte = MiSectionSwPte(prot);
             }
             continue;
         }
         if (section_reserved || (!relocated && first_page + i >= avail_pages)) {
-            ULONG64 *pte = MiWalk(as->Root, pva, TRUE, 3);
-            if (!pte)
-                status = STATUS_INSUFFICIENT_RESOURCES;
-            else if (section_reserved && MiSectionPageCommitted(s, (ULONG)(first_page + i)))
+            if (section_reserved && MiSectionPageCommitted(s, (ULONG)(first_page + i)))
                 *pte = MiSectionSwPte(prot);
             else
                 *pte = MM_SWPTE_SECTION | ((ULONG64)(prot & 0x7FF) << MM_SWPTE_PROT_SHIFT);
@@ -2102,19 +2114,23 @@ static NTSTATUS map_view(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 off
         }
         ULONG64 pa = relocated ? private_pages[i] : section_page_read(s, (ULONG)(first_page + i));
         if (!pa || (image && !relocated && writable)) {
-            ULONG64 *pte = MiWalk(as->Root, pva, TRUE, 3);
-            if (!pte)
-                status = STATUS_INSUFFICIENT_RESOURCES;
-            else
-                *pte = MiSectionSwPte(prot);
+            *pte = MiSectionSwPte(prot);
             continue;
         }
         ULONG64 attrs = MiSectionPteAttrs(s, prot, pa, !relocated);
-        if (!MiMapPage(as->Root, pva, pa, attrs))
-            status = STATUS_INSUFFICIENT_RESOURCES;
-        else if (private_pages)
+        ULONG64 old = *pte;
+        *pte = (pa & MM_PTE_ADDR_MASK) | attrs | MM_PTE_VALID;
+        if (old & MM_PTE_VALID) {
+            if (!flush_end || pva < flush_start)
+                flush_start = pva;
+            if (pva + PAGE_SIZE > flush_end)
+                flush_end = pva + PAGE_SIZE;
+        }
+        if (private_pages)
             mapped_private++;
     }
+    if (flush_end > flush_start)
+        MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
     if (private_pages) {
         as->CommittedPages += mapped_private;
         MiAddResident((LONG64)mapped_private);

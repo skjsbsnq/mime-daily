@@ -379,8 +379,8 @@ void MmDiscardIdle(void)
     }
 }
 
-/* non-temporal stores: a normal fill first reads the page from memory, and the new owner touches little of it at first. */
-static void zero_page(void *page)
+/* non-temporal stores without trailing fence; caller must sfence before publishing PTEs. */
+static inline void zero_page_nofence(void *page)
 {
 #ifdef __x86_64__
     ULONG lines = PAGE_SIZE / 64;
@@ -393,12 +393,20 @@ static void zero_page(void *page)
                      "addq $64, %0\n"
                      "decl %1\n"
                      "jnz 1b\n"
-                     "sfence\n"
                      : "+r"(page), "+r"(lines)
                      :
                      : "xmm0", "memory", "cc");
 #else
     memset(page, 0, PAGE_SIZE);
+#endif
+}
+
+/* non-temporal stores: a normal fill first reads the page from memory, and the new owner touches little of it at first. */
+static void zero_page(void *page)
+{
+    zero_page_nofence(page);
+#ifdef __x86_64__
+    __asm__ volatile("sfence" ::: "memory");
 #endif
 }
 
@@ -596,9 +604,19 @@ ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write)
 #else
     (void)write;
 #endif
-    for (ULONG i = 0; i < got; i++)
-        if (!zero[i])
-            zero_page(HalPhysmap(pages[i]));
+    BOOLEAN did_zero = FALSE;
+    for (ULONG i = 0; i < got; i++) {
+        if (!zero[i]) {
+            zero_page_nofence(HalPhysmap(pages[i]));
+            did_zero = TRUE;
+        }
+    }
+#ifdef __x86_64__
+    if (did_zero)
+        __asm__ volatile("sfence" ::: "memory");
+#else
+    (void)did_zero;
+#endif
     return got;
 }
 
@@ -703,8 +721,17 @@ static ULONG64 allocate_contiguous(SIZE_T pages, BOOLEAN unlocked)
         ok = alloc_block(order, pages, &index, &zeroed);
     }
     if (ok) {
-        for (ULONG64 i = pages; i < (1ull << order); i++)
-            free_block(index + i, 0, zeroed);
+        ULONG64 tail = index + pages;
+        ULONG64 rem = (1ull << order) - pages;
+        while (rem) {
+            ULONG chunk_order = 0;
+            while (chunk_order < MM_MAX_ORDER && (2ull << chunk_order) <= rem &&
+                   (tail & ((2ull << chunk_order) - 1)) == 0)
+                chunk_order++;
+            free_block(tail, chunk_order, zeroed);
+            tail += 1ull << chunk_order;
+            rem -= 1ull << chunk_order;
+        }
         mark_allocated(index, pages, 1);
         g_free_pages -= pages;
     }

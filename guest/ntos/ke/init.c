@@ -286,6 +286,7 @@ void KiInitializeKernel(MimeBootInfo *boot)
                 (strstr(boot->cmdline, "nofastservice") ? KI_OPT_NO_FAST_SERVICE : 0);
 
     KiNoLockFlush = strstr(boot->cmdline, "nolockflush") != nullptr;
+    KiProfileStats = strstr(boot->cmdline, "svcstats") != nullptr;
     extern BOOLEAN KiTraceUserExceptions;
     KiTraceUserExceptions = strstr(boot->cmdline, "trace-exceptions") != nullptr;
     /* verify-pool gives every pool block guard pages, verify-pool-fill also fills blocks that are not asked zeroed. */
@@ -348,6 +349,9 @@ void KiInitializeKernel(MimeBootInfo *boot)
     if (KiTimelineImage[0]) {
         extern void KiEnableTimeline(void);
         KiEnableTimeline();
+        KiProfileTiming = 1;
+    } else {
+        KiProfileTiming = KiProfileStats;
     }
     KiBootStamp("executive");
 

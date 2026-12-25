@@ -1498,7 +1498,12 @@ void D3dContextRefreshResource(D3dContext *c, D3dResource *r)
                 break;
             }
     }
-    c->targets_dirty = TRUE;
+    BOOL is_target = c->dsv && c->dsv->resource == r;
+    for (UINT i = 0; !is_target && i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+        if (c->rtv[i] && c->rtv[i]->resource == r)
+            is_target = TRUE;
+    if (is_target)
+        c->targets_dirty = TRUE;
 }
 
 static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAccessView *const *views,
@@ -2131,34 +2136,54 @@ static void build_table(D3dContext *c, D3dStage stage, D3dBindingTable *t)
 {
     D3dStageState *s = &c->stages[stage];
     const DxbcShaderInfo *info = &s->shader->info;
+    UINT64 cur_epoch = __atomic_load_n(&c->child.device->buffer_binding_epoch, __ATOMIC_ACQUIRE);
+    UINT nb = 0;
     for (UINT k = 0; k < info->table_count; k++) {
         D3dResource *r;
         t->entries[k] = table_value(c, stage, info->table_entries[k], &r);
         s->table_resources[k] = r;
-        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
             s->table_versions[k] = r->buf.version;
+            s->table_buf_idx[nb++] = (UCHAR)k;
+        }
         D3dContextUse(c, r);
     }
+    s->table_buf_count = nb;
+    s->table_checked_epoch = cur_epoch;
 }
 
 /* stale when a buffer the table read was renamed since. */
-static inline __attribute__((always_inline)) BOOL table_stale(const D3dStageState *s, D3dDrawSample *sample)
+static inline __attribute__((always_inline)) BOOL table_stale(D3dDevice *device, D3dStageState *s,
+                                                              D3dDrawSample *sample)
 {
-    UINT count = s->shader->info.table_count;
-    for (UINT k = 0; k < count; k++) {
+    UINT nb = s->table_buf_count;
+    if (!nb) {
+        if (sample)
+            sample->table_checks++;
+        return FALSE;
+    }
+    UINT64 cur_epoch = __atomic_load_n(&device->buffer_binding_epoch, __ATOMIC_ACQUIRE);
+    if (s->table_checked_epoch == cur_epoch) {
+        if (sample)
+            sample->table_checks++;
+        return FALSE;
+    }
+    for (UINT i = 0; i < nb; i++) {
+        UINT k = s->table_buf_idx[i];
         const D3dResource *r = s->table_resources[k];
-        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && r->buf.version != s->table_versions[k]) {
+        if (r->buf.version != s->table_versions[k]) {
             if (sample) {
                 sample->table_checks++;
-                sample->table_entries += k + 1;
+                sample->table_entries += i + 1;
                 sample->stale_tables++;
             }
             return TRUE;
         }
     }
+    s->table_checked_epoch = cur_epoch;
     if (sample) {
         sample->table_checks++;
-        sample->table_entries += count;
+        sample->table_entries += nb;
     }
     return FALSE;
 }
@@ -2239,7 +2264,7 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute, D3dDra
         D3dStageState *s = &c->stages[stage];
         if (!s->shader)
             continue;
-        if (s->table_valid && !table_stale(s, sample)) {
+        if (s->table_valid && !table_stale(device, s, sample)) {
             if (s->table_epoch != epoch) {
                 if (sample)
                     sample->epoch_resources += s->shader->info.table_count;

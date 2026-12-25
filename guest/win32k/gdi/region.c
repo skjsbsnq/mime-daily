@@ -278,9 +278,21 @@ static void sift_down(LONG *v, ULONG root, ULONG n)
     }
 }
 
-/* heap sort: in place, n log n for any input, and the edges of a region can be many thousands. */
+/* insertion sort for small arrays, heap sort otherwise (in place, O(n log n) worst case). */
 static void sort_longs(LONG *v, ULONG n)
 {
+    if (n <= 24) {
+        for (ULONG i = 1; i < n; i++) {
+            LONG key = v[i];
+            ULONG j = i;
+            while (j > 0 && v[j - 1] > key) {
+                v[j] = v[j - 1];
+                j--;
+            }
+            v[j] = key;
+        }
+        return;
+    }
     for (ULONG i = n / 2; i-- > 0;)
         sift_down(v, i, n);
     for (ULONG end = n; end-- > 1;) {
@@ -320,7 +332,9 @@ BOOLEAN RgnCombine(REGION *dst, const REGION *a, const REGION *b, int mode)
 
     ULONG edges = 2 * (a->Count + b->Count);
     ULONG max_spans = a->Count + b->Count + 1;
-    LONG *ys = W32Alloc(edges * sizeof(LONG) + 6 * max_spans * sizeof(LONG));
+    LONG stack_scratch[264];
+    ULONG total_longs = edges + 6 * max_spans;
+    LONG *ys = total_longs <= 264 ? stack_scratch : W32Alloc((SIZE_T)total_longs * sizeof(LONG));
     if (!ys)
         return FALSE;
     LONG *sa = ys + edges;
@@ -374,7 +388,8 @@ BOOLEAN RgnCombine(REGION *dst, const REGION *a, const REGION *b, int mode)
         for (ULONG k = 0; k < no; k++)
             out.Rects[out.Count++] = (RECT){so[2 * k], y0, so[2 * k + 1], y1};
     }
-    W32Free(ys);
+    if (ys != stack_scratch)
+        W32Free(ys);
     if (!ok) {
         RgnFree(&out);
         return FALSE;

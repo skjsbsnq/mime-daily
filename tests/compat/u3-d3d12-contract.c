@@ -5,6 +5,7 @@
  */
 #include "batch28-check.h"
 #include <mime/win32/d3d12.h>
+#include "u3-clear-cases.h"
 
 int _fltused;
 
@@ -57,6 +58,75 @@ static void wait_fence(ID3D12Fence *fence, UINT64 value, HANDLE event)
         DWORD r = WaitForSingleObject(event, 10000);
         require(r == WAIT_OBJECT_0, "WaitForSingleObject", E_FAIL);
     }
+}
+
+static void clear_buffer(const struct ClearFormat *f, ID3D12Device *device, ID3D12CommandQueue *queue,
+                         ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList *list, ID3D12Fence *fence,
+                         HANDLE event)
+{
+    UINT bytes = clear_count * f->words * 4;
+    BOOL raw = f->format == DXGI_FORMAT_R32_TYPELESS;
+    BOOL structured = f->format == DXGI_FORMAT_UNKNOWN;
+    BOOL unorm = f->format == DXGI_FORMAT_R16G16B16A16_UNORM;
+    ID3D12Resource *buf = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *read = make_buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                                       D3D12_RESOURCE_FLAG_NONE);
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 1};
+    ID3D12DescriptorHeap *cpu_heap = nullptr, *gpu_heap = nullptr;
+    CREATE(device->lpVtbl->CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&cpu_heap), cpu_heap);
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    CREATE(device->lpVtbl->CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&gpu_heap), gpu_heap);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu, dest;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+    cpu_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(cpu_heap, &cpu);
+    gpu_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(gpu_heap, &dest);
+    gpu_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(gpu_heap, &gpu);
+    UINT64 serial = fence->lpVtbl->GetCompletedValue(fence);
+    UINT passes = unorm ? 1 + ARRAYSIZE(clear_floats) : ARRAYSIZE(clear_colors);
+    for (UINT i = 0; i < passes; i++) {
+        UINT first = i ? clear_guard : 0;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {
+            .Format = f->format,
+            .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+            .Buffer = {.FirstElement = first, .NumElements = clear_count - 2 * first,
+                       .Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : 0}};
+        ud.Buffer.StructureByteStride = structured ? 16 : 0;
+        device->lpVtbl->CreateUnorderedAccessView(device, buf, nullptr, &ud, cpu);
+        device->lpVtbl->CopyDescriptorsSimple(device, 1, dest, cpu, hd.Type);
+        CREATE(alloc->lpVtbl->Reset(alloc), alloc);
+        CREATE(list->lpVtbl->Reset(list, alloc, nullptr), list);
+        list->lpVtbl->SetDescriptorHeaps(list, 1, &gpu_heap);
+        if (unorm && i)
+            list->lpVtbl->ClearUnorderedAccessViewFloat(list, gpu, cpu, buf, clear_floats[i - 1], 0, nullptr);
+        else
+            list->lpVtbl->ClearUnorderedAccessViewUint(list, gpu, cpu, buf, clear_colors[i], 0, nullptr);
+        D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                    .Transition = {.pResource = buf, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                   .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+        list->lpVtbl->ResourceBarrier(list, 1, &b);
+        list->lpVtbl->CopyBufferRegion(list, read, 0, buf, 0, bytes);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        list->lpVtbl->ResourceBarrier(list, 1, &b);
+        CREATE(list->lpVtbl->Close(list), list);
+        ID3D12CommandList *lists[] = {(ID3D12CommandList *)list};
+        queue->lpVtbl->ExecuteCommandLists(queue, 1, lists);
+        HRESULT hr = queue->lpVtbl->Signal(queue, fence, ++serial);
+        require(SUCCEEDED(hr), "typed clear Signal", hr);
+        wait_fence(fence, serial, event);
+        void *data = nullptr;
+        hr = read->lpVtbl->Map(read, 0, nullptr, &data);
+        require(SUCCEEDED(hr) && data, "map typed clear", hr);
+        for (UINT j = 0; j < bytes / 4; j++)
+            require(((const UINT *)data)[j] == expected_clear(f, i, j), "typed clear data", E_FAIL);
+        read->lpVtbl->Unmap(read, 0, nullptr);
+    }
+    gpu_heap->lpVtbl->Release(gpu_heap);
+    cpu_heap->lpVtbl->Release(cpu_heap);
+    read->lpVtbl->Release(read);
+    buf->lpVtbl->Release(buf);
 }
 
 static void test_copy_queue(void)
@@ -134,6 +204,8 @@ static void test_copy_queue(void)
         readback->lpVtbl->Unmap(readback, 0, nullptr);
     }
 
+    for (UINT i = 0; i < ARRAYSIZE(clear_formats); i++)
+        clear_buffer(&clear_formats[i], device, queue, alloc, list, fence, event);
     upload->lpVtbl->Release(upload);
     middle->lpVtbl->Release(middle);
     readback->lpVtbl->Release(readback);

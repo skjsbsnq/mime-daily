@@ -109,6 +109,7 @@ BOOL D3dBufferDiscardCb(D3dDevice *device, D3dResource *r, BOOL *retired)
     r->buf.offset = slice.offset;
     r->buf.mapped = slice.mapped;
     r->buf.version++;
+    __atomic_add_fetch(&device->buffer_binding_epoch, 1, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -163,6 +164,7 @@ BOOL D3dBufferRename(D3dDevice *device, D3dResource *r)
     r->buf.offset = next.offset;
     r->buf.mapped = next.mapped;
     r->buf.version++;
+    __atomic_add_fetch(&device->buffer_binding_epoch, 1, __ATOMIC_RELEASE);
     return TRUE;
 }
 

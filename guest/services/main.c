@@ -1503,12 +1503,14 @@ static DWORD WINAPI connection(LPVOID context)
             break;
         if (header.Magic != SCM_MAGIC || header.Size < sizeof(header) || header.Size > SCM_MAX_MESSAGE)
             break;
-        BYTE *message = SvcAlloc(header.Size);
+        BYTE stack_msg[512];
+        BYTE *message = header.Size <= sizeof(stack_msg) ? stack_msg : SvcAlloc(header.Size);
         if (!message)
             break;
         memcpy(message, &header, sizeof(header));
         if (header.Size > sizeof(header) && conn_read(c, message + sizeof(header), header.Size - (DWORD)sizeof(header))) {
-            SvcFree(message);
+            if (message != stack_msg)
+                SvcFree(message);
             break;
         }
         SCM_READER r;
@@ -1517,7 +1519,8 @@ static DWORD WINAPI connection(LPVOID context)
         ScmWriterInit(&w, 0);
         KEEP keep = KEEP_NONE;
         DWORD error = handle_request(c, header.Code, &r, &w, &keep);
-        SvcFree(message);
+        if (message != stack_msg)
+            SvcFree(message);
         UINT32 size;
         UCHAR *out = ScmWriterFinish(&w, &size);
         BOOL failed = FALSE;
@@ -1525,7 +1528,7 @@ static DWORD WINAPI connection(LPVOID context)
             ((SCM_HEADER *)out)->Code = error;
             failed = conn_write(c, out, size) != 0;
         }
-        SvcFree(w.Data);
+        ScmWriterFree(&w);
         if (keep == KEEP_CHANNEL) {
             EnterCriticalSection(&g_lock);
             RunChannelOpened(c->Pipe, c->Pid, !failed && out != nullptr);

@@ -89,7 +89,7 @@ static DWORD send_control(IMAGE *img, DWORD control, const WCHAR *name, DWORD ev
     UINT32 size;
     UCHAR *message = ScmWriterFinish(&w, &size);
     if (!message) {
-        SvcFree(w.Data);
+        ScmWriterFree(&w);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     EnterCriticalSection(&img->ControlLock);
@@ -117,7 +117,7 @@ static DWORD send_control(IMAGE *img, DWORD control, const WCHAR *name, DWORD ev
             img->Broken = TRUE;
     }
     LeaveCriticalSection(&img->ControlLock);
-    SvcFree(w.Data);
+    ScmWriterFree(&w);
     return error;
 }
 

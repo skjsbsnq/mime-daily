@@ -112,7 +112,7 @@ static DWORD call(SCM_WRITER *w, BYTE **data, SCM_READER *reader)
     if (!message)
         error = error ? error : ERROR_NOT_ENOUGH_MEMORY;
     if (error) {
-        SCM_FREE(w->Data);
+        ScmWriterFree(w);
         return error;
     }
     error = RPC_S_SERVER_UNAVAILABLE;
@@ -136,7 +136,7 @@ static DWORD call(SCM_WRITER *w, BYTE **data, SCM_READER *reader)
     }
     if (pipe)
         CloseHandle(pipe);
-    SCM_FREE(w->Data);
+    ScmWriterFree(w);
     return error;
 }
 

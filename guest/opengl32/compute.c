@@ -109,19 +109,35 @@ void gl_emit_images(GlContext *ctx, GlProgram *p)
                 t = gl_texture(ctx, ctx->image_units[unit].texture);
             /* Preparing the texture can publish the channel. */
             BOOL ready = t && gl_texture_ready(ctx, t);
+            BOOL is_tbo = ready && t->target == GL_TEXTURE_BUFFER;
+            uint32_t img_id = ready ? t->id : 0;
+            uint32_t img_level = ready ? (uint32_t)ctx->image_units[unit].level : 0;
+            uint32_t img_layer = ready ? (uint32_t)ctx->image_units[unit].layer : 0;
+            uint32_t img_layered = ready ? ctx->image_units[unit].layered : 0;
+            if (!is_tbo && ctx->image_sent[slot].valid &&
+                ctx->image_sent[slot].id == img_id &&
+                ctx->image_sent[slot].level == img_level &&
+                ctx->image_sent[slot].layer == img_layer &&
+                ctx->image_sent[slot].layered == img_layered)
+                continue;
             MimeGpuSetImage *c = gl_emit(MIME_GPU_SET_IMAGE, sizeof(*c));
             c->slot = slot;
-            if (!ready)
-                continue;
-            if (t->target == GL_TEXTURE_BUFFER) {
-                GlBuffer *b = gl_buffer(ctx, t->tb.buffer);
-                if (b)
-                    gl_buffer_gpu_write(b);
+            if (ready) {
+                if (is_tbo) {
+                    GlBuffer *b = gl_buffer(ctx, t->tb.buffer);
+                    if (b)
+                        gl_buffer_gpu_write(b);
+                }
+                c->id = img_id;
+                c->level = img_level;
+                c->layer = img_layer;
+                c->layered = img_layered;
             }
-            c->id = t->id;
-            c->level = (uint32_t)ctx->image_units[unit].level;
-            c->layer = (uint32_t)ctx->image_units[unit].layer;
-            c->layered = ctx->image_units[unit].layered;
+            ctx->image_sent[slot].valid = !is_tbo;
+            ctx->image_sent[slot].id = img_id;
+            ctx->image_sent[slot].level = img_level;
+            ctx->image_sent[slot].layer = img_layer;
+            ctx->image_sent[slot].layered = img_layered;
         }
     }
 }

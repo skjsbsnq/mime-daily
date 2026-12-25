@@ -350,6 +350,29 @@ static void test_d2d_dxgi_serial(void)
                "external D3D11 ClearRenderTargetView invalidates D2D cache (w=%08x y1=%08x y2=%08x)",
                p_w, p_y1, p_y2);
 
+        /* A full texture copy must also invalidate the pixels cached by BeginDraw. */
+        ID3D11Texture2D *src = 0;
+        ID3D11RenderTargetView *src_rtv = 0;
+        hr = dev->lpVtbl->CreateTexture2D(dev, &td, 0, &src);
+        if (SUCCEEDED(hr))
+            hr = dev->lpVtbl->CreateRenderTargetView(dev, (ID3D11Resource *)src, 0, &src_rtv);
+        report(SUCCEEDED(hr) && src_rtv, "create CopyResource source");
+        if (src_rtv) {
+            ctx->lpVtbl->ClearRenderTargetView(ctx, src_rtv, blue);
+            ctx->lpVtbl->CopyResource(ctx, (ID3D11Resource *)tex, (ID3D11Resource *)src);
+            brush->lpVtbl->SetColor(brush, &c_red);
+            rt->lpVtbl->BeginDraw(rt);
+            rt->lpVtbl->FillRectangle(rt, &r3, (ID2D1Brush *)brush);
+            hr = rt->lpVtbl->EndDraw(rt, 0, 0);
+            UINT32 drawn = read_tex_pixel(dev, ctx, tex, 8, 8);
+            UINT32 copied = read_tex_pixel(dev, ctx, tex, 48, 48);
+            report(SUCCEEDED(hr) && drawn == 0xFFFF0000u && copied == 0xFF0000FFu,
+                   "CopyResource invalidates D2D cache (drawn=%08x copied=%08x)", drawn, copied);
+            src_rtv->lpVtbl->Release(src_rtv);
+        }
+        if (src)
+            src->lpVtbl->Release(src);
+
         brush->lpVtbl->Release(brush);
     }
 

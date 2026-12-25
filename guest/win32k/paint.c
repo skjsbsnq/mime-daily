@@ -155,12 +155,9 @@ void HostPart(WND *w, RECT *part)
     host_pixels(w, part);
 }
 
-/* the 1 pixel border the compositor draws over the visible frame, 0xAARRGGBB, 0 for none. */
-ULONG HostBorderColor(WND *w)
+static ULONG host_border_color_for(WND *w, const FRAME_METRICS *m)
 {
-    FRAME_METRICS m;
-    FrameGetMetrics(w->Style, w->ExStyle, WndFrameDpi(w), &m);
-    if (!m.Border || (w->Style & WS_MAXIMIZE) || FrameClientOnly(w))
+    if (!m->Border || (w->Style & WS_MAXIMIZE) || FrameClientOnly(w))
         return 0;
     BOOLEAN dark = PropGetData(w, PropAtom(L"DwmDarkMode")) != nullptr;
     ULONG color, themed;
@@ -181,6 +178,14 @@ ULONG HostBorderColor(WND *w)
             color = 0xFF000000u | ((custom & 0xFF) << 16) | (custom & 0xFF00) | ((custom >> 16) & 0xFF);
     }
     return color;
+}
+
+/* the 1 pixel border the compositor draws over the visible frame, 0xAARRGGBB, 0 for none. */
+ULONG HostBorderColor(WND *w)
+{
+    FRAME_METRICS m;
+    FrameGetMetrics(w->Style, w->ExStyle, WndFrameDpi(w), &m);
+    return host_border_color_for(w, &m);
 }
 
 void HostConfigure(WND *w, BOOLEAN activate)
@@ -253,15 +258,16 @@ void HostConfigure(WND *w, BOOLEAN activate)
     host_pixels(w, &input);
     c->visible = mime_rect(&vis);
     c->input = mime_rect(&input);
-    c->corner_radius = (uint32_t)WndToPhysical(w, (LONG)corner_radius(w, &m));
-    if (w->Flags & WNDF_ACTIVE_FRAME)
-        c->flags |= MIME_WIN_ACTIVE;
-    c->border_color = HostBorderColor(w);
     if (fullscreen) {
         c->corner_radius = 0;
         c->border_color = 0;
         c->flags &= ~MIME_WIN_SHADOW;
+    } else {
+        c->corner_radius = (uint32_t)WndToPhysical(w, (LONG)corner_radius(w, &m));
+        c->border_color = host_border_color_for(w, &m);
     }
+    if (w->Flags & WNDF_ACTIVE_FRAME)
+        c->flags |= MIME_WIN_ACTIVE;
     RECT drag[MIME_WIN_MAX_DRAG_RECTS];
     c->drag_count = FrameGetDragRects(w, drag, MIME_WIN_MAX_DRAG_RECTS);
     for (ULONG i = 0; i < c->drag_count; i++) {

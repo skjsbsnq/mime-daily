@@ -579,11 +579,8 @@ HRESULT D3dMemoryInit(D3dDevice *device)
 
 /* ------------------------------------------------------------------ the ring */
 
-static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
+static D3dRingChunk *take_completed_ring_chunk(D3dDevice *device, UINT64 completed, VkDeviceSize size)
 {
-    UINT64 completed = D3dCompleted(device);
-    if (device->map_streaming)
-        trim_ring(device, completed, 32ull << 20);
     for (D3dRingChunk **link = &device->ring_chunks; *link; link = &(*link)->next) {
         D3dRingChunk *chunk = *link;
         if (chunk->serial <= completed && chunk->alloc.size >= size) {
@@ -593,6 +590,11 @@ static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
             return chunk;
         }
     }
+    return nullptr;
+}
+
+static D3dRingChunk *alloc_ring_chunk(D3dDevice *device, VkDeviceSize size)
+{
     D3dRingChunk *chunk = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*chunk));
     if (!chunk)
         return nullptr;
@@ -603,34 +605,78 @@ static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
     return chunk;
 }
 
+static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
+{
+    UINT64 completed = D3dCompleted(device);
+    if (device->map_streaming)
+        trim_ring(device, completed, 32ull << 20);
+    D3dRingChunk *chunk = take_completed_ring_chunk(device, completed, size);
+    return chunk ? chunk : alloc_ring_chunk(device, size);
+}
+
 BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
                           D3dRingSlice *out)
 {
     AcquireSRWLockExclusive(&device->ring_lock);
-    D3dRingChunk *chunk = device->ring_current;
-    if (!chunk || D3D_ALIGN(chunk->head, align) + reserved > chunk->alloc.size) {
+    for (;;) {
+        D3dRingChunk *chunk = device->ring_current;
+        if (chunk && D3D_ALIGN(chunk->head, align) + reserved <= chunk->alloc.size) {
+            VkDeviceSize offset = D3D_ALIGN(chunk->head, align);
+            chunk->head = offset + used;
+            chunk->serial = device->next_serial;
+            out->chunk = chunk;
+            out->buffer = chunk->alloc.buffer;
+            out->offset = chunk->alloc.offset + offset;
+            out->chunk_offset = offset;
+            out->mapped = chunk->alloc.mapped + offset;
+            ReleaseSRWLockExclusive(&device->ring_lock);
+            return TRUE;
+        }
         if (chunk) {
             /* reusable once what is recorded now has run. */
             chunk->serial = device->next_serial;
             chunk->next = device->ring_chunks;
             device->ring_chunks = chunk;
+            device->ring_current = nullptr;
         }
-        chunk = device->ring_current = ring_chunk(device, reserved);
-        if (!chunk) {
-            ReleaseSRWLockExclusive(&device->ring_lock);
+        /* Fast reuse using cached completed serial before polling or allocating outside ring_lock. */
+        UINT64 cached = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+        if (device->map_streaming)
+            trim_ring(device, cached, 32ull << 20);
+        D3dRingChunk *ready = take_completed_ring_chunk(device, cached, reserved);
+        if (ready) {
+            device->ring_current = ready;
+            continue;
+        }
+        ReleaseSRWLockExclusive(&device->ring_lock);
+
+        UINT64 completed = D3dCompleted(device);
+        AcquireSRWLockExclusive(&device->ring_lock);
+        if (device->map_streaming)
+            trim_ring(device, completed, 32ull << 20);
+        if (!device->ring_current) {
+            ready = take_completed_ring_chunk(device, completed, reserved);
+            if (ready) {
+                device->ring_current = ready;
+                continue;
+            }
+        } else {
+            continue;
+        }
+        ReleaseSRWLockExclusive(&device->ring_lock);
+
+        D3dRingChunk *fresh = alloc_ring_chunk(device, reserved);
+        if (!fresh)
             return FALSE;
+        AcquireSRWLockExclusive(&device->ring_lock);
+        if (!device->ring_current) {
+            device->ring_current = fresh;
+        } else {
+            fresh->serial = 0;
+            fresh->next = device->ring_chunks;
+            device->ring_chunks = fresh;
         }
     }
-    VkDeviceSize offset = D3D_ALIGN(chunk->head, align);
-    chunk->head = offset + used;
-    chunk->serial = device->next_serial;
-    out->chunk = chunk;
-    out->buffer = chunk->alloc.buffer;
-    out->offset = chunk->alloc.offset + offset;
-    out->chunk_offset = offset;
-    out->mapped = chunk->alloc.mapped + offset;
-    ReleaseSRWLockExclusive(&device->ring_lock);
-    return TRUE;
 }
 
 BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out)
@@ -771,6 +817,7 @@ static D3dCbChunk *cb_chunk(D3dDevice *device)
                     u->buf.mapped = u->buf.alloc.mapped;
                     cb_unlink_locked(u);
                     u->buf.version++;
+                    __atomic_add_fetch(&device->buffer_binding_epoch, 1, __ATOMIC_RELEASE);
                 }
                 u = next_u;
             }

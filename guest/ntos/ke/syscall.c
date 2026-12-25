@@ -35,6 +35,8 @@ static ULONG64 g_wait_ticks[KI_HOLD_REASONS], g_wait_calls[KI_HOLD_REASONS];
 /* called with the lock, once what it was taken for is known. the fifth counter is the wait already told. */
 void KiNoteLockWait(ULONG reason)
 {
+    if (!KiProfileStats)
+        return;
     ULONG64 *stats = KiLockStats[KeGetCurrentPrcb()->Number];
     ULONG64 waited = stats[2] - stats[4];
     if (!waited || stats[2] < stats[4]) {
@@ -51,6 +53,8 @@ void KiNoteLockWait(ULONG reason)
 /* called as the lock is released after being held for longer than KiLongHoldTicks, with the lock still held. */
 void KiNoteLongHold(ULONG64 held)
 {
+    if (!KiProfileStats)
+        return;
     ULONG reason = KiKernelLock[KI_LOCK_REASON];
     if (reason >= KI_HOLD_REASONS)
         reason = 0;
@@ -389,7 +393,8 @@ void KiLeaveFastService(PKTHREAD thread)
     }
     /* the frame may hold the result by now, not the number. */
     KiKernelLock[KI_LOCK_REASON] = thread->FastReason;
-    KiNoteLockWait(thread->FastReason);
+    if (KiProfileStats)
+        KiNoteLockWait(thread->FastReason);
     thread->FastService = FALSE;
     pcr->Prcb.FastServicesLocked++;
     KiEnableInterrupts();
@@ -877,14 +882,18 @@ void KiSystemService(PKTRAP_FRAME frame)
     ULONG table = number >> 12;
     ULONG index = number & 0xFFF;
     ULONG64 result;
-    ULONG64 started = HalReadCounter(), blocked = thread->BlockedTicks;
+    BOOLEAN timing = KiProfileTiming != 0;
+    ULONG64 started = timing ? HalReadCounter() : 0;
+    ULONG64 blocked = timing ? thread->BlockedTicks : 0;
     KiKernelLock[KI_LOCK_REASON] = (table << 12 | index) + 1;
-    KiNoteLockWait((table << 12 | index) + 1);
+    if (KiProfileStats) {
+        KiNoteLockWait((table << 12 | index) + 1);
+        if (table < 2)
+            g_calls[table][index]++;
+    }
     BOOLEAN timeline = g_timeline && table < 2 && !strcmp(PsCurrentProcess()->ImageFileName, KiTimelineImage);
     char tpath[32];
     tpath[0] = 0;
-    if (table < 2)
-        g_calls[table][index]++;
     KI_SERVICE_TABLE *t = table < 2 ? &g_tables[table] : nullptr;
     /* a process with win32k system calls disabled never becomes a gui process and its first call fails, a guess based on the policy's audit only mode. */
     BOOLEAN locked = table == 1 && !thread->Win32Thread &&
@@ -1045,7 +1054,7 @@ void KiSystemService(PKTRAP_FRAME frame)
             memcpy(e->Path, tpath, sizeof(tpath));
         }
     }
-    if (table < 2) {
+    if (KiProfileStats && table < 2) {
         ULONG64 held = HalReadCounter() - started - (thread->BlockedTicks - blocked);
         g_ticks[table][index] += held;
         if (held > g_longest[table][index])

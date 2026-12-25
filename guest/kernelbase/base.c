@@ -84,6 +84,20 @@ PWSTR KbAnsiToWideCp(UINT cp, LPCSTR s)
 {
     if (!s)
         return nullptr;
+    SIZE_T len = strlen(s);
+    if (len < (SIZE_T)0x7FFFFFFEu) {
+        SIZE_T cap = len + 1;
+        PWSTR w = KbAlloc(cap * sizeof(WCHAR));
+        if (!w) {
+            KbSetError(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        if (MultiByteToWideChar(cp, 0, s, (int)cap, w, (int)cap) > 0)
+            return w;
+        KbFree(w);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            return nullptr;
+    }
     int n = MultiByteToWideChar(cp, 0, s, -1, nullptr, 0);
     if (n <= 0)
         return nullptr;

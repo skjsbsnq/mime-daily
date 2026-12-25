@@ -1891,27 +1891,29 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
     /* The I/O manager already stages user reads in a nonpaged buffer.
      * Reuse it only for single transfers entirely in the linear RAM map.
      * Keep the normal IRP, range locks, cache, sync and completion paths. */
-    ULONG64 pa = (ULONG_PTR)user - MIME_KVA_PHYSMAP;
-    if (!write && length <= MIMEFS_CHUNK && !MmVerifyPool &&
-        pa >= HalBootInfo->ram_base && length <= HalBootInfo->ram_size &&
-        pa - HalBootInfo->ram_base <= HalBootInfo->ram_size - length &&
-        (!strcmp((const char *)PsCurrentProcess()->ImageFileName, "victoria3.exe") ||
-         !strcmp((const char *)PsCurrentProcess()->ImageFileName, "hoi4.exe"))) {
-        ULONG64 got = 0;
-        NTSTATUS st = host_status(HalHypercallUnlocked(MIME_HC_FS_READ, fcb->HostHandle, offset,
-                                                      pa, length, 0, 0, &got), FALSE);
-        if (!NT_SUCCESS(st))
-            return complete(irp, st, 0);
-        if (got > length)
-            return complete(irp, STATUS_DATA_ERROR, 0);
-        return complete(irp, got ? STATUS_SUCCESS : STATUS_END_OF_FILE, got);
+    ULONG64 host_handle = __atomic_load_n(&fcb->HostHandle, __ATOMIC_ACQUIRE);
+    if (!write && host_handle && length <= MIMEFS_CHUNK && !MmVerifyPool &&
+        (ULONG_PTR)user >= MIME_KVA_PHYSMAP) {
+        ULONG64 pa = (ULONG_PTR)user - MIME_KVA_PHYSMAP;
+        if (pa >= HalBootInfo->ram_base && length <= HalBootInfo->ram_size &&
+            pa - HalBootInfo->ram_base <= HalBootInfo->ram_size - length) {
+            ULONG64 got = 0;
+            NTSTATUS st = host_status(HalHypercallUnlocked(MIME_HC_FS_READ, host_handle, offset,
+                                                          pa, length, 0, 0, &got), FALSE);
+            if (!NT_SUCCESS(st))
+                return complete(irp, st, 0);
+            if (got > length)
+                return complete(irp, STATUS_DATA_ERROR, 0);
+            return complete(irp, got ? STATUS_SUCCESS : STATUS_END_OF_FILE, got);
+        }
     }
     ULONG capacity = length < MIMEFS_CHUNK ? length : MIMEFS_CHUNK;
     /* Append requests already took mimefs_append. Only shrink the
      * physical staging buffer here, never replay a completed host write. */
     PUCHAR bounce;
     for (;;) {
-        bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, KI_TAG('M', 'f', 'B', 'n'));
+        bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, capacity,
+                                 KI_TAG('M', 'f', 'B', 'n'));
         if (bounce || capacity <= PAGE_SIZE)
             break;
         capacity = write && capacity > (32u << 10) ? (32u << 10) : PAGE_SIZE;

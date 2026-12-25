@@ -22,10 +22,8 @@ static LIST_ENTRY g_threads = {&g_threads, &g_threads};
 
 void *W32Alloc(SIZE_T size)
 {
-    void *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, size ? size : 1, W32K_TAG);
-    if (p)
-        memset(p, 0, size);
-    return p;
+    /* ExAllocatePool2 zeros the allocation unless POOL_FLAG_UNINITIALIZED is set. */
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED, size ? size : 1, W32K_TAG);
 }
 
 void W32Free(void *p)

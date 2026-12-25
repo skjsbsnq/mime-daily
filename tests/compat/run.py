@@ -176,7 +176,7 @@ CASES = {
     "batch8e-io": ["kernel32", "ntdll", "advapi32"],
     "batch8e-esent": ["kernel32", "esent"],
     "batch8d-lazy-blend": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
-    "u3-d3d11-contract": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
+    "u3-d3d11-contract": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47", "d3d12"],
     "u3-d3d12-contract": ["kernel32", "d3d12"],
     "u3-vulkan-contract": ["kernel32", "vulkan-1"],
     "vk-descriptor-pool-ids": ["kernel32", "vulkan-1"],

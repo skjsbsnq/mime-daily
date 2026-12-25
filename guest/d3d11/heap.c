@@ -450,8 +450,11 @@ UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDevi
     ReleaseSRWLockShared(&device->cbv_lock);
 
     UINT soft_cap = D3D_MIN(D3D_MAX(device->heap.capacity[D3D_HEAP_UNIFORM_BUFFER] / 4, 4096u), 65536u);
-    if (current_count >= soft_cap)
-        D3dCbvSweep(device, device->completed, FALSE);
+    if (current_count >= soft_cap) {
+        UINT64 completed = __atomic_load_n(&device->completed, __ATOMIC_RELAXED);
+        if (completed > 8 && completed > __atomic_load_n(&device->cbv_sweep_completed, __ATOMIC_RELAXED))
+            D3dCbvSweep(device, completed, FALSE);
+    }
 
     UINT index = D3dHeapAlloc(device, D3D_HEAP_UNIFORM_BUFFER);
     if (!index)
@@ -523,6 +526,8 @@ void D3dCbvSweep(D3dDevice *device, UINT64 completed, BOOL aggressive)
     if (!cutoff && !aggressive)
         return;
     AcquireSRWLockExclusive(&device->cbv_lock);
+    if (completed > device->cbv_sweep_completed)
+        __atomic_store_n(&device->cbv_sweep_completed, completed, __ATOMIC_RELAXED);
     UINT cap = device->cbv_capacity;
     for (UINT i = 0; i < cap; i++) {
         while (device->cbv[i].buffer && device->cbv[i].last_use != UINT64_MAX &&

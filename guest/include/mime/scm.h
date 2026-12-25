@@ -82,6 +82,7 @@ typedef struct SCM_WRITER {
     UCHAR *Data;
     UINT32 Size, Capacity;
     BOOLEAN Failed;
+    UCHAR Inline[256];
 } SCM_WRITER;
 
 typedef struct SCM_READER {
@@ -96,17 +97,24 @@ typedef struct SCM_READER {
 
 static inline void ScmWriterInit(SCM_WRITER *w, UINT32 code)
 {
-    w->Capacity = 256;
-    w->Data = SCM_ALLOC(w->Capacity);
+    w->Data = w->Inline;
+    w->Capacity = sizeof(w->Inline);
     w->Size = sizeof(SCM_HEADER);
-    w->Failed = w->Data == nullptr;
-    if (w->Data) {
-        SCM_HEADER *h = (SCM_HEADER *)w->Data;
-        h->Magic = SCM_MAGIC;
-        h->Size = sizeof(*h);
-        h->Code = code;
-        h->Flags = 0;
-    }
+    w->Failed = FALSE;
+    SCM_HEADER *h = (SCM_HEADER *)w->Data;
+    h->Magic = SCM_MAGIC;
+    h->Size = sizeof(*h);
+    h->Code = code;
+    h->Flags = 0;
+}
+
+static inline void ScmWriterFree(SCM_WRITER *w)
+{
+    if (w->Data && w->Data != w->Inline)
+        SCM_FREE(w->Data);
+    w->Data = nullptr;
+    w->Size = 0;
+    w->Capacity = 0;
 }
 
 static inline UCHAR *ScmWriterReserve(SCM_WRITER *w, UINT32 bytes)
@@ -121,7 +129,14 @@ static inline UCHAR *ScmWriterReserve(SCM_WRITER *w, UINT32 bytes)
         UINT32 capacity = w->Capacity;
         while (capacity < w->Size + bytes)
             capacity *= 2;
-        UCHAR *grown = SCM_REALLOC(w->Data, capacity);
+        UCHAR *grown;
+        if (w->Data == w->Inline) {
+            grown = SCM_ALLOC(capacity);
+            if (grown)
+                memcpy(grown, w->Inline, w->Size);
+        } else {
+            grown = SCM_REALLOC(w->Data, capacity);
+        }
         if (!grown) {
             w->Failed = TRUE;
             return nullptr;

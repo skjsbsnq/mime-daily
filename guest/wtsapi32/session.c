@@ -197,8 +197,15 @@ static void copy_text(PWSTR out, DWORD chars, PCWSTR text)
 static void session_user(SESSION *s)
 {
     typedef BOOL(WINAPI * GET_USER_NAME)(LPWSTR, LPDWORD);
-    HMODULE advapi = LoadLibraryW(L"advapi32.dll");
-    GET_USER_NAME get = advapi ? (GET_USER_NAME)(void *)GetProcAddress(advapi, "GetUserNameW") : nullptr;
+    static LONG resolved;
+    static GET_USER_NAME cached_get;
+    if (!__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        HMODULE advapi = LoadLibraryW(L"advapi32.dll");
+        GET_USER_NAME fn = advapi ? (GET_USER_NAME)(void *)GetProcAddress(advapi, "GetUserNameW") : nullptr;
+        __atomic_store_n(&cached_get, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    GET_USER_NAME get = __atomic_load_n(&cached_get, __ATOMIC_ACQUIRE);
     WCHAR name[256];
     DWORD n = RTL_NUMBER_OF(name);
     if (get && get(name, &n))
@@ -206,8 +213,6 @@ static void session_user(SESSION *s)
     n = RTL_NUMBER_OF(name);
     if (GetComputerNameW(name, &n))
         copy_text(s->Domain, RTL_NUMBER_OF(s->Domain), name);
-    if (advapi)
-        FreeLibrary(advapi);
 }
 
 /* returns a Win32 error when the session description cannot be filled. */

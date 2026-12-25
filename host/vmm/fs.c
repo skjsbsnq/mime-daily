@@ -424,6 +424,8 @@ static uint64_t alloc_handle(MimeVm *vm, MimeFsHandle *fh)
     return h;
 }
 
+static void free_dir_entries(MimeFsHandle *fh);
+
 static void free_handle(MimeVm *vm, uint64_t h)
 {
     MimeFsHandle *fh = nullptr;
@@ -437,18 +439,27 @@ static void free_handle(MimeVm *vm, uint64_t h)
     if (!fh)
         return;
     pthread_mutex_destroy(&fh->append_lock);
-    if (fh->fd >= 0)
-        close(fh->fd);
-    if (fh->append_tried && fh->append_fd >= 0)
-        close(fh->append_fd);
     if (fh->delete_on_close && fh->host_path) {
         MimeFsStat gone;
         MimeFsTimes times = {};
-        bool known = (fh->is_link ? mime_fs_lstat(fh->host_path, &gone) : mime_fs_stat(fh->host_path, &gone)) == 0;
-        if (known && mime_boot_directory_protected(&gone.st))
+        bool known = (!fh->is_link && fh->fd >= 0) ? (mime_fs_fstat(fh->fd, &gone) == 0)
+                                                   : ((fh->is_link ? mime_fs_lstat(fh->host_path, &gone)
+                                                                   : mime_fs_stat(fh->host_path, &gone)) == 0);
+        int stat_fd = (!fh->is_link && fh->fd >= 0) ? fh->fd : -1;
+        if (known && !mime_boot_directory_protected(&gone.st)) {
+            mime_fs_times(fh->host_path, stat_fd, &gone, &times);
+        } else if (known) {
+            if (fh->fd >= 0)
+                close(fh->fd);
+            if (fh->append_tried && fh->append_fd >= 0)
+                close(fh->append_fd);
             goto released;
+        }
+        if (fh->fd >= 0)
+            close(fh->fd);
+        if (fh->append_tried && fh->append_fd >= 0)
+            close(fh->append_fd);
         if (known) {
-            mime_fs_times(fh->host_path, -1, &gone, &times);
             pthread_mutex_lock(&vm->fs_lock);
             sd_memory_forget(&gone.st);
             pthread_mutex_unlock(&vm->fs_lock);
@@ -461,10 +472,15 @@ static void free_handle(MimeVm *vm, uint64_t h)
             if (gone.st.st_nlink <= 1)
                 mime_fs_times_forget(&gone.st);
         }
+    } else {
+        if (fh->fd >= 0)
+            close(fh->fd);
+        if (fh->append_tried && fh->append_fd >= 0)
+            close(fh->append_fd);
     }
 released:
     free(fh->host_path);
-    free(fh->dir_entries);
+    free_dir_entries(fh);
     free(fh);
 }
 
@@ -907,9 +923,10 @@ static bool missing_game_path(int root_fd, char *path, size_t root_length, MimeF
  */
 static bool fs_open_fast_system(MimeVm *vm, MimeFsOpen *req, uint64_t *status_out)
 {
-    if (req->volume != MIME_FS_VOLUME_SYSTEM || (req->flags & (MIME_FS_OPEN_BY_ID | MIME_FS_OPEN_WRITE)))
+    if (req->volume != MIME_FS_VOLUME_SYSTEM || (req->flags & MIME_FS_OPEN_BY_ID))
         return false;
     bool stat_only = (req->flags & MIME_FS_OPEN_STAT_ONLY) != 0;
+    bool write = (req->flags & MIME_FS_OPEN_WRITE) != 0;
     if (stat_only) {
         if (req->disposition != MIME_FS_DISP_OPEN)
             return false;
@@ -960,18 +977,20 @@ static bool fs_open_fast_system(MimeVm *vm, MimeFsOpen *req, uint64_t *status_ou
     const char *rel = full + root_len + 1;
     bool want_dir = (req->flags & MIME_FS_OPEN_DIRECTORY) != 0;
     bool want_file = (req->flags & MIME_FS_OPEN_NON_DIRECTORY) != 0;
+    if (!stat_only && write && want_dir)
+        return false;
     struct open_how how = {
         .flags = stat_only ? (uint64_t)(O_PATH | O_CLOEXEC | O_NOFOLLOW)
-                           : (uint64_t)(O_RDONLY | O_CLOEXEC | (want_dir ? O_DIRECTORY : 0)),
+                           : (uint64_t)((write ? O_RDWR : O_RDONLY) | O_CLOEXEC | (want_dir ? O_DIRECTORY : 0)),
         .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
     };
 #ifdef O_NOATIME
-    if (!stat_only)
+    if (!stat_only && !write)
         how.flags |= O_NOATIME;
 #endif
     int fd = (int)syscall(SYS_openat2, root_fd, rel, &how, sizeof(how));
 #ifdef O_NOATIME
-    if (fd < 0 && !stat_only && errno == EPERM) {
+    if (fd < 0 && !stat_only && !write && errno == EPERM) {
         how.flags &= ~(uint64_t)O_NOATIME;
         fd = (int)syscall(SYS_openat2, root_fd, rel, &how, sizeof(how));
     }
@@ -1236,20 +1255,26 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
     return MIME_HC_STATUS_OK;
 }
 
-static int dirent_cmp(const void *a, const void *b)
+typedef struct CompactDirEntry {
+    MimeFsInfo info;
+    uint32_t name_chars;
+    uint32_t name_off;
+} CompactDirEntry;
+
+typedef struct CompactDirList {
+    CompactDirEntry *entries;
+    uint16_t *names;
+} CompactDirList;
+
+static void free_dir_entries(MimeFsHandle *fh)
 {
-    const MimeFsDirEntry *x = a, *y = b;
-    uint32_t n = MIME_MIN(x->name_chars, y->name_chars);
-    for (uint32_t i = 0; i < n; i++) {
-        uint16_t cx = x->name[i], cy = y->name[i];
-        if (cx >= 'a' && cx <= 'z')
-            cx -= 32;
-        if (cy >= 'a' && cy <= 'z')
-            cy -= 32;
-        if (cx != cy)
-            return cx < cy ? -1 : 1;
-    }
-    return (int)x->name_chars - (int)y->name_chars;
+    CompactDirList *list = fh->dir_entries;
+    if (!list)
+        return;
+    free(list->entries);
+    free(list->names);
+    free(list);
+    fh->dir_entries = nullptr;
 }
 
 /* A negative result must also be a negative in mimefs. Anything requiring
@@ -1280,6 +1305,63 @@ static bool dir_candidate(const uint16_t *pattern, uint32_t length, const char *
     return p == length;
 }
 
+static int compact_dirent_cmp(const CompactDirEntry *x, const CompactDirEntry *y, const uint16_t *names)
+{
+    const uint16_t *nx = names + x->name_off;
+    const uint16_t *ny = names + y->name_off;
+    uint32_t n = MIME_MIN(x->name_chars, y->name_chars);
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t cx = nx[i], cy = ny[i];
+        if (cx >= 'a' && cx <= 'z')
+            cx -= 32;
+        if (cy >= 'a' && cy <= 'z')
+            cy -= 32;
+        if (cx != cy)
+            return cx < cy ? -1 : 1;
+    }
+    return (int)x->name_chars - (int)y->name_chars;
+}
+
+static void sort_compact_dirents(CompactDirEntry *a, uint32_t n, const uint16_t *names)
+{
+    if (n <= 1)
+        return;
+    /* in-place heapsort: O(n log n) worst-case, zero globals, moves 80B entries instead of 592B. */
+    for (uint32_t start = n / 2; start-- > 0;) {
+        uint32_t root = start;
+        CompactDirEntry val = a[root];
+        for (;;) {
+            uint32_t child = root * 2 + 1;
+            if (child >= n)
+                break;
+            if (child + 1 < n && compact_dirent_cmp(&a[child], &a[child + 1], names) < 0)
+                child++;
+            if (compact_dirent_cmp(&val, &a[child], names) >= 0)
+                break;
+            a[root] = a[child];
+            root = child;
+        }
+        a[root] = val;
+    }
+    for (uint32_t end = n; --end > 0;) {
+        CompactDirEntry val = a[end];
+        a[end] = a[0];
+        uint32_t root = 0;
+        for (;;) {
+            uint32_t child = root * 2 + 1;
+            if (child >= end)
+                break;
+            if (child + 1 < end && compact_dirent_cmp(&a[child], &a[child + 1], names) < 0)
+                child++;
+            if (compact_dirent_cmp(&val, &a[child], names) >= 0)
+                break;
+            a[root] = a[child];
+            root = child;
+        }
+        a[root] = val;
+    }
+}
+
 static void load_dir(MimeFsHandle *fh, const uint16_t *pattern, uint32_t length)
 {
     for (uint32_t i = 0; i < length; i++) {
@@ -1294,7 +1376,9 @@ static void load_dir(MimeFsHandle *fh, const uint16_t *pattern, uint32_t length)
         return;
     int dfd = dirfd(dir);
     uint32_t capacity = 64;
-    MimeFsDirEntry *entries = mime_xmalloc(capacity * sizeof(MimeFsDirEntry));
+    CompactDirEntry *entries = mime_xmalloc(capacity * sizeof(CompactDirEntry));
+    uint32_t names_cap = 2048, names_used = 0;
+    uint16_t *names = mime_xmalloc(names_cap * sizeof(uint16_t));
     uint32_t count = 0;
     struct dirent *e;
     while ((e = readdir(dir))) {
@@ -1315,17 +1399,32 @@ static void load_dir(MimeFsHandle *fh, const uint16_t *pattern, uint32_t length)
         mime_path_join(full, sizeof(full), fh->host_path, e->d_name);
         if (count == capacity) {
             capacity *= 2;
-            entries = mime_xrealloc(entries, capacity * sizeof(MimeFsDirEntry));
+            entries = mime_xrealloc(entries, capacity * sizeof(CompactDirEntry));
         }
-        MimeFsDirEntry *de = &entries[count++];
-        memset(de, 0, sizeof(*de));
+        uint16_t tmp_name[256];
+        uint32_t nchars = (uint32_t)mime_utf8_to_utf16(tmp_name, MIME_ARRAY_COUNT(tmp_name), e->d_name);
+        if (names_used + nchars > names_cap) {
+            while (names_used + nchars > names_cap)
+                names_cap *= 2;
+            names = mime_xrealloc(names, names_cap * sizeof(uint16_t));
+        }
+        CompactDirEntry *de = &entries[count++];
+        memset(&de->info, 0, sizeof(de->info));
         fill_info(&st, full, -1, e->d_name, &de->info);
-        de->name_chars = (uint32_t)mime_utf8_to_utf16(de->name, MIME_ARRAY_COUNT(de->name), e->d_name);
+        de->name_chars = nchars;
+        de->name_off = names_used;
+        if (nchars) {
+            memcpy(names + names_used, tmp_name, nchars * sizeof(uint16_t));
+            names_used += nchars;
+        }
     }
     closedir(dir);
     if (count > 1)
-        qsort(entries, count, sizeof(MimeFsDirEntry), dirent_cmp);
-    fh->dir_entries = entries;
+        sort_compact_dirents(entries, count, names);
+    CompactDirList *list = mime_xmalloc(sizeof(*list));
+    list->entries = entries;
+    list->names = names;
+    fh->dir_entries = list;
     fh->dir_count = count;
 }
 
@@ -1394,8 +1493,8 @@ static void sd_memory_set(const struct stat *st, const void *data, uint32_t leng
     m->length = length;
 }
 
-/* returns the stored descriptor length, 0 if absent, and bytes if they fit. */
-static ssize_t sd_read_path(const char *path, bool memory_only, void *buf, size_t capacity)
+/* returns the stored descriptor length, 0 if absent, and bytes if they fit. runs syscalls without fs_lock. */
+static ssize_t sd_read_path_unlocked(MimeVm *vm, const char *path, bool memory_only, void *buf, size_t capacity)
 {
     if (!memory_only) {
         ssize_t n = sd_get_attribute(path, buf, capacity);
@@ -1408,17 +1507,21 @@ static ssize_t sd_read_path(const char *path, bool memory_only, void *buf, size_
         }
     }
     /* only descriptors that could not be persisted need table entries. */
-    if (!g_sd_memory_count)
+    if (!__atomic_load_n(&g_sd_memory_count, __ATOMIC_ACQUIRE))
         return 0;
     struct stat st;
     if (lstat(path, &st) != 0)
         return 0;
+    pthread_mutex_lock(&vm->fs_lock);
     SdMemory *m = sd_memory_find(&st);
-    if (!m)
-        return 0;
-    if (m->length <= capacity)
-        memcpy(buf, m->data, m->length);
-    return m->length;
+    ssize_t len = 0;
+    if (m) {
+        len = (ssize_t)m->length;
+        if (m->length <= capacity)
+            memcpy(buf, m->data, m->length);
+    }
+    pthread_mutex_unlock(&vm->fs_lock);
+    return len;
 }
 
 /*
@@ -1457,6 +1560,7 @@ static void sd_note_empty(const char *path, size_t length)
 /*
  * finds the closest descriptor from the file up to the volume root. the result packs ancestor distance in the
  * high half and descriptor length in the low half; length 0 means absent.
+ * runs without vm->fs_lock held so lgetxattr/lstat syscalls do not serialize other threads' opens.
  */
 static uint64_t sd_nearest(MimeVm *vm, uint32_t volume, const char *host_path, void *buf, uint64_t capacity, uint64_t up,
                            uint64_t *result)
@@ -1479,13 +1583,31 @@ static uint64_t sd_nearest(MimeVm *vm, uint32_t volume, const char *host_path, v
         size_t length = strlen(path);
         /* cache absent file and directory descriptors until a descriptor or name changes. */
         bool above = system;
-        ssize_t n = above && sd_known_empty(path, length) ? 0 : sd_read_path(path, !system, buf ? buf : scratch, buf ? capacity : 0);
-        if (n > 0) {
-            *result = (distance << 32) | (uint64_t)n;
-            return (uint64_t)n > capacity ? MIME_HC_STATUS_NO_MEMORY : MIME_HC_STATUS_OK;
+        bool known_empty = false;
+        uint32_t gen = 0;
+        if (above) {
+            pthread_mutex_lock(&vm->fs_lock);
+            gen = g_sd_generation;
+            known_empty = sd_known_empty(path, length);
+            pthread_mutex_unlock(&vm->fs_lock);
         }
-        if (above && n == 0)
-            sd_note_empty(path, length);
+        ssize_t n = 0;
+        if (!known_empty) {
+            n = sd_read_path_unlocked(vm, path, !system, buf ? buf : scratch, buf ? capacity : 0);
+            if (n > 0) {
+                *result = (distance << 32) | (uint64_t)n;
+                return (uint64_t)n > capacity ? MIME_HC_STATUS_NO_MEMORY : MIME_HC_STATUS_OK;
+            }
+            if (above && n == 0) {
+                pthread_mutex_lock(&vm->fs_lock);
+                bool stale = g_sd_generation != gen;
+                if (!stale)
+                    sd_note_empty(path, length);
+                pthread_mutex_unlock(&vm->fs_lock);
+                if (stale)
+                    continue;
+            }
+        }
         if (!system || length <= root)
             break;
         char *slash = strrchr(path, '/');
@@ -1507,9 +1629,7 @@ static void open_fill_sd(MimeVm *vm, MimeFsOpen *req, const char *path)
     if (!(req->flags & MIME_FS_OPEN_WANT_SD))
         return;
     uint64_t result = 0;
-    pthread_mutex_lock(&vm->fs_lock);
     uint64_t status = sd_nearest(vm, req->volume, path, req->sd_data, sizeof(req->sd_data), 0, &result);
-    pthread_mutex_unlock(&vm->fs_lock);
     req->sd_status = (uint32_t)status;
     req->sd_length = (uint32_t)result;
     req->sd_distance = (uint32_t)(result >> 32);
@@ -1520,31 +1640,57 @@ static uint64_t fs_get_sd(MimeVm *vm, MimeFsHandle *fh, uint64_t pa, uint64_t ca
     void *buf = capacity ? mime_vm_phys(vm, pa, capacity) : NULL;
     if (capacity && !buf)
         return MIME_HC_STATUS_INVALID;
-    return sd_nearest(vm, fh->volume, fh->host_path, buf, capacity, up, result);
+    char path[MIME_PATH_MAX];
+    pthread_mutex_lock(&vm->fs_lock);
+    mime_strlcpy(path, fh->host_path, sizeof(path));
+    uint32_t volume = fh->volume;
+    pthread_mutex_unlock(&vm->fs_lock);
+    return sd_nearest(vm, volume, path, buf, capacity, up, result);
 }
 
 static uint64_t fs_set_sd(MimeVm *vm, MimeFsHandle *fh, uint64_t pa, uint64_t length)
 {
-    g_sd_generation++;
     const void *buf = length ? mime_vm_phys(vm, pa, length) : NULL;
     if (length > SD_MAX_BYTES || (length && !buf))
         return MIME_HC_STATUS_INVALID;
+    char path[MIME_PATH_MAX];
+    pthread_mutex_lock(&vm->fs_lock);
+    g_sd_generation++;
+    mime_strlcpy(path, fh->host_path, sizeof(path));
+    uint32_t volume = fh->volume;
+    pthread_mutex_unlock(&vm->fs_lock);
+
+    mime_fswatch_self(path, MIME_FSWATCH_MODIFY);
+    uint64_t status = MIME_HC_STATUS_OK;
     struct stat st;
-    if (lstat(fh->host_path, &st) != 0)
-        return errno_status(errno);
-    if (fh->volume == MIME_FS_VOLUME_SYSTEM) {
+    if (lstat(path, &st) != 0) {
+        status = errno_status(errno);
+    } else if (volume == MIME_FS_VOLUME_SYSTEM) {
         if (!length) {
-            sd_remove_attribute(fh->host_path);
+            sd_remove_attribute(path);
+            pthread_mutex_lock(&vm->fs_lock);
+            g_sd_generation++;
             sd_memory_forget(&st);
-            return MIME_HC_STATUS_OK;
-        }
-        if (sd_set_attribute(fh->host_path, buf, length) == 0) {
+            pthread_mutex_unlock(&vm->fs_lock);
+        } else if (sd_set_attribute(path, buf, length) == 0) {
+            pthread_mutex_lock(&vm->fs_lock);
+            g_sd_generation++;
             sd_memory_forget(&st);
-            return MIME_HC_STATUS_OK;
+            pthread_mutex_unlock(&vm->fs_lock);
+        } else {
+            pthread_mutex_lock(&vm->fs_lock);
+            g_sd_generation++;
+            sd_memory_set(&st, buf, (uint32_t)length);
+            pthread_mutex_unlock(&vm->fs_lock);
         }
+    } else {
+        pthread_mutex_lock(&vm->fs_lock);
+        g_sd_generation++;
+        sd_memory_set(&st, buf, (uint32_t)length);
+        pthread_mutex_unlock(&vm->fs_lock);
     }
-    sd_memory_set(&st, buf, (uint32_t)length);
-    return MIME_HC_STATUS_OK;
+    mime_fswatch_self(path, MIME_FSWATCH_MODIFY);
+    return status;
 }
 
 /* the entry of a directory that has the name in other letters, with its spelling in found. */
@@ -1972,8 +2118,7 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             break;
         }
         if (a[2] == 0 || !fh->dir_loaded) {
-            free(fh->dir_entries);
-            fh->dir_entries = nullptr;
+            free_dir_entries(fh);
             fh->dir_count = 0;
             uint16_t filter[260];
             uint32_t len = a[5] && a[6] <= MIME_ARRAY_COUNT(filter) ? (uint32_t)a[6] : 0;
@@ -1985,14 +2130,19 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         }
         uint64_t n = 0;
         if (fh->dir_entries) {
+            CompactDirList *list = fh->dir_entries;
             while (n < want && a[2] + n < fh->dir_count) {
-                de[n] = ((MimeFsDirEntry *)fh->dir_entries)[a[2] + n];
+                const CompactDirEntry *e = &list->entries[a[2] + n];
+                MimeFsDirEntry *out = &de[n];
+                memset(out, 0, sizeof(*out));
+                out->info = e->info;
+                out->name_chars = e->name_chars;
+                if (e->name_chars)
+                    memcpy(out->name, list->names + e->name_off, e->name_chars * sizeof(uint16_t));
                 n++;
             }
-            if (a[2] + n >= fh->dir_count) {
-                free(fh->dir_entries);
-                fh->dir_entries = nullptr;
-            }
+            if (a[2] + n >= fh->dir_count)
+                free_dir_entries(fh);
         }
         regs[1] = n;
         break;
@@ -2048,20 +2198,12 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         break;
     case MIME_HC_FS_GET_SD: {
         MimeFsHandle *fh = get_handle(vm, a[1]);
-        pthread_mutex_lock(&vm->fs_lock);
         status = fh ? fs_get_sd(vm, fh, a[2], a[3], a[4], &regs[1]) : MIME_HC_STATUS_INVALID;
-        pthread_mutex_unlock(&vm->fs_lock);
         break;
     }
     case MIME_HC_FS_SET_SD: {
         MimeFsHandle *fh = get_handle(vm, a[1]);
-        pthread_mutex_lock(&vm->fs_lock);
-        if (fh)
-            mime_fswatch_self(fh->host_path, MIME_FSWATCH_MODIFY);
         status = fh ? fs_set_sd(vm, fh, a[2], a[3]) : MIME_HC_STATUS_INVALID;
-        if (fh)
-            mime_fswatch_self(fh->host_path, MIME_FSWATCH_MODIFY);
-        pthread_mutex_unlock(&vm->fs_lock);
         break;
     }
     case MIME_HC_FS_DELETE: {

@@ -1613,11 +1613,12 @@ static void flush_buffer_copy_ranges(D12CommandList *list)
   queue_mem_barrier(
     list,
     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
     VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
   );
   flush_barriers_only(list);
+  list->copy_range_count = 0;
 }
 
 static void track_buffer_copy_read(

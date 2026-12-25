@@ -116,6 +116,11 @@ HRESULT D3dCtxMap(D3dContext *c, ID3D11Resource *resource, UINT sub, D3D11_MAP t
     }
     if (FAILED(hr = wait_idle(c, r, flags)))
         return hr;
+    /* A read-only Map can confirm a GPU snapshot without touching its data. */
+    if (c->clear_readback.id == r->id && type == D3D11_MAP_READ &&
+        r->last_use <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE) &&
+        c->clear_readback.write_serial == InterlockedCompareExchange64(&r->write_serial, 0, 0))
+        c->clear_readback.mapped = TRUE;
     if (r->usage == D3D11_USAGE_DYNAMIC)
         r->tex.dirty++;
     if (mapped) {
@@ -134,6 +139,13 @@ void D3dCtxUnmap(D3dContext *c, ID3D11Resource *resource, UINT sub)
         if (r && c->type != D3D11_DEVICE_CONTEXT_DEFERRED && r->buf.map_count)
             r->buf.map_count--;
         return;
+    }
+    /* Read-only Unmap bumps the serial too. Preserve only the snapshot
+     * confirmed by Map, never one superseded by another write. */
+    if (c->clear_readback.id == r->id && c->clear_readback.mapped) {
+        c->clear_readback.mapped = FALSE;
+        c->clear_readback.ready = TRUE;
+        c->clear_readback.write_serial++;
     }
     D3dResourceMarkWritten(r);
     if (r->usage != D3D11_USAGE_DYNAMIC)
@@ -410,6 +422,94 @@ static void copy_planar(D3dContext *c, D3dResource *dst, UINT dst_sub, D3dResour
     D3dResourceMarkWritten(dst);
 }
 
+/* A queued clear describes the entire source without reading the image. Only
+ * consider small, tightly packed, idle readback buffers in coherent memory.
+ * Larger transfers stay asynchronous on the GPU. */
+static BOOL pending_readback(D3dContext *c, D3dResource *dst, D3dResource *src, VkClearColorValue *color)
+{
+    D3dDevice *device = c->child.device;
+    if (dst->usage != D3D11_USAGE_STAGING || dst->cpu_access != D3D11_CPU_ACCESS_READ ||
+        src->usage != D3D11_USAGE_DEFAULT || src->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+        dst->dimension != src->dimension || src->tex.format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        dst->tex.format != src->tex.format || src->tex.samples != 1 || dst->tex.samples != 1 ||
+        src->tex.layers != 1 || dst->tex.layers != 1 || src->tex.mips != 1 || dst->tex.mips != 1 ||
+        dst->tex.width != src->tex.width || dst->tex.height != src->tex.height ||
+        src->misc || dst->misc || src->swapchain || src->share_blob || dst->share_blob ||
+        src->child.device != device || dst->child.device != device || device->removed != S_OK ||
+        c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE || c->predicate || c->query_count ||
+        !dst->tex.staging.mapped || dst->last_use > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE))
+        return FALSE;
+    UINT64 pixels = (UINT64)dst->tex.width * dst->tex.height;
+    if (!pixels || pixels > (256u << 10) / sizeof(UINT) || pixels * sizeof(UINT) > dst->tex.staging.size ||
+        dst->tex.sub_offset[0] || dst->tex.sub_row_pitch[0] != dst->tex.width * sizeof(UINT))
+        return FALSE;
+    /* A CPU snapshot must not pass a queued Wait. Once submitted the wait
+     * leaves fence_waits, but the device timeline can still be behind. */
+    AcquireSRWLockShared(device->queue_lock);
+    BOOL idle = !device->fence_wait_count &&
+                device->next_serial - 1 <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+    ReleaseSRWLockShared(device->queue_lock);
+    if (!idle)
+        return FALSE;
+    for (UINT i = 0; i < c->pending_clear_count; i++) {
+        const struct D3dPendingClear *pc = &c->pending_clears[i];
+        const D3dView *v = pc->view;
+        if (v->resource == src && v->kind == D3D_VIEW_RTV && v->format == VK_FORMAT_R8G8B8A8_UNORM &&
+            pc->aspects == VK_IMAGE_ASPECT_COLOR_BIT && v->extent.width == src->tex.width &&
+            v->extent.height == src->tex.height && !v->range.baseMipLevel && !v->range.baseArrayLayer &&
+            v->range.levelCount == 1 && v->range.layerCount == 1) {
+            *color = pc->value.color;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Keep the original per-row GPU regions, including gaps between rows.
+ * Up to 16 fit the host's stack decoder in MVK_OP_vkCmdCopyBuffer.
+ * Retain separate commands for aliases or unlike layouts. */
+static void copy_staging(D3dVk *vk, VkCommandBuffer cmd, D3dResource *dst, UINT dst_sub, VkOffset3D dst_at,
+                         D3dResource *src, UINT src_sub, VkOffset3D src_at, VkExtent3D extent)
+{
+    const D3dFormat *f = src->tex.fmt;
+    UINT rows = (extent.height + f->block - 1) / f->block;
+    UINT row = (extent.width + f->block - 1) / f->block * f->block_bytes;
+    const D3dAllocation *s = &src->tex.staging, *d = &dst->tex.staging;
+    BOOL separate = s->buffer != d->buffer ||
+                    (s->offset <= d->offset ? d->offset - s->offset >= s->size : s->offset - d->offset >= d->size);
+    if (separate && src->tex.format == dst->tex.format) {
+        VkDeviceSize from = staging_copy(src, src_sub, src_at).bufferOffset;
+        VkDeviceSize to = staging_copy(dst, dst_sub, dst_at).bufferOffset;
+        UINT sp = src->tex.sub_row_pitch[src_sub], dp = dst->tex.sub_row_pitch[dst_sub];
+        UINT ss = src->tex.sub_slice_pitch[src_sub], ds = dst->tex.sub_slice_pitch[dst_sub];
+        VkBufferCopy copies[16];
+        UINT n = 0;
+        for (UINT z = 0; z < extent.depth; z++) {
+            for (UINT y = 0; y < rows; y++) {
+                copies[n++] = (VkBufferCopy){from + (VkDeviceSize)y * sp, to + (VkDeviceSize)y * dp, row};
+                if (n == RTL_NUMBER_OF(copies)) {
+                    vk->vkCmdCopyBuffer(cmd, s->buffer, d->buffer, n, copies);
+                    n = 0;
+                }
+            }
+            from += ss;
+            to += ds;
+        }
+        if (n)
+            vk->vkCmdCopyBuffer(cmd, s->buffer, d->buffer, n, copies);
+        return;
+    }
+
+    for (UINT z = 0; z < extent.depth; z++)
+        for (UINT y = 0; y < rows; y++) {
+            VkOffset3D a = {src_at.x, src_at.y + y * f->block, src_at.z + z};
+            VkOffset3D b = {dst_at.x, dst_at.y + y * f->block, dst_at.z + z};
+            VkBufferCopy copy = {staging_copy(src, src_sub, a).bufferOffset,
+                                 staging_copy(dst, dst_sub, b).bufferOffset, row};
+            vk->vkCmdCopyBuffer(cmd, s->buffer, d->buffer, 1, &copy);
+        }
+}
+
 static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, UINT y, UINT z, D3dResource *src,
                          UINT src_sub, const D3D11_BOX *box)
 {
@@ -437,6 +537,42 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
     extent.depth = D3D_MIN(extent.depth, de.depth - D3D_MIN(z, de.depth));
     if (!extent.width || !extent.height || !extent.depth)
         return;
+    VkClearColorValue color;
+    BOOL readback = c->pending_clear_count && !box && !x && !y && !z && !src_sub && !dst_sub &&
+                    pending_readback(c, dst, src, &color);
+    if (readback) {
+        /* Repeating a clear into the same idle snapshot requires no transfer.
+         * Keep the original GPU conversion until a different color needs it. */
+        if (c->clear_readback.ready && c->clear_readback.id == dst->id &&
+            c->clear_readback.write_serial == InterlockedCompareExchange64(&dst->write_serial, 0, 0)) {
+            if (!memcmp(&c->clear_readback.color, &color, sizeof(color))) {
+                D3dResourceMarkWritten(dst);
+                c->clear_readback.write_serial++;
+                return;
+            }
+            if (c->clear_readback.learn) {
+                UINT i = c->clear_pixel_next;
+                c->clear_pixels[i].color = c->clear_readback.color;
+                memcpy(&c->clear_pixels[i].pixel, dst->tex.staging.mapped, sizeof(UINT));
+                c->clear_pixel_next = (i + 1) % ARRAYSIZE(c->clear_pixels);
+                if (c->clear_pixel_count < ARRAYSIZE(c->clear_pixels))
+                    c->clear_pixel_count++;
+            }
+        }
+        for (UINT i = 0; i < c->clear_pixel_count; i++) {
+            if (memcmp(&c->clear_pixels[i].color, &color, sizeof(color)))
+                continue;
+            /* Keep the source clear queued for subsequent draws or GPU copies. */
+            UINT *out = (UINT *)dst->tex.staging.mapped;
+            UINT pixel = c->clear_pixels[i].pixel;
+            for (UINT j = 0; j < dst->tex.width * dst->tex.height; j++)
+                out[j] = pixel;
+            D3dResourceMarkWritten(dst);
+            c->clear_readback = (typeof(c->clear_readback)){
+                .id = dst->id, .write_serial = InterlockedCompareExchange64(&dst->write_serial, 0, 0), .color = color};
+            return;
+        }
+    }
     BOOL whole = dst != src && dst->backing_image && extent.width == dst->tex.width &&
                  extent.height == dst->tex.height && extent.depth == dst->tex.depth;
     VkCommandBuffer cmd = D3dContextOverwriteCommands(c, whole ? dst : nullptr);
@@ -468,24 +604,17 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
         copy.imageExtent = extent;
         vk->vkCmdCopyBufferToImage(cmd, src->tex.staging.buffer, dst->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
     } else {
-        /* staging to staging: row by row. */
-        const D3dFormat *f = src->tex.fmt;
-        UINT rows = (extent.height + f->block - 1) / f->block;
-        UINT row = (extent.width + f->block - 1) / f->block * f->block_bytes;
-        for (UINT zz = 0; zz < extent.depth; zz++)
-            for (UINT yy = 0; yy < rows; yy++) {
-                VkBufferImageCopy s = staging_copy(src, src_sub, (VkOffset3D){src_at.x, src_at.y + yy * f->block,
-                                                                               src_at.z + zz});
-                VkBufferImageCopy d = staging_copy(dst, dst_sub, (VkOffset3D){dst_at.x, dst_at.y + yy * f->block,
-                                                                               dst_at.z + zz});
-                VkBufferCopy copy = {s.bufferOffset, d.bufferOffset, row};
-                vk->vkCmdCopyBuffer(cmd, src->tex.staging.buffer, dst->tex.staging.buffer, 1, &copy);
-            }
+        copy_staging(vk, cmd, dst, dst_sub, dst_at, src, src_sub, src_at, extent);
     }
     D3dContextMarkTransfer(c, src, dst, dst_sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, src);
     D3dContextUse(c, dst);
     D3dResourceMarkWritten(dst);
+    if (readback) {
+        c->clear_readback = (typeof(c->clear_readback)){
+            .id = dst->id, .write_serial = InterlockedCompareExchange64(&dst->write_serial, 0, 0),
+            .color = color, .learn = TRUE};
+    }
 }
 
 static void copy_buffer(D3dContext *c, D3dResource *dst, UINT x, D3dResource *src, const D3D11_BOX *box)
@@ -533,6 +662,30 @@ void D3dCtxCopySubresourceRegion(D3dContext *c, ID3D11Resource *dst, UINT dst_su
         copy_texture(c, d, dst_sub, x, y, z, s, src_sub, box);
 }
 
+static VkClearColorValue clear_color(const D3dView *view, const FLOAT color[4]);
+static void clear_attachment(D3dContext *c, D3dView *view, const VkClearValue *value, VkImageAspectFlags aspects,
+                             const D3D11_RECT *rects, UINT rect_count);
+
+void D3dCtxClearRenderTargetView(D3dContext *c, ID3D11RenderTargetView *iface, const FLOAT color[4])
+{
+    D3dView *view = D3dViewFrom(iface, D3D_VIEW_RTV);
+    if (!view || !color)
+        return;
+    VkClearValue value;
+    if (view->desc.rtv.Format == DXGI_FORMAT_R8G8B8A8_UNORM && !c->rendering &&
+        c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        /* A whole RGBA8 view outside a pass needs neither format conversion
+         * nor a scan of the bound attachments. */
+        memcpy(value.color.float32, color, sizeof(value.color.float32));
+        if (D3dContextQueueClear(c, view, VK_IMAGE_ASPECT_COLOR_BIT, &value)) {
+            D3dResourceMarkWritten(view->resource);
+            return;
+        }
+    }
+    value.color = clear_color(view, color);
+    clear_attachment(c, view, &value, VK_IMAGE_ASPECT_COLOR_BIT, nullptr, 0);
+}
+
 void D3dCtxCopyResource(D3dContext *c, ID3D11Resource *dst, ID3D11Resource *src)
 {
     D3dResource *d = D3dResourceFrom(dst), *s = D3dResourceFrom(src);
@@ -563,6 +716,7 @@ void D3dCtxCopyResource(D3dContext *c, ID3D11Resource *dst, ID3D11Resource *src)
         D3dContextMarkTransfer(c, s, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
         D3dContextUse(c, s);
         D3dContextUse(c, d);
+        D3dResourceMarkWritten(d);
         return;
     }
     UINT count = D3D_MIN(D3dSubresourceCount(d), D3dSubresourceCount(s));
@@ -696,16 +850,6 @@ static void clear_attachment(D3dContext *c, D3dView *view, const VkClearValue *v
     vk->vkCmdEndRendering(cmd);
     D3dContextCleared(c, view);
     D3dContextUse(c, view->resource);
-}
-
-void D3dCtxClearRenderTargetView(D3dContext *c, ID3D11RenderTargetView *iface, const FLOAT color[4])
-{
-    D3dView *view = D3dViewFrom(iface, D3D_VIEW_RTV);
-    if (!view || !color)
-        return;
-    VkClearValue value;
-    value.color = clear_color(view, color);
-    clear_attachment(c, view, &value, VK_IMAGE_ASPECT_COLOR_BIT, nullptr, 0);
 }
 
 void D3dCtxClearDepthStencilView(D3dContext *c, ID3D11DepthStencilView *iface, UINT flags, FLOAT depth,

@@ -33,9 +33,12 @@
 
 #define DIR_NAMES_SLOTS 512
 #define DIR_NAMES_MAX_DIRECTORY 200000u /* names in one directory. */
-#define DIR_NAMES_MAX_TOTAL 2000000u    /* names in all. */
+#define DIR_NAMES_MAX_TOTAL 262144u     /* names in all (~15 MiB cap for bounded host RSS). */
 #define DIR_NAMES_SETTLE_NS 100000000ll
 #define DIR_ARENA_CHUNK 16384u
+#define DIR_ID_BUCKETS 1024u
+#define DIR_WD_BUCKETS 1024u
+#define DIR_SLOT_NONE 0xFFFFu
 
 typedef struct DirName {
     struct DirName *next;
@@ -60,15 +63,249 @@ typedef struct DirNames {
     DirArena *arena;
     uint32_t buckets, count, dead;
     uint64_t stamp; /* of the last use, the oldest slot is replaced. */
+    uint16_t lru_prev, lru_next;
+    uint16_t wd_prev, wd_next;
+    bool in_id;
+    bool in_wd;
+    int wd_key;
 } DirNames;
 
+typedef struct DirIdEntry {
+    dev_t dev;
+    ino_t ino;
+    uint16_t slot;
+    uint8_t state; /* 0 = empty, 1 = live */
+} DirIdEntry;
+
+typedef struct DirWdEntry {
+    int wd;
+    uint16_t head;
+    uint16_t count;
+    uint8_t state; /* 0 = empty, 1 = live */
+} DirWdEntry;
+
 static DirNames g_slots[DIR_NAMES_SLOTS];
+static DirIdEntry g_id_index[DIR_ID_BUCKETS];
+static DirWdEntry g_wd_index[DIR_WD_BUCKETS];
+static uint16_t g_lru_head = DIR_SLOT_NONE;
+static uint16_t g_lru_tail = DIR_SLOT_NONE;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_clock;
 static uint32_t g_total; /* names in all the slots. */
 #ifdef __linux__
 static int g_inotify = -2; /* -2 not made yet, -1 refused. */
 #endif
+
+static inline uint32_t id_bucket(dev_t dev, ino_t ino)
+{
+    uint64_t h = ((uint64_t)dev * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)ino * 0xC2B2AE3D27D4EB4Full);
+    return (uint32_t)(h ^ (h >> 32)) & (DIR_ID_BUCKETS - 1);
+}
+
+static inline uint32_t wd_bucket(int wd)
+{
+    uint32_t h = (uint32_t)wd * 2654435761u;
+    return (h ^ (h >> 16)) & (DIR_WD_BUCKETS - 1);
+}
+
+static uint16_t slot_index(const DirNames *d)
+{
+    return (uint16_t)(d - g_slots);
+}
+
+static void lru_unlink(uint16_t idx)
+{
+    DirNames *d = &g_slots[idx];
+    if (d->lru_prev != DIR_SLOT_NONE)
+        g_slots[d->lru_prev].lru_next = d->lru_next;
+    else if (g_lru_head == idx)
+        g_lru_head = d->lru_next;
+    if (d->lru_next != DIR_SLOT_NONE)
+        g_slots[d->lru_next].lru_prev = d->lru_prev;
+    else if (g_lru_tail == idx)
+        g_lru_tail = d->lru_prev;
+    d->lru_prev = d->lru_next = DIR_SLOT_NONE;
+}
+
+static void lru_push_head(uint16_t idx)
+{
+    DirNames *d = &g_slots[idx];
+    d->lru_prev = DIR_SLOT_NONE;
+    d->lru_next = g_lru_head;
+    if (g_lru_head != DIR_SLOT_NONE)
+        g_slots[g_lru_head].lru_prev = idx;
+    else
+        g_lru_tail = idx;
+    g_lru_head = idx;
+}
+
+static void lru_touch(uint16_t idx)
+{
+    if (g_lru_head == idx)
+        return;
+    lru_unlink(idx);
+    lru_push_head(idx);
+}
+
+static void id_insert(uint16_t idx)
+{
+    DirNames *d = &g_slots[idx];
+    uint32_t b = id_bucket(d->dev, d->ino);
+    for (uint32_t step = 0; step < DIR_ID_BUCKETS; step++) {
+        uint32_t pos = (b + step) & (DIR_ID_BUCKETS - 1);
+        if (!g_id_index[pos].state) {
+            g_id_index[pos] = (DirIdEntry){.dev = d->dev, .ino = d->ino, .slot = idx, .state = 1};
+            d->in_id = true;
+            return;
+        }
+    }
+}
+
+static void id_remove(uint16_t idx)
+{
+    DirNames *d = &g_slots[idx];
+    if (!d->in_id)
+        return;
+    uint32_t b = id_bucket(d->dev, d->ino);
+    for (uint32_t step = 0; step < DIR_ID_BUCKETS; step++) {
+        uint32_t pos = (b + step) & (DIR_ID_BUCKETS - 1);
+        if (!g_id_index[pos].state)
+            break;
+        if (g_id_index[pos].slot == idx) {
+            /* backward-shift deletion to avoid tombstones. */
+            uint32_t hole = pos;
+            for (uint32_t next = (hole + 1) & (DIR_ID_BUCKETS - 1); g_id_index[next].state;
+                 next = (next + 1) & (DIR_ID_BUCKETS - 1)) {
+                uint32_t home = id_bucket(g_id_index[next].dev, g_id_index[next].ino);
+                uint32_t dist_next = (next - home) & (DIR_ID_BUCKETS - 1);
+                uint32_t dist_hole = (hole - home) & (DIR_ID_BUCKETS - 1);
+                if (dist_hole < dist_next) {
+                    g_id_index[hole] = g_id_index[next];
+                    hole = next;
+                }
+            }
+            g_id_index[hole].state = 0;
+            d->in_id = false;
+            return;
+        }
+    }
+    d->in_id = false;
+}
+
+static DirNames *id_find(dev_t dev, ino_t ino, const char *dir)
+{
+    uint32_t b = id_bucket(dev, ino);
+    for (uint32_t step = 0; step < DIR_ID_BUCKETS; step++) {
+        uint32_t pos = (b + step) & (DIR_ID_BUCKETS - 1);
+        if (!g_id_index[pos].state)
+            return nullptr;
+        if (g_id_index[pos].dev == dev && g_id_index[pos].ino == ino) {
+            DirNames *d = &g_slots[g_id_index[pos].slot];
+            if (d->path && !strcmp(d->path, dir))
+                return d;
+        }
+    }
+    return nullptr;
+}
+
+static DirWdEntry *wd_find_entry(int wd)
+{
+    if (wd <= 0)
+        return nullptr;
+    uint32_t b = wd_bucket(wd);
+    for (uint32_t step = 0; step < DIR_WD_BUCKETS; step++) {
+        uint32_t pos = (b + step) & (DIR_WD_BUCKETS - 1);
+        if (!g_wd_index[pos].state)
+            return nullptr;
+        if (g_wd_index[pos].wd == wd)
+            return &g_wd_index[pos];
+    }
+    return nullptr;
+}
+
+static void wd_insert(uint16_t idx, int wd)
+{
+    if (wd <= 0)
+        return;
+    DirNames *d = &g_slots[idx];
+    uint32_t b = wd_bucket(wd);
+    DirWdEntry *we = nullptr;
+    for (uint32_t step = 0; step < DIR_WD_BUCKETS; step++) {
+        uint32_t pos = (b + step) & (DIR_WD_BUCKETS - 1);
+        if (!g_wd_index[pos].state) {
+            we = &g_wd_index[pos];
+            we->wd = wd;
+            we->head = DIR_SLOT_NONE;
+            we->count = 0;
+            we->state = 1;
+            break;
+        }
+        if (g_wd_index[pos].wd == wd) {
+            we = &g_wd_index[pos];
+            break;
+        }
+    }
+    if (!we)
+        return;
+    d->wd_prev = DIR_SLOT_NONE;
+    d->wd_next = we->head;
+    if (we->head != DIR_SLOT_NONE)
+        g_slots[we->head].wd_prev = idx;
+    we->head = idx;
+    we->count++;
+    d->in_wd = true;
+    d->wd_key = wd;
+}
+
+static bool wd_remove(uint16_t idx)
+{
+    DirNames *d = &g_slots[idx];
+    if (!d->in_wd)
+        return false;
+    int wd = d->wd_key;
+    uint32_t b = wd_bucket(wd);
+    uint32_t pos = 0;
+    DirWdEntry *we = nullptr;
+    for (uint32_t step = 0; step < DIR_WD_BUCKETS; step++) {
+        pos = (b + step) & (DIR_WD_BUCKETS - 1);
+        if (!g_wd_index[pos].state)
+            break;
+        if (g_wd_index[pos].wd == wd) {
+            we = &g_wd_index[pos];
+            break;
+        }
+    }
+    bool shared = false;
+    if (we) {
+        if (d->wd_prev != DIR_SLOT_NONE)
+            g_slots[d->wd_prev].wd_next = d->wd_next;
+        else if (we->head == idx)
+            we->head = d->wd_next;
+        if (d->wd_next != DIR_SLOT_NONE)
+            g_slots[d->wd_next].wd_prev = d->wd_prev;
+        if (we->count > 0)
+            we->count--;
+        shared = we->count > 0;
+        if (!we->count) {
+            uint32_t hole = pos;
+            for (uint32_t next = (hole + 1) & (DIR_WD_BUCKETS - 1); g_wd_index[next].state;
+                 next = (next + 1) & (DIR_WD_BUCKETS - 1)) {
+                uint32_t home = wd_bucket(g_wd_index[next].wd);
+                uint32_t dist_next = (next - home) & (DIR_WD_BUCKETS - 1);
+                uint32_t dist_hole = (hole - home) & (DIR_WD_BUCKETS - 1);
+                if (dist_hole < dist_next) {
+                    g_wd_index[hole] = g_wd_index[next];
+                    hole = next;
+                }
+            }
+            g_wd_index[hole].state = 0;
+        }
+    }
+    d->wd_prev = d->wd_next = DIR_SLOT_NONE;
+    d->in_wd = false;
+    d->wd_key = 0;
+    return shared;
+}
 
 /* uppercases UTF-16 units for Windows name comparisons: ASCII, Latin-1 and Cyrillic. */
 static uint16_t upcase(uint16_t c)
@@ -232,15 +469,16 @@ static bool slot_find(const DirNames *d, const char *component, char *spelling)
 /* releases a slot and its watch unless another slot shares it. */
 static void slot_free(DirNames *d)
 {
+    uint16_t idx = slot_index(d);
+    bool shared = wd_remove(idx);
 #ifdef __linux__
-    if (d->watch > 0) {
-        bool shared = false;
-        for (int i = 0; i < DIR_NAMES_SLOTS; i++)
-            shared |= &g_slots[i] != d && g_slots[i].path && g_slots[i].watch == d->watch;
-        if (!shared)
-            inotify_rm_watch(g_inotify, d->watch);
-    }
+    if (d->watch > 0 && !shared)
+        inotify_rm_watch(g_inotify, d->watch);
+#else
+    (void)shared;
 #endif
+    id_remove(idx);
+    lru_unlink(idx);
     for (DirArena *a = d->arena; a;) {
         DirArena *next = a->next;
         free(a);
@@ -250,6 +488,8 @@ static void slot_free(DirNames *d)
     free(d->path);
     g_total -= d->count;
     memset(d, 0, sizeof(*d));
+    d->lru_prev = d->lru_next = DIR_SLOT_NONE;
+    d->wd_prev = d->wd_next = DIR_SLOT_NONE;
 }
 
 #ifdef __linux__
@@ -265,18 +505,20 @@ static void drain(void)
             struct inotify_event *e = (struct inotify_event *)at;
             at += sizeof(*e) + e->len;
             if (e->mask & IN_Q_OVERFLOW) {
-                for (int i = 0; i < DIR_NAMES_SLOTS; i++) {
-                    if (g_slots[i].path) {
-                        g_slots[i].watch = 0;
-                        slot_free(&g_slots[i]);
-                    }
+                while (g_lru_head != DIR_SLOT_NONE) {
+                    DirNames *d = &g_slots[g_lru_head];
+                    d->watch = 0;
+                    slot_free(d);
                 }
                 continue;
             }
-            for (int i = 0; i < DIR_NAMES_SLOTS; i++) {
-                DirNames *d = &g_slots[i];
-                if (!d->path || d->watch != e->wd)
-                    continue;
+            DirWdEntry *we = wd_find_entry(e->wd);
+            if (!we)
+                continue;
+            uint16_t idx = we->head;
+            while (idx != DIR_SLOT_NONE) {
+                DirNames *d = &g_slots[idx];
+                uint16_t next = d->wd_next;
                 if (e->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) {
                     /* discard names and the ended watch when the directory is removed or moved. */
                     if (e->mask & IN_IGNORED)
@@ -287,9 +529,10 @@ static void drain(void)
                         slot_free(d);
                 } else if ((e->mask & (IN_DELETE | IN_MOVED_FROM)) && e->len) {
                     slot_remove(d, e->name);
-                    if (d->dead > 4096 && d->dead > d->count)
+                    if (d->dead > 1024 && d->dead > d->count)
                         slot_free(d);
                 }
+                idx = next;
             }
         }
     }
@@ -311,22 +554,21 @@ static DIR *open_directory(const char *path)
 }
 
 /* reuse the directory slot, then a free slot, then the least recently used slot. */
-static DirNames *slot_for(const char *dir)
+static DirNames *slot_for(const char *dir, dev_t dev, ino_t ino)
 {
-    DirNames *pick = nullptr;
+    DirNames *hit = id_find(dev, ino, dir);
+    if (hit) {
+        slot_free(hit);
+        return hit;
+    }
     for (int i = 0; i < DIR_NAMES_SLOTS; i++) {
-        DirNames *d = &g_slots[i];
-        if (d->path && !strcmp(d->path, dir)) {
-            pick = d;
-            break;
-        }
-        if (!d->path) {
-            if (!pick || pick->path)
-                pick = d;
-        } else if (!pick || (pick->path && d->stamp < pick->stamp)) {
-            pick = d;
+        if (!g_slots[i].path) {
+            g_slots[i].lru_prev = g_slots[i].lru_next = DIR_SLOT_NONE;
+            g_slots[i].wd_prev = g_slots[i].wd_next = DIR_SLOT_NONE;
+            return &g_slots[i];
         }
     }
+    DirNames *pick = g_lru_tail != DIR_SLOT_NONE ? &g_slots[g_lru_tail] : &g_slots[0];
     if (pick->path)
         slot_free(pick);
     return pick;
@@ -335,11 +577,11 @@ static DirNames *slot_for(const char *dir)
 /* the least recently used slot, other than keep. */
 static DirNames *oldest_slot(const DirNames *keep)
 {
-    DirNames *oldest = nullptr;
-    for (int i = 0; i < DIR_NAMES_SLOTS; i++)
-        if (g_slots[i].path && &g_slots[i] != keep && (!oldest || g_slots[i].stamp < oldest->stamp))
-            oldest = &g_slots[i];
-    return oldest;
+    for (uint16_t idx = g_lru_tail; idx != DIR_SLOT_NONE; idx = g_slots[idx].lru_prev) {
+        if (g_slots[idx].path && &g_slots[idx] != keep)
+            return &g_slots[idx];
+    }
+    return nullptr;
 }
 
 bool mime_dir_spelling(const char *dir, const char *component, char *spelling, bool *known)
@@ -357,17 +599,16 @@ bool mime_dir_spelling(const char *dir, const char *component, char *spelling, b
     }
     drain();
 #endif
-    for (int i = 0; i < DIR_NAMES_SLOTS; i++) {
-        DirNames *d = &g_slots[i];
-        if (!d->path || d->dev != st.st_dev || d->ino != st.st_ino || strcmp(d->path, dir))
-            continue;
-        if (d->watch <= 0 && !(same_time(d->mtime, ST_MTIME(&st)) && same_time(d->ctime, ST_CTIME(&st)) && directory_settled(&st)))
-            break;
-        d->stamp = ++g_clock;
-        bool found = slot_find(d, component, spelling);
-        pthread_mutex_unlock(&g_lock);
-        *known = true;
-        return found;
+    DirNames *hit = id_find(st.st_dev, st.st_ino, dir);
+    if (hit) {
+        if (hit->watch > 0 || (same_time(hit->mtime, ST_MTIME(&st)) && same_time(hit->ctime, ST_CTIME(&st)) && directory_settled(&st))) {
+            hit->stamp = ++g_clock;
+            lru_touch(slot_index(hit));
+            bool found = slot_find(hit, component, spelling);
+            pthread_mutex_unlock(&g_lock);
+            *known = true;
+            return found;
+        }
     }
 
     /*
@@ -375,19 +616,24 @@ bool mime_dir_spelling(const char *dir, const char *component, char *spelling, b
      * duplicate additions and removals are harmless. hold the lock so no other thread drains events before
      * this slot exists.
      */
-    DirNames *d = slot_for(dir);
+    DirNames *d = slot_for(dir, st.st_dev, st.st_ino);
+    uint16_t idx = slot_index(d);
     d->path = strdup(dir);
     d->dev = st.st_dev;
     d->ino = st.st_ino;
     d->mtime = ST_MTIME(&st);
     d->ctime = ST_CTIME(&st);
     d->stamp = ++g_clock;
+    id_insert(idx);
+    lru_push_head(idx);
 #ifdef __linux__
     if (g_inotify >= 0)
         d->watch = inotify_add_watch(g_inotify, dir, IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
                                                           IN_DELETE_SELF | IN_MOVE_SELF);
     if (d->watch < 0)
         d->watch = 0;
+    if (d->watch > 0)
+        wd_insert(idx, d->watch);
 #endif
     bool complete = d->path && (d->watch > 0 || directory_settled(&st));
     DIR *handle = complete ? open_directory(dir) : nullptr;

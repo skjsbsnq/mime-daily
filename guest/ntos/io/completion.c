@@ -49,12 +49,34 @@ typedef struct FILE_IO_COMPLETION_INFORMATION {
 #define IO_COMPLETION_MODIFY_STATE 0x0002
 #define IO_COMPLETION_ALL_ACCESS (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x3)
 
+#define CP_LOOKASIDE_DEPTH 16
+
+typedef struct {
+    IO_COMPLETION_PACKET *Head;
+    ULONG Count;
+} CP_LOOKASIDE;
+
+static CP_LOOKASIDE g_cp_lookaside[MAXIMUM_PROCESSORS] __attribute__((aligned(64)));
+
 static void packet_release(IO_COMPLETION_PACKET *p)
 {
-    if (p->MiniCallback)
+    if (p->MiniCallback) {
         p->MiniCallback(p, p->MiniContext);
-    else
-        ExFreePool(p);
+        return;
+    }
+    if (!MmVerifyPool) {
+        ULONG64 state = KiDisableInterrupts();
+        CP_LOOKASIDE *la = &g_cp_lookaside[KeGetCurrentPrcb()->Number];
+        if (la->Count < CP_LOOKASIDE_DEPTH) {
+            p->Links.Flink = (PLIST_ENTRY)la->Head;
+            la->Head = p;
+            la->Count++;
+            KiRestoreInterrupts(state);
+            return;
+        }
+        KiRestoreInterrupts(state);
+    }
+    ExFreePool(p);
 }
 
 static void completion_delete(PVOID object)
@@ -98,9 +120,22 @@ static void insert_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p)
 
 static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
 {
-    IO_COMPLETION_PACKET *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), KI_TAG('I', 'o', 'C', 'p'));
-    if (!p)
-        return STATUS_INSUFFICIENT_RESOURCES;
+    IO_COMPLETION_PACKET *p = nullptr;
+    if (!MmVerifyPool) {
+        ULONG64 state = KiDisableInterrupts();
+        CP_LOOKASIDE *la = &g_cp_lookaside[KeGetCurrentPrcb()->Number];
+        if (la->Head) {
+            p = la->Head;
+            la->Head = (IO_COMPLETION_PACKET *)p->Links.Flink;
+            la->Count--;
+        }
+        KiRestoreInterrupts(state);
+    }
+    if (!p) {
+        p = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, sizeof(*p), KI_TAG('I', 'o', 'C', 'p'));
+        if (!p)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
     p->Links.Flink = nullptr;
     p->Links.Blink = nullptr;
     p->KeyContext = key;
@@ -431,14 +466,19 @@ NTSTATUS NTAPI NtRemoveIoCompletionEx(HANDLE handle, PVOID info, ULONG count,
     NTSTATUS status = capture_timeout(timeout, &t, &pt);
     if (!NT_SUCCESS(status))
         return status;
-    FILE_IO_COMPLETION_INFORMATION *buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, count * sizeof(*buf), KI_TAG('I', 'o', 'C', 'r'));
+    FILE_IO_COMPLETION_INFORMATION stack_buf[16];
+    FILE_IO_COMPLETION_INFORMATION *buf =
+        count <= RTL_NUMBER_OF(stack_buf)
+            ? stack_buf
+            : ExAllocatePool2(POOL_FLAG_NON_PAGED, count * sizeof(*buf), KI_TAG('I', 'o', 'C', 'r'));
     if (!buf)
         return STATUS_INSUFFICIENT_RESOURCES;
     ULONG n = 0;
     status = remove_packets(handle, buf, count, &n, pt, alertable);
     if (n && !NT_SUCCESS(KiCopyToUser(info, buf, n * sizeof(*buf))))
         status = STATUS_ACCESS_VIOLATION;
-    ExFreePool(buf);
+    if (buf != stack_buf)
+        ExFreePool(buf);
     if (removed && !NT_SUCCESS(KiCopyToUser(removed, &n, sizeof(n))))
         status = STATUS_ACCESS_VIOLATION;
     return status;

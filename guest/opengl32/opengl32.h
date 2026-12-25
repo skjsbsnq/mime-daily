@@ -771,6 +771,13 @@ typedef struct GlContext {
     /* what the host has. */
     uint32_t dirty;
     uint32_t pipeline_id, depth_id, pipeline_mask;
+    BOOL depth_sent_valid;
+    MimeGpuDepthStencilCreate depth_sent_key;
+    uint32_t depth_sent_id, depth_sent_front_ref, depth_sent_back_ref;
+    struct {
+        BOOL valid;
+        uint32_t id, level, layer, layered;
+    } image_sent[MIME_GPU_MAX_IMAGES];
     BOOL direct_vertices;
     MimeGpuPipelineDesc pipeline_desc;
     struct {

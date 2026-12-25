@@ -280,6 +280,8 @@ void TextDraw(DC *dc, LONG x, LONG y, UINT options, const RECT *rect, PCWSTR tex
     if (st->BkMode == OPAQUE && !(options & ETO_OPAQUE))
         DrawFillRect(dc->Surface, &clip, &box, ColorToPixel(st->BkColor));
     ULONG pixel = ColorToPixel(st->TextColor);
+    GLYPH_SMOOTHING smooth;
+    DrawPrepareSmoothing(&smooth);
     LONG pen = sx;
     ULONG i = 0, index = 0;
     while (i < count) {
@@ -287,7 +289,7 @@ void TextDraw(DC *dc, LONG x, LONG y, UINT options, const RECT *rect, PCWSTR tex
         const GLYPH *g = (options & ETO_GLYPH_INDEX) ? FontGetGlyphIndex(fi, text[i++])
                                                      : FontGetGlyph(fi, next_char(text, count, &i));
         if (g)
-            DrawGlyph(dc->Surface, &clip, pen, baseline, g, pixel);
+            DrawGlyphSmooth(dc->Surface, &clip, pen, baseline, g, pixel, &smooth);
         if (dx) {
             for (ULONG k = start; k < i; k++)
                 pen += dx[index++];
@@ -404,11 +406,18 @@ BOOL NTAPI NtGdiExtTextOutW(HDC hdc, int x, int y, UINT options, const RECT *use
     RECT rect;
     if (user_rect && !NT_SUCCESS(MimeCopyFromUser(&rect, user_rect, sizeof(rect))))
         return FALSE;
-    PWSTR text = W32Alloc((SIZE_T)count * sizeof(WCHAR) + 2);
-    INT *dx = user_dx ? W32Alloc((SIZE_T)count * sizeof(INT) * ((options & ETO_PDY) ? 2 : 1) + 4) : nullptr;
+    WCHAR text_stack[256 + 1];
+    INT dx_stack[256 + 2];
+    ULONG dx_elems = (ULONG)count * ((options & ETO_PDY) ? 2u : 1u);
+    BOOLEAN heap_text = count > 256;
+    BOOLEAN heap_dx = user_dx && dx_elems > 256;
+    PWSTR text = heap_text ? W32Alloc((SIZE_T)count * sizeof(WCHAR) + 2) : text_stack;
+    INT *dx = !user_dx ? nullptr : heap_dx ? W32Alloc((SIZE_T)dx_elems * sizeof(INT) + 4) : dx_stack;
+    if (text && !heap_text)
+        text[count] = 0;
     BOOL ok = FALSE;
     if (text && (!user_dx || dx) && NT_SUCCESS(MimeCopyFromUser(text, user_text, (SIZE_T)count * sizeof(WCHAR))) &&
-        (!user_dx || NT_SUCCESS(MimeCopyFromUser(dx, user_dx, (SIZE_T)count * sizeof(INT) * ((options & ETO_PDY) ? 2 : 1))))) {
+        (!user_dx || NT_SUCCESS(MimeCopyFromUser(dx, user_dx, (SIZE_T)dx_elems * sizeof(INT))))) {
         if (dx && (options & ETO_PDY)) {
             /* keep only the x advances; vertical offsets are not supported yet. */
             for (int i = 0; i < count; i++)
@@ -427,8 +436,10 @@ BOOL NTAPI NtGdiExtTextOutW(HDC hdc, int x, int y, UINT options, const RECT *use
         }
         UserLeave();
     }
-    W32Free(text);
-    W32Free(dx);
+    if (heap_text)
+        W32Free(text);
+    if (heap_dx)
+        W32Free(dx);
     return ok;
 }
 

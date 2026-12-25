@@ -374,6 +374,7 @@ FORCEINLINE PKTHREAD KiCurrentThread(void)
 /* the lock word first, then the KI_LOCK_* words: owner, sleepers in the host, holder, time taken, ticks held. */
 extern volatile ULONG KiKernelLock[32];
 extern ULONG64 KiLongHoldTicks;
+extern UCHAR KiProfileStats, KiProfileTiming;
 void KiNoteLongHold(ULONG64 held);
 extern ULONG64 HalHypercallCalls[64], HalHypercallTicks[64], HalHypercallLongest[64], HalHypercallLockedTicks[64];
 #define KI_ASSERT_KERNEL_LOCK()                                                                                   \

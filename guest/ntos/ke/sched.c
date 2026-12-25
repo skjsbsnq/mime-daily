@@ -17,8 +17,11 @@ ULONG64 KiKernelLockPhys;
 ULONG KiOptions;
 /* kernel option nolockflush: the lock no longer settles user translations other processors changed. */
 UCHAR KiNoLockFlush;
+/* kernel option svcstats / timeline: read-only after boot so hot paths avoid rdtsc and shared counter writes. */
+UCHAR KiProfileStats __attribute__((aligned(64)));
+UCHAR KiProfileTiming;
 /* a row of eight per processor: acquisitions, those that waited, ticks waited, the longest wait. see entry.S. */
-ULONG64 KiLockStats[MAXIMUM_PROCESSORS][8];
+ULONG64 KiLockStats[MAXIMUM_PROCESSORS][8] __attribute__((aligned(64)));
 
 #ifdef __x86_64__
 /* a cache line to itself: the waiters read it while they spin. */
@@ -27,7 +30,8 @@ volatile ULONG KiDispatcherLock __attribute__((aligned(64)));
 void KiDispatcherLockContended(void)
 {
     PKPCR pcr = KeGetPcr();
-    ULONG64 start = HalReadCounter();
+    BOOLEAN stats = KiProfileStats != 0;
+    ULONG64 start = stats ? HalReadCounter() : 0;
     do {
         while (__atomic_load_n(&KiDispatcherLock, __ATOMIC_RELAXED)) {
             /* a processor that changed translations may be waiting for this one to take the change in. */
@@ -36,8 +40,10 @@ void KiDispatcherLockContended(void)
             KiPause();
         }
     } while (__atomic_exchange_n(&KiDispatcherLock, 1, __ATOMIC_ACQUIRE));
-    pcr->Prcb.DispatcherWaited++;
-    pcr->Prcb.DispatcherWaitTicks += HalReadCounter() - start;
+    if (stats) {
+        pcr->Prcb.DispatcherWaited++;
+        pcr->Prcb.DispatcherWaitTicks += HalReadCounter() - start;
+    }
 }
 
 /* the lock is let go and interrupts are still off. */
@@ -78,7 +84,8 @@ ULONG64 HalHypercallUnlocked(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULO
         KiRestoreInterrupts(state);
         return HalHypercall(nr, a1, a2, a3, a4, a5, a6, value);
     }
-    ULONG64 start = HalReadCounter();
+    BOOLEAN timing = KiProfileTiming != 0;
+    ULONG64 start = timing ? HalReadCounter() : 0;
     /* the release forgets what the lock was held for. */
     ULONG reason = KiKernelLock[KI_LOCK_REASON];
     KiReleaseKernelLock();
@@ -86,7 +93,8 @@ ULONG64 HalHypercallUnlocked(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULO
     KiAcquireKernelLock();
     KiKernelLock[KI_LOCK_REASON] = reason;
     /* time away does not count as holding the lock in the service statistics. */
-    KiCurrentThread()->BlockedTicks += HalReadCounter() - start;
+    if (timing)
+        KiCurrentThread()->BlockedTicks += HalReadCounter() - start;
     KiRestoreInterrupts(state);
     return status;
 }
@@ -102,7 +110,8 @@ void KiCopyUnlocked(void *to, const void *from, SIZE_T length)
         ULONG64 state = KiDisableInterrupts();
         BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
                        !KiDispatcherLockHeld();
-        ULONG64 start = held ? HalReadCounter() : 0;
+        BOOLEAN timing = held && KiProfileTiming != 0;
+        ULONG64 start = timing ? HalReadCounter() : 0;
         ULONG reason = held ? KiKernelLock[KI_LOCK_REASON] : 0;
         if (held)
             KiReleaseKernelLock();
@@ -110,7 +119,8 @@ void KiCopyUnlocked(void *to, const void *from, SIZE_T length)
         if (held) {
             KiAcquireKernelLock();
             KiKernelLock[KI_LOCK_REASON] = reason;
-            KiCurrentThread()->BlockedTicks += HalReadCounter() - start;
+            if (timing)
+                KiCurrentThread()->BlockedTicks += HalReadCounter() - start;
         }
         KiRestoreInterrupts(state);
         to = (PUCHAR)to + n;
@@ -127,7 +137,8 @@ void KiZeroUnlocked(void *to, SIZE_T length)
         ULONG64 state = KiDisableInterrupts();
         BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
                        !KiDispatcherLockHeld();
-        ULONG64 start = held ? HalReadCounter() : 0;
+        BOOLEAN timing = held && KiProfileTiming != 0;
+        ULONG64 start = timing ? HalReadCounter() : 0;
         ULONG reason = held ? KiKernelLock[KI_LOCK_REASON] : 0;
         if (held)
             KiReleaseKernelLock();
@@ -135,7 +146,8 @@ void KiZeroUnlocked(void *to, SIZE_T length)
         if (held) {
             KiAcquireKernelLock();
             KiKernelLock[KI_LOCK_REASON] = reason;
-            KiCurrentThread()->BlockedTicks += HalReadCounter() - start;
+            if (timing)
+                KiCurrentThread()->BlockedTicks += HalReadCounter() - start;
         }
         KiRestoreInterrupts(state);
         to = (PUCHAR)to + n;
@@ -150,7 +162,7 @@ void KiInitializeScheduler(void)
         InitializeListHead(&KiReadyListHead[i]);
     KiReadySummary = 0;
     prcb->DpcHead.Next = nullptr;
-    prcb->DpcTail = nullptr;
+    prcb->DpcTail = &prcb->DpcHead.Next;
     KiProcessorBlock[0] = prcb;
 }
 
@@ -636,7 +648,9 @@ void KiSwapThread(void)
     prcb->CurrentThread = next;
     prcb->ContextSwitches++;
     next->ContextSwitches++;
-    ULONG64 switched_out = HalReadCounter();
+    BOOLEAN timing = KiProfileTiming != 0;
+    BOOLEAN leaving_idle = old == prcb->IdleThread && next != prcb->IdleThread;
+    ULONG64 switched_out = (leaving_idle || timing) ? HalReadCounter() : 0;
     /* a busy processor ticks for its quanta, an idle one sleeps until its next timer. */
     if ((old == prcb->IdleThread) != (next == prcb->IdleThread)) {
         if (old == prcb->IdleThread) {
@@ -694,7 +708,8 @@ void KiSwapThread(void)
 #endif
     pcr->Irql = irql;
     /* the wait for the kernel lock counts as time switched out. */
-    old->BlockedTicks += HalReadCounter() - switched_out;
+    if (timing)
+        old->BlockedTicks += HalReadCounter() - switched_out;
 }
 
 /* moves a still running thread back to the ready queue and dispatches, unless it keeps the processor. */
@@ -780,11 +795,10 @@ BOOLEAN NTAPI KeInsertQueueDpc(PRKDPC dpc, PVOID arg1, PVOID arg2)
     dpc->SystemArgument1 = arg1;
     dpc->SystemArgument2 = arg2;
     dpc->DpcListEntry.Next = nullptr;
-    /* append at the tail so dpcs run in queue order. */
-    PSINGLE_LIST_ENTRY *link = &prcb->DpcHead.Next;
-    while (*link)
-        link = &(*link)->Next;
-    *link = &dpc->DpcListEntry;
+    /* append at the tail in O(1) so dpcs run in queue order. */
+    PSINGLE_LIST_ENTRY *tail = prcb->DpcTail ? prcb->DpcTail : &prcb->DpcHead.Next;
+    *tail = &dpc->DpcListEntry;
+    prcb->DpcTail = &dpc->DpcListEntry.Next;
     prcb->DpcPending = TRUE;
     KiReleaseDispatcherLock(s);
     return TRUE;
@@ -799,6 +813,8 @@ BOOLEAN NTAPI KeRemoveQueueDpc(PRKDPC dpc)
         for (PSINGLE_LIST_ENTRY *link = &prcb->DpcHead.Next; *link; link = &(*link)->Next) {
             if (*link == &dpc->DpcListEntry) {
                 *link = dpc->DpcListEntry.Next;
+                if (!*link)
+                    prcb->DpcTail = link;
                 dpc->Inserted = 0;
                 if (!prcb->DpcHead.Next)
                     prcb->DpcPending = FALSE;
@@ -821,11 +837,14 @@ void KiDeliverDpcs(void)
         ULONG64 s = KiAcquireDispatcherLock();
         PSINGLE_LIST_ENTRY e = prcb->DpcHead.Next;
         if (!e) {
+            prcb->DpcTail = &prcb->DpcHead.Next;
             prcb->DpcPending = FALSE;
             KiReleaseDispatcherLock(s);
             break;
         }
         prcb->DpcHead.Next = e->Next;
+        if (!e->Next)
+            prcb->DpcTail = &prcb->DpcHead.Next;
         PKDPC dpc = CONTAINING_RECORD(e, KDPC, DpcListEntry);
         dpc->Inserted = 0;
         prcb->DpcCount++;

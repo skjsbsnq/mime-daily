@@ -834,6 +834,15 @@ static void filter_host_virtual_links(Config *c)
 
 static pthread_mutex_t g_config_lock = PTHREAD_MUTEX_INITIALIZER;
 static Config g_config;
+static int64_t g_config_built_ns;
+static bool g_config_offline;
+
+static int64_t config_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
 
 uint64_t mime_net_config(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *value)
 {
@@ -844,36 +853,42 @@ uint64_t mime_net_config(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *value
         return MIME_HC_STATUS_INVALID;
     pthread_mutex_lock(&g_config_lock);
     Config *c = &g_config;
-    memset(&c->head, 0, sizeof(c->head));
-    read_links(c);
-    read_addresses(c);
-    read_routes(c);
+    bool offline = mime_net_offline();
+    int64_t now = config_now_ns();
+    if (!g_config_built_ns || offline != g_config_offline || now - g_config_built_ns >= 250000000ll) {
+        memset(&c->head, 0, sizeof(c->head));
+        read_links(c);
+        read_addresses(c);
+        read_routes(c);
 #ifndef __APPLE__
-    filter_host_virtual_links(c);
+        filter_host_virtual_links(c);
 #endif
-    read_resolver(c);
-    /* offline, the loopback link is all that is left, without a resolver. */
-    if (mime_net_offline()) {
+        read_resolver(c);
+        /* offline, the loopback link is all that is left, without a resolver. */
+        if (offline) {
+            uint32_t kept = 0;
+            for (uint32_t i = 0; i < c->head.links; i++)
+                if (c->links[i].flags & MIME_NET_IF_LOOPBACK)
+                    c->links[kept++] = c->links[i];
+            c->head.links = kept;
+            c->head.servers = 0;
+            c->head.domain[0] = 0;
+            c->head.search[0] = 0;
+        }
+        /* drop addresses and routes whose links disappeared during the query. */
         uint32_t kept = 0;
-        for (uint32_t i = 0; i < c->head.links; i++)
-            if (c->links[i].flags & MIME_NET_IF_LOOPBACK)
-                c->links[kept++] = c->links[i];
-        c->head.links = kept;
-        c->head.servers = 0;
-        c->head.domain[0] = 0;
-        c->head.search[0] = 0;
+        for (uint32_t i = 0; i < c->head.addresses; i++)
+            if (find_link(c, c->addresses[i].index))
+                c->addresses[kept++] = c->addresses[i];
+        c->head.addresses = kept;
+        kept = 0;
+        for (uint32_t i = 0; i < c->head.routes; i++)
+            if (find_link(c, c->routes[i].index))
+                c->routes[kept++] = c->routes[i];
+        c->head.routes = kept;
+        g_config_offline = offline;
+        g_config_built_ns = now;
     }
-    /* drop addresses and routes whose links disappeared during the query. */
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < c->head.addresses; i++)
-        if (find_link(c, c->addresses[i].index))
-            c->addresses[kept++] = c->addresses[i];
-    c->head.addresses = kept;
-    kept = 0;
-    for (uint32_t i = 0; i < c->head.routes; i++)
-        if (find_link(c, c->routes[i].index))
-            c->routes[kept++] = c->routes[i];
-    c->head.routes = kept;
     /* as many entries as fit, links first. */
     uint64_t room = size - sizeof(MimeNetConfig);
     uint32_t links = c->head.links, addresses = c->head.addresses, routes = c->head.routes;

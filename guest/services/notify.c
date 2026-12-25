@@ -273,7 +273,7 @@ static void write_one(NOTIFY *n, CLIENT *client, HANDLE pipe, HANDLE event)
             LeaveCriticalSection(&g_lock);
         }
     }
-    SvcFree(w.Data);
+    ScmWriterFree(&w);
 }
 
 static DWORD WINAPI notifier(LPVOID unused)

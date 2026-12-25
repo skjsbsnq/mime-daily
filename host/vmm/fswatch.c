@@ -103,23 +103,27 @@ static uint32_t path_hash(const char *path)
     return h;
 }
 
-static Self *self_find(const char *path, bool make)
+static Self *self_find_at(const char *path, bool make, int64_t now)
 {
-    int64_t now = now_ns();
     uint32_t hash = path_hash(path);
     Self *free_slot = nullptr, *oldest = &g_self[0];
     for (int i = 0; i < SELF_SLOTS; i++) {
         Self *s = &g_self[i];
-        if (s->path && s->expires < now) {
-            free(s->path);
-            memset(s, 0, sizeof(*s));
-        }
-        if (s->path && s->hash == hash && !strcmp(s->path, path))
-            return s;
-        if (!s->path && !free_slot)
+        if (s->path) {
+            if (s->expires < now) {
+                free(s->path);
+                memset(s, 0, sizeof(*s));
+                if (!free_slot)
+                    free_slot = s;
+                continue;
+            }
+            if (s->hash == hash && !strcmp(s->path, path))
+                return s;
+            if (s->expires < oldest->expires)
+                oldest = s;
+        } else if (!free_slot) {
             free_slot = s;
-        if (s->path && s->expires < oldest->expires)
-            oldest = s;
+        }
     }
     if (!make)
         return nullptr;
@@ -132,9 +136,17 @@ static Self *self_find(const char *path, bool make)
     return s->path ? s : nullptr;
 }
 
+static Self *self_find(const char *path, bool make)
+{
+    return self_find_at(path, make, now_ns());
+}
+
 /* with the lock held: only note guest changes in directories that have watches. */
 static bool watched_path(const char *path)
 {
+    int left = __atomic_load_n(&g_watching, __ATOMIC_RELAXED);
+    if (left <= 0)
+        return false;
     for (int i = 0; i < WATCHES; i++) {
         const Watch *w = &g_watches[i];
         if (!w->used || !w->base)
@@ -142,10 +154,10 @@ static bool watched_path(const char *path)
         size_t n = strlen(w->base);
         while (n > 1 && w->base[n - 1] == '/')
             n--;
-        if (strncmp(path, w->base, n) || (n > 1 && path[n] != '/'))
-            continue;
-        if (w->tree || !strchr(path + n + (n > 1 ? 1 : 0), '/'))
-            return true;
+        if (!strncmp(path, w->base, n) && (n == 1 || path[n] == '/')) {
+            if (w->tree || !strchr(path + n + (n > 1 ? 1 : 0), '/'))
+                return true;
+        }
     }
     return false;
 }
@@ -155,21 +167,24 @@ void mime_fswatch_self(const char *path, int kind)
     if (!__atomic_load_n(&g_watching, __ATOMIC_ACQUIRE) || !path)
         return;
     pthread_mutex_lock(&g_lock);
-    Self *s = watched_path(path) ? self_find(path, true) : nullptr;
-    if (s) {
-        s->expires = now_ns() + NOTE_LIFE_NS;
-        switch (kind) {
-        case MIME_FSWATCH_CREATE: s->created++; break;
-        case MIME_FSWATCH_REMOVE: s->removed++; break;
-        case MIME_FSWATCH_MOVE_FROM: s->moved_from++; break;
-        case MIME_FSWATCH_MOVE_TO: s->moved_to++; break;
-        case MIME_FSWATCH_MODIFY: s->modified_until = now_ns() + MODIFY_NOTE_NS; break;
-        case MIME_FSWATCH_UNDO_CREATE: s->created -= s->created ? 1 : 0; break;
-        case MIME_FSWATCH_UNDO_REMOVE: s->removed -= s->removed ? 1 : 0; break;
-        case MIME_FSWATCH_UNDO_MOVE:
-            s->moved_from -= s->moved_from ? 1 : 0;
-            s->moved_to -= s->moved_to ? 1 : 0;
-            break;
+    if (watched_path(path)) {
+        int64_t now = now_ns();
+        Self *s = self_find_at(path, true, now);
+        if (s) {
+            s->expires = now + NOTE_LIFE_NS;
+            switch (kind) {
+            case MIME_FSWATCH_CREATE: s->created++; break;
+            case MIME_FSWATCH_REMOVE: s->removed++; break;
+            case MIME_FSWATCH_MOVE_FROM: s->moved_from++; break;
+            case MIME_FSWATCH_MOVE_TO: s->moved_to++; break;
+            case MIME_FSWATCH_MODIFY: s->modified_until = now + MODIFY_NOTE_NS; break;
+            case MIME_FSWATCH_UNDO_CREATE: s->created -= s->created ? 1 : 0; break;
+            case MIME_FSWATCH_UNDO_REMOVE: s->removed -= s->removed ? 1 : 0; break;
+            case MIME_FSWATCH_UNDO_MOVE:
+                s->moved_from -= s->moved_from ? 1 : 0;
+                s->moved_to -= s->moved_to ? 1 : 0;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&g_lock);

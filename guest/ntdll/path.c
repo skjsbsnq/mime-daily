@@ -49,7 +49,8 @@ static SIZE_T collapse(PWSTR path, SIZE_T root)
             /* a component ending in a single period loses it: "Discord Inc.\x" is "Discord Inc\x". */
             if (end < len && path[end - 1] == '.' && path[end - 2] != '.')
                 n--;
-            memmove(path + out, path + in, n * sizeof(WCHAR));
+            if (out != in)
+                memmove(path + out, path + in, n * sizeof(WCHAR));
             out += n;
             if (end < len)
                 path[out++] = '\\';
@@ -509,14 +510,13 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlDosSearchPath_Ustr(ULONG flags, PCUNICODE_STRING 
 
 NTDLL_EXPORT ULONG NTAPI RtlIsDosDeviceName_U(PCWSTR name)
 {
-    static const PCWSTR devices[] = {L"CON",  L"PRN",  L"AUX",  L"NUL",  L"COM1", L"COM2", L"COM3", L"COM4",
-                                     L"COM5", L"COM6", L"COM7", L"COM8", L"COM9", L"LPT1", L"LPT2", L"LPT3",
-                                     L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9"};
     if (!name || verbatim_prefix(name))
         return 0;
-    PCWSTR file = name + wcslen(name);
-    while (file > name && !is_sep(file[-1]) && file[-1] != ':')
-        file--;
+    PCWSTR file = name;
+    for (PCWSTR p = name; *p; p++) {
+        if (is_sep(*p) || *p == ':')
+            file = p + 1;
+    }
     SIZE_T n = 0;
     while (file[n] && file[n] != '.' && file[n] != ':')
         n++;
@@ -529,9 +529,28 @@ NTDLL_EXPORT ULONG NTAPI RtlIsDosDeviceName_U(PCWSTR name)
     }
     while (n > 0 && file[n - 1] == ' ')
         n--;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(devices); i++) {
-        if (wcslen(devices[i]) == n && !_wcsnicmp(file, devices[i], n))
-            return (ULONG)(((file - name) * sizeof(WCHAR)) << 16 | (n * sizeof(WCHAR)));
+    if (n != 3 && n != 4)
+        return 0;
+    WCHAR c0 = file[0];
+    if (c0 >= 'a' && c0 <= 'z')
+        c0 -= 'a' - 'A';
+    if (n == 3) {
+        if (c0 != 'C' && c0 != 'P' && c0 != 'A' && c0 != 'N')
+            return 0;
+        static const WCHAR dev3[4][4] = {L"CON", L"PRN", L"AUX", L"NUL"};
+        for (ULONG i = 0; i < 4; i++) {
+            if (!_wcsnicmp(file, dev3[i], 3))
+                return (ULONG)(((file - name) * sizeof(WCHAR)) << 16 | (3 * sizeof(WCHAR)));
+        }
+        return 0;
     }
+    /* n == 4: COM1..COM9 or LPT1..LPT9 */
+    if (c0 != 'C' && c0 != 'L')
+        return 0;
+    WCHAR d = file[3];
+    if (d < '1' || d > '9')
+        return 0;
+    if ((c0 == 'C' && !_wcsnicmp(file, L"COM", 3)) || (c0 == 'L' && !_wcsnicmp(file, L"LPT", 3)))
+        return (ULONG)(((file - name) * sizeof(WCHAR)) << 16 | (4 * sizeof(WCHAR)));
     return 0;
 }

@@ -336,8 +336,11 @@ static ULONG owner_tree(WND *w, WND **out, ULONG max, BOOLEAN branch_first)
     return n;
 }
 
-static void zorder_alone(WND *w, HWND after)
+static BOOLEAN zorder_alone(WND *w, HWND after)
 {
+    WND *old_prev = w->Prev;
+    WND *old_next = w->Next;
+    BOOLEAN old_top = (w->ExStyle & WS_EX_TOPMOST) != 0;
     if (after == HWND_TOPMOST)
         w->ExStyle |= WS_EX_TOPMOST;
     else if (after == HWND_NOTOPMOST)
@@ -345,20 +348,21 @@ static void zorder_alone(WND *w, HWND after)
     WND *parent = w->Parent;
     unlink_window(w);
     link_window(parent, w, after);
+    return w->Prev != old_prev || w->Next != old_next || ((w->ExStyle & WS_EX_TOPMOST) != 0) != old_top;
 }
 
-static void zorder_top_level(WND *w, HWND after)
+static BOOLEAN zorder_top_level(WND *w, HWND after)
 {
     ULONG max = 0;
     for (WND *c = g_desktop->FirstChild; c; c = c->Next)
         max++;
     WND *stack_buf[64];
     WND **list = 2 * max <= RTL_NUMBER_OF(stack_buf) ? stack_buf : W32Alloc(2 * max * sizeof(WND *));
-    if (!list) {
-        zorder_alone(w, after);
-        return;
-    }
+    if (!list)
+        return zorder_alone(w, after);
     ULONG n = 0;
+    BOOLEAN changed = FALSE;
+    WND **snap = list + max;
     WND *target = after && after != HWND_TOPMOST && after != HWND_NOTOPMOST && after != HWND_BOTTOM ? WndLookup(after)
                                                                                                   : nullptr;
     if (target && (target->Parent != g_desktop || is_message_window(target)))
@@ -371,32 +375,56 @@ static void zorder_top_level(WND *w, HWND after)
             for (WND *c = g_desktop->FirstChild; c; c = c->Next)
                 if (listed(members, count, c))
                     list[n++] = c;
+            for (ULONG i = 0; i < n; i++)
+                snap[i] = list[i]->Prev;
             for (ULONG i = n; i; i--) {
-                list[i - 1]->ExStyle &= ~WS_EX_TOPMOST;
+                if (list[i - 1]->ExStyle & WS_EX_TOPMOST) {
+                    list[i - 1]->ExStyle &= ~WS_EX_TOPMOST;
+                    changed = TRUE;
+                }
                 unlink_window(list[i - 1]);
                 link_window(g_desktop, list[i - 1], HWND_TOP);
             }
+            for (ULONG i = 0; i < n && !changed; i++)
+                if (list[i]->Prev != snap[i])
+                    changed = TRUE;
         }
     } else if (after == HWND_BOTTOM) {
         n = owner_tree(w, list, max, FALSE);
         BOOLEAN leaves = (w->ExStyle & WS_EX_TOPMOST) != 0;
+        for (ULONG i = 0; i < n; i++)
+            snap[i] = list[i]->Prev;
         for (ULONG i = 0; i < n; i++) {
-            if (leaves)
+            if (leaves && (list[i]->ExStyle & WS_EX_TOPMOST)) {
                 list[i]->ExStyle &= ~WS_EX_TOPMOST;
+                changed = TRUE;
+            }
             unlink_window(list[i]);
             link_window(g_desktop, list[i], HWND_BOTTOM);
         }
+        for (ULONG i = 0; i < n && !changed; i++)
+            if (list[i]->Prev != snap[i])
+                changed = TRUE;
     } else if (!target) {
         if (after == HWND_TOPMOST) {
             n = owned_group(w, list, 0, max, 0);
-            for (ULONG i = 0; i < n; i++)
-                list[i]->ExStyle |= WS_EX_TOPMOST;
+            for (ULONG i = 0; i < n; i++) {
+                if (!(list[i]->ExStyle & WS_EX_TOPMOST)) {
+                    list[i]->ExStyle |= WS_EX_TOPMOST;
+                    changed = TRUE;
+                }
+            }
         }
         n = owner_tree(w, list, max, TRUE);
+        for (ULONG i = 0; i < n; i++)
+            snap[i] = list[i]->Prev;
         for (ULONG i = n; i; i--) {
             unlink_window(list[i - 1]);
             link_window(g_desktop, list[i - 1], HWND_TOP);
         }
+        for (ULONG i = 0; i < n && !changed; i++)
+            if (list[i]->Prev != snap[i])
+                changed = TRUE;
     } else if (target != w) {
         /* a window already under the other one stays, and so does one told to go under a window it owns. */
         n = owned_group(w, list, 0, max, 0);
@@ -405,14 +433,24 @@ static void zorder_top_level(WND *w, HWND after)
             if (tree_root(w) != tree_root(target))
                 n = owner_tree(w, list, max, FALSE);
             for (ULONG i = 0; i < n; i++)
+                snap[i] = list[i]->Prev;
+            for (ULONG i = 0; i < n; i++)
                 unlink_window(list[i]);
             /* what goes under a window that is not topmost is not either, and between two topmost ones it is. */
             if (!(target->ExStyle & WS_EX_TOPMOST)) {
-                for (ULONG i = 0; i < n; i++)
-                    list[i]->ExStyle &= ~WS_EX_TOPMOST;
+                for (ULONG i = 0; i < n; i++) {
+                    if (list[i]->ExStyle & WS_EX_TOPMOST) {
+                        list[i]->ExStyle &= ~WS_EX_TOPMOST;
+                        changed = TRUE;
+                    }
+                }
             } else if (target->Next && (target->Next->ExStyle & WS_EX_TOPMOST)) {
-                for (ULONG i = 0; i < n; i++)
-                    list[i]->ExStyle |= WS_EX_TOPMOST;
+                for (ULONG i = 0; i < n; i++) {
+                    if (!(list[i]->ExStyle & WS_EX_TOPMOST)) {
+                        list[i]->ExStyle |= WS_EX_TOPMOST;
+                        changed = TRUE;
+                    }
+                }
             }
             WND *above = target;
             for (ULONG pass = 0; pass < 2; pass++)
@@ -421,10 +459,14 @@ static void zorder_top_level(WND *w, HWND after)
                         link_after(g_desktop, list[i], above);
                         above = list[i];
                     }
+            for (ULONG i = 0; i < n && !changed; i++)
+                if (list[i]->Prev != snap[i])
+                    changed = TRUE;
         }
     }
     if (list != stack_buf)
         W32Free(list);
+    return changed;
 }
 
 static void offset_tree(WND *w, LONG dx, LONG dy)
@@ -891,7 +933,9 @@ void WndEnsureSurface(WND *w)
         height = 1;
     if (w->Surface && w->Surface->Width == width && w->Surface->Height == height)
         return;
-    SURFACE *s = SurfaceCreate(width, height, 32, SURF_DEVICE | SURF_CONTIGUOUS | SURF_TOPDOWN);
+    BOOLEAN layered = (w->ExStyle & WS_EX_LAYERED) != 0;
+    ULONG sflags = SURF_DEVICE | SURF_CONTIGUOUS | SURF_TOPDOWN;
+    SURFACE *s = SurfaceCreate(width, height, 32, sflags);
     if (!s)
         return;
     s->Window = w;
@@ -899,18 +943,24 @@ void WndEnsureSurface(WND *w)
     if (w->Surface) {
         copy_width = W32Min(width, w->Surface->Width);
         copy_height = W32Min(height, w->Surface->Height);
-        for (LONG y = 0; y < copy_height; y++)
-            memcpy(s->Bits + (SIZE_T)y * s->Stride, w->Surface->Bits + (SIZE_T)y * w->Surface->Stride,
-                   (SIZE_T)copy_width * 4);
+        for (LONG y = 0; y < copy_height; y++) {
+            PULONG row = (PULONG)(s->Bits + (SIZE_T)y * s->Stride);
+            memcpy(row, w->Surface->Bits + (SIZE_T)y * w->Surface->Stride, (SIZE_T)copy_width * 4);
+            if (!layered) {
+                for (LONG x = copy_width; x < width; x++)
+                    row[x] = 0xFF000000u;
+            }
+        }
         PaintRetireSurface(w->Surface);
     }
     /* the host blends by alpha, so what was never painted is black as on Windows and not see-through. */
-    if (!(w->ExStyle & WS_EX_LAYERED))
-        for (LONG y = 0; y < height; y++) {
+    if (!layered) {
+        for (LONG y = copy_height; y < height; y++) {
             PULONG row = (PULONG)(s->Bits + (SIZE_T)y * s->Stride);
-            for (LONG x = y < copy_height ? copy_width : 0; x < width; x++)
+            for (LONG x = 0; x < width; x++)
                 row[x] = 0xFF000000u;
         }
+    }
     w->Surface = s;
     WndBumpVisSerial();
     SurfaceSetDirty(s, &(RECT){0, 0, width, height});
@@ -1140,17 +1190,21 @@ static ULONG zorder_members(WND *w, HWND after, WND **list, ULONG max)
 typedef struct {
     WND **list, **prev;
     ULONG count, self;
+    WND *inline_buf[64];
 } ZGROUP;
 
 static void zgroup_begin(ZGROUP *g, WND *w, HWND after, UINT flags)
 {
-    *g = (ZGROUP){0};
+    g->list = nullptr;
+    g->prev = nullptr;
+    g->count = 0;
+    g->self = 0;
     if ((flags & (SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING)) || !WndIsTopLevel(w) || is_message_window(w))
         return;
     ULONG max = 0;
     for (WND *c = g_desktop->FirstChild; c; c = c->Next)
         max++;
-    WND **list = W32Alloc(2 * max * sizeof(WND *));
+    WND **list = 2 * max <= RTL_NUMBER_OF(g->inline_buf) ? g->inline_buf : W32Alloc(2 * max * sizeof(WND *));
     if (!list)
         return;
     ULONG n = zorder_members(w, after, list, max), kept = 0;
@@ -1158,7 +1212,8 @@ static void zgroup_begin(ZGROUP *g, WND *w, HWND after, UINT flags)
         if (list[i] == w || list[i]->Thread == w->Thread)
             list[kept++] = list[i];
     if (kept < 2) {
-        W32Free(list);
+        if (list != g->inline_buf)
+            W32Free(list);
         return;
     }
     g->list = list;
@@ -1207,18 +1262,10 @@ static void zgroup_end(ZGROUP *g)
 {
     for (ULONG i = 0; i < g->count; i++)
         UserDereference(&g->list[i]->Header);
-    W32Free(g->list);
+    if (g->list && g->list != g->inline_buf)
+        W32Free(g->list);
 }
 
-static ULONG zorder_stamp(WND *parent)
-{
-    ULONG stamp=2166136261u;
-    for(WND *c=parent->FirstChild;c;c=c->Next) {
-        stamp=(stamp^(ULONG)(ULONG_PTR)WndHandle(c))*16777619u;
-        stamp=(stamp^((c->ExStyle&WS_EX_TOPMOST)?1u:0u))*16777619u;
-    }
-    return stamp;
-}
 static void sync_paint(WND *w)
 {
     if(!w || w==g_desktop || !WndIsVisible(w) || (w->Flags&WNDF_DESTROYING)) return;
@@ -1346,12 +1393,13 @@ void WndSetPos(WND *w, WND *after_wnd, LONG x, LONG y, LONG cx, LONG cy, UINT fl
     }
 
     if (!(pos.flags & SWP_NOZORDER) && w->Parent) {
-        ULONG before=zorder_stamp(w->Parent);
+        BOOLEAN zchanged;
         if (w->Parent != g_desktop || is_message_window(w) || (pos.flags & SWP_NOOWNERZORDER))
-            zorder_alone(w, pos.hwndInsertAfter);
+            zchanged = zorder_alone(w, pos.hwndInsertAfter);
         else
-            zorder_top_level(w, pos.hwndInsertAfter);
-        if(before==zorder_stamp(w->Parent))pos.flags|=SWP_NOZORDER;
+            zchanged = zorder_top_level(w, pos.hwndInsertAfter);
+        if (!zchanged)
+            pos.flags |= SWP_NOZORDER;
     }
 
     if (pos.flags & SWP_SHOWWINDOW)

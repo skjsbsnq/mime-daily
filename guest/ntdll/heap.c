@@ -57,7 +57,11 @@ typedef struct HEAP_FREE_LINKS {
 typedef struct DECLSPEC_ALIGN(16) HEAP_SEGMENT {
     LIST_ENTRY Links;
     SIZE_T Size;
-    ULONG Separate; /* its own virtual allocation, released with the heap */
+#define SEGMENT_SEPARATE 0x1u
+#define SEGMENT_SPARE    0x2u
+#define HEAP_SPARE_SEGMENTS_MAX 1
+
+    ULONG Separate; /* SEGMENT_SEPARATE | SEGMENT_SPARE */
     ULONG Pad;
 } HEAP_SEGMENT;
 MIME_STATIC_ASSERT(sizeof(HEAP_SEGMENT) % HEAP_GRANULE == 0, "HEAP_SEGMENT");
@@ -90,6 +94,7 @@ typedef struct DECLSPEC_ALIGN(64) HEAP {
     HEAP_BLOCK *DeferRing[HEAP_DEFER_SLOTS];
     ULONG DeferHead;
     ULONG EmptySeparateCount;
+    volatile LONG SpareSegments;
 } HEAP, *PHEAP;
 
 /* Enabled by default so multi-threaded processes avoid single-lock heap contention;
@@ -253,7 +258,7 @@ static void add_region(PHEAP heap, PVOID base, SIZE_T size, BOOLEAN separate)
 {
     HEAP_SEGMENT *seg = base;
     seg->Size = size;
-    seg->Separate = separate;
+    seg->Separate = separate ? SEGMENT_SEPARATE : 0;
     PHEAP root = region_owner(heap);
     lock_regions(root);
     InsertTailList(&root->Segments, &seg->Links);
@@ -264,8 +269,6 @@ static void add_region(PHEAP heap, PVOID base, SIZE_T size, BOOLEAN separate)
     b->Size = (ULONG)((size - sizeof(HEAP_SEGMENT)) / HEAP_GRANULE);
     b->Flags = BLOCK_LAST;
     b->Magic = BLOCK_MAGIC;
-    if (separate)
-        heap->EmptySeparateCount++;
     insert_free(heap, b);
 }
 
@@ -384,9 +387,14 @@ static PVOID allocate_locked(PHEAP heap, SIZE_T size, BOOLEAN *already_zero)
             return nullptr;
     }
     remove_free(heap, b);
-    if (b->PrevSize == 0 && (b->Flags & BLOCK_LAST) && ((HEAP_SEGMENT *)b - 1)->Separate &&
-        heap->EmptySeparateCount > 0)
-        heap->EmptySeparateCount--;
+    if (b->PrevSize == 0 && (b->Flags & BLOCK_LAST)) {
+        HEAP_SEGMENT *seg = (HEAP_SEGMENT *)b - 1;
+        if ((seg->Separate & (SEGMENT_SEPARATE | SEGMENT_SPARE)) == (SEGMENT_SEPARATE | SEGMENT_SPARE)) {
+            seg->Separate &= ~SEGMENT_SPARE;
+            PHEAP root = region_owner(heap);
+            __atomic_sub_fetch(&root->SpareSegments, 1, __ATOMIC_RELAXED);
+        }
+    }
     if (b->Size >= granules + 2) {
         /* split: the tail stays free. */
         ULONG rest = b->Size - granules;
@@ -446,9 +454,24 @@ static void free_locked(PHEAP heap, HEAP_BLOCK *b)
     }
     if (b->PrevSize == 0 && (b->Flags & BLOCK_LAST)) {
         HEAP_SEGMENT *seg = (HEAP_SEGMENT *)b - 1;
-        if (seg->Separate) {
-            if (heap->EmptySeparateCount >= 1) {
-                PHEAP root = region_owner(heap);
+        if (seg->Separate & SEGMENT_SEPARATE) {
+            PHEAP root = region_owner(heap);
+            BOOLEAN claimed = FALSE;
+            if (!(seg->Separate & SEGMENT_SPARE)) {
+                LONG cur = __atomic_load_n(&root->SpareSegments, __ATOMIC_RELAXED);
+                while (cur < HEAP_SPARE_SEGMENTS_MAX) {
+                    if (__atomic_compare_exchange_n(&root->SpareSegments, &cur, cur + 1, FALSE,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                        seg->Separate |= SEGMENT_SPARE;
+                        claimed = TRUE;
+                        break;
+                    }
+                }
+            } else {
+                seg->Separate &= ~SEGMENT_SPARE;
+                __atomic_sub_fetch(&root->SpareSegments, 1, __ATOMIC_RELAXED);
+            }
+            if (!claimed) {
                 lock_regions(root);
                 RemoveEntryList(&seg->Links);
                 if (root->TotalSegments >= seg->Size)
@@ -459,7 +482,6 @@ static void free_locked(PHEAP heap, HEAP_BLOCK *b)
                 NtFreeVirtualMemory(NtCurrentProcess(), &base, &sz, MEM_RELEASE);
                 return;
             }
-            heap->EmptySeparateCount++;
         }
     }
     insert_free(heap, b);

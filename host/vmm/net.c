@@ -456,17 +456,24 @@ static bool start(MimeVm *vm)
     return true;
 }
 
-static void prepare_fd(int fd, bool stream)
+static void prepare_fd_opts(int fd, bool stream, bool already_nb_cloexec)
 {
     int on = 1;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (!already_nb_cloexec) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
     /* windows rebinds a port whose old connections linger in time wait. */
     if (stream)
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+}
+
+static void prepare_fd(int fd, bool stream)
+{
+    prepare_fd_opts(fd, stream, false);
 }
 
 static NetSocket *add_socket(int fd, bool stream)
@@ -506,10 +513,17 @@ static uint64_t net_socket(MimeVm *vm, uint64_t family, uint64_t type, uint64_t 
         return fail(value, 10044);
     if (!start(vm))
         return fail(value, 10050);
+#ifndef __APPLE__
+    int fd = socket(af, st | SOCK_NONBLOCK | SOCK_CLOEXEC, (int)protocol);
+    if (fd < 0)
+        return fail_errno(value);
+    prepare_fd_opts(fd, st == SOCK_STREAM, true);
+#else
     int fd = socket(af, st, (int)protocol);
     if (fd < 0)
         return fail_errno(value);
     prepare_fd(fd, st == SOCK_STREAM);
+#endif
     if (af == AF_INET6) {
         int on = 1;
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
@@ -656,6 +670,13 @@ static uint64_t net_recv(MimeVm *vm, NetSocket *s, uint64_t pa, uint64_t len, ui
         return MIME_HC_STATUS_INVALID;
     if (s->severed)
         return fail(value, 10053);
+    if (s->stream && !a && !info) {
+        ssize_t n = recv(s->fd, data, len, host_flags(flags));
+        if (n < 0)
+            return recv_error(s, flags, value);
+        *value = (uint64_t)n < len ? (uint64_t)n : len;
+        return MIME_HC_STATUS_OK;
+    }
     struct sockaddr_storage ss;
     struct iovec iov = {data, len};
     struct msghdr msg = {};
@@ -885,21 +906,16 @@ static uint16_t readiness(NetSocket *s, short revents, int32_t *error)
     if (revents & POLLIN) {
         if (!s->stream || s->listening) {
             r |= MIME_NET_READ;
-        } else {
-            int n = 0;
-            if (ioctl(s->fd, FIONREAD, &n) == 0 && n > 0) {
+        } else if (!(r & MIME_NET_ERROR)) {
+            char c;
+            ssize_t got = recv(s->fd, &c, 1, MSG_PEEK);
+            if (got > 0)
                 r |= MIME_NET_READ;
-            } else if (!(r & MIME_NET_ERROR)) {
-                char c;
-                ssize_t got = recv(s->fd, &c, 1, MSG_PEEK);
-                if (got > 0)
-                    r |= MIME_NET_READ;
-                else if (got == 0)
-                    r |= MIME_NET_HUP;
-                else if (errno != EWOULDBLOCK && errno != EINTR) {
-                    r |= MIME_NET_ERROR;
-                    *error = wsa_error(errno);
-                }
+            else if (got == 0)
+                r |= MIME_NET_HUP;
+            else if (errno != EWOULDBLOCK && errno != EINTR) {
+                r |= MIME_NET_ERROR;
+                *error = wsa_error(errno);
             }
         }
     }
@@ -1452,6 +1468,11 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         regs[1] = value;
         return status;
     }
+    if (nr == MIME_HC_NET_INTERFACES) {
+        status = net_interfaces(vm, regs[1], regs[2], &value);
+        regs[1] = value;
+        return status;
+    }
     pthread_mutex_lock(&g_lock);
     NetSocket *s = nullptr;
     if (nr >= MIME_HC_NET_CLOSE && nr <= MIME_HC_NET_OPTION) {
@@ -1529,7 +1550,11 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         int fd;
         for (;;) {
             socklen_t sl = sizeof(ss);
+#ifndef __APPLE__
+            fd = accept4(s->fd, (struct sockaddr *)&ss, &sl, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
             fd = accept(s->fd, (struct sockaddr *)&ss, &sl);
+#endif
             /* offline, connections from other hosts are refused. */
             if (fd < 0 || reachable(&ss))
                 break;
@@ -1539,7 +1564,11 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             status = fail_errno(&value);
             break;
         }
+#ifndef __APPLE__
+        prepare_fd_opts(fd, true, true);
+#else
         prepare_fd(fd, true);
+#endif
         NetSocket *c = add_socket(fd, true);
         if (!c) {
             close(fd);

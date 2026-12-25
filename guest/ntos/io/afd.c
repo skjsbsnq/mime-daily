@@ -212,6 +212,7 @@ static PUCHAR g_bounce;
 /* host arguments live in the kernel image, which is physically contiguous. */
 static MIME_AFD_ADDRESS g_addr __attribute__((aligned(16)));
 static MimeNetPoll g_poll __attribute__((aligned(16)));
+static MimeNetPoll g_poll_entries[AFD_MAX_POLL] __attribute__((aligned(16)));
 static ULONG g_events[AFD_EVENTS_BATCH] __attribute__((aligned(16)));
 static MimeNetRecvInfo g_info __attribute__((aligned(16)));
 
@@ -269,7 +270,8 @@ static NTSTATUS attach_copy(PEPROCESS process, PVOID dst, const void *src, SIZE_
 static AFD_REQUEST *new_request(PFILE_OBJECT file, ULONG kind, ULONG count, HANDLE event, PVOID apc_routine,
                                 PVOID apc_context, PIO_STATUS_BLOCK iosb, NTSTATUS *status)
 {
-    AFD_REQUEST *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r) + count * sizeof(MIME_AFD_BUFFER),
+    AFD_REQUEST *r = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                     sizeof(*r) + count * sizeof(MIME_AFD_BUFFER),
                                      KI_TAG('A', 'f', 'd', 'R'));
     if (!r) {
         *status = STATUS_INSUFFICIENT_RESOURCES;
@@ -333,6 +335,30 @@ static void finish_request(AFD_REQUEST *r)
             IopQueueCompletionApc(r->Thread, r->ApcRoutine, r->ApcContext, r->Iosb);
         else
             IopPostCompletion(r->File, r->ApcContext, r->Status, r->Information, !r->Pending);
+    }
+}
+
+static void complete_sync(PFILE_OBJECT file, PKEVENT ev, PVOID apc_routine, PVOID apc_context, PIO_STATUS_BLOCK iosb,
+                          ULONG count_kind, BOOLEAN pending, NTSTATUS status, ULONG_PTR information)
+{
+    PEPROCESS process = PsCurrentProcess();
+    IopCountBytes(process, count_kind, status, information);
+    if (iosb) {
+        ULONG64 image[2];
+        PVOID address;
+        ULONG length = IopIosbImage(iosb, status, information, &address, image);
+        attach_copy(process, address, image, length, TRUE);
+    }
+    if (ev) {
+        KeSetEvent(ev, IO_NO_INCREMENT, FALSE);
+        ObDereferenceObject(ev);
+    }
+    IopSignalFile(file);
+    if (pending || !NT_ERROR(status)) {
+        if (apc_routine)
+            IopQueueCompletionApc(PsCurrentThread(), apc_routine, apc_context, iosb);
+        else
+            IopPostCompletion(file, apc_context, status, information, !pending);
     }
 }
 
@@ -703,7 +729,7 @@ static ULONG try_recv(AFD_SOCKET *s, AFD_REQUEST *r)
         }
         ULONG left = stream ? r->Total - r->Transferred : r->Total;
         ULONG chunk = left < AFD_CHUNK ? left : AFD_CHUNK;
-        BOOLEAN want_from = r->From || !stream;
+        BOOLEAN want_from = r->From != nullptr;
         ULONG64 got = 0;
         LONG e = host6(MIME_HC_NET_RECV, s->Host, pa(g_bounce), chunk, r->Flags & (MSG_OOB | MSG_PEEK),
                        want_from ? pa(&g_addr) : 0, want_control ? pa(&g_info) : 0, &got);
@@ -1639,8 +1665,8 @@ static NTSTATUS do_accept(PFILE_OBJECT file, AFD_SOCKET *s, HANDLE event, PVOID 
     else if (s->State != MIME_AFD_STATE_LISTENING)
         status = MimeAfdStatus(WSAEINVAL);
     else if (t == s || t->Closed || t->PendingAccept || t->Bound ||
-             t->State != MIME_AFD_STATE_OPEN || t->Type != s->Type ||
-             t->Family != s->Family)
+             t->State != MIME_AFD_STATE_OPEN ||
+             (t->Host && (t->Type != s->Type || t->Family != s->Family)))
         status = MimeAfdStatus(WSAEINVAL);
     if (!NT_SUCCESS(status)) {
         unlock();
@@ -1707,19 +1733,22 @@ static NTSTATUS do_poll(PVOID input, ULONG in_len, PVOID output, ULONG out_len, 
     ULONG size = sizeof(head) + head.Count * sizeof(MIME_AFD_POLL_ENTRY);
     if (in_len < size || out_len < size)
         return STATUS_INVALID_PARAMETER;
-    MIME_AFD_POLL *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, KI_TAG('A', 'f', 'd', 'P'));
-    MimeNetPoll *hp = ExAllocatePool2(POOL_FLAG_NON_PAGED, (head.Count ? head.Count : 1) * sizeof(MimeNetPoll),
-                                      KI_TAG('A', 'f', 'd', 'H'));
-    PFILE_OBJECT *files = ExAllocatePool2(POOL_FLAG_NON_PAGED, (head.Count ? head.Count : 1) * sizeof(PFILE_OBJECT),
-                                          KI_TAG('A', 'f', 'd', 'F'));
-    if (!p || !hp || !files) {
-        if (p)
-            ExFreePool(p);
-        if (hp)
-            ExFreePool(hp);
-        if (files)
-            ExFreePool(files);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    enum { AFD_POLL_STACK = 16 };
+    alignas(16) UCHAR p_stack[sizeof(MIME_AFD_POLL) + AFD_POLL_STACK * sizeof(MIME_AFD_POLL_ENTRY)];
+    PFILE_OBJECT files_stack[AFD_POLL_STACK];
+    MIME_AFD_POLL *p = (MIME_AFD_POLL *)p_stack;
+    PFILE_OBJECT *files = files_stack;
+    if (head.Count > AFD_POLL_STACK) {
+        p = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, size, KI_TAG('A', 'f', 'd', 'P'));
+        files = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                head.Count * sizeof(PFILE_OBJECT), KI_TAG('A', 'f', 'd', 'F'));
+        if (!p || !files) {
+            if (p)
+                ExFreePool(p);
+            if (files)
+                ExFreePool(files);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
     status = KiCopyFromUser(p, input, size);
     for (ULONG i = 0; i < head.Count; i++) {
@@ -1734,16 +1763,13 @@ static NTSTATUS do_poll(PVOID input, ULONG in_len, PVOID output, ULONG out_len, 
         }
     }
     AFD_POLLER waiter;
-    KeInitializeEvent(&waiter.Wake, NotificationEvent, FALSE);
-    LONGLONG deadline = head.Timeout >= 0 ? (LONGLONG)now() + head.Timeout * 10000 : -1;
+    LONGLONG deadline = head.Timeout > 0 ? (LONGLONG)now() + head.Timeout * 10000 : head.Timeout == 0 ? 0 : -1;
     BOOLEAN registered = FALSE;
     while (NT_SUCCESS(status)) {
-        KeClearEvent(&waiter.Wake);
+        if (registered)
+            KeClearEvent(&waiter.Wake);
         lock();
-        if (!registered) {
-            InsertTailList(&g_pollers, &waiter.Links);
-            registered = TRUE;
-        }
+        MimeNetPoll *hp = g_poll_entries;
         ULONG n = 0;
         for (ULONG i = 0; i < head.Count; i++) {
             AFD_SOCKET *s = files[i] ? files[i]->FsContext : nullptr;
@@ -1773,10 +1799,15 @@ static NTSTATUS do_poll(PVOID input, ULONG in_len, PVOID output, ULONG out_len, 
                 ready++;
         }
         p->Ready = ready;
-        LONGLONG left = deadline < 0 ? -1 : deadline - (LONGLONG)now();
+        LONGLONG left = deadline < 0 ? -1 : deadline == 0 ? 0 : deadline - (LONGLONG)now();
         if (ready || (deadline >= 0 && left <= 0)) {
             unlock();
             break;
+        }
+        if (!registered) {
+            KeInitializeEvent(&waiter.Wake, NotificationEvent, FALSE);
+            InsertTailList(&g_pollers, &waiter.Links);
+            registered = TRUE;
         }
         /*
          * watch every socket for what the caller asked, then sleep until the worker ran. a failed connect shows
@@ -1836,9 +1867,10 @@ static NTSTATUS do_poll(PVOID input, ULONG in_len, PVOID output, ULONG out_len, 
         else
             *information = size;
     }
-    ExFreePool(files);
-    ExFreePool(hp);
-    ExFreePool(p);
+    if (files != files_stack)
+        ExFreePool(files);
+    if (p != (MIME_AFD_POLL *)p_stack)
+        ExFreePool(p);
     return status;
 }
 
@@ -1850,9 +1882,9 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
         return status;
     if (!q.Length || q.Length >= sizeof(q.Name))
         return STATUS_INVALID_PARAMETER;
-    PUCHAR name = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(q.Name), KI_TAG('A', 'f', 'd', 'N'));
-    MIME_AFD_ADDRESS *answers =
-        ExAllocatePool2(POOL_FLAG_NON_PAGED, AFD_MAX_ANSWERS * sizeof(MIME_AFD_ADDRESS), KI_TAG('A', 'f', 'd', 'A'));
+    PUCHAR name = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, sizeof(q.Name), KI_TAG('A', 'f', 'd', 'N'));
+    MIME_AFD_ADDRESS *answers = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                                AFD_MAX_ANSWERS * sizeof(MIME_AFD_ADDRESS), KI_TAG('A', 'f', 'd', 'A'));
     if (!name || !answers) {
         if (name)
             ExFreePool(name);
@@ -1903,8 +1935,8 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
 
 static NTSTATUS do_interfaces(PVOID output, ULONG out_len, ULONG_PTR *information)
 {
-    MIME_AFD_INTERFACE *list =
-        ExAllocatePool2(POOL_FLAG_NON_PAGED, AFD_MAX_INTERFACES * sizeof(MIME_AFD_INTERFACE), KI_TAG('A', 'f', 'd', 'I'));
+    MIME_AFD_INTERFACE *list = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                               AFD_MAX_INTERFACES * sizeof(MIME_AFD_INTERFACE), KI_TAG('A', 'f', 'd', 'I'));
     if (!list)
         return STATUS_INSUFFICIENT_RESOURCES;
     ULONG64 count = 0;
@@ -1926,7 +1958,7 @@ static NTSTATUS do_interfaces(PVOID output, ULONG out_len, ULONG_PTR *informatio
 /* the host's links, addresses, gateways and resolver, for the ip helper. */
 static NTSTATUS do_config(PVOID output, ULONG out_len, ULONG_PTR *information)
 {
-    PUCHAR config = ExAllocatePool2(POOL_FLAG_NON_PAGED, AFD_CONFIG_SIZE, KI_TAG('A', 'f', 'd', 'C'));
+    PUCHAR config = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, AFD_CONFIG_SIZE, KI_TAG('A', 'f', 'd', 'C'));
     if (!config)
         return STATUS_INSUFFICIENT_RESOURCES;
     /* the host reads its configuration itself, so the sockets need not wait. */
@@ -1972,8 +2004,9 @@ static NTSTATUS do_dhcp6(ULONG in_len, PVOID output, ULONG out_len, ULONG_PTR *i
 static NTSTATUS do_sockets(PVOID output, ULONG out_len, ULONG_PTR *information)
 {
     ULONG max = out_len / sizeof(MIME_AFD_SOCKET_INFO);
-    MIME_AFD_SOCKET_INFO *list =
-        max ? ExAllocatePool2(POOL_FLAG_NON_PAGED, max * sizeof(*list), KI_TAG('A', 'f', 'd', 'L')) : nullptr;
+    MIME_AFD_SOCKET_INFO *list = max ? ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                                       max * sizeof(*list), KI_TAG('A', 'f', 'd', 'L'))
+                                     : nullptr;
     if (max && !list)
         return STATUS_INSUFFICIENT_RESOURCES;
     ULONG count = 0, total = 0;
@@ -2252,11 +2285,17 @@ NTSTATUS AfdDeviceControl(PFILE_OBJECT file, HANDLE event, PVOID apc, PVOID cont
         return do_accept(file, s, event, apc, context, iosb, input, in_len);
     }
     /* the rest answer at once and complete like a synchronous request. */
+    PKEVENT ev = nullptr;
+    if (event) {
+        NTSTATUS s = ObReferenceHandleFor(event, EVENT_MODIFY_STATE, ExEventType, KeGetPreviousMode(), &ev);
+        if (!NT_SUCCESS(s))
+            return s;
+        KeClearEvent(ev);
+    }
+    ULONG count_kind = IopTakeCountKind();
     NTSTATUS status;
-    AFD_REQUEST *r = new_request(file, AFD_RECV, 0, event, apc, context, iosb, &status);
-    if (!r)
-        return status;
     ULONG_PTR information = 0;
+    BOOLEAN pending = FALSE;
     switch (code) {
     case IOCTL_AFD_POLL:
         status = do_poll(input, in_len, output, out_len, &information);
@@ -2281,18 +2320,16 @@ NTSTATUS AfdDeviceControl(PFILE_OBJECT file, HANDLE event, PVOID apc, PVOID cont
         ULONG64 value = 0;
         status = capture(&value, input, sizeof(value), in_len);
         information = (ULONG_PTR)value;
-        if (code == IOCTL_AFD_COMPLETE_ASYNC && NT_SUCCESS(status)) {
-            r->Pending = TRUE;
-            immediate(r, status, information);
-            return STATUS_PENDING;
-        }
+        if (code == IOCTL_AFD_COMPLETE_ASYNC && NT_SUCCESS(status))
+            pending = TRUE;
         break;
     }
     default:
         status = control(s, code, input, in_len, output, out_len, &information);
         break;
     }
-    return immediate(r, status, information);
+    complete_sync(file, ev, apc, context, iosb, count_kind, pending, status, information);
+    return pending ? STATUS_PENDING : status;
 }
 
 /* a receive or a send without flags. */
@@ -2418,7 +2455,7 @@ static NTSTATUS complete_irp(PIRP irp, NTSTATUS status, ULONG_PTR information)
 static NTSTATUS NTAPI afd_create(PDEVICE_OBJECT device, PIRP irp)
 {
     PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
-    AFD_SOCKET *s = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), KI_TAG('A', 'f', 'd', 'S'));
+    AFD_SOCKET *s = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, sizeof(*s), KI_TAG('A', 'f', 'd', 'S'));
     if (!s)
         return complete_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     memset(s, 0, sizeof(*s));

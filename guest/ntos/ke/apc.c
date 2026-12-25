@@ -407,10 +407,13 @@ NTSTATUS NTAPI KeUserModeCallback(ULONG api, PVOID input, ULONG input_length, PV
     KPROCESSOR_MODE saved_mode = thread->PreviousMode;
     thread->CallbackDepth++;
     /* time in user mode does not count as the service holding the lock in the service statistics. */
-    ULONG64 left = HalReadCounter(), blocked = thread->BlockedTicks;
+    BOOLEAN timing = KiProfileTiming != 0;
+    ULONG64 left = timing ? HalReadCounter() : 0;
+    ULONG64 blocked = timing ? thread->BlockedTicks : 0;
     NTSTATUS status = KiCallUserMode(&thread->CallbackSp, &frame);
     /* waits during the callback were already counted. */
-    thread->BlockedTicks += HalReadCounter() - left - (thread->BlockedTicks - blocked);
+    if (timing)
+        thread->BlockedTicks += HalReadCounter() - left - (thread->BlockedTicks - blocked);
     thread->CallbackDepth--;
     thread->TrapFrame = saved_trap;
     thread->PreviousMode = saved_mode;

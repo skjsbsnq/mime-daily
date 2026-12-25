@@ -432,6 +432,28 @@ static BOOLEAN ensure_tables(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end
     return TRUE;
 }
 
+/* checks that every page in [start, end) is committed and returns the first PTE. */
+static BOOLEAN range_all_committed(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end, ULONG64 *first_pte)
+{
+    PTE_CURSOR c = {as->Root, start, end};
+    SIZE_T checked = 0, count;
+    ULONG_PTR va;
+    ULONG_PTR total = (end - start) >> PAGE_SHIFT;
+    BOOLEAN got_first = FALSE;
+    for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+        if (!got_first && va == start && count > 0) {
+            *first_pte = pte[0];
+            got_first = TRUE;
+        }
+        for (SIZE_T i = 0; i < count; i++) {
+            if (!pte_committed(pte[i]))
+                return FALSE;
+        }
+        checked += count;
+    }
+    return checked == total;
+}
+
 /* counts private and section pages alike. */
 static SIZE_T count_committed(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
@@ -461,17 +483,12 @@ static void code_log(PMMADDRESS_SPACE as, ULONG_PTR page)
 /* batches PTE clears across tables so translations are flushed in larger runs. returns how many pages were committed. */
 static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    ULONG64 old[512], freed[1024];
+    ULONG64 freed[1024];
     PTE_CURSOR c = {as->Root, start, end};
     SIZE_T committed = 0, count;
     ULONG_PTR va, flush_start = 0, flush_end = 0;
     ULONG n = 0;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
-        BOOLEAN any = FALSE;
-        for (SIZE_T i = 0; i < count; i++)
-            any |= pte[i] != 0;
-        if (!any)
-            continue;
         if (n + count > RTL_NUMBER_OF(freed)) {
             if (flush_end > flush_start) {
                 MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
@@ -482,20 +499,35 @@ static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
                 n = 0;
             }
         }
-        MiClearPtesNoFlush(pte, va, count, old, &flush_start, &flush_end);
-        SIZE_T removed = 0;
+        SIZE_T first = count, last = 0, removed = 0;
         for (SIZE_T i = 0; i < count; i++) {
-            ULONG64 e = old[i];
+            ULONG64 e = pte[i];
+            if (!e)
+                continue;
+            pte[i] = 0;
             committed += pte_committed(e);
             if (e & MM_PTE_SW_CODE)
                 code_log(as, va + (i << PAGE_SHIFT));
-            if ((e & MM_PTE_VALID) && !(e & MM_PTE_SW_SHARED)) {
-                freed[n++] = e & MM_PTE_ADDR_MASK;
-                if (as->CommittedPages) {
-                    as->CommittedPages--;
-                    removed++;
+            if (e & MM_PTE_VALID) {
+                if (first == count)
+                    first = i;
+                last = i;
+                if (!(e & MM_PTE_SW_SHARED)) {
+                    freed[n++] = e & MM_PTE_ADDR_MASK;
+                    if (as->CommittedPages) {
+                        as->CommittedPages--;
+                        removed++;
+                    }
                 }
             }
+        }
+        if (first != count) {
+            ULONG_PTR s = va + (first << PAGE_SHIFT);
+            ULONG_PTR e = va + ((last + 1) << PAGE_SHIFT);
+            if (flush_end == 0 || s < flush_start)
+                flush_start = s;
+            if (e > flush_end)
+                flush_end = e;
         }
         if (removed)
             MiAddResident(-(LONG_PTR)removed);
@@ -509,16 +541,21 @@ static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 
 static void free_tables(ULONG64 *table, int level)
 {
+    ULONG64 pages[512];
+    ULONG n = 0;
     /* the kernel half of an x64 root belongs to every process. */
     for (int i = 0; i < (level ? 512 : MI_USER_ROOT_ENTRIES); i++) {
         ULONG64 e = table[i];
         if (!(e & MM_PTE_VALID) || !MI_PTE_IS_TABLE(e, level))
             continue;
-        ULONG64 *child = HalPhysmap(e & MM_PTE_ADDR_MASK);
+        ULONG64 pa = e & MM_PTE_ADDR_MASK;
+        ULONG64 *child = HalPhysmap(pa);
         if (level < 2)
             free_tables(child, level + 1);
-        MmFreePage(e & MM_PTE_ADDR_MASK);
+        pages[n++] = pa;
     }
+    if (n)
+        MmFreePages(pages, n);
 }
 
 SIZE_T MiReleasePages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
@@ -527,41 +564,62 @@ SIZE_T MiReleasePages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 }
 
 /* keeps the page's contents. a write watched page stays read-only while clean and writable once written. */
-static ULONG64 reprotect_pte(PMMVAD vad, ULONG64 v, ULONG protect, BOOLEAN watch)
+static inline ULONG64 reprotect_pte_fast(PMMVAD vad, ULONG64 v, ULONG protect, BOOLEAN watch, ULONG64 base_attrs,
+                                         ULONG64 sw_base, BOOLEAN can_write, BOOLEAN can_cow_write)
 {
     if (v & MM_PTE_VALID) {
-        ULONG64 attrs = MiProtectToPte(protect, TRUE) | (v & MM_PTE_SW_SHARED);
-        /* shared pages become copy on write when they are made writable, except RAM or writable-window data sections. */
-        BOOLEAN cow = !vad || vad->Type != MiVadMapped || !vad->Section ||
-                      (!MiGetPfn(v & MM_PTE_ADDR_MASK) && !(vad->Section->Flags & MI_SECTION_WRITABLE_WINDOW));
-        if ((v & MM_PTE_SW_SHARED) && (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) && cow)
-            attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_COW;
-        if (watch && !(v & MM_PTE_SW_SHARED) && (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) {
+        ULONG64 attrs = base_attrs | (v & MM_PTE_SW_SHARED);
+        if (can_write && (v & MM_PTE_SW_SHARED)) {
+            /* shared pages become copy on write when they are made writable, except RAM or writable-window data sections. */
+            BOOLEAN cow = !vad || vad->Type != MiVadMapped || !vad->Section ||
+                          (!MiGetPfn(v & MM_PTE_ADDR_MASK) && !(vad->Section->Flags & MI_SECTION_WRITABLE_WINDOW));
+            if (cow)
+                attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_COW;
+        }
+        if (watch && can_write && !(v & MM_PTE_SW_SHARED)) {
             BOOLEAN written = !(v & MM_PTE_SW_WATCH) && (MiPteToProtect(v) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE));
             if (!written)
                 attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_WATCH;
         }
         /* translated code stays watched while it can be written; a page that cannot be written needs no watch. */
-        if ((v & MM_PTE_SW_CODE) && (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY |
-                                                PAGE_EXECUTE_WRITECOPY)))
+        if (can_cow_write && (v & MM_PTE_SW_CODE))
             attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_CODE;
         return (v & MM_PTE_ADDR_MASK) | attrs | MM_PTE_VALID | MM_PTE_PAGE;
     }
-    return sw_pte(protect) | (v & MM_SWPTE_SECTION);
+    return sw_base | (v & MM_SWPTE_SECTION);
 }
 
 /* commits the range with a protection. its tables must exist. */
 static void apply_protection(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG protect)
 {
-    ULONG64 values[512];
     BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
+    ULONG64 base_attrs = MiProtectToPte(protect, TRUE);
+    ULONG64 sw_base = sw_pte(protect);
+    BOOLEAN can_write = (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
+    BOOLEAN can_cow_write =
+        (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
     PTE_CURSOR c = {as->Root, start, end};
     SIZE_T count;
     ULONG_PTR va, flush_start = 0, flush_end = 0;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
-        for (SIZE_T i = 0; i < count; i++)
-            values[i] = reprotect_pte(vad, pte[i], protect, watch);
-        MiRewritePtesNoFlush(pte, va, count, values, as->Asid, &flush_start, &flush_end);
+        SIZE_T first = count, last = 0;
+        for (SIZE_T i = 0; i < count; i++) {
+            ULONG64 old_v = pte[i];
+            if (old_v & MM_PTE_VALID) {
+                if (first == count)
+                    first = i;
+                last = i;
+            }
+            pte[i] = reprotect_pte_fast(vad, old_v, protect, watch, base_attrs, sw_base, can_write, can_cow_write);
+        }
+        if (first != count) {
+            ULONG_PTR s = va + (first << PAGE_SHIFT);
+            ULONG_PTR e = va + ((last + 1) << PAGE_SHIFT);
+            if (flush_end == 0 || s < flush_start)
+                flush_start = s;
+            if (e > flush_end)
+                flush_end = e;
+        }
     }
     if (flush_end > flush_start)
         MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
@@ -591,24 +649,12 @@ static NTSTATUS commit_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, U
 /* the contents no longer matter, so the pages go back to demand zero. */
 static void reset_range(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    ULONG64 values[512], old[512], freed[1024];
+    ULONG64 freed[1024];
     PTE_CURSOR c = {as->Root, start, end};
     SIZE_T count;
     ULONG_PTR va, flush_start = 0, flush_end = 0;
     ULONG n = 0;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
-        BOOLEAN any = FALSE;
-        for (SIZE_T i = 0; i < count; i++) {
-            old[i] = values[i] = pte[i];
-            if ((old[i] & MM_PTE_VALID) && !(old[i] & MM_PTE_SW_SHARED)) {
-                values[i] = sw_pte(MiPteToProtect(old[i])) | (old[i] & MM_SWPTE_SECTION);
-                any = TRUE;
-                if (old[i] & MM_PTE_SW_CODE)
-                    code_log(as, va + (i << PAGE_SHIFT));
-            }
-        }
-        if (!any)
-            continue;
         if (n + count > RTL_NUMBER_OF(freed)) {
             if (flush_end > flush_start) {
                 MiFlushTlbRange(flush_start, (flush_end - flush_start) >> PAGE_SHIFT, as->Asid);
@@ -619,16 +665,30 @@ static void reset_range(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
                 n = 0;
             }
         }
-        MiRewritePtesNoFlush(pte, va, count, values, as->Asid, &flush_start, &flush_end);
-        SIZE_T removed = 0;
+        SIZE_T first = count, last = 0, removed = 0;
         for (SIZE_T i = 0; i < count; i++) {
-            if ((old[i] & MM_PTE_VALID) && !(old[i] & MM_PTE_SW_SHARED)) {
-                freed[n++] = old[i] & MM_PTE_ADDR_MASK;
+            ULONG64 old_v = pte[i];
+            if ((old_v & MM_PTE_VALID) && !(old_v & MM_PTE_SW_SHARED)) {
+                if (first == count)
+                    first = i;
+                last = i;
+                if (old_v & MM_PTE_SW_CODE)
+                    code_log(as, va + (i << PAGE_SHIFT));
+                pte[i] = sw_pte(MiPteToProtect(old_v)) | (old_v & MM_SWPTE_SECTION);
+                freed[n++] = old_v & MM_PTE_ADDR_MASK;
                 if (as->CommittedPages) {
                     as->CommittedPages--;
                     removed++;
                 }
             }
+        }
+        if (first != count) {
+            ULONG_PTR s = va + (first << PAGE_SHIFT);
+            ULONG_PTR e = va + ((last + 1) << PAGE_SHIFT);
+            if (flush_end == 0 || s < flush_start)
+                flush_start = s;
+            if (e > flush_end)
+                flush_end = e;
         }
         if (removed)
             MiAddResident(-(LONG_PTR)removed);
@@ -1175,11 +1235,12 @@ NTSTATUS MiProtectVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG pr
         return STATUS_SUCCESS;
     }
     /* every page must be committed before any is changed. */
-    if (count_committed(as, start, end) != (end - start) >> PAGE_SHIFT) {
+    ULONG64 first_pte = 0;
+    if (!range_all_committed(as, start, end, &first_pte)) {
         MiUnlockAddressSpace(as);
         return STATUS_NOT_COMMITTED;
     }
-    ULONG first_old = MiPteToProtect(MiReadPte(as->Root, start));
+    ULONG first_old = MiPteToProtect(first_pte);
     apply_protection(as, vad, start, end, protect);
     MiUnlockAddressSpace(as);
     if (old)
@@ -1362,18 +1423,28 @@ static void prepare_section_write(PMMVAD vad, ULONG_PTR page, ULONG64 *pte, ULON
     ULONG64 index = (vad->SectionOffset + page - vad->StartVa) >> PAGE_SHIFT;
     if (index < history)
         return;
-    for (ULONG i = 1; i <= history; i++) {
-        ULONG64 *slot = MiSectionPageSlot(s, (ULONG)(index - i));
-        if (!slot || !__atomic_load_n(slot, __ATOMIC_ACQUIRE))
-            return;
+    ULONG64 page_count = __atomic_load_n(&s->PageCount, __ATOMIC_ACQUIRE);
+    ULONG max_fwd = (ULONG)((end - page) >> PAGE_SHIFT);
+    BOOLEAN flat = index + max_fwd <= s->InitialPageCount;
+    if (flat) {
+        for (ULONG i = 1; i <= history; i++) {
+            if (!__atomic_load_n(&s->Pages[index - i], __ATOMIC_ACQUIRE))
+                return;
+        }
+    } else {
+        for (ULONG i = 1; i <= history; i++) {
+            ULONG64 *slot = MiSectionPageSlot(s, (ULONG)(index - i));
+            if (!slot || !__atomic_load_n(slot, __ATOMIC_ACQUIRE))
+                return;
+        }
     }
     ULONG64 vacant = MiSectionSwPte(PAGE_READWRITE);
     ULONG count = 0;
-    for (ULONG i = 1; i < (end - page) >> PAGE_SHIFT; i++) {
-        ULONG64 *slot = MiSectionPageSlot(s, (ULONG)(index + i));
-        if (index + i >= __atomic_load_n(&s->PageCount, __ATOMIC_ACQUIRE) || !slot ||
-            __atomic_load_n(pte + i, __ATOMIC_RELAXED) != vacant ||
-            __atomic_load_n(slot, __ATOMIC_ACQUIRE))
+    for (ULONG i = 1; i < max_fwd; i++) {
+        if (index + i >= page_count || __atomic_load_n(pte + i, __ATOMIC_RELAXED) != vacant)
+            break;
+        ULONG64 *slot = flat ? &s->Pages[index + i] : MiSectionPageSlot(s, (ULONG)(index + i));
+        if (!slot || __atomic_load_n(slot, __ATOMIC_ACQUIRE))
             break;
         count++;
     }
@@ -1385,7 +1456,7 @@ static void prepare_section_write(PMMVAD vad, ULONG_PTR page, ULONG64 *pte, ULON
     ULONG unused = 0;
     /* Other views can fault the same pages while we zero the batch. */
     for (ULONG i = 0; i < got; i++) {
-        ULONG64 *slot = MiSectionPageSlot(s, (ULONG)(index + 1 + i));
+        ULONG64 *slot = flat ? &s->Pages[index + 1 + i] : MiSectionPageSlot(s, (ULONG)(index + 1 + i));
         ULONG64 empty = 0;
         if (!slot || !__atomic_compare_exchange_n(slot, &empty, pages[i], FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             pages[unused++] = pages[i];
@@ -1427,16 +1498,40 @@ static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR pag
     if (write && protect == PAGE_READWRITE)
         prepare_section_write(vad, page, pte, end);
     ULONG64 *first = pte - ((page - start) >> PAGE_SHIFT);
-    for (ULONG_PTR va = start; va < end; va += PAGE_SIZE) {
-        ULONG64 *p = first + ((va - start) >> PAGE_SHIFT), w = __atomic_load_n(p, __ATOMIC_RELAXED);
+    ULONG64 base_idx = (vad->SectionOffset + (start - vad->StartVa)) >> PAGE_SHIFT;
+    ULONG win_pages = (ULONG)((end - start) >> PAGE_SHIFT);
+    ULONG64 page_count = __atomic_load_n(&section->PageCount, __ATOMIC_ACQUIRE);
+    BOOLEAN fast_anon = !(section->Flags & SEC_IMAGE) && !section->File && !section->SourcePa &&
+                        !(vad->Flags & MM_VAD_RELOCATED) && section->Pages &&
+                        !__atomic_load_n(&section->Redirect, __ATOMIC_ACQUIRE) &&
+                        base_idx + win_pages <= section->InitialPageCount &&
+                        base_idx + win_pages <= page_count;
+    ULONG last_wp = ~0u;
+    ULONG64 last_attrs = 0;
+    for (ULONG i = 0; i < win_pages; i++) {
+        ULONG_PTR va = start + ((ULONG_PTR)i << PAGE_SHIFT);
+        if (va == page)
+            continue;
+        ULONG64 *p = first + i, w = __atomic_load_n(p, __ATOMIC_RELAXED);
         ULONG wp = (ULONG)((w & MM_SWPTE_PROT_MASK) >> MM_SWPTE_PROT_SHIFT);
-        if (va == page || (w & MM_PTE_VALID) || !(w & MM_SWPTE_COMMITTED) || !(w & MM_SWPTE_SECTION) ||
+        if ((w & MM_PTE_VALID) || !(w & MM_SWPTE_COMMITTED) || !(w & MM_SWPTE_SECTION) ||
             (wp & 0xFF) == PAGE_NOACCESS || (wp & PAGE_GUARD))
             continue;
-        ULONG64 ready = MiSectionReadyPage(vad, (vad->SectionOffset + (va - vad->StartVa)) >> PAGE_SHIFT, wp);
+        ULONG64 ready = fast_anon ? __atomic_load_n(&section->Pages[base_idx + i], __ATOMIC_ACQUIRE)
+                                  : MiSectionReadyPage(vad, base_idx + i, wp);
         if (!ready)
             continue;
-        ULONG64 neighbour = ready | MiSectionPteAttrs(section, wp, ready, TRUE) | MM_PTE_VALID | MM_PTE_PAGE;
+        ULONG64 attrs;
+        if (fast_anon) {
+            if (wp != last_wp) {
+                last_wp = wp;
+                last_attrs = MiSectionPteAttrs(section, wp, ready, TRUE);
+            }
+            attrs = last_attrs;
+        } else {
+            attrs = MiSectionPteAttrs(section, wp, ready, TRUE);
+        }
+        ULONG64 neighbour = ready | attrs | MM_PTE_VALID | MM_PTE_PAGE;
         __atomic_compare_exchange_n(p, &w, neighbour, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
     (void)section;

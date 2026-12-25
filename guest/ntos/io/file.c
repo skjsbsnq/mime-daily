@@ -335,7 +335,8 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
              * and range across the whole request, even on partial writes. */
             ULONG original_size = bounce_size;
             for (;;) {
-                bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, bounce_size, KI_TAG('I', 'o', 'B', 'n'));
+                bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, bounce_size,
+                                         KI_TAG('I', 'o', 'B', 'n'));
                 if (bounce || at_end || bounce_size <= PAGE_SIZE || !IopIsMimeFs(file))
                     break;
                 bounce_size = write && bounce_size > (32u << 10) ? (32u << 10) : PAGE_SIZE;

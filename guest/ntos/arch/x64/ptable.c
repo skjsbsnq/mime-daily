@@ -90,6 +90,8 @@ static void flush_local_all(BOOLEAN global)
  */
 static void shootdown(BOOLEAN global, USHORT asid)
 {
+    if (KeNumberProcessors <= 1)
+        return;
     PKPRCB self = KeGetCurrentPrcb();
     /* a processor waiting for the dispatcher lock with interrupts off would never answer its holder. */
     if (__builtin_expect(KiDispatcherLockHeld(), 0)) {

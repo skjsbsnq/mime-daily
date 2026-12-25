@@ -154,6 +154,7 @@ typedef struct HotGfxEntry {
     int state;
     bool busy;
     bool queued;
+    uint8_t binds;
     struct HotGfxEntry *qnext;
 
     /* borrowed SPIR-V pointers into pc->stages (live until mvk_d12pipe_close). */
@@ -1572,8 +1573,17 @@ void mvk_d12pipe_touch(MvkConnection *c, uint64_t pipeline_id)
     if (!pc || !pipeline_id || !hot_flag_get(pc, pipeline_id))
         return;
     pthread_mutex_lock(&pc->hot_lock);
-    hot_flag_set_locked(pc, pipeline_id, 0);
     HotGfxEntry *e = hot_find_locked(pc, pipeline_id);
+    if (!e || e->state != HOT_IDLE || pc->stopping) {
+        hot_flag_set_locked(pc, pipeline_id, 0);
+        pthread_mutex_unlock(&pc->hot_lock);
+        return;
+    }
+    if (++e->binds < 4u) {
+        pthread_mutex_unlock(&pc->hot_lock);
+        return;
+    }
+    hot_flag_set_locked(pc, pipeline_id, 0);
     if (e && e->state == HOT_IDLE && !pc->stopping) {
         e->state = HOT_QUEUED;
         e->queued = true;
