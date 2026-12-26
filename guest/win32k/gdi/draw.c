@@ -31,35 +31,57 @@ static inline void copy_or_alpha_32(PULONG d, const ULONG *s, SIZE_T n, ULONG fo
         d[j] = s[j] | force_alpha;
 }
 
-/* At 2:1 the pixel center selects the odd member of each source pair.
- * At 1:2 a clip can begin on the second copy of the first source pixel. */
-static inline void scale_row_2x(PULONG d, const ULONG *s, SIZE_T n, SIZE_T start, BOOLEAN expand, ULONG alpha)
+static inline v4u32 load_4px(const ULONG *p)
+{
+    v4u32 pixels;
+    memcpy(&pixels, p, sizeof(pixels));
+    return pixels;
+}
+
+/* At 2:1 the pixel center selects the odd member of each source pair. */
+static inline v4u32 sample_2to1(const ULONG *s)
+{
+    v4u32 lo = load_4px(s), hi = load_4px(s + 4);
+    return __builtin_shufflevector(lo, hi, 1, 3, 5, 7);
+}
+
+/* For expansion, second is the optional second copy of the same row within the clip. */
+static inline void scale_row_2x(PULONG d, PULONG second, const ULONG *s, SIZE_T n, SIZE_T start, BOOLEAN expand,
+                                ULONG alpha)
 {
     v4u32 mask = {alpha, alpha, alpha, alpha};
     if (expand) {
         s += start / 2;
+        /* A clip can begin on the second copy of the first source pixel. */
         if (start & 1) {
-            *d++ = *s++ | alpha;
+            ULONG pixel = *s++ | alpha;
+            *d++ = pixel;
+            if (second)
+                *second++ = pixel;
             n--;
         }
         for (; n >= 8; n -= 8, d += 8, s += 4) {
-            v4u32 pixels;
-            memcpy(&pixels, s, 16);
-            pixels |= mask;
+            v4u32 pixels = load_4px(s) | mask;
             v4u32 lo = __builtin_shufflevector(pixels, pixels, 0, 0, 1, 1);
             v4u32 hi = __builtin_shufflevector(pixels, pixels, 2, 2, 3, 3);
             memcpy(d, &lo, 16);
             memcpy(d + 4, &hi, 16);
+            if (second) {
+                memcpy(second, &lo, 16);
+                memcpy(second + 4, &hi, 16);
+                second += 8;
+            }
         }
-        for (SIZE_T x = 0; x < n; x++)
-            d[x] = s[x / 2] | alpha;
+        for (SIZE_T x = 0; x < n; x++) {
+            ULONG pixel = s[x / 2] | alpha;
+            d[x] = pixel;
+            if (second)
+                second[x] = pixel;
+        }
     } else {
         s += start * 2;
         for (; n >= 4; n -= 4, d += 4, s += 8) {
-            v4u32 lo, hi;
-            memcpy(&lo, s, 16);
-            memcpy(&hi, s + 4, 16);
-            v4u32 pixels = __builtin_shufflevector(lo, hi, 1, 3, 5, 7) | mask;
+            v4u32 pixels = sample_2to1(s) | mask;
             memcpy(d, &pixels, 16);
         }
         for (SIZE_T x = 0; x < n; x++)
@@ -71,6 +93,18 @@ static inline v8u16 div255_v8u16(v8u16 v)
 {
     v8u16 one = {1, 1, 1, 1, 1, 1, 1, 1};
     return (v + one + (v >> 8)) >> 8;
+}
+
+static inline v8u16 blend_div255(v8u16 v)
+{
+#if defined(__SSE2__)
+    /* Exact for byte products through 255 * 255, including multiples of 255. */
+    v8u16 one = {1, 1, 1, 1, 1, 1, 1, 1};
+    v8u16 factor = {257, 257, 257, 257, 257, 257, 257, 257};
+    return __builtin_ia32_pmulhuw128(v + one, factor);
+#else
+    return div255_v8u16(v);
+#endif
 }
 
 static inline v8u16 unpack_2px_mem(const ULONG *p)
@@ -118,29 +152,70 @@ static inline v8u16 over_channels(v8u16 sv, v8u16 dv)
 {
     v8u16 alpha = __builtin_shufflevector(sv, sv, 3, 3, 3, 3, 7, 7, 7, 7);
     v8u16 maxv = {255, 255, 255, 255, 255, 255, 255, 255};
-    return sv + div255_v8u16(dv * (maxv - alpha));
+    return sv + blend_div255(dv * (maxv - alpha));
 }
 
 #if defined(__SSE2__)
-static inline void blend_4px_over(PULONG d, const ULONG *s, ULONG force_alpha)
+static inline v8u16 unpack_lo_4px(v4u32 pixels)
 {
-    v4u32 src, dst;
-    memcpy(&src, s, 16);
+    v16u8 bytes = (v16u8)pixels, zero = {0};
+    return (v8u16)__builtin_shufflevector(bytes, zero, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+}
+
+static inline v8u16 unpack_hi_4px(v4u32 pixels)
+{
+    v16u8 bytes = (v16u8)pixels, zero = {0};
+    return (v8u16)__builtin_shufflevector(bytes, zero, 8, 16, 9, 17, 10, 18, 11, 19, 12, 20, 13, 21, 14, 22, 15, 23);
+}
+
+static inline void store_4px(PULONG d, v8u16 lo, v8u16 hi, ULONG force_alpha, v4u32 dst, v4u32 keep)
+{
+    v4u32 packed = (v4u32)__builtin_ia32_packuswb128((v8s16)lo, (v8s16)hi);
+    packed |= (v4u32){force_alpha, force_alpha, force_alpha, force_alpha};
+    /* Transparent pixels preserve even the original destination alpha. */
+    v4u32 result = (keep & dst) | (~keep & packed);
+    memcpy(d, &result, 16);
+}
+
+static inline void blend_4px_over(PULONG d, v4u32 src, ULONG force_alpha)
+{
     if (!(__builtin_reduce_or(src) >> 24))
         return;
     if ((__builtin_reduce_and(src) >> 24) == 255) {
         memcpy(d, &src, 16);
         return;
     }
-    memcpy(&dst, d, 16);
-    v8u16 lo = over_channels(unpack_2px_mem(s), unpack_2px_mem(d));
-    v8u16 hi = over_channels(unpack_2px_mem(s + 2), unpack_2px_mem(d + 2));
-    v4u32 packed = (v4u32)__builtin_ia32_packuswb128((v8s16)lo, (v8s16)hi);
-    packed |= (v4u32){force_alpha, force_alpha, force_alpha, force_alpha};
-    /* Transparent pixels preserve even the original destination alpha. */
+    v4u32 dst = load_4px(d);
+    v8u16 lo = over_channels(unpack_lo_4px(src), unpack_lo_4px(dst));
+    v8u16 hi = over_channels(unpack_hi_4px(src), unpack_hi_4px(dst));
     v4u32 keep = (v4u32)((src >> 24) == 0);
-    v4u32 result = (keep & dst) | (~keep & packed);
-    memcpy(d, &result, 16);
+    store_4px(d, lo, hi, force_alpha, dst, keep);
+}
+
+static inline void blend_4px_const_opaque(PULONG d, const ULONG *s, unsigned short c, unsigned short inv,
+                                          ULONG force_alpha)
+{
+    v4u32 src = load_4px(s) | 0xFF000000u;
+    v4u32 dst = load_4px(d);
+    v8u16 cv = {c, c, c, c, c, c, c, c};
+    v8u16 iv = {inv, inv, inv, inv, inv, inv, inv, inv};
+    /* Round each contribution separately, including the opaque source alpha. */
+    v8u16 lo = blend_div255(unpack_lo_4px(src) * cv) + blend_div255(unpack_lo_4px(dst) * iv);
+    v8u16 hi = blend_div255(unpack_hi_4px(src) * cv) + blend_div255(unpack_hi_4px(dst) * iv);
+    store_4px(d, lo, hi, force_alpha, dst, (v4u32){0});
+}
+
+static inline void blend_4px_const_pp(PULONG d, const ULONG *s, unsigned short c, ULONG force_alpha)
+{
+    v4u32 src = load_4px(s);
+    v8u16 cv = {c, c, c, c, c, c, c, c};
+    v8u16 lo = blend_div255(unpack_lo_4px(src) * cv);
+    v8u16 hi = blend_div255(unpack_hi_4px(src) * cv);
+    /* Each scaled alpha controls one entire destination DWORD. */
+    v8u16 alpha = __builtin_shufflevector(lo, hi, 3, 3, 7, 7, 11, 11, 15, 15);
+    v4u32 keep = (v4u32)(alpha == 0);
+    v4u32 dst = load_4px(d);
+    store_4px(d, over_channels(lo, unpack_lo_4px(dst)), over_channels(hi, unpack_hi_4px(dst)), force_alpha, dst, keep);
 }
 #endif
 
@@ -176,9 +251,9 @@ static inline void blend_2px_const_opaque(PULONG d_ptr, ULONG s0, ULONG s1, unsi
     v8u16 dv = unpack_2px_mem(d_ptr);
     v8u16 cv = {c, c, c, c, c, c, c, c};
     v8u16 iv = {inv, inv, inv, inv, inv, inv, inv, inv};
-    v8u16 sc = div255_v8u16(sv * cv);
+    v8u16 sc = blend_div255(sv * cv);
     sc = __builtin_shufflevector(sc, cv, 0, 1, 2, 11, 4, 5, 6, 15);
-    v8u16 rv = sc + div255_v8u16(dv * iv);
+    v8u16 rv = sc + blend_div255(dv * iv);
     pack_2px_mem(d_ptr, rv, force_alpha);
 }
 
@@ -186,7 +261,7 @@ static inline void blend_2px_const_pp(PULONG d_ptr, ULONG s0, ULONG s1, unsigned
 {
     v8u16 sv = unpack_2px(s0, s1);
     v8u16 cv = {c, c, c, c, c, c, c, c};
-    v8u16 sc = div255_v8u16(sv * cv);
+    v8u16 sc = blend_div255(sv * cv);
     unsigned short sa0 = sc[3], sa1 = sc[7];
     if (!(sa0 | sa1))
         return;
@@ -617,6 +692,20 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
             LONG width = r.right - r.left;
             BOOLEAN expand = (LONG64)sw * 2 == dw;
             if ((expand || (LONG64)dw * 2 == sw) && separate_bits(src, dst)) {
+                if (expand && (LONG64)sh * 2 == dh) {
+                    for (LONG y = r.top; y < r.bottom;) {
+                        LONG offset = y - dst_rect->top;
+                        LONG sy = src_rect->top + offset / 2;
+                        const ULONG *s = (const ULONG *)(src->Bits + (LONG_PTR)sy * src->Stride) + src_rect->left;
+                        PULONG d = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
+                        /* An odd top or a final unpaired row belongs to this clip alone. */
+                        BOOLEAN pair = !(offset & 1) && y + 1 < r.bottom;
+                        PULONG second = pair ? (PULONG)(dst->Bits + (LONG_PTR)(y + 1) * dst->Stride) + r.left : nullptr;
+                        scale_row_2x(d, second, s, (SIZE_T)width, (SIZE_T)start, TRUE, force_alpha);
+                        y += pair ? 2 : 1;
+                    }
+                    continue;
+                }
                 const ULONG *prev_d = nullptr;
                 LONG prev_sy = -1;
                 for (LONG y = r.top; y < r.bottom; y++) {
@@ -628,7 +717,7 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
                         continue;
                     }
                     const ULONG *s = (const ULONG *)(src->Bits + (LONG_PTR)sy * src->Stride) + src_rect->left;
-                    scale_row_2x(d, s, (SIZE_T)width, (SIZE_T)start, expand, force_alpha);
+                    scale_row_2x(d, nullptr, s, (SIZE_T)width, (SIZE_T)start, expand, force_alpha);
                     prev_sy = sy;
                     prev_d = d;
                 }
@@ -734,6 +823,24 @@ static inline ULONG blend_pixel_over(ULONG d, ULONG sb, ULONG sg, ULONG sr, ULON
     return (oa << 24) | (orr << 16) | (og << 8) | ob;
 }
 
+static inline void blend_1px_over_pp(PULONG d, ULONG s, ULONG force_alpha)
+{
+    ULONG sa = s >> 24;
+    if (sa == 255)
+        *d = s;
+    else if (sa)
+        *d = blend_pixel_over(*d, s & 0xFFu, (s >> 8) & 0xFFu, (s >> 16) & 0xFFu, sa) | force_alpha;
+}
+
+static inline LONG alpha_sample_y(LONG offset, LONG sh, LONG dh)
+{
+    if (sh == dh)
+        return offset;
+    if (sh == 1)
+        return 0;
+    return (LONG)(((2 * (LONG64)offset + 1) * sh) / (2 * (LONG64)dh));
+}
+
 BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, SURFACE *src, const RECT *src_rect,
                           BLENDFUNCTION blend)
 {
@@ -758,10 +865,10 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
                 LONG dy_off = src_rect->top - dst_rect->top;
                 BOOLEAN no_overlap = src->Bits != dst->Bits;
                 LONG width = r.right - r.left;
-                if (per_pixel && constant == 255) {
 #if defined(__SSE2__)
-                    BOOLEAN can_blend_four = separate_bits(src, dst);
+                BOOLEAN can_blend_four = (per_pixel || constant != 255) && separate_bits(src, dst);
 #endif
+                if (per_pixel && constant == 255) {
                     for (LONG y = r.top; y < r.bottom; y++) {
                         PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                         const ULONG *s_row =
@@ -771,24 +878,14 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
 #if defined(__SSE2__)
                             if (can_blend_four) {
                                 for (; k <= width - 4; k += 4)
-                                    blend_4px_over(d_row + k, s_row + k, force_alpha);
+                                    blend_4px_over(d_row + k, load_4px(s_row + k), force_alpha);
                             }
 #endif
                             for (; k + 2 <= width; k += 2)
                                 blend_2px_over_pp(d_row + k, s_row[k], s_row[k + 1], force_alpha);
                         }
-                        for (; k < width; k++) {
-                            ULONG s = s_row[k];
-                            ULONG sa = s >> 24;
-                            if (!sa)
-                                continue;
-                            if (sa == 255) {
-                                d_row[k] = s | force_alpha;
-                                continue;
-                            }
-                            d_row[k] = blend_pixel_over(d_row[k], s & 0xFFu, (s >> 8) & 0xFFu, (s >> 16) & 0xFFu, sa) |
-                                       force_alpha;
-                        }
+                        for (; k < width; k++)
+                            blend_1px_over_pp(d_row + k, s_row[k], force_alpha);
                     }
                     continue;
                 }
@@ -815,9 +912,21 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
                     LONG k = 0;
                     if (no_overlap) {
                         if (!per_pixel) {
+#if defined(__SSE2__)
+                            if (can_blend_four) {
+                                for (; k <= width - 4; k += 4)
+                                    blend_4px_const_opaque(d_row + k, s_row + k, c16, inv16, force_alpha);
+                            }
+#endif
                             for (; k + 2 <= width; k += 2)
                                 blend_2px_const_opaque(d_row + k, s_row[k], s_row[k + 1], c16, inv16, force_alpha);
                         } else {
+#if defined(__SSE2__)
+                            if (can_blend_four) {
+                                for (; k <= width - 4; k += 4)
+                                    blend_4px_const_pp(d_row + k, s_row + k, c16, force_alpha);
+                            }
+#endif
                             for (; k + 2 <= width; k += 2)
                                 blend_2px_const_pp(d_row + k, s_row[k], s_row[k + 1], c16, force_alpha);
                         }
@@ -835,13 +944,29 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
                 }
                 continue;
             }
+            LONG64 start = (LONG64)r.left - dst_rect->left;
+            LONG width = r.right - r.left;
+#if defined(__SSE2__)
+            if (per_pixel && constant == 255 && (LONG64)dw * 2 == sw && separate_bits(src, dst)) {
+                for (LONG y = r.top; y < r.bottom; y++) {
+                    LONG sy = src_rect->top + alpha_sample_y(y - dst_rect->top, sh, dh);
+                    const ULONG *p =
+                        (const ULONG *)(src->Bits + (LONG_PTR)sy * src->Stride) + src_rect->left + 2 * start;
+                    PULONG d = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
+                    LONG k = 0;
+                    for (; k <= width - 4; k += 4)
+                        blend_4px_over(d + k, sample_2to1(p + 2 * k), force_alpha);
+                    for (; k < width; k++)
+                        blend_1px_over_pp(d + k, p[2 * k + 1], force_alpha);
+                }
+                continue;
+            }
+#endif
             /* nearest sample at the destination pixel center with a fixed point source step. */
             ULONG64 den = 2ull * (ULONG64)(ULONG)dw, step = 2ull * (ULONG64)(ULONG)sw;
             ULONG64 inc_q = step / den, inc_r = step % den;
-            LONG64 start = (LONG64)r.left - dst_rect->left;
             ULONG64 num = (ULONG64)(2 * start + 1) * (ULONG64)(ULONG)sw;
             ULONG64 col_q = num / den, col_rem = num % den;
-            LONG width = r.right - r.left;
             LONG stack_sx[2048];
             LONG *sx_map = (src->Bits != dst->Bits && width <= 2048) ? stack_sx
                            : (src->Bits != dst->Bits ? W32Alloc((SIZE_T)width * sizeof(LONG)) : nullptr);
@@ -859,28 +984,15 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
                 unsigned short c16 = (unsigned short)constant;
                 unsigned short inv16 = (unsigned short)(255u - constant);
                 for (LONG y = r.top; y < r.bottom; y++) {
-                    LONG syy = src_rect->top + (sh == dh ? y - dst_rect->top
-                                                         : sh == 1 ? 0
-                                                                   : (LONG)(((LONG64)(2 * (y - dst_rect->top) + 1) * sh) /
-                                                                            (2 * (LONG64)dh)));
+                    LONG syy = src_rect->top + alpha_sample_y(y - dst_rect->top, sh, dh);
                     const ULONG *srow = (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride) + src_rect->left;
                     ULONG *drow = (ULONG *)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                     LONG k = 0;
                     if (per_pixel && constant == 255) {
                         for (; k + 2 <= width; k += 2)
                             blend_2px_over_pp(drow + k, srow[sx_map[k]], srow[sx_map[k + 1]], force_alpha);
-                        for (; k < width; k++) {
-                            ULONG s = srow[sx_map[k]];
-                            ULONG sa = s >> 24;
-                            if (!sa)
-                                continue;
-                            if (sa == 255) {
-                                drow[k] = s | 0xFF000000u;
-                                continue;
-                            }
-                            drow[k] = blend_pixel_over(drow[k], s & 0xFFu, (s >> 8) & 0xFFu, (s >> 16) & 0xFFu, sa) |
-                                      force_alpha;
-                        }
+                        for (; k < width; k++)
+                            blend_1px_over_pp(drow + k, srow[sx_map[k]], force_alpha);
                     } else if (!per_pixel && constant == 255) {
                         for (; k < width; k++)
                             drow[k] = srow[sx_map[k]] | 0xFF000000u;
@@ -915,10 +1027,7 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
                 continue;
             }
             for (LONG y = r.top; y < r.bottom; y++) {
-                LONG syy = src_rect->top + (sh == dh ? y - dst_rect->top
-                                                     : sh == 1 ? 0
-                                                               : (LONG)(((LONG64)(2 * (y - dst_rect->top) + 1) * sh) /
-                                                                        (2 * (LONG64)dh)));
+                LONG syy = src_rect->top + alpha_sample_y(y - dst_rect->top, sh, dh);
                 const ULONG *srow = (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride) + src_rect->left;
                 ULONG *drow = (ULONG *)(dst->Bits + (LONG_PTR)y * dst->Stride);
                 ULONG64 q = col_q, rem = col_rem;

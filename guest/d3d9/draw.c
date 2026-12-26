@@ -360,7 +360,7 @@ UINT D9FloatBucketSize(const D9ShaderInfo *info)
  * the buffer is no larger than what the shader reads: each upload renames
  * it, so small ones keep d3d11's ring of dynamic ranges from filling.
  */
-static void upload_constants(D9Device *d, BOOL pixel, const D9ShaderInfo *info, BOOL ff)
+static BOOL upload_constants(D9Device *d, BOOL pixel, const D9ShaderInfo *info, BOOL ff)
 {
     ID3D11DeviceContext1 *ctx = d->context;
     ID3D11Buffer **cbs = d->cbs[pixel];
@@ -372,6 +372,7 @@ static void upload_constants(D9Device *d, BOOL pixel, const D9ShaderInfo *info, 
     UINT count = D9FloatBucketSize(info);
     UINT available = ff ? (pixel ? D9_FF_PS_CONSTANTS : D9_FF_VS_CONSTANTS) : count;
     ID3D11Buffer *floats = d->float_cbs[pixel][bucket];
+    BOOL success = TRUE;
     if (bucket != d->bound_bucket[pixel]) {
         if (pixel)
             ctx->lpVtbl->PSSetConstantBuffers(ctx, 0, 1, &floats);
@@ -387,9 +388,10 @@ static void upload_constants(D9Device *d, BOOL pixel, const D9ShaderInfo *info, 
             if ((info->defs[i].reg >> 16) == 2 && (info->defs[i].reg & 0xFFFF) < count)
                 memcpy((BYTE *)m.pData + (info->defs[i].reg & 0xFFFF) * 16, info->defs[i].v, 16);
         ctx->lpVtbl->Unmap(ctx, (ID3D11Resource *)floats, 0);
-    }
+    } else
+        success = FALSE;
     if (!info->uses_ints)
-        return;
+        return success;
     if (SUCCEEDED(ctx->lpVtbl->Map(ctx, (ID3D11Resource *)cbs[1], 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         UINT *words = m.pData;
         memcpy(words, ints, 16 * 16);
@@ -403,7 +405,9 @@ static void upload_constants(D9Device *d, BOOL pixel, const D9ShaderInfo *info, 
                 words[64 + reg] = info->defs[i].v[0] ? 1 : 0;
         }
         ctx->lpVtbl->Unmap(ctx, (ID3D11Resource *)cbs[1], 0);
-    }
+    } else
+        success = FALSE;
+    return success;
 }
 
 /* internal constants: the half pixel, clip planes, points, fog and alpha test. */
@@ -731,12 +735,10 @@ static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
         d->internal_dirty = TRUE;
     }
     if (d->vs_consts_dirty) {
-        upload_constants(d, FALSE, vs->info, vs_shader->ff);
-        d->vs_consts_dirty = FALSE;
+        d->vs_consts_dirty = !upload_constants(d, FALSE, vs->info, vs_shader->ff);
     }
     if (d->ps_consts_dirty) {
-        upload_constants(d, TRUE, ps->info, ps_shader->ff);
-        d->ps_consts_dirty = FALSE;
+        d->ps_consts_dirty = !upload_constants(d, TRUE, ps->info, ps_shader->ff);
     }
     if ((d->state_groups & D9_STATES_INTERNAL) || d->internal_dirty || d->ff_dirty || vs_shader->ff != d->bound_vs_ff) {
         upload_internal(d, FALSE, vs_shader->ff);

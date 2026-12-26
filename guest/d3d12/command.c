@@ -650,13 +650,15 @@ static void set_offsets(D12CommandList *list, VkPipelineBindPoint point, D12Root
     vk->vkCmdSetDescriptorBufferOffsetsEXT(list->cmd, point, root->layout, 0, 2, indices, offsets);
     if (root->static_layout)
         vk->vkCmdBindDescriptorBufferEmbeddedSamplersEXT(list->cmd, point, root->layout, 2);
-    UINT32 record_index = 0;
-    VkDeviceSize record_offset = 0;
-    vk->vkCmdSetDescriptorBufferOffsetsEXT(list->cmd, point, root->layout, 3, 1, &record_index, &record_offset);
     if (device->atomic_layout) {
         D12DescriptorHeap *resources = list->heaps[0] ? list->heaps[0] : device->dummy_heaps[0];
-        VkDeviceSize atomic_offset = resources->atomic_offset;
-        vk->vkCmdSetDescriptorBufferOffsetsEXT(list->cmd, point, root->layout, 4, 1, &record_index, &atomic_offset);
+        UINT32 record_indices[2] = {0, 0};
+        VkDeviceSize record_offsets[2] = {0, resources->atomic_offset};
+        vk->vkCmdSetDescriptorBufferOffsetsEXT(list->cmd, point, root->layout, 3, 2, record_indices, record_offsets);
+    } else {
+        UINT32 record_index = 0;
+        VkDeviceSize record_offset = 0;
+        vk->vkCmdSetDescriptorBufferOffsetsEXT(list->cmd, point, root->layout, 3, 1, &record_index, &record_offset);
     }
 }
 
@@ -2565,6 +2567,13 @@ static void fill_pattern(
     for (UINT i = 0; i < 4; i++)
       w[i] = pattern[i % pattern_size];
     memcpy(&word, w, 4);
+    list->copied = TRUE;
+    vk->vkCmdFillBuffer(list->cmd, buffer, offset, aligned, word);
+    return;
+  }
+  if (!(offset & 3) && (pattern_size == 8 || pattern_size == 12 || pattern_size == 16) &&
+      !memcmp(pattern, pattern + 4, pattern_size - 4)) {
+    memcpy(&word, pattern, sizeof(word));
     list->copied = TRUE;
     vk->vkCmdFillBuffer(list->cmd, buffer, offset, aligned, word);
     return;

@@ -848,7 +848,7 @@ static BOOL os_enum(WNs *ns, WObj *c, WEmit emit, void *context)
     if (buf != stack_buf)
         wb_free(buf);
     put_uint(o, L"NumberOfProcesses", procs);
-    BOOL more = emit(context, o);
+    BOOL more = wq_emit_owned(emit, context, &o);
     wo_free(o);
     wb_free(name);
     return more;
@@ -1446,7 +1446,7 @@ static BOOL computer_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   put_bool(o, L"DaylightInEffect", tz_state == TIME_ZONE_ID_DAYLIGHT);
   put_bool(o, L"EnableDaylightSavingsTime", TRUE);
   put_int(o, L"CurrentTimeZone", time_bias());
-  BOOL more = emit(context, o);
+  BOOL more = wq_emit_owned(emit, context, &o);
   wo_free(o);
   wb_free(full);
   return more;
@@ -1907,7 +1907,7 @@ static BOOL processor_enum(WNs *ns, WObj *c, WEmit emit, void *context)
       o, L"SecondLevelAddressTranslationExtensions",
       IsProcessorFeaturePresent(20));
     put_bool(o, L"VMMonitorModeExtensions", vm_ext);
-    more = emit(context, o);
+    more = wq_emit_owned(emit, context, &o);
     wo_free(o);
     if (pkg >= RTL_NUMBER_OF(reg_ready)) {
       wb_free(name);
@@ -2552,7 +2552,7 @@ static BOOL enum_scm_services(
       if (!wb_eq(creation_class, L"Win32_Service"))
         put_str(o, L"CreationClassName", creation_class);
       CloseServiceHandle(service);
-      more = emit(context, o);
+      more = wq_emit_owned(emit, context, &o);
       wo_free(o);
     }
     if (ok) {
@@ -3550,7 +3550,7 @@ static BOOL bios_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   put_bool(o, L"SMBIOSPresent", hw.smbios_maj != 0);
   put_bool(o, L"PrimaryBIOS", TRUE);
   put_str(o, L"Status", L"OK");
-  BOOL more = emit(context, o);
+  BOOL more = wq_emit_owned(emit, context, &o);
   wo_free(o);
   return more;
 }

@@ -1086,17 +1086,21 @@ static void invalidate_screen_rect(WND *parent, const RECT *r)
  */
 static void copy_surface_bits(SURFACE *s, const REGION *dst, LONG dx, LONG dy)
 {
+    /* When x and y move in opposite directions, reverse each band within the traversal. */
+    BOOLEAN reverse_band = (dy > 0 && dx < 0) || (dy < 0 && dx > 0);
+    ULONG lo = 0, hi = 0;
     for (ULONG n = 0; n < dst->Count; n++) {
         ULONG i = dy > 0 || (!dy && dx > 0) ? dst->Count - 1 - n : n;
-        if (dy && dx) {
-            /* bands go in the order of dy, and the rectangles of one band in the order of dx. */
-            ULONG first = i, last = i;
-            while (first && dst->Rects[first - 1].top == dst->Rects[i].top)
-                first--;
-            while (last + 1 < dst->Count && dst->Rects[last + 1].top == dst->Rects[i].top)
-                last++;
-            ULONG k = dy > 0 ? last - i : i - first;
-            i = dx > 0 ? last - k : first + k;
+        if (reverse_band) {
+            if (i < lo || i >= hi) {
+                lo = i;
+                hi = i + 1;
+                while (lo && dst->Rects[lo - 1].top == dst->Rects[i].top)
+                    lo--;
+                while (hi < dst->Count && dst->Rects[hi].top == dst->Rects[i].top)
+                    hi++;
+            }
+            i = lo + (hi - 1 - i);
         }
         const RECT *r = &dst->Rects[i];
         SIZE_T bytes = (SIZE_T)(r->right - r->left) * 4;
@@ -1384,9 +1388,11 @@ void WndSetPos(WND *w, WND *after_wnd, LONG x, LONG y, LONG cx, LONG cy, UINT fl
         client_sized = (client_screen.right - client_screen.left) != (w->ClientRect.right - w->ClientRect.left) ||
                        (client_screen.bottom - client_screen.top) != (w->ClientRect.bottom - w->ClientRect.top);
         /* children follow the client origin. */
-        for (WND *c = w->FirstChild; c; c = c->Next)
-            offset_tree(c, dx, dy);
-        RgnOffset(&w->Update, dx, dy);
+        if (dx || dy) {
+            for (WND *c = w->FirstChild; c; c = c->Next)
+                offset_tree(c, dx, dy);
+            RgnOffset(&w->Update, dx, dy);
+        }
         w->WindowRect = win_screen;
         w->ClientRect = client_screen;
         RgnCombineRect(&w->Update, &w->Update, &w->ClientRect, RGN_AND);

@@ -394,7 +394,8 @@ ULONG WINAPI GetAdaptersAddresses(ULONG family, ULONG flags, PVOID reserved, PIP
     if (!size || (family != AF_UNSPEC && family != AF_INET && family != AF_INET6))
         return ERROR_INVALID_PARAMETER;
     IPH_SNAPSHOT *s = IphAcquire();
-    const IPH_ADAPTER **order = IphAlloc((s->adapter_count + 1) * sizeof(*order));
+    const IPH_ADAPTER *small[16];
+    const IPH_ADAPTER **order = s->adapter_count <= 16 ? small : IphAlloc((s->adapter_count + 1) * sizeof(*order));
     if (!order) {
         IphRelease(s);
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -432,7 +433,8 @@ ULONG WINAPI GetAdaptersAddresses(ULONG family, ULONG flags, PVOID reserved, PIP
         if (family != AF_INET)
             read_dhcp6_identity(addresses);
     }
-    IphFree(order);
+    if (order != small)
+        IphFree(order);
     IphRelease(s);
     return error;
 }

@@ -188,6 +188,7 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
   UINT free_counts[D12_INIT_SLOTS];
   UINT free_n = 0;
   BOOL deferred = FALSE;
+  BOOL orphaned = FALSE;
 
   EnterCriticalSection(&device->init_lock);
 
@@ -209,7 +210,14 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
       deferred = TRUE;
     }
     else {
-      D12Log("d3d12: no room to defer released object");
+      D12Log("d3d12: no room to defer released object, retaining it until teardown");
+      if (device->init_orphan_count < RTL_NUMBER_OF(device->init_orphans)) {
+        device->init_orphans[device->init_orphan_count++] = (D12Garbage){handle, type};
+        orphaned = TRUE;
+      } else {
+        D12Log("d3d12: OOM orphan list full, intentionally leaking object to avoid freeing it while in use");
+        orphaned = TRUE;
+      }
     }
   }
 
@@ -219,7 +227,7 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
   for (UINT i = 0; i < free_n; i++)
     destroy_garbage(device, free_lists[i], free_counts[i]);
 
-  if (!deferred)
+  if (!deferred && !orphaned)
     destroy_object(device, type, handle);
 }
 
@@ -564,6 +572,9 @@ static void destroy_device(D12Device *device)
             device->init_swept_counts[i] = 0;
         }
         device->init_swept_n = 0;
+        for (UINT i = 0; i < device->init_orphan_count; i++)
+            destroy_object(device, device->init_orphans[i].type, device->init_orphans[i].handle);
+        device->init_orphan_count = 0;
         for (UINT i = 0; i < device->init_batch_count; i++) {
             destroy_garbage(device, device->init_batches[i].garbage, device->init_batches[i].garbage_count);
             device->init_batches[i].garbage = nullptr;

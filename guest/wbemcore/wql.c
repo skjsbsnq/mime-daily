@@ -676,6 +676,7 @@ typedef struct SelectState {
   WCHAR **select;
   UINT select_count;
   BOOL all;
+  BOOL take_ownership;
   WEmit emit;
   void *context;
   HRESULT error;
@@ -718,6 +719,20 @@ static BOOL select_emit(void *context, WObj *object)
   BOOL more = s->emit(s->context, trimmed);
   wo_free(trimmed);
   return more;
+}
+
+BOOL wq_emit_owned(WEmit emit, void *context, WObj **owned)
+{
+  if (emit == select_emit) {
+    SelectState *s = context;
+    if (s->take_ownership && s->all && !s->where && s->select_count == 0 && s->emit == wl_emit) {
+      if (wl_take(s->context, owned))
+        return TRUE;
+      s->error = WBEM_E_OUT_OF_MEMORY;
+      return FALSE;
+    }
+  }
+  return emit(context, *owned);
 }
 
 typedef struct AssocQuery {
@@ -1229,7 +1244,7 @@ static HRESULT exec_assoc(
 }
 
 HRESULT wq_execute(
-  WNs *ns, const WCHAR *text, LONG flags, WEmit emit, void *context)
+  WNs *ns, const WCHAR *text, LONG flags, WEmit emit, void *context, BOOL take_ownership)
 {
   (void)flags;
   Query q = {};
@@ -1237,6 +1252,7 @@ HRESULT wq_execute(
   q_next(&q);
   HRESULT hr = S_OK;
   SelectState state = {};
+  state.take_ownership = take_ownership;
   state.emit = emit;
   state.context = context;
   WCHAR *class_name = nullptr;

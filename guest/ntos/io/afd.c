@@ -108,6 +108,7 @@ typedef struct AFD_REQUEST {
     NTSTATUS Status;
     ULONG_PTR Information;
     BOOLEAN Pending; /* went pending, so even a failure reaches the apc or port */
+    BOOLEAN AcceptRemoteOnly;
     ULONG Flags; /* MSG_* */
     ULONG Total;
     ULONG Transferred;
@@ -215,6 +216,8 @@ static MimeNetPoll g_poll __attribute__((aligned(16)));
 static MimeNetPoll g_poll_entries[AFD_MAX_POLL] __attribute__((aligned(16)));
 static ULONG g_events[AFD_EVENTS_BATCH] __attribute__((aligned(16)));
 static MimeNetRecvInfo g_info __attribute__((aligned(16)));
+_Static_assert(sizeof(MimeDhcp6Snapshot) <= PAGE_SIZE, "DHCPv6 snapshot fits in a page");
+static MimeDhcp6Snapshot *g_dhcp6_spare;
 
 static void lock(void)
 {
@@ -857,7 +860,7 @@ static ULONG try_accept(AFD_SOCKET *s, AFD_REQUEST *r)
         if (r->AcceptAddresses) {
             MIME_AFD_ADDRESS both[2];
             memset(both, 0, sizeof(both));
-            if (!host(MIME_HC_NET_NAME, t->Host, 0, pa(&g_addr), 0, 0, nullptr))
+            if (!r->AcceptRemoteOnly && !host(MIME_HC_NET_NAME, t->Host, 0, pa(&g_addr), 0, 0, nullptr))
                 both[0] = g_addr;
             both[1] = remote;
             attach_copy(r->Process, r->AcceptAddresses, both, sizeof(both), TRUE);
@@ -1653,6 +1656,8 @@ static NTSTATUS do_accept(PFILE_OBJECT file, AFD_SOCKET *s, HANDLE event, PVOID 
     }
     r->Accept = target;
     r->AcceptAddresses = (PVOID)(ULONG_PTR)a.Addresses;
+    r->AcceptRemoteOnly = !(a.AfdFlags & MIME_AFD_OVERLAPPED) && !a.Length &&
+                          (a.AfdFlags & MIME_AFD_ACCEPT_REMOTE_ONLY);
     if (a.Length) {
         r->Buffers[0].Length = a.Length;
         r->Buffers[0].Data = a.Buffer;
@@ -1984,9 +1989,14 @@ static NTSTATUS do_dhcp6(ULONG in_len, PVOID output, ULONG out_len, ULONG_PTR *i
 {
     if (in_len || !output || out_len < sizeof(MimeDhcp6Snapshot))
         return STATUS_INVALID_PARAMETER;
-    MimeDhcp6Snapshot *reply = MmAllocateContiguousPages(PAGE_SIZE);
+    MimeDhcp6Snapshot *reply = __atomic_exchange_n(&g_dhcp6_spare, nullptr, __ATOMIC_ACQUIRE);
+    BOOLEAN reused = reply != nullptr;
+    if (!reply)
+        reply = MmAllocateContiguousPages(PAGE_SIZE);
     if (!reply)
         return STATUS_INSUFFICIENT_RESOURCES;
+    if (reused)
+        memset(reply, 0, PAGE_SIZE);
     ULONG64 size = 0;
     LONG error = host(MIME_HC_NET_DHCP6, pa(reply), sizeof(*reply), 0, 0, 0, &size);
     NTSTATUS status = error == 10045 ? STATUS_NOT_SUPPORTED : error ? MimeAfdStatus(error) : STATUS_INVALID_PARAMETER;
@@ -1996,7 +2006,9 @@ static NTSTATUS do_dhcp6(ULONG in_len, PVOID output, ULONG out_len, ULONG_PTR *i
         if (NT_SUCCESS(status))
             *information = sizeof(*reply);
     }
-    MmFreeContiguousPages(reply, PAGE_SIZE);
+    MimeDhcp6Snapshot *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_dhcp6_spare, &expected, reply, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        MmFreeContiguousPages(reply, PAGE_SIZE);
     return status;
 }
 

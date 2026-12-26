@@ -452,6 +452,25 @@ BOOL wl_emit(void *context, WObj *object)
     return TRUE;
 }
 
+BOOL wl_take(WList *list, WObj **owned)
+{
+    if (list->count == list->capacity) {
+        if (list->capacity > (UINT)-1 / 2)
+            return FALSE;
+        UINT capacity = list->capacity ? list->capacity * 2 : 8;
+        if ((SIZE_T)capacity > SIZE_MAX / sizeof(*list->items))
+            return FALSE;
+        WObj **items = wb_realloc(list->items, (SIZE_T)capacity * sizeof(*items));
+        if (!items)
+            return FALSE;
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count++] = *owned;
+    *owned = nullptr;
+    return TRUE;
+}
+
 typedef struct ComEnum {
     const IEnumWbemClassObjectVtbl *lpVtbl;
     LONG refs;

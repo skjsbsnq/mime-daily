@@ -860,18 +860,22 @@ BOOL D3dCbAlloc(D3dDevice *device, D3dResource *r, VkDeviceSize size, D3dCbSlice
     }
     if (r->buf.cb_chunk) {
         r->buf.cb_chunk->serial = D3D_MAX(r->buf.cb_chunk->serial, D3D_MAX(r->last_use, device->next_serial));
-        cb_unlink_locked(r);
+        if (r->buf.cb_chunk != chunk)
+            cb_unlink_locked(r);
     } else {
         r->buf.alloc_serial = D3D_MAX(r->last_use, device->next_serial);
     }
     VkDeviceSize offset = chunk->head;
     chunk->head += size;
     UINT cbv = chunk->cbv_base + (UINT)(offset / CB_STEP);
-    cb_link_locked(chunk, r, cbv);
     out->chunk = chunk;
     out->buffer = chunk->alloc.buffer;
     out->offset = chunk->alloc.offset + offset;
     out->mapped = chunk->alloc.mapped + offset;
+    if (r->buf.cb_chunk == chunk)
+        r->buf.cb_cbv = cbv;
+    else
+        cb_link_locked(chunk, r, cbv);
     out->cbv = cbv;
     ReleaseSRWLockExclusive(&device->cb_lock);
     return TRUE;

@@ -930,13 +930,30 @@ static uint16_t readiness(NetSocket *s, short revents, int32_t *error)
     return r;
 }
 
-static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t arm, uint64_t *value)
+static bool net_poll_ready(const MimeNetPoll *e)
 {
-    if (count > NET_MAX_POLL)
-        return MIME_HC_STATUS_INVALID;
-    MimeNetPoll *entries = count ? mime_vm_phys(vm, pa, count * sizeof(MimeNetPoll)) : nullptr;
-    if (count && !entries)
-        return MIME_HC_STATUS_INVALID;
+    return (e->events & e->revents) ||
+           (e->events && (e->revents & (MIME_NET_ERROR | MIME_NET_INVALID))) ||
+           ((e->events & (MIME_NET_READ | MIME_NET_RDHUP)) && (e->revents & MIME_NET_HUP));
+}
+
+static uint64_t net_poll_one(MimeNetPoll *e)
+{
+    NetSocket *s = lookup(e->socket);
+    struct pollfd fd = {.fd = s ? s->fd : -1, .events = POLLIN | POLLOUT};
+#ifndef __APPLE__
+    if (s && s->stream && !s->listening)
+        fd.events |= POLLRDHUP;
+#endif
+    poll(&fd, 1, 0);
+    int32_t error = 0;
+    e->revents = s ? readiness(s, fd.revents, &error) : MIME_NET_INVALID;
+    e->error = error;
+    return net_poll_ready(e);
+}
+
+static uint64_t net_poll_many(MimeNetPoll *entries, uint64_t count, uint64_t arm, uint64_t *value)
+{
     struct pollfd fds[NET_MAX_POLL];
     NetSocket *socks[NET_MAX_POLL];
     /*
@@ -993,9 +1010,7 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t arm, 
             e->error = error;
         }
         bool error_done = e->revents & (MIME_NET_ERROR | MIME_NET_INVALID);
-        bool entry_ready = (e->events & e->revents) ||
-                           (e->events && (e->revents & (MIME_NET_ERROR | MIME_NET_INVALID))) ||
-                           ((e->events & (MIME_NET_READ | MIME_NET_RDHUP)) && (e->revents & MIME_NET_HUP));
+        bool entry_ready = net_poll_ready(e);
         if (entry_ready)
             ready++;
         if (!arm || !socks[i] || (arm == MIME_NET_POLL_ARM_IF_IDLE && entry_ready))
@@ -1051,6 +1066,20 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t arm, 
 #endif
     *value = ready;
     return MIME_HC_STATUS_OK;
+}
+
+static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t arm, uint64_t *value)
+{
+    if (count > NET_MAX_POLL)
+        return MIME_HC_STATUS_INVALID;
+    MimeNetPoll *entries = count ? mime_vm_phys(vm, pa, count * sizeof(MimeNetPoll)) : nullptr;
+    if (count && !entries)
+        return MIME_HC_STATUS_INVALID;
+    if (count == 1 && arm == 0) {
+        *value = net_poll_one(entries);
+        return MIME_HC_STATUS_OK;
+    }
+    return net_poll_many(entries, count, arm, value);
 }
 
 static uint64_t net_events(MimeVm *vm, uint64_t pa, uint64_t max, uint64_t *value)

@@ -215,8 +215,8 @@ static void session_user(SESSION *s)
         copy_text(s->Domain, RTL_NUMBER_OF(s->Domain), name);
 }
 
-/* returns a Win32 error when the session description cannot be filled. */
-static DWORD describe(HANDLE server, DWORD id, SESSION *s)
+/* returns a Win32 error when the basic session description cannot be filled. */
+static DWORD describe_basic(HANDLE server, DWORD id, SESSION *s)
 {
     if (!MimeWtsServerValid(server))
         return ERROR_INVALID_HANDLE;
@@ -227,13 +227,23 @@ static DWORD describe(HANDLE server, DWORD id, SESSION *s)
     if (id == current_session() && id != 0) {
         s->State = WTSActive;
         copy_text(s->Station, RTL_NUMBER_OF(s->Station), L"Console");
-        session_user(s);
     } else if (id == 0) {
         s->State = WTSDisconnected;
         copy_text(s->Station, RTL_NUMBER_OF(s->Station), L"Services");
     } else {
         return ERROR_CTX_WINSTATION_NOT_FOUND;
     }
+    return ERROR_SUCCESS;
+}
+
+/* returns a Win32 error when the full session description cannot be filled. */
+static DWORD describe(HANDLE server, DWORD id, SESSION *s)
+{
+    DWORD error = describe_basic(server, id, s);
+    if (error != ERROR_SUCCESS)
+        return error;
+    if (s->Id != 0)
+        session_user(s);
     /* the user logs on as the machine starts. */
     struct {
         LARGE_INTEGER BootTime;
@@ -241,7 +251,7 @@ static DWORD describe(HANDLE server, DWORD id, SESSION *s)
         BYTE Rest[32];
     } time;
     if (NT_SUCCESS(NtQuerySystemInformation(SystemTimeOfDayInformation, &time, sizeof(time), nullptr))) {
-        s->LogonTime = id ? time.BootTime : (LARGE_INTEGER){0};
+        s->LogonTime = s->Id ? time.BootTime : (LARGE_INTEGER){0};
         s->CurrentTime = time.CurrentTime;
     }
     return ERROR_SUCCESS;
@@ -598,7 +608,11 @@ WTSAPI BOOL WINAPI WTSEnumerateSessionsW(HANDLE server, DWORD reserved, DWORD ve
     SESSION s[2];
     SIZE_T size = n * sizeof(WTS_SESSION_INFOW);
     for (DWORD i = 0; i < n; i++) {
-        describe(server, ids[i], &s[i]);
+        DWORD error = describe_basic(server, ids[i], &s[i]);
+        if (error != ERROR_SUCCESS) {
+            set_error(error);
+            return FALSE;
+        }
         size += (wcslen(s[i].Station) + 1) * sizeof(WCHAR);
     }
     WTS_SESSION_INFOW *out = LocalAlloc(LPTR, size);

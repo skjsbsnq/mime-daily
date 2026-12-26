@@ -591,7 +591,7 @@ D12Queue *D12QueueFrom(ID3D12CommandQueue *iface) { return iface ? queue_impl(if
  */
 static BOOL submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
                    UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count, BOOL need_serial, BOOL defer,
-                   UINT64 *out_serial)
+                   BOOL upload_descriptors, UINT64 *out_serial)
 {
     D12Device *device = queue->child.device;
     if (out_serial)
@@ -608,7 +608,9 @@ static BOOL submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, 
     }
     UINT n = 0, w = 0, s = 0;
     /* The submit lock keeps the queue serial stable across descriptor recording. */
-    VkCommandBuffer upload = count ? D12DescriptorsUpload(queue, queue->next_serial) : VK_NULL_HANDLE;
+    if (count && __atomic_load_n(&device->graves, __ATOMIC_ACQUIRE))
+        D12DescriptorsSweep(device);
+    VkCommandBuffer upload = count && upload_descriptors ? D12DescriptorsUpload(queue, queue->next_serial) : VK_NULL_HANDLE;
     UINT64 init_serial;
     VkCommandBuffer init = D12TakeInitCommands(device, &init_serial);
     VkCommandBufferSubmitInfo init_cmd = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
@@ -761,7 +763,7 @@ static BOOL flush_pending(D12Queue *queue, const VkSemaphoreSubmitInfo *signals,
         return TRUE;
     BOOL defer = !need_serial && !signal_count && !queue->pending_wait_count;
     BOOL ok = submit(queue, queue->pending_cmds, queue->pending_cmd_count, queue->pending_waits,
-                     queue->pending_wait_count, signals, signal_count, need_serial, defer, nullptr);
+                     queue->pending_wait_count, signals, signal_count, need_serial, defer, TRUE, nullptr);
     queue->pending_wait_count = 0;
     queue->pending_cmd_count = 0;
     return ok;
@@ -931,7 +933,7 @@ UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT coun
 {
     D12QueueOp *done = D12QueueLock(queue, FALSE);
     UINT64 serial = 0;
-    submit(queue, buffers, count, waits, wait_count, signals, signal_count, TRUE, TRUE, &serial);
+    submit(queue, buffers, count, waits, wait_count, signals, signal_count, TRUE, TRUE, FALSE, &serial);
     D12QueueUnlock(queue, done);
     return serial;
 }

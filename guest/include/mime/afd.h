@@ -57,6 +57,7 @@ typedef struct MIME_AFD_BUFFER {
 
 #define MIME_AFD_OVERLAPPED 0x1 /* the request may pend even on a non blocking socket */
 #define MIME_AFD_RECV_FROM 0x2
+#define MIME_AFD_ACCEPT_REMOTE_ONLY 0x4
 
 typedef struct MIME_AFD_CONNECT {
     MIME_AFD_ADDRESS Address;

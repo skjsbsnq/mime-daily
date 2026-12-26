@@ -312,7 +312,7 @@ static void host_spirv_cache_init(MvkD12PipeCache *pc, const char *dir)
         }
         if (!stage_find_locked(pc, rec.h0, rec.h1)) {
             StageEntry *e = calloc(1, sizeof(*e));
-            if (e && stage_put_locked(pc, e)) {
+            if (e) {
                 e->h0 = rec.h0;
                 e->h1 = rec.h1;
                 e->state = ENTRY_READY;
@@ -321,7 +321,8 @@ static void host_spirv_cache_init(MvkD12PipeCache *pc, const char *dir)
                 e->wave_min = rec.wave_min;
                 e->wave_max = rec.wave_max;
                 e->wave_preferred = rec.wave_preferred;
-            } else {
+            }
+            if (!e || !stage_put_locked(pc, e)) {
                 free(e);
                 free(spv);
             }
@@ -688,14 +689,16 @@ static bool get_stage(MvkD12PipeCache *pc, const MvkD12HostStage *s, bool cache_
         return false;
     }
     e = calloc(1, sizeof(*e));
+    if (e) {
+        e->h0 = out->h0;
+        e->h1 = out->h1;
+        e->state = ENTRY_COMPILING;
+    }
     if (!e || !stage_put_locked(pc, e)) {
         free(e);
         pthread_mutex_unlock(&pc->stage_lock);
         return false;
     }
-    e->h0 = out->h0;
-    e->h1 = out->h1;
-    e->state = ENTRY_COMPILING;
     pthread_mutex_unlock(&pc->stage_lock);
 
 compile_entry:;
@@ -795,16 +798,18 @@ static VkPipeline gpl_get_or_create(MvkConnection *c, MvkD12PipeCache *pc, VkDev
         return lib;
     }
     e = calloc(1, sizeof(*e));
+    if (e) {
+        e->h0 = h0;
+        e->h1 = h1;
+        e->kind = kind;
+        e->layout = layout;
+        e->state = ENTRY_COMPILING;
+    }
     if (!e || !gpl_put_locked(pc, e)) {
         free(e);
         pthread_mutex_unlock(&pc->gpl_lock);
         return VK_NULL_HANDLE;
     }
-    e->h0 = h0;
-    e->h1 = h1;
-    e->kind = kind;
-    e->layout = layout;
-    e->state = ENTRY_COMPILING;
     pthread_mutex_unlock(&pc->gpl_lock);
 
     VkPipeline lib = VK_NULL_HANDLE;
@@ -915,6 +920,9 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
         info->pTessellationState || !info->pRasterizationState || !vs)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (info->pRasterizationState->rasterizerDiscardEnable)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    /* The library key and the deferred pipeline copy only cover one sample-mask word. */
+    if (info->pMultisampleState && info->pMultisampleState->rasterizationSamples > VK_SAMPLE_COUNT_32_BIT)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (find_pnext(info->pRasterizationState->pNext,
                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT))

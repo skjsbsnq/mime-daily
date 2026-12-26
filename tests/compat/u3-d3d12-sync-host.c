@@ -13,6 +13,7 @@ static SRWLOCK native_lock;
 static PSRWLOCK locks[3];
 static UINT held, submits, binds, waits, commands, signals;
 static UINT64 signaled, sparse_wait;
+static UINT sweeps;
 static BOOL upload, reject;
 static HRESULT status;
 
@@ -38,6 +39,11 @@ HRESULT D12DeviceFail(D12Device *d, HRESULT error) { return status = error; }
 HRESULT D12VkError(VkResult result) { return E_FAIL; }
 void D12Log(const char *fmt, ...) {}
 void D12DescriptorsRejectUpload(D12Queue *queue) { abort(); }
+void D12DescriptorsSweep(D12Device *d)
+{
+    assert(d == &device);
+    sweeps++;
+}
 VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
 {
     return upload ? (VkCommandBuffer)1 : VK_NULL_HANDLE;
@@ -90,7 +96,7 @@ static VkResult VKAPI_CALL on_bind(VkQueue queue, UINT count, const VkBindSparse
 static void reset_queue(void)
 {
     assert(!held);
-    submits = binds = waits = commands = signals = 0;
+    sweeps = submits = binds = waits = commands = signals = 0;
     signaled = sparse_wait = 0;
     status = S_OK;
     upload = reject = FALSE;
@@ -119,12 +125,16 @@ int main(void)
     device.init_timeline = (VkSemaphore)1;
     device.vk.vkQueueSubmit2 = on_submit;
     device.vk.vkQueueBindSparse = on_bind;
+    reset_queue();
+    VkCommandBuffer present = (VkCommandBuffer)3;
+    assert(D12QueueSubmit(&q, &present, 1, nullptr, 0, nullptr, 0) == 1);
+    assert(sweeps == 1 && submits == 1 && commands == 1);
     for (UINT i = 0; i < 2; i++) {
         reset_queue();
         upload = i;
         execute();
         map_tile();
-        assert(submits == 1 && commands == 1 + i && signals == 1);
+        assert(sweeps == 1 && submits == 1 && commands == 1 + i && signals == 1);
         assert(binds == 1 && sparse_wait == 1 && q.bind_serial == 2 && q.next_serial == 3);
     }
 
@@ -134,7 +144,7 @@ int main(void)
     D12QueueUnlock(&q, done);
     assert(submits == 1 && !signals && q.unsignaled_work);
     map_tile();
-    assert(submits == 2 && !commands && signals == 1 && sparse_wait == 1);
+    assert(sweeps == 1 && submits == 2 && !commands && signals == 1 && sparse_wait == 1);
 
     for (UINT fail = 0; fail < 2; fail++) {
         reset_queue();

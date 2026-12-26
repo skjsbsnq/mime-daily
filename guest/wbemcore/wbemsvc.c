@@ -421,7 +421,8 @@ static HRESULT STDMETHODCALLTYPE sv_CreateInstanceEnumAsync(IWbemServices *This,
     return S_OK;
 }
 
-static HRESULT query_list(ComSvc *s, const WCHAR *language, const WCHAR *query, LONG flags, WList *list)
+static HRESULT query_list(ComSvc *s, const WCHAR *language, const WCHAR *query, LONG flags, WList *list,
+                          BOOL take_ownership)
 {
     if (!language || !query)
         return WBEM_E_INVALID_PARAMETER;
@@ -429,7 +430,7 @@ static HRESULT query_list(ComSvc *s, const WCHAR *language, const WCHAR *query, 
         return WBEM_E_INVALID_QUERY_TYPE;
     wr_lock();
     WNs *ns = wr_find_ns(s->ns);
-    HRESULT hr = ns ? wq_execute(ns, query, flags, wl_emit, list) : WBEM_E_INVALID_NAMESPACE;
+    HRESULT hr = ns ? wq_execute(ns, query, flags, wl_emit, list, take_ownership) : WBEM_E_INVALID_NAMESPACE;
     wr_unlock();
     return hr;
 }
@@ -440,7 +441,7 @@ static HRESULT STDMETHODCALLTYPE sv_ExecQuery(IWbemServices *This, const BSTR la
     if (!enumerator)
         return WBEM_E_INVALID_PARAMETER;
     WList list = {0};
-    HRESULT hr = query_list(SVC(This), language, query, flags, &list);
+    HRESULT hr = query_list(SVC(This), language, query, flags, &list, TRUE);
     if (SUCCEEDED(hr))
         hr = wc_enum_new(&list, enumerator);
     wl_free(&list);
@@ -453,7 +454,7 @@ static HRESULT STDMETHODCALLTYPE sv_ExecQueryAsync(IWbemServices *This, const BS
     if (!sink)
         return WBEM_E_INVALID_PARAMETER;
     WList list = {0};
-    HRESULT hr = query_list(SVC(This), language, query, flags, &list);
+    HRESULT hr = query_list(SVC(This), language, query, flags, &list, FALSE);
     indicate_list(sink, &list);
     wl_free(&list);
     finish(sink, hr, nullptr);

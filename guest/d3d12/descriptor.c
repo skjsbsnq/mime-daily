@@ -678,27 +678,64 @@ static void bury(D12Device *device, const D12StagedGrave *grave)
     vk->vkFreeMemory(vk->device, grave->memory, nullptr);
 }
 
-/* frees the released heaps whose uploads all ran, or every one when all is idle; with the staged lock held. */
+/* Detach released heaps while holding staged_lock, then destroy them after releasing it. */
 static void sweep(D12Device *device, BOOL idle)
 {
     D12Vk *vk = &device->vk;
-    for (D12StagedGrave **link = &device->graves; *link;) {
+    if (!__atomic_load_n(&device->graves, __ATOMIC_ACQUIRE))
+        return;
+    AcquireSRWLockExclusive(&device->staged_lock);
+    D12StagedGrave *head = __atomic_load_n(&device->graves, __ATOMIC_RELAXED);
+    if (!head) {
+        ReleaseSRWLockExclusive(&device->staged_lock);
+        return;
+    }
+
+    BYTE queried[D12_STAGE_SLOTS] = {};
+    UINT64 counters[D12_STAGE_SLOTS] = {};
+    D12StagedGrave *done = nullptr;
+    for (D12StagedGrave **link = &head; *link;) {
         D12StagedGrave *grave = *link;
         BOOL ran = TRUE;
-        for (UINT slot = 0; slot < D12_STAGE_SLOTS && ran && !idle; slot++) {
-            UINT64 value = 0;
-            if (grave->serials[slot] && device->stage_timelines[slot] &&
-                vk->vkGetSemaphoreCounterValue(vk->device, device->stage_timelines[slot], &value) == VK_SUCCESS)
-                ran = value >= grave->serials[slot];
+        if (!idle) {
+            for (UINT slot = 0; slot < D12_STAGE_SLOTS; slot++) {
+                UINT64 required = grave->serials[slot];
+                if (!required)
+                    continue;
+                if (!queried[slot]) {
+                    VkSemaphore timeline = device->stage_timelines[slot];
+                    queried[slot] = 2;
+                    if (timeline && vk->vkGetSemaphoreCounterValue(vk->device, timeline, &counters[slot]) == VK_SUCCESS)
+                        queried[slot] = 1;
+                }
+                if (queried[slot] != 1 || counters[slot] < required) {
+                    ran = FALSE;
+                    break;
+                }
+            }
         }
-        if (!ran) {
+        if (!ran)
             link = &grave->next;
-            continue;
+        else {
+            *link = grave->next;
+            grave->next = done;
+            done = grave;
         }
-        *link = grave->next;
+    }
+    if (done)
+        __atomic_store_n(&device->graves, head, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&device->staged_lock);
+    while (done) {
+        D12StagedGrave *grave = done;
+        done = grave->next;
         bury(device, grave);
         HeapFree(GetProcessHeap(), 0, grave);
     }
+}
+
+void D12DescriptorsSweep(D12Device *device)
+{
+    sweep(device, FALSE);
 }
 
 void D12DescriptorsDestroy(D12Device *device)
@@ -785,9 +822,10 @@ static void heap_destroy(D12DescriptorHeap *heap)
             }
         D12StagedGrave *grave = HeapAlloc(GetProcessHeap(), 0, sizeof(*grave));
         if (grave) {
-            *grave = (D12StagedGrave){device->graves, heap->shadow, heap->shadow_memory, heap->buffer, heap->memory};
+            *grave = (D12StagedGrave){__atomic_load_n(&device->graves, __ATOMIC_RELAXED), heap->shadow,
+                                      heap->shadow_memory, heap->buffer, heap->memory};
             memcpy(grave->serials, heap->upload_serials, sizeof(grave->serials));
-            device->graves = grave;
+            __atomic_store_n(&device->graves, grave, __ATOMIC_RELEASE);
         }
         ReleaseSRWLockExclusive(&device->staged_lock);
         HeapFree(GetProcessHeap(), 0, (void *)heap->dirty);
@@ -1323,11 +1361,6 @@ static BOOL upload(D12Queue *queue, D12DescriptorHeap *heap, UINT64 serial, VkCo
 VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
 {
     D12Device *device = queue->child.device;
-    if (device->graves) {
-        AcquireSRWLockExclusive(&device->staged_lock);
-        sweep(device, FALSE);
-        ReleaseSRWLockExclusive(&device->staged_lock);
-    }
     if (!device->staged || queue->stage_slot < 0)
         return VK_NULL_HANDLE;
     UINT slot_bit = 1u << queue->stage_slot;
@@ -1374,7 +1407,7 @@ void D12DescriptorsRejectUpload(D12Queue *queue)
     for (D12DescriptorHeap *heap = device->staged; heap; heap = heap->next_staged)
         if (heap->upload_serials[slot] == rejected)
             heap->upload_serials[slot] = rejected - 1;
-    for (D12StagedGrave *grave = device->graves; grave; grave = grave->next)
+    for (D12StagedGrave *grave = __atomic_load_n(&device->graves, __ATOMIC_RELAXED); grave; grave = grave->next)
         if (grave->serials[slot] == rejected)
             grave->serials[slot] = rejected - 1;
     ReleaseSRWLockExclusive(&device->staged_lock);
@@ -1410,7 +1443,7 @@ void D12DescriptorsRemoveQueue(D12Queue *queue)
         device->stage_timelines[queue->stage_slot] = VK_NULL_HANDLE;
         for (D12DescriptorHeap *heap = device->staged; heap; heap = heap->next_staged)
             heap->upload_serials[queue->stage_slot] = 0;
-        for (D12StagedGrave *grave = device->graves; grave; grave = grave->next)
+        for (D12StagedGrave *grave = __atomic_load_n(&device->graves, __ATOMIC_RELAXED); grave; grave = grave->next)
             grave->serials[queue->stage_slot] = 0;
     }
     ReleaseSRWLockExclusive(&device->staged_lock);
@@ -2230,9 +2263,17 @@ void D12CopyDescriptorsBatch(D12Device *device, UINT dst_count, const D3D12_CPU_
                              const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
     UINT di = 0, si = 0, d_done = 0, s_done = 0;
-    D12DescriptorHeap *d_heap = nullptr, *s_heap = nullptr;
+    D12DescriptorHeap *current_d_heap = nullptr, *current_s_heap = nullptr;
+    D12DescriptorHeap *s_heap = nullptr, *d_heap = nullptr;
+    UINT s_start = 0, d_start = 0, count = 0;
     UINT d_base = 0, d_range_copied = 0, d_cached_id = ~0u, s_cached_id = ~0u;
     BOOL d_valid = FALSE;
+#define FLUSH_PENDING() do { \
+        if (count) { \
+            copy_descriptors_raw(device, d_heap, d_start, s_heap, s_start, count, type, FALSE); \
+            count = 0; \
+        } \
+    } while (0)
 
     while (di < dst_count && si < src_count) {
         UINT d_size = dst_sizes ? dst_sizes[di] : 1;
@@ -2242,11 +2283,11 @@ void D12CopyDescriptorsBatch(D12Device *device, UINT dst_count, const D3D12_CPU_
             UINT d_id = (UINT)(d_ptr >> D12_HANDLE_SHIFT);
             if (d_id != d_cached_id) {
                 D12DescriptorHeap **slot = heap_slot(device, d_id, FALSE);
-                d_heap = slot ? *slot : nullptr;
+                current_d_heap = slot ? *slot : nullptr;
                 d_cached_id = d_id;
             }
             d_base = (UINT)((d_ptr & (((UINT64)1 << D12_HANDLE_SHIFT) - 1)) >> D12_INCREMENT_SHIFT);
-            d_valid = d_heap && d_heap->desc.Type == type && d_base < d_heap->desc.NumDescriptors;
+            d_valid = current_d_heap && current_d_heap->desc.Type == type && d_base < current_d_heap->desc.NumDescriptors;
             d_range_copied = 0;
         }
         UINT n = D12_MIN(d_size - d_done, s_size - s_done);
@@ -2255,26 +2296,47 @@ void D12CopyDescriptorsBatch(D12Device *device, UINT dst_count, const D3D12_CPU_
             UINT s_id = (UINT)(s_ptr >> D12_HANDLE_SHIFT);
             if (s_id != s_cached_id) {
                 D12DescriptorHeap **slot = heap_slot(device, s_id, FALSE);
-                s_heap = slot ? *slot : nullptr;
+                current_s_heap = slot ? *slot : nullptr;
                 s_cached_id = s_id;
             }
             UINT s_idx = (UINT)((s_ptr & (((UINT64)1 << D12_HANDLE_SHIFT) - 1)) >> D12_INCREMENT_SHIFT);
             UINT d_idx = d_base + d_done;
-            if (s_heap && s_heap->desc.Type == type && s_idx < s_heap->desc.NumDescriptors &&
-                d_idx < d_heap->desc.NumDescriptors) {
-                UINT avail = D12_MIN(n, D12_MIN(d_heap->desc.NumDescriptors - d_idx,
-                                                s_heap->desc.NumDescriptors - s_idx));
-                if (avail) {
-                    copy_descriptors_raw(device, d_heap, d_idx, s_heap, s_idx, avail, type, FALSE);
+            if (current_s_heap && current_s_heap->desc.Type == type && s_idx < current_s_heap->desc.NumDescriptors &&
+                d_idx < current_d_heap->desc.NumDescriptors) {
+                UINT avail = D12_MIN(n, D12_MIN(current_d_heap->desc.NumDescriptors - d_idx,
+                                                current_s_heap->desc.NumDescriptors - s_idx));
+                if (avail == n && current_d_heap != current_s_heap) {
+                    if (count && (d_heap != current_d_heap || s_heap != current_s_heap ||
+                                  (UINT64)d_start + count != d_idx || (UINT64)s_start + count != s_idx))
+                        FLUSH_PENDING();
+                    if (!count) {
+                        d_heap = current_d_heap;
+                        s_heap = current_s_heap;
+                        d_start = d_idx;
+                        s_start = s_idx;
+                    }
+                    count += avail;
                     d_range_copied = d_done + avail;
+                } else {
+                    FLUSH_PENDING();
+                    if (avail) {
+                        copy_descriptors_raw(device, current_d_heap, d_idx, current_s_heap, s_idx, avail, type, FALSE);
+                        d_range_copied = d_done + avail;
+                    }
                 }
+            } else {
+                FLUSH_PENDING();
             }
+        } else {
+            FLUSH_PENDING();
         }
         d_done += n;
         s_done += n;
         if (d_done >= d_size) {
-            if (d_valid && d_range_copied)
-                touch_range(device, d_heap, d_base, d_range_copied, type);
+            if (d_valid && d_range_copied) {
+                FLUSH_PENDING();
+                touch_range(device, current_d_heap, d_base, d_range_copied, type);
+            }
             di++;
             d_done = 0;
         }
@@ -2283,6 +2345,10 @@ void D12CopyDescriptorsBatch(D12Device *device, UINT dst_count, const D3D12_CPU_
             s_done = 0;
         }
     }
-    if (d_done && d_valid && d_range_copied)
-        touch_range(device, d_heap, d_base, d_range_copied, type);
+    if (d_done && d_valid && d_range_copied) {
+        FLUSH_PENDING();
+        touch_range(device, current_d_heap, d_base, d_range_copied, type);
+    }
+    FLUSH_PENDING();
+#undef FLUSH_PENDING
 }

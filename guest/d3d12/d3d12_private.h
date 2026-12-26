@@ -769,6 +769,7 @@ void D12DescriptorsRemoveQueue(D12Queue *queue);
  * the copies of what the cpu wrote to staged descriptor heaps since the queue's last upload, for the submission that
  * signals serial on the queue's timeline to run first; VK_NULL_HANDLE when there is nothing to copy.
  */
+void D12DescriptorsSweep(D12Device *device);
 VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial);
 D12Queue *D12QueueFrom(ID3D12CommandQueue *iface);
 UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
@@ -988,6 +989,7 @@ typedef struct D12Garbage {
 } D12Garbage;
 
 #define D12_INIT_SLOTS 16
+#define D12_INIT_ORPHANS (D12_INIT_SLOTS * 64)
 
 typedef struct D12InitBatch {
     VkCommandBuffer cmd;
@@ -1192,6 +1194,8 @@ struct D12Device {
     D12Garbage *init_swept[D12_INIT_SLOTS];
     UINT init_swept_counts[D12_INIT_SLOTS];
     UINT init_swept_n;
+    D12Garbage init_orphans[D12_INIT_ORPHANS];
+    UINT init_orphan_count;
     UINT init_batch_count;
     INT init_active;
     INT init_last;

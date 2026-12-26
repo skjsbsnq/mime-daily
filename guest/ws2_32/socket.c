@@ -668,7 +668,8 @@ SOCKET WSAAPI accept(SOCKET s, struct sockaddr *addr, int *addrlen)
     }
     MIME_AFD_ADDRESS both[2];
     memset(both, 0, sizeof(both));
-    MIME_AFD_ACCEPT a = {(ULONG64)(ULONG_PTR)h, 0, 0, 0, (ULONG64)(ULONG_PTR)both};
+    MIME_AFD_ACCEPT a = {(ULONG64)(ULONG_PTR)h, addr ? MIME_AFD_ACCEPT_REMOTE_ONLY : 0, 0, 0,
+                         addr ? (ULONG64)(ULONG_PTR)both : 0};
     error = MimeAfdError(socket_call(sock, IOCTL_AFD_ACCEPT, &a, sizeof(a), nullptr, 0, nullptr));
     if (!error && !register_socket(h, sock->family, sock->type, sock->protocol))
         error = WSAENOBUFS;
@@ -1264,14 +1265,16 @@ static int run_poll(MIME_AFD_POLL *p, ULONG count)
         return WSAENETDOWN;
     ULONG size = sizeof(*p) + count * sizeof(MIME_AFD_POLL_ENTRY);
     LONGLONG timeout = p->Timeout;
-    ULONGLONG deadline = timeout < 0 ? 0 : GetTickCount64() + (ULONGLONG)timeout;
+    ULONGLONG deadline = timeout > 0 ? GetTickCount64() + (ULONGLONG)timeout : 0;
     for (;;) {
         NTSTATUS status = afd_call_sync(h, IOCTL_AFD_POLL, p, size, p, size, nullptr);
         if (status != STATUS_USER_APC && status != STATUS_ALERTED)
             return MimeAfdError(status);
-        if (timeout >= 0) {
+        if (timeout > 0) {
             ULONGLONG current = GetTickCount64();
             p->Timeout = current >= deadline ? 0 : (LONGLONG)(deadline - current);
+        } else if (!timeout) {
+            p->Timeout = 0;
         }
     }
 }

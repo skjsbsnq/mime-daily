@@ -252,7 +252,7 @@ extern const WCHAR g_base_mof[];
 
 typedef BOOL (*WEmit)(void *context, WObj *object);
 
-HRESULT wq_execute(WNs *ns, const WCHAR *query, LONG flags, WEmit emit, void *context);
+HRESULT wq_execute(WNs *ns, const WCHAR *query, LONG flags, WEmit emit, void *context, BOOL take_ownership);
 /* instances of a class, from its provider or from the repository, with every subclass when deep. */
 HRESULT wprov_enum(WNs *ns, const WCHAR *class_name, BOOL deep, WEmit emit, void *context);
 HRESULT wprov_get(WNs *ns, const WCHAR *relpath, WObj **object);
@@ -281,7 +281,10 @@ typedef struct WList {
     UINT count, capacity;
 } WList;
 void wl_free(WList *list);
+BOOL wl_take(WList *list, WObj **owned);
 BOOL wl_emit(void *context, WObj *object); /* appends a clone. */
+/* For fresh native instances only. The provider frees *owned if it remains non-null. */
+BOOL wq_emit_owned(WEmit emit, void *context, WObj **owned);
 HRESULT wc_enum_new(WList *list, IEnumWbemClassObject **out); /* takes the items. */
 HRESULT wc_services_new(const WCHAR *ns, IWbemContext *context, IWbemServices **out);
 HRESULT wm_connect(const WCHAR *resource, const WCHAR *user, const WCHAR *password, LONG flags, IWbemContext *context,
