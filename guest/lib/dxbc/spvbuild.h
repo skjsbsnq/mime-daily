@@ -106,6 +106,7 @@ void spv_op_void(SpvBuilder *b, uint32_t op, const uint32_t *operands, uint32_t 
 uint32_t spv_op1(SpvBuilder *b, uint32_t op, uint32_t type, uint32_t a);
 uint32_t spv_op2(SpvBuilder *b, uint32_t op, uint32_t type, uint32_t a, uint32_t c);
 uint32_t spv_op3(SpvBuilder *b, uint32_t op, uint32_t type, uint32_t a, uint32_t c, uint32_t d);
+uint32_t spv_instance_id(SpvBuilder *b, uint32_t type, uint32_t index, uint32_t base);
 uint32_t spv_glsl(SpvBuilder *b, uint32_t type, uint32_t instruction, const uint32_t *args, uint32_t count);
 uint32_t spv_load(SpvBuilder *b, uint32_t type, uint32_t pointer);
 void spv_store(SpvBuilder *b, uint32_t pointer, uint32_t value);

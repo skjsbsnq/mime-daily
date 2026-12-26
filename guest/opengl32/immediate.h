@@ -8,15 +8,49 @@
 #include "opengl32.h"
 #include "dlist.h"
 
-BOOL gl_ff_grow(GlFixed *f);
+#define PIECE (1u << 14)
+#define SMALL_BLOCK 512
+#define FF_JOINED 1024
+#define FF_VERTEX_FAILED (1u << 31) /* high bit of varying, cleared at begin */
+
+/* One context owns the option to extend its last, still unpublished draw.
+ * Keep this with the vertex allocation so gl_ff_destroy frees both together. */
+typedef struct GlImmediateBatch {
+    GlMem vertices;
+    uint64_t put, fence;
+    uint32_t emitted;
+    GLenum mode;
+    GlIndexOrder order;
+    uint32_t capacity, parts;
+    uint16_t ends[FF_JOINED];
+    BOOL split;
+} GlImmediateBatch;
+
+static inline GlImmediateBatch *gl_ff_batch(GlFixed *f)
+{
+    return f->vertices ? (GlImmediateBatch *)(f->vertices + f->vertex_cap) : nullptr;
+}
+
+void gl_ff_settle(GlContext *ctx);
+BOOL gl_ff_grow(GlContext *ctx);
+BOOL gl_ff_batchable(GlContext *ctx);
+BOOL gl_reads_vertex_id(const GlProgram *p);
 
 static inline void gl_ff_vertex(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     GlFixed *f = &ctx->ff;
     if (!f->in_begin)
         return;
-    if (f->vertex_count == f->vertex_cap && !gl_ff_grow(f))
-        return;
+    if (f->vertex_count == f->vertex_cap) {
+        if (f->varying & FF_VERTEX_FAILED)
+            return;
+        if (!gl_ff_grow(ctx)) {
+            f->varying |= FF_VERTEX_FAILED;
+            gl_ff_settle(ctx);
+            gl_error(ctx, GL_OUT_OF_MEMORY);
+            return;
+        }
+    }
     GlFfVertex *v = &f->vertices[f->vertex_count++];
     v->position[0] = x;
     v->position[1] = y;

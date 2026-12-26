@@ -92,6 +92,34 @@ static void pack_material(GLfloat (*u)[4], uint32_t at, const GlMaterial *m)
     u[at + 4][0] = m->shininess;
 }
 
+/* Match the target's color precision. Cut four bits past the target
+ * precision, then round to the nearest step with ties going down. */
+static void gl_alpha_test(const GlContext *ctx, GLfloat test[3])
+{
+    test[0] = ctx->ff.alpha_ref;
+    test[1] = test[2] = 0;
+    uint32_t bits = 8;
+    switch (ctx->target.color_format[0]) {
+    case 20: case 60: case 110: /* 16-bit normalized */
+    case 25: case 65: case 115: /* half float */
+    case 55: case 105: case 125: /* float */
+    case 92: case 93: /* RG11B10F, RGB9E5 */
+        return;
+    case 90: case 94: /* RGB10A2, BGR10A2 */
+        bits = 10;
+        break;
+    }
+
+    uint32_t cut = 16u << bits, levels = (1u << bits) - 1;
+    /* glAlphaFunc clamps the reference, but a NaN must not be cast to unsigned. */
+    if (test[0] >= 0 && test[0] <= 1) {
+        uint32_t ref = (uint32_t)(test[0] * (GLfloat)cut) * levels;
+        test[0] = (GLfloat)((2 * ref + cut - 1) / (2 * cut));
+    }
+    test[1] = (GLfloat)cut;
+    test[2] = (GLfloat)levels / (GLfloat)cut;
+}
+
 static void pack(GlContext *ctx, GLfloat (*u)[4])
 {
     GlFixed *f = &ctx->ff;
@@ -131,7 +159,11 @@ static void pack(GlContext *ctx, GLfloat (*u)[4])
 
     /* the alpha test runs on a program's output in a compatibility context, the clamps are those of glClampColor. */
     u[MIME_GLC_STATE0][0] = f->alpha_test ? (GLfloat)(f->alpha_func - GL_NEVER) : 7.0f;
-    u[MIME_GLC_STATE0][1] = f->alpha_ref;
+    GLfloat test[3];
+    gl_alpha_test(ctx, test);
+    u[MIME_GLC_STATE0][1] = test[0];
+    u[MIME_GLC_STATE1][2] = test[1];
+    u[MIME_GLC_STATE1][3] = test[2];
     u[MIME_GLC_STATE0][2] = ctx->clamp[0] == GL_TRUE;
     u[MIME_GLC_STATE0][3] = gl_ff_stored(ctx, GL_VERTEX_PROGRAM_TWO_SIDE);
     u[MIME_GLC_STATE1][0] = ctx->clamp[1] == GL_TRUE;

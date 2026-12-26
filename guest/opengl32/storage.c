@@ -38,11 +38,6 @@ static BOOL multisample_target(GLenum target)
     return target == GL_RENDERBUFFER || target == GL_TEXTURE_2D_MULTISAMPLE;
 }
 
-static BOOL color_renderable(uint32_t format)
-{
-    return format && !gl_format_is_depth(format) && !gl_format_has_stencil(format);
-}
-
 static BOOL known_target(GLenum target)
 {
     switch (target) {
@@ -103,21 +98,56 @@ GLAPI void APIENTRY glGetInternalformati64v(GLenum target, GLenum internal, GLen
     case GL_INTERNALFORMAT_GREEN_SIZE:
     case GL_INTERNALFORMAT_BLUE_SIZE:
     case GL_INTERNALFORMAT_ALPHA_SIZE:
-        v[0] = supported && color_renderable(format) ? gl_format_bytes(format) * 8 / (format == 70 || format == 71 || format == 80 ? 4 : 1) : 0;
-        break;
     case GL_INTERNALFORMAT_DEPTH_SIZE:
-        v[0] = supported && gl_format_is_depth(format) ? 32 : 0;
-        break;
     case GL_INTERNALFORMAT_STENCIL_SIZE:
-        v[0] = supported && gl_format_has_stencil(format) ? 8 : 0;
+        if (!gl_wave4_formats()) {
+            switch (pname) {
+            case GL_INTERNALFORMAT_RED_SIZE:
+            case GL_INTERNALFORMAT_GREEN_SIZE:
+            case GL_INTERNALFORMAT_BLUE_SIZE:
+            case GL_INTERNALFORMAT_ALPHA_SIZE:
+                v[0] = supported && format && !gl_format_is_depth(format) ? gl_format_bytes(format) * 8 / (format == 70 || format == 71 || format == 80 ? 4 : 1) : 0;
+                break;
+            case GL_INTERNALFORMAT_DEPTH_SIZE:
+                v[0] = supported && gl_format_is_depth(format) ? 32 : 0;
+                break;
+            case GL_INTERNALFORMAT_STENCIL_SIZE:
+                v[0] = supported && gl_format_has_stencil(format) ? 8 : 0;
+                break;
+            }
+        } else {
+            switch (pname) {
+            case GL_INTERNALFORMAT_RED_SIZE:
+                v[0] = supported ? gl_format_size(internal, GL_TEXTURE_RED_SIZE) : 0;
+                break;
+            case GL_INTERNALFORMAT_GREEN_SIZE:
+                v[0] = supported ? gl_format_size(internal, GL_TEXTURE_GREEN_SIZE) : 0;
+                break;
+            case GL_INTERNALFORMAT_BLUE_SIZE:
+                v[0] = supported ? gl_format_size(internal, GL_TEXTURE_BLUE_SIZE) : 0;
+                break;
+            case GL_INTERNALFORMAT_ALPHA_SIZE:
+                v[0] = supported ? gl_format_size(internal, GL_TEXTURE_ALPHA_SIZE) : 0;
+                break;
+            case GL_INTERNALFORMAT_DEPTH_SIZE:
+                v[0] = supported ? gl_format_size(internal, GL_TEXTURE_DEPTH_SIZE) : 0;
+                break;
+            case GL_INTERNALFORMAT_STENCIL_SIZE:
+                v[0] = supported ? gl_format_size(internal, GL_TEXTURE_STENCIL_SIZE) : 0;
+                break;
+            }
+        }
         break;
     case GL_COLOR_RENDERABLE:
+        v[0] = supported && !compressed && !integer && (!gl_wave4_formats() || !gl_format_is_depth(format)) ?
+               GL_FULL_SUPPORT : GL_NONE;
+        break;
     case GL_FRAMEBUFFER_RENDERABLE:
     case GL_FRAMEBUFFER_RENDERABLE_LAYERED:
         v[0] = supported && !compressed && !integer ? GL_FULL_SUPPORT : GL_NONE;
         break;
     case GL_DEPTH_RENDERABLE:
-        v[0] = supported && gl_format_is_depth(format) ? GL_FULL_SUPPORT : GL_NONE;
+        v[0] = supported && gl_format_is_depth(format) && (!gl_wave4_formats() || format != MTL_S8) ? GL_FULL_SUPPORT : GL_NONE;
         break;
     case GL_STENCIL_RENDERABLE:
         v[0] = supported && gl_format_has_stencil(format) ? GL_FULL_SUPPORT : GL_NONE;

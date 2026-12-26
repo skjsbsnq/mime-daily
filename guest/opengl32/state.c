@@ -124,6 +124,8 @@ static BOOL *capability(GlContext *ctx, GLenum cap, uint32_t *dirty)
         *dirty = DIRTY_RASTER;
         return &ctx->st.rasterizer_discard;
     case GL_PRIMITIVE_RESTART_FIXED_INDEX:
+        *dirty = 0;
+        return &ctx->primitive_restart_fixed;
     case GL_PRIMITIVE_RESTART:
         *dirty = 0;
         return &ctx->primitive_restart;

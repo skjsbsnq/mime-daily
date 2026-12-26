@@ -688,6 +688,9 @@ static void generate_fragment_epilogue(Plan *p, int fragment_output, int outputs
     const char *first = fragment_output == 1 ? "mime_FragColor" : "mime_FragData[0]";
     str_fmt(&p->epilogue[1], "    {\n        float a = %s.a;\n        int f = int(mime_cg_u[%d].x + 0.5);\n", first, MIME_GLC_STATE0);
     str_fmt(&p->epilogue[1], "        float r = mime_cg_u[%d].y;\n", MIME_GLC_STATE0);
+    str_fmt(&p->epilogue[1],
+            "        vec2 s = mime_cg_u[%d].zw;\n"
+            "        if (s.x != 0.0) a = ceil(floor(clamp(a, 0.0, 1.0) * s.x) * s.y - 0.5);\n", MIME_GLC_STATE1);
     str_cat(&p->epilogue[1], "        bool pass = f == 7 ? true : f == 0 ? false : f == 1 ? a < r : f == 2 ? a == r : f == 3 ? a <= r : "
             "f == 4 ? a > r : f == 5 ? a != r : a >= r;\n        if (!pass) discard;\n    }\n");
     str_fmt(&p->epilogue[1], "    if (mime_cg_u[%d].x != 0.0) {\n", MIME_GLC_STATE1);

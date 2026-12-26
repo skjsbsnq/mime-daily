@@ -745,7 +745,8 @@ typedef struct GlContext {
     GLenum polygon_mode;
     BOOL polygon_offset_fill, polygon_offset_line, polygon_offset_point;
     GLfloat offset_factor, offset_units, offset_clamp;
-    BOOL dither, multisample, sample_alpha_to_coverage, program_point_size, primitive_restart, depth_clamp;
+    BOOL dither, multisample, sample_alpha_to_coverage, program_point_size;
+    BOOL primitive_restart, primitive_restart_fixed, depth_clamp;
     BOOL framebuffer_srgb;
     GLfloat line_width, point_size;
     /* the point parameters: the size limits, the fade threshold, the attenuation and the sprite coordinate origin. */
@@ -906,6 +907,23 @@ uint32_t gl_sampler_state_id(const GlSamplerState *s, const GlTexture *t);
 uint32_t gl_unit_sampler(GlContext *ctx, GLuint unit, GlTexture *t); /* the sampler object bound to the unit or the texture's. */
 BOOL gl_texture_ready(GlContext *ctx, GlTexture *t);
 uint32_t gl_mtl_format(GLenum internal_format, GLenum format, GLenum type, uint32_t *swizzle, BOOL *compressed);
+/* Keep these in sync with host/linux/gpu.c. The GPU wire layout is unchanged. */
+#define MIME_GPU_FEATURE_DEPTH24 (1ull << 47)
+#define MIME_GPU_FEATURE_GL_WAVE4 (1ull << 50)
+#define MIME_GPU_FEATURE_DS_RESOLVE (1ull << 51)
+
+static inline BOOL gl_wave4_formats(void)
+{
+    return gl_host_has(MIME_GPU_FEATURE_GL_WAVE4);
+}
+
+enum {
+    MTL_D16 = 250, MTL_D24 = 251, MTL_D32F = 252,
+    MTL_S8 = 253, MTL_D24_S8 = 255, MTL_D32F_S8 = 260,
+};
+
+GLint gl_format_size(GLenum internal, GLenum pname);
+BOOL gl_same_depth(uint32_t a, uint32_t b);
 BOOL gl_format_is_depth(uint32_t mtl_format);
 BOOL gl_format_has_stencil(uint32_t mtl_format);
 uint32_t gl_format_bytes(uint32_t mtl_format);
@@ -922,6 +940,19 @@ void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
 GLenum gl_pixel_transfer_error(uint32_t mtl_format, GLenum format, GLenum type);
 void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width);
 void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum type, uint8_t *dst, uint32_t width);
+/* Pixel store alignment can be one byte, including for PBO offsets. */
+typedef uint16_t UnalignedU16 __attribute__((aligned(1), may_alias));
+typedef int16_t UnalignedI16 __attribute__((aligned(1), may_alias));
+typedef uint32_t UnalignedU32 __attribute__((aligned(1), may_alias));
+typedef int32_t UnalignedI32 __attribute__((aligned(1), may_alias));
+typedef float UnalignedFloat __attribute__((aligned(1), may_alias));
+
+void gl_unpack_depth_row(uint32_t format, uint8_t *dst, GLenum type, const uint8_t *src, uint32_t width);
+void gl_pack_depth_row(uint32_t format, const uint8_t *src, GLenum type, uint8_t *dst, uint32_t width);
+void gl_unpack_stencil_row(uint8_t *dst, GLenum type, const uint8_t *src, uint32_t width);
+void gl_pack_stencil_row(const uint8_t *src, GLenum type, uint8_t *dst, uint32_t width);
+float gl_half_to_float(uint16_t h);
+uint16_t gl_float_to_half(float f);
 BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
                          void *pixels);
 

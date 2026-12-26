@@ -24,13 +24,9 @@ enum {
     MTL_RGBA16 = 110,
     MTL_RGBA16F = 115,
     MTL_RGBA32F = 125,
-    MTL_D16 = 250,
-    MTL_D32F = 252,
-    MTL_S8 = 253,
-    MTL_D32F_S8 = 260,
 };
 
-static float half_to_float(uint16_t h)
+float gl_half_to_float(uint16_t h)
 {
     uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF, bits;
     if (e == 0) {
@@ -63,6 +59,28 @@ static uint16_t float_to_half(float f)
     return (uint16_t)(s | ((uint32_t)e << 10) | (m >> 13));
 }
 
+/* Binary16 with round-to-nearest-even, including subnormal results. */
+uint16_t gl_float_to_half(float f)
+{
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000;
+    bits &= 0x7fffffff;
+    if (bits >= 0x47800000)
+        return (uint16_t)(sign | (bits > 0x7f800000 ? 0x7e00 : 0x7c00));
+    if (bits < 0x33000000)
+        return (uint16_t)sign;
+    unsigned shift = 13;
+    if (bits < 0x38800000) {
+        shift += 113 - (bits >> 23);
+        bits = (bits & 0x7fffff) | 0x800000;
+    } else {
+        bits -= 112u << 23;
+    }
+    uint32_t odd = (bits >> shift) & 1;
+    return (uint16_t)(sign | ((bits + (1u << (shift - 1)) - 1 + odd) >> shift));
+}
+
 uint32_t gl_format_bytes(uint32_t f)
 {
     switch (f) {
@@ -78,8 +96,9 @@ uint32_t gl_format_bytes(uint32_t f)
     case MTL_RGBA16:
     case MTL_RGBA16F:
     case MTL_RG32F:
-    case MTL_D32F_S8:
         return 8;
+    case MTL_D32F_S8:
+        return gl_wave4_formats() ? 4 : 8;
     case MTL_RGBA32F:
         return 16;
     default:
@@ -89,12 +108,22 @@ uint32_t gl_format_bytes(uint32_t f)
 
 BOOL gl_format_is_depth(uint32_t f)
 {
-    return f == MTL_D16 || f == MTL_D32F || f == MTL_D32F_S8 || f == MTL_S8;
+  return f == MTL_D16 || f == MTL_D24 || f == MTL_D32F || gl_format_has_stencil(f);
 }
 
 BOOL gl_format_has_stencil(uint32_t f)
 {
-    return f == MTL_S8 || f == MTL_D32F_S8;
+  return f == MTL_S8 || f == MTL_D24_S8 || f == MTL_D32F_S8;
+}
+
+static uint32_t depth_of(uint32_t f)
+{
+  return f == MTL_D24_S8 ? MTL_D24 : f == MTL_D32F_S8 ? MTL_D32F : f;
+}
+
+BOOL gl_same_depth(uint32_t a, uint32_t b)
+{
+  return depth_of(a) == depth_of(b);
 }
 
 /* components of the client format, 0 if it is not a color format. */
@@ -152,15 +181,19 @@ GLenum gl_pixel_transfer_error(uint32_t mtl, GLenum format, GLenum type)
     if (integer && type != GL_BYTE && type != GL_UNSIGNED_BYTE && type != GL_SHORT &&
         type != GL_UNSIGNED_SHORT && type != GL_INT && type != GL_UNSIGNED_INT)
         return GL_INVALID_OPERATION;
-    return GL_NO_ERROR;
+    if (!gl_wave4_formats())
+        return GL_NO_ERROR;
+    switch (format) {
+    case GL_DEPTH_STENCIL:
+        return gl_format_has_stencil(mtl) && mtl != MTL_S8 ? GL_NO_ERROR : GL_INVALID_OPERATION;
+    case GL_DEPTH_COMPONENT:
+        return gl_format_is_depth(mtl) && mtl != MTL_S8 ? GL_NO_ERROR : GL_INVALID_OPERATION;
+    case GL_STENCIL_INDEX:
+        return gl_format_has_stencil(mtl) ? GL_NO_ERROR : GL_INVALID_OPERATION;
+    default:
+        return gl_format_is_depth(mtl) ? GL_INVALID_OPERATION : GL_NO_ERROR;
+    }
 }
-
-/* Pixel store alignment can be one byte, including for PBO offsets. */
-typedef uint16_t UnalignedU16 __attribute__((aligned(1), may_alias));
-typedef int16_t UnalignedI16 __attribute__((aligned(1), may_alias));
-typedef uint32_t UnalignedU32 __attribute__((aligned(1), may_alias));
-typedef int32_t UnalignedI32 __attribute__((aligned(1), may_alias));
-typedef float UnalignedFloat __attribute__((aligned(1), may_alias));
 
 static int64_t integer_component(const uint8_t *source, GLenum type, int component)
 {
@@ -248,7 +281,13 @@ GlPixelOp gl_pixel_op(uint32_t mtl, GLenum format, GLenum type)
       return format == GL_BGRA ? PIXEL_COPY : PIXEL_SWAP_RB;
   }
 
-  BOOL same = FALSE;
+    if (format == GL_DEPTH_COMPONENT && gl_wave4_formats() &&
+        ((mtl == MTL_D16 && type == GL_UNSIGNED_SHORT) ||
+         ((mtl == MTL_D32F || mtl == MTL_D32F_S8) && type == GL_FLOAT)))
+        return PIXEL_COPY;
+    if (format == GL_STENCIL_INDEX && mtl == MTL_S8 && type == GL_UNSIGNED_BYTE && gl_wave4_formats())
+        return PIXEL_COPY;
+    BOOL same = FALSE;
   switch (type) {
     case GL_UNSIGNED_BYTE:
       same = (format == GL_RGBA_INTEGER && mtl == MTL_RGBA8UI)
@@ -326,6 +365,9 @@ void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
 
 uint32_t gl_client_pixel_bytes(GLenum format, GLenum type)
 {
+    if (format == GL_DEPTH_STENCIL && type != GL_UNSIGNED_INT_24_8 &&
+        type != GL_FLOAT_32_UNSIGNED_INT_24_8_REV && gl_wave4_formats())
+        return 0;
     switch (type) {
     case GL_UNSIGNED_SHORT_5_6_5:
     case GL_UNSIGNED_SHORT_5_6_5_REV:
@@ -489,7 +531,7 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
                 v[i] = (float)(((const UnalignedI32 *)p)[i] / 2147483647.0);
                 break;
             case GL_HALF_FLOAT:
-                v[i] = half_to_float(((const UnalignedU16 *)p)[i]);
+                v[i] = gl_half_to_float(((const UnalignedU16 *)p)[i]);
                 break;
             case GL_FLOAT:
                 v[i] = ((const UnalignedFloat *)p)[i];
@@ -569,34 +611,34 @@ static void encode_texel(uint32_t f, GLenum src_format, const float c[4], uint8_
         d[1] = to8(src_format == GL_LUMINANCE_ALPHA ? c[3] : c[1]);
         break;
     case MTL_R16:
-        *(uint16_t *)d = to16(r);
+        *(UnalignedU16 *)d = to16(r);
         break;
     case MTL_RG16:
-        ((uint16_t *)d)[0] = to16(c[0]);
-        ((uint16_t *)d)[1] = to16(c[1]);
+        ((UnalignedU16 *)d)[0] = to16(c[0]);
+        ((UnalignedU16 *)d)[1] = to16(c[1]);
         break;
     case MTL_R16F:
-        *(uint16_t *)d = float_to_half(r);
+        *(UnalignedU16 *)d = float_to_half(r);
         break;
     case MTL_RG16F:
-        ((uint16_t *)d)[0] = float_to_half(c[0]);
-        ((uint16_t *)d)[1] = float_to_half(c[1]);
+        ((UnalignedU16 *)d)[0] = float_to_half(c[0]);
+        ((UnalignedU16 *)d)[1] = float_to_half(c[1]);
         break;
     case MTL_R32F:
     case MTL_D32F:
-        *(float *)d = r;
+        *(UnalignedFloat *)d = r;
         break;
     case MTL_RG32F:
-        ((float *)d)[0] = c[0];
-        ((float *)d)[1] = c[1];
+        ((UnalignedFloat *)d)[0] = c[0];
+        ((UnalignedFloat *)d)[1] = c[1];
         break;
     case MTL_RGBA16F:
         for (int i = 0; i < 4; i++)
-            ((uint16_t *)d)[i] = float_to_half(c[i]);
+            ((UnalignedU16 *)d)[i] = float_to_half(c[i]);
         break;
     case MTL_RGBA16:
         for (int i = 0; i < 4; i++)
-            ((uint16_t *)d)[i] = to16(c[i]);
+            ((UnalignedU16 *)d)[i] = to16(c[i]);
         break;
     case MTL_RGBA32F:
         memcpy(d, c, 16);
@@ -604,7 +646,7 @@ static void encode_texel(uint32_t f, GLenum src_format, const float c[4], uint8_
     case MTL_RGB10A2: {
         uint32_t v = (uint32_t)(c[0] * 1023 + 0.5f) | (uint32_t)(c[1] * 1023 + 0.5f) << 10 |
                      (uint32_t)(c[2] * 1023 + 0.5f) << 20 | (uint32_t)(c[3] * 3 + 0.5f) << 30;
-        *(uint32_t *)d = v;
+        *(UnalignedU32 *)d = v;
         break;
     }
     case MTL_BGRA8:
@@ -615,7 +657,7 @@ static void encode_texel(uint32_t f, GLenum src_format, const float c[4], uint8_
         d[3] = to8(c[3]);
         break;
     case MTL_D16:
-        *(uint16_t *)d = to16(r);
+        *(UnalignedU16 *)d = to16(r);
         break;
     default:
         d[0] = to8(c[0]);
@@ -642,23 +684,23 @@ static void decode_texel(uint32_t f, const uint8_t *s, float c[4])
         c[1] = s[1] / 255.0f;
         break;
     case MTL_R16F:
-        c[0] = half_to_float(*(const uint16_t *)s);
+        c[0] = gl_half_to_float(*(const UnalignedU16 *)s);
         break;
     case MTL_R32F:
     case MTL_D32F:
     case MTL_D32F_S8:
-        c[0] = *(const float *)s;
+        c[0] = *(const UnalignedFloat *)s;
         break;
     case MTL_D16:
-        c[0] = *(const uint16_t *)s / 65535.0f;
+        c[0] = *(const UnalignedU16 *)s / 65535.0f;
         break;
     case MTL_RG32F:
-        c[0] = ((const float *)s)[0];
-        c[1] = ((const float *)s)[1];
+        c[0] = ((const UnalignedFloat *)s)[0];
+        c[1] = ((const UnalignedFloat *)s)[1];
         break;
     case MTL_RGBA16F:
         for (int i = 0; i < 4; i++)
-            c[i] = half_to_float(((const uint16_t *)s)[i]);
+            c[i] = gl_half_to_float(((const UnalignedU16 *)s)[i]);
         break;
     case MTL_RGBA32F:
         memcpy(c, s, 16);
@@ -817,6 +859,14 @@ void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type
                     op, TRUE);
       return;
     }
+    if (dst_format == MTL_S8) {
+        gl_unpack_stencil_row(dst, type, src, width);
+        return;
+    }
+    if (gl_format_is_depth(dst_format) && gl_wave4_formats()) {
+        gl_unpack_depth_row(dst_format, dst, type, src, width);
+        return;
+    }
     if (dst_format == MTL_RGBA8UI || dst_format == MTL_R32UI) {
         unpack_integer(dst_format, dst, format, type, src, width);
         return;
@@ -862,7 +912,7 @@ void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum 
       return;
     }
     uint32_t sb = gl_format_bytes(src_format), db = gl_client_pixel_bytes(format, type);
-    if (format == GL_STENCIL_INDEX) {
+    if (format == GL_STENCIL_INDEX && !gl_wave4_formats()) {
         /* stencil values go out as integers, not normalized. */
         for (uint32_t x = 0; x < width; x++, src += sb, dst += db) {
             if (type == GL_FLOAT) {
@@ -876,6 +926,14 @@ void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum 
             else
                 store_integer(dst, type, 0, src[0]);
         }
+        return;
+    }
+    if (src_format == MTL_S8) {
+        gl_pack_stencil_row(src, type, dst, width);
+        return;
+    }
+    if (gl_format_is_depth(src_format) && gl_wave4_formats()) {
+        gl_pack_depth_row(src_format, src, type, dst, width);
         return;
     }
     for (uint32_t x = 0; x < width; x++, src += sb, dst += db) {

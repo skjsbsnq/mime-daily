@@ -809,7 +809,8 @@ static D3dCbChunk *cb_chunk(D3dDevice *device)
             D3dResource *u = chunk->users;
             while (u) {
                 D3dResource *next_u = u->buf.cb_next;
-                if (!u->buf.map_count && u->buf.alloc.mapped && u->buf.alloc_serial <= completed) {
+                if (!u->buf.map_count && u->buf.alloc.mapped && u->buf.alloc_serial <= completed &&
+                    u->buf.copyback_serial <= completed) {
                     memcpy(u->buf.alloc.mapped, u->buf.mapped, u->buf.size);
                     chunk->serial = D3D_MAX(chunk->serial, u->last_use);
                     u->buf.buffer = u->buf.alloc.buffer;

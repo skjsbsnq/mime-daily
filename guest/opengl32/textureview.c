@@ -156,7 +156,7 @@ GLAPI void APIENTRY glTextureView(GLuint texture, GLenum target, GLuint origtext
     }
     uint32_t swizzle;
     BOOL compressed;
-    uint32_t mtl = want ? want->mtl : gl_mtl_format(internal, GL_RGBA, GL_UNSIGNED_BYTE, &swizzle, &compressed);
+    uint32_t mtl = same && gl_wave4_formats() ? orig->mtl_format : want ? want->mtl : gl_mtl_format(internal, GL_RGBA, GL_UNSIGNED_BYTE, &swizzle, &compressed);
     if (!mtl || (!same && gl_mtl_texel_bytes(mtl) != gl_mtl_texel_bytes(orig->mtl_format))) {
         gl_error(ctx, GL_INVALID_OPERATION);
         return;

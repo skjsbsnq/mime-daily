@@ -21,7 +21,7 @@ enum {
     MIME_GLC_POINT0 = 28,     /* size, minimum, maximum, fade threshold. */
     MIME_GLC_POINT1 = 29,     /* the three distance attenuation factors. */
     MIME_GLC_STATE0 = 30,     /* alpha function as in the fixed shader (7 always), alpha reference, clamp vertex color, two side. */
-    MIME_GLC_STATE1 = 31,     /* clamp fragment color. */
+    MIME_GLC_STATE1 = 31,     /* fragment clamp, clip mask, alpha cutoff and scale (zero for continuous alpha). */
     MIME_GLC_FOG_COLOR = 32,
     MIME_GLC_FOG = 33,        /* density, start, end, scale. */
     MIME_GLC_LIGHT_MODEL = 34, /* ambient. */

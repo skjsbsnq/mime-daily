@@ -70,9 +70,14 @@ UINT D3dHeapAlloc(D3dDevice *device, UINT kind)
         return index;
 
     /* last resort: wait for already-submitted GPU work so in-flight descriptors can be reclaimed. */
+    BOOL has_cbvs = FALSE;
+    if (kind == D3D_HEAP_UNIFORM_BUFFER) {
+        AcquireSRWLockShared(&device->cbv_lock);
+        has_cbvs = device->cbv_count != 0;
+        ReleaseSRWLockShared(&device->cbv_lock);
+    }
     UINT64 submitted = device->next_serial > 1 ? device->next_serial - 1 : 0;
-    if (submitted > device->completed &&
-        (has_pending || device->garbage_count || (kind == D3D_HEAP_UNIFORM_BUFFER && device->cbv_count))) {
+    if (submitted > device->completed && (has_pending || device->garbage_count || has_cbvs)) {
         D3dWaitSerial(device, submitted);
         if (kind == D3D_HEAP_UNIFORM_BUFFER)
             D3dCbvSweep(device, device->completed, TRUE);
@@ -425,7 +430,8 @@ static UINT64 cbv_hash(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size)
 }
 
 /* cached per range, made the first time it is bound. */
-UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, BOOL pinned)
+static UINT cbv_index(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
+                      BOOL pinned, BOOL require_cached)
 {
     size = D3D_MIN(size, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
     UINT64 hash = cbv_hash(buffer, offset, size);
@@ -498,9 +504,22 @@ UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDevi
     } else {
         /* table failed to grow: return descriptor when this submission completes so it cannot leak. */
         D3dHeapFree(device, D3D_HEAP_UNIFORM_BUFFER, index);
+        if (require_cached)
+            index = 0;
     }
     ReleaseSRWLockExclusive(&device->cbv_lock);
     return index;
+}
+
+UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, BOOL pinned)
+{
+    return cbv_index(device, buffer, offset, size, pinned, FALSE);
+}
+
+/* A reusable list needs a pin until chunk release. A transient index expires at next_serial. */
+UINT D3dListCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size)
+{
+    return cbv_index(device, buffer, offset, size, TRUE, TRUE);
 }
 
 static void cbv_erase_at(D3dDevice *device, UINT i)
@@ -520,12 +539,14 @@ static void cbv_erase_at(D3dDevice *device, UINT i)
 
 void D3dCbvSweep(D3dDevice *device, UINT64 completed, BOOL aggressive)
 {
-    if (!device->cbv_count)
-        return;
     UINT64 cutoff = aggressive ? completed : (completed > 8 ? completed - 8 : 0);
     if (!cutoff && !aggressive)
         return;
     AcquireSRWLockExclusive(&device->cbv_lock);
+    if (!device->cbv_count) {
+        ReleaseSRWLockExclusive(&device->cbv_lock);
+        return;
+    }
     if (completed > device->cbv_sweep_completed)
         __atomic_store_n(&device->cbv_sweep_completed, completed, __ATOMIC_RELAXED);
     UINT cap = device->cbv_capacity;
@@ -541,10 +562,14 @@ void D3dCbvSweep(D3dDevice *device, UINT64 completed, BOOL aggressive)
 
 void D3dCbvForgetRange(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, UINT64 serial)
 {
-    if (!buffer || !size || !device->cbv_count)
+    if (!buffer || !size)
         return;
     VkDeviceSize end = offset + size;
     AcquireSRWLockExclusive(&device->cbv_lock);
+    if (!device->cbv_count) {
+        ReleaseSRWLockExclusive(&device->cbv_lock);
+        return;
+    }
     UINT cap = device->cbv_capacity;
     for (UINT i = 0; i < cap; i++) {
         while (device->cbv[i].buffer == buffer && device->cbv[i].offset >= offset && device->cbv[i].offset < end) {

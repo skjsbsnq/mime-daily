@@ -66,6 +66,15 @@ static void ref_resource(D3dResource **slot, D3dResource *r)
     *slot = r;
 }
 
+static void begin_commands(D3dContext *c);
+
+static BOOL list_oom(D3dContext *c)
+{
+    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED && SUCCEEDED(c->list_error))
+        c->list_error = E_OUTOFMEMORY;
+    return FALSE;
+}
+
 /* on a deferred context, the command list being recorded keeps the reference instead. */
 static void drop(D3dContext *c, IUnknown *o)
 {
@@ -83,11 +92,12 @@ static void drop(D3dContext *c, IUnknown *o)
             c->list_held[c->list_held_count++] = o;
             return;
         }
+        list_oom(c);
     }
     o->lpVtbl->Release(o);
 }
 
-static void hold(D3dContext *c, IUnknown *o)
+void D3dContextHold(D3dContext *c, IUnknown *o)
 {
     if (!o)
         return;
@@ -133,25 +143,67 @@ static void update_vb_high(D3dContext *c)
     c->vb_high = high;
 }
 
-/* the command list's execution tells when the gpu is done with the resource. */
-void D3dContextUseList(D3dContext *c, D3dResource *r)
+/* Keep the dense array for execution and release. Open addressing at <= 50% load
+ * avoids modifying a shared resource when two contexts record it concurrently. */
+static D3dListEntry *lookup_resource(D3dContext *c, D3dResource *r)
 {
-    /* Other deferred contexts can replace the hint. Extra retains are balanced by list release. */
-    if (__atomic_load_n(&r->list_mark, __ATOMIC_RELAXED) == c->list_id)
-        return;
+    UINT mask = 2 * c->list_resource_capacity - 1;
+    UINT slot = (UINT)r->id & mask;
+    while (c->list_lookup[slot].resource && c->list_resources[c->list_lookup[slot].resource - 1] != r)
+        slot = (slot + 1) & mask;
+    return &c->list_lookup[slot];
+}
+
+static BOOL grow_resources(D3dContext *c)
+{
+    UINT old = c->list_resource_capacity;
+    if (old > ~0u / 4 / sizeof(D3dListEntry))
+        return list_oom(c);
+    UINT capacity = old ? old * 2 : 64;
+    D3dListEntry *lookup = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2 * capacity * sizeof(*lookup));
+    if (!lookup)
+        return list_oom(c);
+    D3dResource **resources = c->list_resources
+        ? HeapReAlloc(GetProcessHeap(), 0, c->list_resources, capacity * sizeof(*resources))
+        : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*resources));
+    if (!resources) {
+        HeapFree(GetProcessHeap(), 0, lookup);
+        return list_oom(c);
+    }
+    D3dListEntry *previous = c->list_lookup;
+    c->list_resources = resources;
+    c->list_resource_capacity = capacity;
+    c->list_lookup = lookup;
+    for (UINT i = 0; i < 2 * old; i++)
+        if (previous[i].resource)
+            *lookup_resource(c, resources[previous[i].resource - 1]) = previous[i];
+    HeapFree(GetProcessHeap(), 0, previous);
+    return TRUE;
+}
+
+static D3dListEntry *retain_resource(D3dContext *c, D3dResource *r)
+{
+    if (!c->cmd)
+        begin_commands(c);
+    if (!c->cmd || FAILED(c->list_error))
+        return nullptr;
+    D3dListEntry *entry = c->list_lookup ? lookup_resource(c, r) : nullptr;
+    if (entry && entry->resource)
+        return entry;
     if (c->list_resource_count == c->list_resource_capacity) {
-        UINT capacity = c->list_resource_capacity ? c->list_resource_capacity * 2 : 64;
-        D3dResource **list = c->list_resources
-                                 ? HeapReAlloc(GetProcessHeap(), 0, c->list_resources, capacity * sizeof(*list))
-                                 : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*list));
-        if (!list)
-            return;
-        c->list_resources = list;
-        c->list_resource_capacity = capacity;
+        if (!grow_resources(c))
+            return nullptr;
+        entry = lookup_resource(c, r);
     }
     D3dResourceAddRef(r);
     c->list_resources[c->list_resource_count++] = r;
-    __atomic_store_n(&r->list_mark, c->list_id, __ATOMIC_RELAXED);
+    entry->resource = c->list_resource_count;
+    return entry;
+}
+
+void D3dContextUseList(D3dContext *c, D3dResource *r)
+{
+    retain_resource(c, r);
 }
 
 /* the immediate context allocates from the ring, a deferred one from its own chunks. */
@@ -182,7 +234,7 @@ static BOOL context_ring_alloc_reserved(D3dContext *c, VkDeviceSize reserved, Vk
 
 BOOL D3dContextRingAlloc(D3dContext *c, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out)
 {
-    return context_ring_alloc_reserved(c, size, size, align, out);
+    return context_ring_alloc_reserved(c, size, size, align, out) || list_oom(c);
 }
 
 const D3dRingSlice *D3dContextListRange(const D3dContext *c, const D3dResource *r)
@@ -195,9 +247,9 @@ const D3dRingSlice *D3dContextListRange(const D3dContext *c, const D3dResource *
     return nullptr;
 }
 
-static void begin_commands(D3dContext *c);
-
-/* a deferred discard gives the buffer new bytes owned by the list, which later commands read. */
+/* Deferred discards give later commands list-owned bytes. Keep this path
+ * separate so the immediate copy and clear wrappers can share a code page. */
+__attribute__((section(".text$deferred")))
 const D3dRingSlice *D3dContextListDiscard(D3dContext *c, D3dResource *r)
 {
     /* Map can be the first operation. Retain the buffer under this recording's list ID. */
@@ -209,7 +261,8 @@ const D3dRingSlice *D3dContextListDiscard(D3dContext *c, D3dResource *r)
     D3dRingSlice slice;
     if (!D3dContextRingAlloc(c, r->buf.size, 256, &slice))
         return nullptr;
-    D3dContextUse(c, r);
+    if (!retain_resource(c, r))
+        return nullptr;
     c->ia_dirty = TRUE;
     for (UINT i = 0; i < D3D_STAGES; i++)
         c->stages[i].table_valid = FALSE;
@@ -233,11 +286,53 @@ const D3dRingSlice *D3dContextListDiscard(D3dContext *c, D3dResource *r)
     return &c->list_ranges[c->list_range_count++].slice;
 }
 
-void D3dContextBufferRange(const D3dContext *c, const D3dResource *r, VkBuffer *buffer, VkDeviceSize *offset)
+/* One stable range per DEFAULT CB for the entire recording. Later writes never
+ * change the import decision, even if they eventually replace every byte. */
+static D3dListCb *list_cb(D3dContext *c, D3dResource *r, UINT write_size)
 {
-    const D3dRingSlice *slice = D3dContextListRange(c, r);
+    D3dListEntry *entry = retain_resource(c, r);
+    if (!entry)
+        return nullptr;
+    if (!entry->cb) {
+        if (c->list_cb_count == c->list_cb_capacity) {
+            UINT capacity = c->list_cb_capacity ? 2 * c->list_cb_capacity : 16;
+            D3dListCb *items = capacity > ~0u / sizeof(*items) ? nullptr :
+                c->list_cbs ? HeapReAlloc(GetProcessHeap(), 0, c->list_cbs, capacity * sizeof(*items))
+                            : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*items));
+            if (!items) {
+                list_oom(c);
+                return nullptr;
+            }
+            c->list_cbs = items;
+            c->list_cb_capacity = capacity;
+        }
+        VkDeviceSize align = D3D_MAX(256, c->child.device->properties.limits.minUniformBufferOffsetAlignment);
+        D3dRingSlice slice;
+        if (!D3dContextRingAlloc(c, r->buf.size, align, &slice))
+            return nullptr;
+        c->list_cbs[c->list_cb_count++] = (D3dListCb){r, slice, write_size != r->buf.size, FALSE};
+        entry->cb = c->list_cb_count;
+    }
+    D3dListCb *cb = &c->list_cbs[entry->cb - 1];
+    if (write_size)
+        cb->written = TRUE;
+    return cb;
+}
+
+BOOL D3dContextBufferRange(D3dContext *c, D3dResource *r, UINT write_size, VkBuffer *buffer, VkDeviceSize *offset)
+{
+    const D3dRingSlice *slice;
+    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED && D3dDefaultCb(r)) {
+        D3dListCb *cb = list_cb(c, r, write_size);
+        if (!cb)
+            return FALSE;
+        slice = &cb->slice;
+    } else {
+        slice = D3dContextListRange(c, r);
+    }
     *buffer = slice ? slice->buffer : r->buf.buffer;
     *offset = slice ? slice->offset : r->buf.offset;
+    return TRUE;
 }
 
 static volatile LONG64 g_list_ids;
@@ -279,7 +374,7 @@ static BOOL begin_list(D3dContext *c)
         pinfo.queueFamilyIndex = device->queue_family;
         result = vk->vkCreateCommandPool(vk->device, &pinfo, nullptr, &pool);
         if (result != VK_SUCCESS) {
-            D3dCheckResult(device, result);
+            c->list_error = D3dCheckResult(device, result);
             return FALSE;
         }
         VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -295,7 +390,7 @@ static BOOL begin_list(D3dContext *c)
         result = vk->vkBeginCommandBuffer(cmd, &begin);
     }
     if (result != VK_SUCCESS) {
-        D3dCheckResult(device, result);
+        c->list_error = D3dCheckResult(device, result);
         vk->vkDestroyCommandPool(vk->device, pool, nullptr);
         return FALSE;
     }
@@ -309,19 +404,12 @@ static BOOL begin_list(D3dContext *c)
     return TRUE;
 }
 
-static void begin_commands(D3dContext *c)
+/* Reserve a tracked slot before recording. A subsequent reservation may move
+ * c->buffers, so callers keeping multiple slots retain their indices. */
+static D3dCommandBuffer *begin_immediate_buffer(D3dContext *c, UINT64 *done)
 {
-    if (c->cmd)
-        return;
     D3dDevice *device = c->child.device;
     D3dVk *vk = &device->vk;
-    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED) {
-        if (!begin_list(c))
-            return;
-        goto fresh;
-    }
-    if (FAILED(device->removed))
-        return;
     UINT64 completed = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
     D3dCommandBuffer *cmd = nullptr;
     for (UINT pass = 0; pass < 2 && !cmd; pass++) {
@@ -338,7 +426,7 @@ static void begin_commands(D3dContext *c)
                                                           (c->buffer_count + 1) * sizeof(*list))
                                             : HeapAlloc(GetProcessHeap(), 0, sizeof(*list));
         if (!list)
-            return;
+            return nullptr;
         c->buffers = list;
         cmd = &c->buffers[c->buffer_count++];
         VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -347,20 +435,40 @@ static void begin_commands(D3dContext *c)
         alloc.commandBufferCount = 1;
         if (vk->vkAllocateCommandBuffers(vk->device, &alloc, &cmd->buffer) != VK_SUCCESS) {
             c->buffer_count--;
-            return;
+            return nullptr;
         }
     } else if (vk->vkResetCommandBuffer(cmd->buffer, 0) != VK_SUCCESS) {
         D3dDeviceLost(device);
-        return;
+        return nullptr;
     }
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vk->vkBeginCommandBuffer(cmd->buffer, &begin) != VK_SUCCESS) {
         cmd->serial = 0;
         D3dDeviceLost(device);
-        return;
+        return nullptr;
     }
     cmd->serial = UINT64_MAX;
+    *done = completed;
+    return cmd;
+}
+
+static void begin_commands(D3dContext *c)
+{
+    if (c->cmd)
+        return;
+    D3dDevice *device = c->child.device;
+    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED) {
+        if (FAILED(c->list_error) || !begin_list(c))
+            return;
+        goto fresh;
+    }
+    if (FAILED(device->removed))
+        return;
+    UINT64 completed;
+    D3dCommandBuffer *cmd = begin_immediate_buffer(c, &completed);
+    if (!cmd)
+        return;
     c->cmd = cmd;
     /* Prune hazards from finished submissions and flush their writes once. */
     if (c->hazard_count && c->hazard_oldest_serial &&
@@ -1080,6 +1188,9 @@ static void set_shader(D3dContext *c, D3dStage stage, void *iface)
     if ((stage == D3D_GS && c->xfb_active) || (stage == D3D_PS && shader && shader->info.uav_mask))
         end_rendering(c);
     ref_D3dShader(c, &c->stages[stage].shader, shader);
+    UINT bit = 1u << stage;
+    c->shader_stages = (c->shader_stages & ~bit) | (shader ? bit : 0);
+    c->direct_cb_stages = (c->direct_cb_stages & ~bit) | (shader && shader->info.direct_cb_mask ? bit : 0);
     c->stages[stage].table_valid = FALSE;
     c->shaders_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
@@ -2077,7 +2188,8 @@ static void emit_buffers(D3dContext *c, VkCommandBuffer cmd)
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
         if (r && c->vb_offset[i] < r->buf.size) {
-            D3dContextBufferRange(c, r, &buffer, &offset);
+            if (!D3dContextBufferRange(c, r, 0, &buffer, &offset))
+                return;
             offset += c->vb_offset[i];
             size = r->buf.size - c->vb_offset[i];
             c->vb_version[i] = r->buf.version;
@@ -2094,7 +2206,8 @@ static void emit_buffers(D3dContext *c, VkCommandBuffer cmd)
     if (c->ib && (c->ia_dirty || c->ib_version != c->ib->buf.version) && c->ib_offset < c->ib->buf.size) {
         VkBuffer buffer;
         VkDeviceSize offset;
-        D3dContextBufferRange(c, c->ib, &buffer, &offset);
+        if (!D3dContextBufferRange(c, c->ib, 0, &buffer, &offset))
+            return;
         vk->vkCmdBindIndexBuffer(cmd, buffer, offset + c->ib_offset,
                                  c->ib_format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         c->ib_version = c->ib->buf.version;
@@ -2104,6 +2217,15 @@ static void emit_buffers(D3dContext *c, VkCommandBuffer cmd)
 }
 
 /* ------------------------------------------------------------------ binding tables */
+
+static UINT cb_range(const D3dStageState *s, UINT slot, const D3dResource *r, UINT *first)
+{
+    if (s->cb_first[slot] > r->buf.size / 16)
+        return 0;
+    *first = s->cb_first[slot] * 16;
+    UINT count = D3D_MIN(s->cb_count[slot], D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT);
+    return D3D_MIN(count * 16, r->buf.size - *first);
+}
 
 /* also returns the resource behind the entry. */
 static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, D3dResource **resource)
@@ -2119,14 +2241,22 @@ static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, D3dResource *
         if (!r)
             return 0;
         *resource = r;
-        const D3dRingSlice *slice = D3dContextListRange(c, r);
-        UINT first = s->cb_first[i] * 16;
-        BOOL pinned = c->type == D3D11_DEVICE_CONTEXT_DEFERRED;
-        if (!slice)
-            return D3dBufferCbv(r, first, s->cb_count[i] * 16, pinned);
-        return first < r->buf.size ? D3dCbvIndex(c->child.device, slice->buffer, slice->offset + first,
-                                                 D3D_MIN(s->cb_count[i] * 16, r->buf.size - first), pinned)
-                                   : 0;
+        UINT first;
+        UINT size = cb_range(s, i, r, &first);
+        if (!size)
+            return 0;
+        BOOL deferred = c->type == D3D11_DEVICE_CONTEXT_DEFERRED;
+        if (deferred && (D3dDefaultCb(r) || D3dContextListRange(c, r))) {
+            VkBuffer buffer;
+            VkDeviceSize offset;
+            if (!D3dContextBufferRange(c, r, 0, &buffer, &offset))
+                return 0;
+            UINT index = D3dListCbvIndex(c->child.device, buffer, offset + first, size);
+            if (!index)
+                list_oom(c);
+            return index;
+        }
+        return D3dBufferCbv(r, first, size, deferred);
     }
     if (entry < DXBC_TABLE_SRV) {
         D3dSamplerState *sampler = s->sampler[entry - DXBC_TABLE_SAMPLER];
@@ -2176,7 +2306,9 @@ static void build_table(D3dContext *c, D3dStage stage, D3dBindingTable *t)
         D3dResource *r;
         t->entries[k] = table_value(c, stage, info->table_entries[k], &r);
         s->table_resources[k] = r;
-        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        /* A list's working range is independent of concurrent live renames. */
+        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
+            !(c->type == D3D11_DEVICE_CONTEXT_DEFERRED && D3dDefaultCb(r))) {
             s->table_versions[k] = r->buf.version;
             s->table_buf_idx[nb++] = (UCHAR)k;
         }
@@ -2222,19 +2354,22 @@ static inline __attribute__((always_inline)) BOOL table_stale(D3dDevice *device,
     return FALSE;
 }
 
+static inline UINT active_stages(UINT stages, BOOL compute)
+{
+    return stages & (compute ? 1u << D3D_CS : (1u << D3D_CS) - 1);
+}
+
 static void emit_direct_cbs(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
 {
     D3dDevice *device = c->child.device;
     if (!device->cb_layout)
         return;
-    UINT first = compute ? D3D_CS : D3D_VS, last = compute ? D3D_CS : D3D_PS;
     VkDescriptorBufferInfo infos[DXBC_DIRECT_CB_BINDINGS];
     VkWriteDescriptorSet writes[DXBC_DIRECT_CB_BINDINGS];
     UINT n = 0;
-    for (UINT stage = first; stage <= last; stage++) {
+    for (UINT stages = active_stages(c->direct_cb_stages, compute); stages; stages &= stages - 1) {
+        UINT stage = (UINT)__builtin_ctz(stages);
         D3dStageState *s = &c->stages[stage];
-        if (!s->shader)
-            continue;
         UINT mask = s->shader->info.direct_cb_mask;
         while (mask) {
             UINT slot = (UINT)__builtin_ctz(mask);
@@ -2247,14 +2382,13 @@ static void emit_direct_cbs(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
             VkDeviceSize off = 0, rng = VK_WHOLE_SIZE;
             if (r) {
                 D3dContextUse(c, r);
-                UINT cb_first = s->cb_first[slot] * 16;
-                if (cb_first < r->buf.size) {
-                    const D3dRingSlice *slice = D3dContextListRange(c, r);
-                    UINT whole = D3D_MIN(r->buf.size, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
-                    UINT req = s->cb_count[slot] * 16;
-                    buf = slice ? slice->buffer : r->buf.buffer;
-                    off = (slice ? slice->offset : r->buf.offset) + cb_first;
-                    rng = D3D_MIN(D3D_MIN(req, whole), r->buf.size - cb_first);
+                UINT first;
+                UINT size = cb_range(s, slot, r, &first);
+                if (size) {
+                    if (!D3dContextBufferRange(c, r, 0, &buf, &off))
+                        return;
+                    off += first;
+                    rng = size;
                 }
             }
             if (!buf && !device->has_null_descriptor) {
@@ -2292,12 +2426,22 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute, D3dDra
 {
     D3dDevice *device = c->child.device;
     BOOL changed = FALSE;
-    UINT first = compute ? D3D_CS : D3D_VS, last = compute ? D3D_CS : D3D_PS;
     UINT64 epoch = c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE ? device->next_serial : c->list_id;
-    for (UINT stage = first; stage <= last; stage++) {
+#ifndef NDEBUG
+    UINT shaders = 0, direct = 0;
+    for (UINT i = 0; i < D3D_STAGES; i++) {
+        D3dShader *shader = c->stages[i].shader;
+        if (shader)
+            shaders |= 1u << i;
+        if (shader && shader->info.direct_cb_mask)
+            direct |= 1u << i;
+    }
+    if (shaders != c->shader_stages || direct != c->direct_cb_stages)
+        __builtin_trap();
+#endif
+    for (UINT stages = active_stages(c->shader_stages, compute); stages; stages &= stages - 1) {
+        UINT stage = (UINT)__builtin_ctz(stages);
         D3dStageState *s = &c->stages[stage];
-        if (!s->shader)
-            continue;
         if (s->table_valid && !table_stale(device, s, sample)) {
             if (s->table_epoch != epoch) {
                 if (sample)
@@ -2313,19 +2457,21 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute, D3dDra
         if (sample)
             sample->table_rebuilds++;
         build_table(c, stage, &table);
+        if (FAILED(c->list_error))
+            return FALSE;
         s->table_epoch = epoch;
         /* the set's descriptors span a whole table: reserve room for one, advance only by used. */
         D3dRingSlice slice;
         VkDeviceSize used = D3D_ALIGN(count * sizeof(UINT), 16);
         if (!context_ring_alloc_reserved(c, sizeof(table), used,
                                          device->properties.limits.minUniformBufferOffsetAlignment, &slice))
-            return FALSE;
+            return list_oom(c);
         memcpy(slice.mapped, table.entries, count * sizeof(UINT));
         VkDescriptorSet set = c->table_set;
         if (slice.chunk != c->table_chunk) {
             set = D3dRingTableSet(device, slice.chunk);
             if (!set)
-                return FALSE;
+                return list_oom(c);
         }
         s->table_valid = TRUE;
         /* the restart below keeps this stage's table and must bind its offset. */
@@ -2338,7 +2484,7 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute, D3dDra
                 if (k != stage)
                     c->stages[k].table_valid = FALSE;
             c->tables_bound[0] = c->tables_bound[1] = FALSE;
-            if (stage != first) {
+            if (stage != (compute ? D3D_CS : D3D_VS)) {
                 /* the stages before this one have tables in the old chunk: start over. */
                 return emit_tables(c, cmd, compute, sample);
             }
@@ -2357,7 +2503,7 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute, D3dDra
         c->tables_bound[compute] = TRUE;
     }
     emit_direct_cbs(c, cmd, compute);
-    return TRUE;
+    return SUCCEEDED(c->list_error);
 }
 
 /* ------------------------------------------------------------------ rendering */
@@ -3013,7 +3159,8 @@ static void STDMETHODCALLTYPE draw_indexed_instanced_indirect(ID3D11DeviceContex
     D3dContextUse(c, r);
     VkBuffer args;
     VkDeviceSize base;
-    D3dContextBufferRange(c, r, &args, &base);
+    if (!D3dContextBufferRange(c, r, 0, &args, &base))
+        return;
     c->child.device->vk.vkCmdDrawIndexedIndirect(c->cmd->buffer, args, base + offset, 1, 20);
     finish_draw(c);
 }
@@ -3029,7 +3176,8 @@ static void STDMETHODCALLTYPE draw_instanced_indirect(ID3D11DeviceContext4 *ifac
     D3dContextUse(c, r);
     VkBuffer args;
     VkDeviceSize base;
-    D3dContextBufferRange(c, r, &args, &base);
+    if (!D3dContextBufferRange(c, r, 0, &args, &base))
+        return;
     c->child.device->vk.vkCmdDrawIndirect(c->cmd->buffer, args, base + offset, 1, 16);
     finish_draw(c);
 }
@@ -3118,7 +3266,8 @@ static void STDMETHODCALLTYPE dispatch_indirect(ID3D11DeviceContext4 *iface, ID3
     D3dContextUse(c, r);
     VkBuffer args;
     VkDeviceSize base;
-    D3dContextBufferRange(c, r, &args, &base);
+    if (!D3dContextBufferRange(c, r, 0, &args, &base))
+        return;
     c->child.device->vk.vkCmdDispatchIndirect(c->cmd->buffer, args, base + offset);
     finish_dispatch(c, r);
 }
@@ -3296,6 +3445,8 @@ typedef struct D3dCommandList {
     UINT chunk_count;
     D3dResource **resources;
     UINT resource_count;
+    D3dListCb *cbs;
+    UINT cb_count;
     IUnknown **held;
     UINT held_count;
     UINT64 last_serial;
@@ -3351,6 +3502,7 @@ static ULONG STDMETHODCALLTYPE list_release(void *iface)
     InterlockedDecrement(&device->deferred_active);
     HeapFree(GetProcessHeap(), 0, list->held);
     HeapFree(GetProcessHeap(), 0, list->chunks);
+    HeapFree(GetProcessHeap(), 0, list->cbs);
     HeapFree(GetProcessHeap(), 0, list->resources);
     D3dChildRelease(&list->child);
     HeapFree(GetProcessHeap(), 0, list);
@@ -3396,6 +3548,61 @@ static const ID3D11CommandListVtbl list_vtbl = {
 
 static void clear_state(D3dContext *c);
 
+/* Resolve the live range after the prefix flush, on each execution. Both ends
+ * of the reusable command buffer already have a full barrier. The first one
+ * also orders a full-first write after earlier executions that used the slice. */
+static UINT64 submit_list(D3dContext *c, D3dCommandList *list)
+{
+    D3dDevice *device = c->child.device;
+    VkCommandBuffer commands[3];
+    UINT slots[2], slot_count = 0, count = 0;
+    UINT64 serial = 0;
+    for (UINT pass = 0; pass < 2; pass++) {
+        BOOL importing = pass == 0;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        for (UINT i = 0; i < list->cb_count; i++) {
+            const D3dListCb *cb = &list->cbs[i];
+            if (!(importing ? cb->needs_import : cb->written))
+                continue;
+            if (!cmd) {
+                UINT64 done;
+                D3dCommandBuffer *slot = begin_immediate_buffer(c, &done);
+                if (!slot)
+                    goto retire;
+                slots[slot_count++] = (UINT)(slot - c->buffers);
+                cmd = slot->buffer;
+                if (importing)
+                    D3dBarrier(cmd, device);
+            }
+            const D3dResource *r = cb->resource;
+            VkBufferCopy copy = {importing ? r->buf.offset : cb->slice.offset,
+                                 importing ? cb->slice.offset : r->buf.offset, r->buf.size};
+            device->vk.vkCmdCopyBuffer(cmd, importing ? r->buf.buffer : cb->slice.buffer,
+                                       importing ? cb->slice.buffer : r->buf.buffer, 1, &copy);
+        }
+        if (cmd) {
+            if (!importing)
+                D3dBarrierScoped(cmd, device, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
+            VkResult result = device->vk.vkEndCommandBuffer(cmd);
+            if (result != VK_SUCCESS) {
+                D3dCheckResult(device, result);
+                goto retire;
+            }
+            commands[count++] = cmd;
+        }
+        if (importing)
+            commands[count++] = list->cmd;
+    }
+    serial = D3dSubmitBatch(device, commands, count, nullptr, nullptr, list->compositor);
+retire:
+    /* On failure no wrapper reached the queue. Reset its slot on the next use. */
+    for (UINT i = 0; i < slot_count; i++)
+        c->buffers[slots[i]].serial = serial;
+    return serial;
+}
+
 /*
  * submits what the immediate context recorded so far, then the list's
  * command buffer, whose serial the list's resources take.
@@ -3412,17 +3619,18 @@ static void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext4 *iface, 
         D3dLog("d3d11: command lists executed by deferred contexts are not implemented");
         return;
     }
-    if (list->compositor && c->cmd) {
-        if (!D3dContextSubmitChecked(c, nullptr, nullptr, TRUE))
-            return;
-    } else {
-        D3dContextFlush(c);
-    }
-    UINT64 serial = D3dSubmit(c->child.device, list->cmd, nullptr, nullptr, list->compositor);
+    if (list->child.device != c->child.device || FAILED(c->child.device->removed))
+        return;
+    if ((c->cmd || c->pending_clear_count) && !D3dContextSubmitChecked(c, nullptr, nullptr, list->compositor))
+        return;
+    UINT64 serial = submit_list(c, list);
     if (!serial)
         return;
     reset_hazards(c);
     list->last_serial = serial;
+    for (UINT i = 0; i < list->cb_count; i++)
+        if (list->cbs[i].written)
+            list->cbs[i].resource->buf.copyback_serial = serial;
     for (UINT i = 0; i < list->resource_count; i++) {
         if (list->resources[i]->last_use < serial)
             list->resources[i]->last_use = serial;
@@ -3448,6 +3656,7 @@ static void clear_state(D3dContext *c)
             ref_view(c, &st->uav[i], nullptr);
         st->table_valid = FALSE;
     }
+    c->shader_stages = c->direct_cb_stages = 0;
     ref_D3dInputLayout(c, &c->layout, nullptr);
     for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
         ref_resource(&c->vb[i], nullptr);
@@ -3499,6 +3708,12 @@ static UINT STDMETHODCALLTYPE get_context_flags(ID3D11DeviceContext4 *iface) { r
 /* The recording's storage has either moved to a list or been freed after a failed finish. */
 static void reset_deferred_recording(D3dContext *c)
 {
+    HeapFree(GetProcessHeap(), 0, c->list_lookup);
+    c->list_lookup = nullptr;
+    c->list_cbs = nullptr;
+    c->list_cb_count = c->list_cb_capacity = 0;
+    c->list_error = S_OK;
+    c->list_id = 0;
     c->list_pool = VK_NULL_HANDLE;
     c->list_cmd.buffer = VK_NULL_HANDLE;
     c->cmd = nullptr;
@@ -3510,6 +3725,11 @@ static void reset_deferred_recording(D3dContext *c)
     c->list_held_count = c->list_held_capacity = 0;
     c->list_map_count = 0;
     c->list_range_count = 0;
+    memset(c->pushed_cb, 0, sizeof(c->pushed_cb));
+    c->table_chunk = nullptr;
+    c->table_set = VK_NULL_HANDLE;
+    for (UINT i = 0; i < D3D_STAGES; i++)
+        c->stages[i].table_valid = FALSE;
     c->clear_image_count = 0;
     c->pending_barrier = D3D_BARRIER_NONE;
     reset_hazards(c);
@@ -3524,13 +3744,15 @@ static void discard_deferred_recording(D3dContext *c)
         D3dResourceRelease(c->list_resources[i]);
     for (UINT i = 0; i < c->list_held_count; i++)
         c->list_held[i]->lpVtbl->Release(c->list_held[i]);
-    if (c->list_pool)
+    if (c->list_pool) {
         device->vk.vkDestroyCommandPool(device->vk.device, c->list_pool, nullptr);
+        InterlockedDecrement(&device->deferred_active);
+    }
+    HeapFree(GetProcessHeap(), 0, c->list_cbs);
     HeapFree(GetProcessHeap(), 0, c->list_chunks);
     HeapFree(GetProcessHeap(), 0, c->list_resources);
     HeapFree(GetProcessHeap(), 0, c->list_held);
     reset_deferred_recording(c);
-    InterlockedDecrement(&device->deferred_active);
 }
 
 /* the recording becomes a command list and the context starts a new one. */
@@ -3545,16 +3767,54 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     if (c->type != D3D11_DEVICE_CONTEXT_DEFERRED || !out)
         return DXGI_ERROR_INVALID_CALL;
     begin_commands(c);
-    if (!c->cmd)
-        return E_OUTOFMEMORY;
-    D3dCommandList *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*list));
-    if (!list)
-        return E_OUTOFMEMORY;
     end_rendering(c);
+    if (!c->cmd || FAILED(c->list_error)) {
+        HRESULT hr = FAILED(c->list_error) ? c->list_error : E_OUTOFMEMORY;
+        discard_deferred_recording(c);
+        return hr;
+    }
+    D3dCommandList *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*list));
+    if (!list) {
+        discard_deferred_recording(c);
+        return E_OUTOFMEMORY;
+    }
     D3dBarrier(c->cmd->buffer, device);
     VkResult result = device->vk.vkEndCommandBuffer(c->cmd->buffer);
     if (result != VK_SUCCESS) {
         HRESULT hr = D3dCheckResult(device, result);
+        HeapFree(GetProcessHeap(), 0, list);
+        discard_deferred_recording(c);
+        return hr;
+    }
+    /* the list also owns what stays bound: it holds a reference, or clearing the state hands one over. */
+    if (restore) {
+        for (UINT s = 0; s < D3D_STAGES; s++) {
+            D3dStageState *st = &c->stages[s];
+            if (st->shader)
+                D3dContextHold(c, (IUnknown *)&st->shader->iface.vs);
+            for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
+                if (st->srv[i])
+                    D3dContextHold(c, (IUnknown *)&st->srv[i]->iface);
+            for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
+                if (st->sampler[i])
+                    D3dContextHold(c, (IUnknown *)&st->sampler[i]->iface);
+            for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
+                if (st->uav[i])
+                    D3dContextHold(c, (IUnknown *)&st->uav[i]->iface);
+        }
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+            if (c->rtv[i])
+                D3dContextHold(c, (IUnknown *)&c->rtv[i]->iface);
+        if (c->dsv)
+            D3dContextHold(c, (IUnknown *)&c->dsv->iface);
+        for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
+            if (c->om_uav[i])
+                D3dContextHold(c, (IUnknown *)&c->om_uav[i]->iface);
+    } else {
+        clear_state(c);
+    }
+    if (FAILED(c->list_error)) {
+        HRESULT hr = c->list_error;
         HeapFree(GetProcessHeap(), 0, list);
         discard_deferred_recording(c);
         return hr;
@@ -3567,33 +3827,8 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     list->chunk_count = c->list_chunk_count;
     list->resources = c->list_resources;
     list->resource_count = c->list_resource_count;
-    /* the list also owns what stays bound: it holds a reference, or clearing the state hands one over. */
-    if (restore) {
-        for (UINT s = 0; s < D3D_STAGES; s++) {
-            D3dStageState *st = &c->stages[s];
-            if (st->shader)
-                hold(c, (IUnknown *)&st->shader->iface.vs);
-            for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
-                if (st->srv[i])
-                    hold(c, (IUnknown *)&st->srv[i]->iface);
-            for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
-                if (st->sampler[i])
-                    hold(c, (IUnknown *)&st->sampler[i]->iface);
-            for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
-                if (st->uav[i])
-                    hold(c, (IUnknown *)&st->uav[i]->iface);
-        }
-        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
-            if (c->rtv[i])
-                hold(c, (IUnknown *)&c->rtv[i]->iface);
-        if (c->dsv)
-            hold(c, (IUnknown *)&c->dsv->iface);
-        for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
-            if (c->om_uav[i])
-                hold(c, (IUnknown *)&c->om_uav[i]->iface);
-    } else {
-        clear_state(c);
-    }
+    list->cbs = c->list_cbs;
+    list->cb_count = c->list_cb_count;
     list->held = c->list_held;
     list->held_count = c->list_held_count;
     reset_deferred_recording(c);
@@ -4060,26 +4295,15 @@ void D3dContextDestroy(D3dContext *c)
                             RTL_NUMBER_OF(DRAW_PROFILE_STAGES), DRAW_PROFILE_COUNTERS,
                             RTL_NUMBER_OF(DRAW_PROFILE_COUNTERS), D3dLog);
     D3dDevice *device = c->child.device;
-    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED && c->cmd)
-        InterlockedDecrement(&device->deferred_active);
     for (UINT i = 0; i < c->pending_clear_count; i++)
         c->pending_clears[i].view->iface.rtv.lpVtbl->Release(&c->pending_clears[i].view->iface.rtv);
     c->pending_clear_count = 0;
     clear_state(c);
     D3dQueriesRelease(c);
     /* an unfinished recording never reached the gpu. */
-    for (UINT i = 0; i < c->list_chunk_count; i++)
-        D3dRingChunkRelease(device, c->list_chunks[i], 0);
-    for (UINT i = 0; i < c->list_resource_count; i++)
-        D3dResourceRelease(c->list_resources[i]);
-    if (c->list_pool)
-        device->vk.vkDestroyCommandPool(device->vk.device, c->list_pool, nullptr);
-    HeapFree(GetProcessHeap(), 0, c->list_chunks);
-    HeapFree(GetProcessHeap(), 0, c->list_resources);
+    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED)
+        discard_deferred_recording(c);
     HeapFree(GetProcessHeap(), 0, c->list_ranges);
-    for (UINT i = 0; i < c->list_held_count; i++)
-        c->list_held[i]->lpVtbl->Release(c->list_held[i]);
-    HeapFree(GetProcessHeap(), 0, c->list_held);
     device->vk.vkDestroyCommandPool(device->vk.device, c->pool, nullptr);
     HeapFree(GetProcessHeap(), 0, c->buffers);
     MimePrivateClear(&c->child.data);

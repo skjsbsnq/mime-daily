@@ -102,21 +102,23 @@ void D3dWaitPresentSerial(D3dDevice *device, UINT64 serial)
     wait_serial(device, serial, wait ? wait : device->vk.vkWaitSemaphores);
 }
 
-/* submits the init commands, then cmd if any. returns the serial the submission signals. */
-UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
-                 const VkSemaphoreSubmitInfo *signal, BOOL checked)
+/* One serial covers optional init, import, application commands and export. */
+UINT64 D3dSubmitBatch(D3dDevice *device, const VkCommandBuffer *commands, UINT command_count,
+                      const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal, BOOL checked)
 {
+    VkCommandBufferSubmitInfo buffers[4];
+    if (command_count > ARRAYSIZE(buffers) - 1)
+        return 0;
     VkCommandBuffer init;
     if (!D3dTakeInitCommands(device, &init))
         return 0;
     AcquireSRWLockExclusive(device->queue_lock);
     UINT64 serial = device->next_serial;
-    VkCommandBufferSubmitInfo buffers[2];
     UINT count = 0;
     if (init)
         buffers[count++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
-    if (cmd)
-        buffers[count++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd};
+    for (UINT i = 0; i < command_count; i++)
+        buffers[count++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, commands[i]};
     VkSemaphoreSubmitInfo signals[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
     signals[0].semaphore = device->timeline;
     signals[0].value = serial;
@@ -165,6 +167,12 @@ UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmit
     if (init)
         D3dInitDone(device);
     return serial;
+}
+
+UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
+                 const VkSemaphoreSubmitInfo *signal, BOOL checked)
+{
+    return D3dSubmitBatch(device, &cmd, cmd ? 1 : 0, wait, signal, checked);
 }
 
 /* the next submission waits for the fence to reach the value. a full wait list is submitted first. */

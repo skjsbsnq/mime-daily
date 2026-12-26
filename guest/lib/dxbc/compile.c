@@ -1190,6 +1190,9 @@ static uint32_t builtin(Compiler *c, uint32_t which, uint32_t storage, uint32_t 
         return c->builtins[output][which];
     uint32_t var = global(c, storage, type, 0);
     decorate1(c, var, SpvDecorationBuiltIn, which);
+    /* Depth-equal passes need consistent positions across shader variants. */
+    if (output && which == SpvBuiltInPosition)
+        spv_decorate(&c->b, var, SpvDecorationInvariant, nullptr, 0);
     if (output && c->program == DXBC_GEOMETRY && c->raster_stream)
         decorate1(c, var, SpvDecorationStream, c->raster_stream);
     if (storage == SpvStorageClassInput && c->program == DXBC_PIXEL && type != c->t_bool &&
@@ -1224,7 +1227,7 @@ static uint32_t system_input(Compiler *c, uint32_t sv, Kind *kind)
         uint32_t index =
             spv_load(&c->b, c->t_i32, builtin(c, SpvBuiltInInstanceIndex, SpvStorageClassInput, c->t_i32));
         uint32_t base = spv_load(&c->b, c->t_i32, builtin(c, SpvBuiltInBaseInstance, SpvStorageClassInput, c->t_i32));
-        return spv_op1(&c->b, SpvOpBitcast, c->t_u32, spv_op2(&c->b, SpvOpISub, c->t_i32, index, base));
+        return spv_op1(&c->b, SpvOpBitcast, c->t_u32, spv_instance_id(&c->b, c->t_i32, index, base));
     }
     case SV_MIME_POINT_COORD: {
         *kind = K_FLOAT;

@@ -7,7 +7,7 @@
 
 /* ------------------------------------------------------------------ waiting for the gpu */
 
-/* submits first when recorded commands still use the resource. */
+/* Only the immediate context can submit a resource's pending serial. */
 static HRESULT wait_idle(D3dContext *c, D3dResource *r, UINT flags)
 {
     D3dDevice *device = c->child.device;
@@ -15,14 +15,23 @@ static HRESULT wait_idle(D3dContext *c, D3dResource *r, UINT flags)
         return DXGI_ERROR_DEVICE_REMOVED;
     if (r->last_use <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE))
         return S_OK;
-    if (r->last_use >= device->next_serial)
-        D3dContextFlush(c);
+    if (r->last_use >= device->next_serial) {
+        if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED) {
+            if (SUCCEEDED(c->list_error))
+                c->list_error = E_FAIL;
+            return c->list_error;
+        }
+        if ((c->cmd || c->pending_clear_count) && !D3dContextSubmit(c, nullptr, nullptr))
+            return FAILED(device->removed) ? device->removed : E_FAIL;
+    }
     if (D3dCompleted(device) >= r->last_use)
         return S_OK;
     if (flags & D3D11_MAP_FLAG_DO_NOT_WAIT)
         return DXGI_ERROR_WAS_STILL_DRAWING;
     D3dWaitSerial(device, r->last_use);
-    return device->removed;
+    if (FAILED(device->removed))
+        return device->removed;
+    return r->last_use <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE) ? S_OK : E_FAIL;
 }
 
 /* ------------------------------------------------------------------ map */
@@ -119,7 +128,7 @@ HRESULT D3dCtxMap(D3dContext *c, ID3D11Resource *resource, UINT sub, D3D11_MAP t
     /* A read-only Map can confirm a GPU snapshot without touching its data. */
     if (c->clear_readback.id == r->id && type == D3D11_MAP_READ &&
         r->last_use <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE) &&
-        c->clear_readback.write_serial == InterlockedCompareExchange64(&r->write_serial, 0, 0))
+        c->clear_readback.write_serial == __atomic_load_n(&r->write_serial, __ATOMIC_SEQ_CST))
         c->clear_readback.mapped = TRUE;
     if (r->usage == D3D11_USAGE_DYNAMIC)
         r->tex.dirty++;
@@ -205,7 +214,13 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     if (offset >= r->buf.size || !size)
         return;
     size = D3D_MIN(size, r->buf.size - offset);
-    if (r->buf.mapped) {
+    BOOL deferred_cb = c->type == D3D11_DEVICE_CONTEXT_DEFERRED && D3dDefaultCb(r);
+    if (!deferred_cb && r->buf.mapped) {
+        /* A partial rename reads the old mapping. Coherent memory alone does
+         * not complete an earlier GPU copy into it. Full renames need no read. */
+        if (size < r->buf.size && r->buf.copyback_serial > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE) &&
+            FAILED(wait_idle(c, r, 0)))
+            return;
         /* the gpu may be reading the mapped memory: take a new range and carry the old bytes over. */
         if (r->last_use > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
             BYTE *old = r->buf.mapped;
@@ -216,22 +231,28 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
                 if (offset || size < r->buf.size)
                     memcpy(r->buf.mapped, old, r->buf.size);
             } else if (r->buf.cb_chunk) {
-                wait_idle(c, r, 0);
+                if (FAILED(wait_idle(c, r, 0)))
+                    return;
             } else {
                 renaming(c);
                 if (D3dBufferRename(device, r)) {
                     if (offset || size < r->buf.size)
                         memcpy(r->buf.mapped, old, r->buf.size);
-                } else {
-                    wait_idle(c, r, 0);
+                } else if (FAILED(wait_idle(c, r, 0))) {
+                    return;
                 }
             }
         }
+        r->buf.copyback_serial = 0;
         memcpy(r->buf.mapped + offset, data, size);
         return;
     }
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
+        return;
+    VkBuffer buffer;
+    VkDeviceSize base;
+    if (!D3dContextBufferRange(c, r, size, &buffer, &base))
         return;
     BOOL update = !(offset % 4) && !(size % 4) && size <= 65536;
     VkPipelineStageFlags2 stage = update ? VK_PIPELINE_STAGE_2_CLEAR_BIT :
@@ -239,15 +260,15 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, stage);
     if (update) {
         /* small updates travel in the command stream itself. */
-        device->vk.vkCmdUpdateBuffer(cmd, r->buf.buffer, r->buf.offset + offset, size, data);
+        device->vk.vkCmdUpdateBuffer(cmd, buffer, base + offset, size, data);
     }
     else {
         D3dRingSlice slice;
         if (!D3dContextRingAlloc(c, size, 16, &slice))
             return;
         memcpy(slice.mapped, data, size);
-        VkBufferCopy copy = {slice.offset, r->buf.offset + offset, size};
-        device->vk.vkCmdCopyBuffer(cmd, slice.buffer, r->buf.buffer, 1, &copy);
+        VkBufferCopy copy = {slice.offset, base + offset, size};
+        device->vk.vkCmdCopyBuffer(cmd, slice.buffer, buffer, 1, &copy);
     }
     D3dContextMarkTransfer(c, nullptr, r, ~0u, stage);
     D3dContextUse(c, r);
@@ -346,6 +367,14 @@ BOOL D3dCtxUpdateTexture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_BO
     return TRUE;
 }
 
+/* A buffer box has exactly one row and one slice. The byte range is
+ * checked and clipped separately before resolving any working storage. */
+static BOOL valid_buffer_region(const D3D11_BOX *box, UINT flags)
+{
+    return (!flags || flags == D3D11_COPY_DISCARD || flags == D3D11_COPY_NO_OVERWRITE) &&
+           (!box || (!box->top && box->bottom == 1 && !box->front && box->back == 1));
+}
+
 void D3dCtxUpdateSubresource(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, const D3D11_BOX *box,
                              const void *data, UINT row_pitch, UINT depth_pitch, UINT flags)
 {
@@ -357,6 +386,10 @@ void D3dCtxUpdateSubresource(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, c
             return;
         UINT offset = box ? box->left : 0;
         UINT size = box ? (box->right > box->left ? box->right - box->left : 0) : r->buf.size;
+        if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED && D3dDefaultCb(r)) {
+            if (!valid_buffer_region(box, flags) || ((offset | size) & 15))
+                return;
+        }
         update_buffer(c, r, offset, size, data);
         return;
     }
@@ -527,21 +560,8 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
     D3dVk *vk = &device->vk;
     if (dst_sub >= D3dSubresourceCount(dst) || src_sub >= D3dSubresourceCount(src))
         return;
-    UINT src_mip, src_layer, dst_mip, dst_layer;
-    D3dSubresourceDecompose(src, src_sub, &src_mip, &src_layer);
-    D3dSubresourceDecompose(dst, dst_sub, &dst_mip, &dst_layer);
-    VkExtent3D se = D3dMipExtent(src, src_mip), de = D3dMipExtent(dst, dst_mip);
-    D3D11_BOX b = box ? *box : (D3D11_BOX){0, 0, 0, se.width, se.height, se.depth};
-    b.right = D3D_MIN(b.right, se.width), b.bottom = D3D_MIN(b.bottom, se.height), b.back = D3D_MIN(b.back, se.depth);
-    if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front)
-        return;
-    VkExtent3D extent = {b.right - b.left, b.bottom - b.top, b.back - b.front};
-    /* clipped to the destination, keeping whole compressed blocks. */
-    extent.width = D3D_MIN(extent.width, de.width - D3D_MIN(x, de.width));
-    extent.height = D3D_MIN(extent.height, de.height - D3D_MIN(y, de.height));
-    extent.depth = D3D_MIN(extent.depth, de.depth - D3D_MIN(z, de.depth));
-    if (!extent.width || !extent.height || !extent.depth)
-        return;
+    /* pending_readback accepts only complete, equal-sized, single-subresource
+     * 2D images. A snapshot hit needs no mip decomposition or box clipping. */
     VkClearColorValue color;
     BOOL readback = c->pending_clear_count && !box && !x && !y && !z && !src_sub && !dst_sub &&
                     pending_readback(c, dst, src, &color);
@@ -549,7 +569,7 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
         /* Repeating a clear into the same idle snapshot requires no transfer.
          * Keep the original GPU conversion until a different color needs it. */
         if (c->clear_readback.ready && c->clear_readback.id == dst->id &&
-            c->clear_readback.write_serial == InterlockedCompareExchange64(&dst->write_serial, 0, 0)) {
+            c->clear_readback.write_serial == __atomic_load_n(&dst->write_serial, __ATOMIC_SEQ_CST)) {
             if (!memcmp(&c->clear_readback.color, &color, sizeof(color))) {
                 D3dResourceMarkWritten(dst);
                 c->clear_readback.write_serial++;
@@ -574,10 +594,25 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
                 out[j] = pixel;
             D3dResourceMarkWritten(dst);
             c->clear_readback = (typeof(c->clear_readback)){
-                .id = dst->id, .write_serial = InterlockedCompareExchange64(&dst->write_serial, 0, 0), .color = color};
+                .id = dst->id, .write_serial = __atomic_load_n(&dst->write_serial, __ATOMIC_SEQ_CST), .color = color};
             return;
         }
     }
+    UINT src_mip, src_layer, dst_mip, dst_layer;
+    D3dSubresourceDecompose(src, src_sub, &src_mip, &src_layer);
+    D3dSubresourceDecompose(dst, dst_sub, &dst_mip, &dst_layer);
+    VkExtent3D se = D3dMipExtent(src, src_mip), de = D3dMipExtent(dst, dst_mip);
+    D3D11_BOX b = box ? *box : (D3D11_BOX){0, 0, 0, se.width, se.height, se.depth};
+    b.right = D3D_MIN(b.right, se.width), b.bottom = D3D_MIN(b.bottom, se.height), b.back = D3D_MIN(b.back, se.depth);
+    if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front)
+        return;
+    VkExtent3D extent = {b.right - b.left, b.bottom - b.top, b.back - b.front};
+    /* clipped to the destination, keeping whole compressed blocks. */
+    extent.width = D3D_MIN(extent.width, de.width - D3D_MIN(x, de.width));
+    extent.height = D3D_MIN(extent.height, de.height - D3D_MIN(y, de.height));
+    extent.depth = D3D_MIN(extent.depth, de.depth - D3D_MIN(z, de.depth));
+    if (!extent.width || !extent.height || !extent.depth)
+        return;
     BOOL whole = dst != src && dst->backing_image && extent.width == dst->tex.width &&
                  extent.height == dst->tex.height && extent.depth == dst->tex.depth;
     VkCommandBuffer cmd = D3dContextOverwriteCommands(c, whole ? dst : nullptr);
@@ -617,8 +652,19 @@ static void copy_texture(D3dContext *c, D3dResource *dst, UINT dst_sub, UINT x, 
     D3dResourceMarkWritten(dst);
     if (readback) {
         c->clear_readback = (typeof(c->clear_readback)){
-            .id = dst->id, .write_serial = InterlockedCompareExchange64(&dst->write_serial, 0, 0),
+            .id = dst->id, .write_serial = __atomic_load_n(&dst->write_serial, __ATOMIC_SEQ_CST),
             .color = color, .learn = TRUE};
+    }
+}
+
+/* Immediate copies also feed the mapped carry-forward path. Deferred copies
+ * publish the live serial only once their export was submitted successfully. */
+static void buffer_copied(D3dContext *c, VkCommandBuffer cmd, D3dResource *dst)
+{
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE && D3dDefaultCb(dst)) {
+        D3dBarrierScoped(cmd, c->child.device, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        dst->buf.copyback_serial = c->child.device->next_serial;
     }
 }
 
@@ -633,22 +679,30 @@ static void copy_buffer(D3dContext *c, D3dResource *dst, UINT x, D3dResource *sr
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    /* Resolve the source first: even a whole self-copy reads before it writes. */
+    VkBuffer source, target;
+    VkDeviceSize from, to;
+    if (!D3dContextBufferRange(c, src, 0, &source, &from) ||
+        !D3dContextBufferRange(c, dst, size, &target, &to))
+        return;
+    from += left;
+    to += x;
     D3dContextSyncTransfer(c, cmd, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
-    VkDeviceSize from = src->buf.offset + left, to = dst->buf.offset + x;
-    if (src->buf.buffer == dst->buf.buffer && from < to + size && to < from + size) {
+    if (source == target && from < to + size && to < from + size) {
         /* overlapping ranges go through the ring. */
         D3dRingSlice slice;
         if (!D3dContextRingAlloc(c, size, 16, &slice))
             return;
         VkBufferCopy first = {from, slice.offset, size}, second = {slice.offset, to, size};
-        device->vk.vkCmdCopyBuffer(cmd, src->buf.buffer, slice.buffer, 1, &first);
+        device->vk.vkCmdCopyBuffer(cmd, source, slice.buffer, 1, &first);
         D3dBarrierScoped(cmd, device, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        device->vk.vkCmdCopyBuffer(cmd, slice.buffer, dst->buf.buffer, 1, &second);
+        device->vk.vkCmdCopyBuffer(cmd, slice.buffer, target, 1, &second);
     } else {
         VkBufferCopy copy = {from, to, size};
-        device->vk.vkCmdCopyBuffer(cmd, src->buf.buffer, dst->buf.buffer, 1, &copy);
+        device->vk.vkCmdCopyBuffer(cmd, source, target, 1, &copy);
     }
+    buffer_copied(c, cmd, dst);
     D3dContextMarkTransfer(c, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, src);
     D3dContextUse(c, dst);
@@ -661,9 +715,14 @@ void D3dCtxCopySubresourceRegion(D3dContext *c, ID3D11Resource *dst, UINT dst_su
     D3dResource *d = D3dResourceFrom(dst), *s = D3dResourceFrom(src);
     if (!d || !s || (d->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) != (s->dimension == D3D11_RESOURCE_DIMENSION_BUFFER))
         return;
-    if (d->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+    if (d->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        if (dst_sub || src_sub)
+            return;
+        if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED && (D3dDefaultCb(d) || D3dDefaultCb(s)) &&
+            (y || z || !valid_buffer_region(box, flags)))
+            return;
         copy_buffer(c, d, x, s, box);
-    else
+    } else
         copy_texture(c, d, dst_sub, x, y, z, s, src_sub, box);
 }
 
@@ -733,14 +792,22 @@ void D3dCtxCopyStructureCount(D3dContext *c, ID3D11Buffer *dst, UINT offset, ID3
 {
     D3dResource *d = D3dResourceFrom((ID3D11Resource *)dst);
     D3dView *v = D3dViewFrom(src, D3D_VIEW_UAV);
-    if (!d || !v || !v->counter.block || offset + 4 > d->buf.size)
+    if (!d || !v || !v->counter.block || (offset & 3) || offset > d->buf.size || d->buf.size - offset < 4)
         return;
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
+    VkBuffer target;
+    VkDeviceSize base;
+    if (!D3dContextBufferRange(c, d, 4, &target, &base))
+        return;
+    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED)
+        D3dContextHold(c, (IUnknown *)&v->iface);
+    D3dContextUse(c, v->resource);
     D3dContextSyncTransfer(c, cmd, v->resource, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
-    VkBufferCopy copy = {v->counter.offset, d->buf.offset + offset, 4};
-    c->child.device->vk.vkCmdCopyBuffer(cmd, v->counter.buffer, d->buf.buffer, 1, &copy);
+    VkBufferCopy copy = {v->counter.offset, base + offset, 4};
+    c->child.device->vk.vkCmdCopyBuffer(cmd, v->counter.buffer, target, 1, &copy);
+    buffer_copied(c, cmd, d);
     D3dContextMarkTransfer(c, v->resource, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, d);
 }

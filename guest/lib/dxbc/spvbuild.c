@@ -238,6 +238,9 @@ static uint32_t cached(SpvBuilder *b, uint32_t op, uint32_t result_at, const uin
         if (k < count)
             put(b, SECTION_GLOBALS, operands[k]);
     }
+    /* A failed section allocation leaves no complete instruction to look up. */
+    if (b->failed)
+        return 0;
     uint32_t mask = b->cache_capacity - 1;
     uint32_t i = h & mask;
     while (b->cache[i].hash)
@@ -427,6 +430,15 @@ uint32_t spv_op3(SpvBuilder *b, uint32_t op, uint32_t type, uint32_t a, uint32_t
 {
     uint32_t w[3] = {a, c, d};
     return spv_op(b, op, type, w, 3);
+}
+
+/* Compute index - base modulo 2^32 without triggering NVIDIA's slow path
+ * for a direct subtraction of InstanceIndex and BaseInstance. */
+uint32_t spv_instance_id(SpvBuilder *b, uint32_t type, uint32_t index, uint32_t base)
+{
+    uint32_t differ = spv_op2(b, SpvOpBitwiseXor, type, index, base);
+    uint32_t borrow = spv_op2(b, SpvOpBitwiseAnd, type, spv_op1(b, SpvOpNot, type, index), base);
+    return spv_op2(b, SpvOpISub, type, differ, spv_op2(b, SpvOpIAdd, type, borrow, borrow));
 }
 
 uint32_t spv_glsl(SpvBuilder *b, uint32_t type, uint32_t instruction, const uint32_t *args, uint32_t count)

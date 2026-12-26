@@ -461,7 +461,9 @@ static uint32_t draw_index(Compiler *c, uint32_t index, uint32_t base)
 {
     spv_capability(&c->b, SpvCapabilityDrawParameters);
     uint32_t i = builtin_load(c, index, t_i32(c)), b = builtin_load(c, base, t_i32(c));
-    return spv_op1(&c->b, SpvOpBitcast, c->t_u32, spv_op2(&c->b, SpvOpISub, t_i32(c), i, b));
+    uint32_t id = index == SpvBuiltInInstanceIndex ? spv_instance_id(&c->b, t_i32(c), i, b)
+                                                   : spv_op2(&c->b, SpvOpISub, t_i32(c), i, b);
+    return spv_op1(&c->b, SpvOpBitcast, c->t_u32, id);
 }
 
 static int load_element(Compiler *c, const DxInst *ins, int sig, uint32_t vertex)

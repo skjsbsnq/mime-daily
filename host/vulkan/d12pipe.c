@@ -232,7 +232,7 @@ typedef struct MvkD12PipeCache {
 } MvkD12PipeCache;
 
 #define D12_HOST_SPIRV_MAGIC 0x56505344u
-#define D12_HOST_SPIRV_VERSION 1u
+#define D12_HOST_SPIRV_VERSION 2u
 #define D12_HOST_SPIRV_MAX_FILE (256ull << 20)
 #define D12_HOST_VKPIPE_MAX_FILE (128ull << 20)
 
@@ -285,7 +285,7 @@ static void host_spirv_cache_init(MvkD12PipeCache *pc, const char *dir)
 {
     pc->spirv_fd = -1;
     char path[MIME_PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/d12_spirv_v1.cache", dir) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "%s/d12_spirv_v2.cache", dir) >= (int)sizeof(path))
         return;
     int fd = open(path, O_RDWR | O_CREAT | O_APPEND, 0644);
     if (fd < 0)
@@ -304,8 +304,11 @@ static void host_spirv_cache_init(MvkD12PipeCache *pc, const char *dir)
             !rec.spirv_words || bytes > total - (off + sizeof(rec)))
             break;
         uint32_t *spv = malloc(bytes);
-        if (!spv)
-            break;
+        if (!spv) {
+            /* Allocation failure says nothing about the remaining records. Keep them for the next load. */
+            pc->spirv_bytes = total;
+            return;
+        }
         if (!read_all(fd, spv, bytes) || spv[0] != 0x07230203u) {
             free(spv);
             break;

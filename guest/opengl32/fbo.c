@@ -105,7 +105,7 @@ GLAPI void APIENTRY glRenderbufferStorageMultisample(GLenum target, GLsizei samp
         return;
     }
     uint32_t s = samples <= 1 ? 1 : samples <= 2 ? 2 : 4;
-    if (r->id && r->mtl_format == mtl && r->width == (uint32_t)w && r->height == (uint32_t)h && r->samples == s)
+    if (r->id && (!gl_wave4_formats() || r->internal_format == internal) && r->mtl_format == mtl && r->width == (uint32_t)w && r->height == (uint32_t)h && r->samples == s)
         return;
     gl_device_lock();
     if (r->id) {
@@ -161,8 +161,29 @@ GLAPI void APIENTRY glGetRenderbufferParameteriv(GLenum target, GLenum pname, GL
     case GL_RENDERBUFFER_SAMPLES:
         *params = r->samples > 1 ? (GLint)r->samples : 0;
         break;
+    case GL_RENDERBUFFER_RED_SIZE:
+        *params = gl_wave4_formats() ? gl_format_size(r->internal_format, GL_TEXTURE_RED_SIZE) : 8;
+        break;
+    case GL_RENDERBUFFER_GREEN_SIZE:
+        *params = gl_wave4_formats() ? gl_format_size(r->internal_format, GL_TEXTURE_GREEN_SIZE) : 8;
+        break;
+    case GL_RENDERBUFFER_BLUE_SIZE:
+        *params = gl_wave4_formats() ? gl_format_size(r->internal_format, GL_TEXTURE_BLUE_SIZE) : 8;
+        break;
+    case GL_RENDERBUFFER_ALPHA_SIZE:
+        *params = gl_wave4_formats() ? gl_format_size(r->internal_format, GL_TEXTURE_ALPHA_SIZE) : 8;
+        break;
+    case GL_RENDERBUFFER_DEPTH_SIZE:
+        *params = gl_wave4_formats() ? gl_format_size(r->internal_format, GL_TEXTURE_DEPTH_SIZE) : 8;
+        break;
+    case GL_RENDERBUFFER_STENCIL_SIZE:
+        *params = gl_wave4_formats() ? gl_format_size(r->internal_format, GL_TEXTURE_STENCIL_SIZE) : 8;
+        break;
     default:
-        *params = 8;
+        if (gl_wave4_formats())
+            gl_error(ctx, GL_INVALID_ENUM);
+        else
+            *params = 8;
         break;
     }
 }
@@ -329,14 +350,24 @@ static BOOL resolve_attachment(GlContext *ctx, const GlAttachment *a, MimeGpuAtt
     memset(out, 0, sizeof(*out));
     if (a->type == ATTACH_TEXTURE) {
         GlTexture *t = gl_texture(ctx, a->name);
-        if (!t || !t->id)
+        if (!t || !t->id || (uint32_t)a->level >= 32)
             return FALSE;
+        if (gl_wave4_formats()) {
+            if ((uint32_t)a->level >= t->levels)
+                return FALSE;
+            GlTextureExtent extent = gl_texture_extent(t, a->level);
+            uint32_t layers = t->target == GL_TEXTURE_1D_ARRAY ? extent.height : extent.depth;
+            if ((uint32_t)a->layer >= layers)
+                return FALSE;
+        }
         out->id = t->id;
         out->level = (uint32_t)a->level;
         out->slice = (uint32_t)a->layer;
         *format = (uint16_t)t->mtl_format;
         *w = t->width >> a->level ? t->width >> a->level : 1;
         *h = t->height >> a->level ? t->height >> a->level : 1;
+        if (t->target == GL_TEXTURE_1D_ARRAY && gl_wave4_formats())
+            *h = 1;
         *samples = t->samples ? t->samples : 1;
         return TRUE;
     }
@@ -404,7 +435,7 @@ void gl_resolve_target(GlContext *ctx, BOOL draw, GlTarget *t, const void **owne
     }
     uint32_t aw, ah, as;
     if (resolve_attachment(ctx, &f->depth, &t->depth, &t->depth_format, &aw, &ah, &as)) {
-        if (!gl_format_is_depth(t->depth_format) || t->depth_format == 253) {
+        if (!gl_format_is_depth(t->depth_format) || t->depth_format == MTL_S8) {
             memset(&t->depth, 0, sizeof(t->depth));
             t->depth_format = 0;
         } else {
@@ -448,6 +479,40 @@ GLAPI GLenum APIENTRY glCheckFramebufferStatus(GLenum target)
     if (!attached)
         return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
     return t.valid ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+}
+
+static GLint component(GLenum format, GLenum point, GLenum pname)
+{
+  switch (pname) {
+    case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:
+      return gl_format_size(format, GL_TEXTURE_RED_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE:
+      return gl_format_size(format, GL_TEXTURE_GREEN_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE:
+      return gl_format_size(format, GL_TEXTURE_BLUE_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE:
+      return gl_format_size(format, GL_TEXTURE_ALPHA_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE:
+      return gl_format_size(format, GL_TEXTURE_DEPTH_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE:
+      return gl_format_size(format, GL_TEXTURE_STENCIL_SIZE);
+    default:
+      if (point == GL_STENCIL_ATTACHMENT)
+        return GL_UNSIGNED_INT;
+      return gl_format_size(format, point == GL_DEPTH_ATTACHMENT ?
+                                      GL_TEXTURE_DEPTH_TYPE :
+                                      GL_TEXTURE_RED_TYPE);
+  }
+}
+
+static GLenum attachment_format(GlContext *ctx, const GlAttachment *a)
+{
+  if (a->type == ATTACH_TEXTURE) {
+    GlTexture *t = gl_texture(ctx, a->name);
+    return t ? t->internal_format : 0;
+  }
+  GlRenderbuffer *r = gl_renderbuffer(ctx, a->name);
+  return r ? r->internal_format : 0;
 }
 
 GLAPI void APIENTRY glGetFramebufferAttachmentParameteriv(GLenum target, GLenum point, GLenum pname, GLint *params)
@@ -503,10 +568,25 @@ GLAPI void APIENTRY glGetFramebufferAttachmentParameteriv(GLenum target, GLenum 
         *params = a->layer;
         break;
     case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING:
-        *params = GL_LINEAR;
+        if (gl_wave4_formats() && a->type) {
+            GLenum internal = attachment_format(ctx, a);
+            *params = internal == GL_SRGB8 || internal == GL_SRGB8_ALPHA8 ||
+                      internal == GL_SRGB || internal == GL_SRGB_ALPHA ? GL_SRGB : GL_LINEAR;
+        } else {
+            *params = GL_LINEAR;
+        }
+        break;
+    case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
+        *params = a->type ? (gl_wave4_formats() ? component(attachment_format(ctx, a), point, pname) : 8) : 0;
         break;
     default:
-        *params = a->type ? 8 : 0;
+        *params = !gl_wave4_formats() && a->type ? 8 : 0;
         break;
     }
 }
@@ -587,6 +667,7 @@ BOOL gl_read_depth_source(GlContext *ctx, BOOL stencil, MimeGpuAttachment *a, ui
         if (!s || !(stencil ? s->stencil_format : s->depth_format))
             return FALSE;
         a->id = s->id;
+        a->surface = gl_wave4_formats();
         mtl = stencil ? s->stencil_format : s->depth_format;
         *flags = MIME_GPU_COPY_SURFACE_DEPTH;
         *width = s->info.Width;
@@ -600,12 +681,16 @@ BOOL gl_read_depth_source(GlContext *ctx, BOOL stencil, MimeGpuAttachment *a, ui
         mtl = fmt;
         *flags = MIME_GPU_COPY_TEXTURE;
     }
-    if (mtl == 260) {
-        mtl = stencil ? 253 : 252;
-        if (stencil)
+    if (stencil) {
+        if (!gl_format_has_stencil(mtl))
+            return FALSE;
+        if (mtl != MTL_S8)
             *flags |= MIME_GPU_COPY_STENCIL;
-    } else if (stencil != (mtl == 253)) {
+        mtl = MTL_S8;
+    } else if (!gl_format_is_depth(mtl) || mtl == MTL_S8) {
         return FALSE;
+    } else if (!gl_wave4_formats() && mtl == MTL_D32F_S8) {
+        mtl = MTL_D32F;
     }
     *format = mtl;
     return TRUE;
@@ -993,6 +1078,259 @@ static BOOL current_image_is_mewgenics(void)
     return v == 2;
 }
 
+/* The distances are bounded by UINT32_MAX, including reversed INT_MIN
+ * to INT_MAX rectangles. Their product plus half the divisor fits uint64_t. */
+static int64_t scaled(uint64_t pixels, uint64_t from, uint64_t to)
+{
+    return (int64_t)((pixels * to + from / 2) / from);
+}
+
+static int64_t scaled_floor(uint64_t pixels, uint64_t from, uint64_t to)
+{
+    return (int64_t)((pixels * to) / from);
+}
+
+static BOOL clip_axis(GLint *s0, GLint *s1, GLint *d0, GLint *d1,
+                      uint32_t size, int64_t low, int64_t high)
+{
+    int64_t a = *s0, b = *s1, c = *d0, d = *d1;
+    if (c > d) {
+        a = *s1;
+        b = *s0;
+        c = *d1;
+        d = *d0;
+    }
+    if (a == b || c == d || low >= high || c >= high || d <= low)
+        return FALSE;
+    int64_t way = a < b ? 1 : -1;
+    int64_t from = (b - a) * way, to = d - c;
+    if (c < low) {
+        a += way * scaled_floor(low - c, to, from);
+        c = low;
+    }
+    if (d > high) {
+        b -= way * scaled_floor(d - high, to, from);
+        d = high;
+    }
+    if ((b - a) * way <= 0) {
+        /* A fractional one-pixel destination intersection can round both
+         * source endpoints to the same texel. Keep one source texel so the
+         * host still applies the original scaled operation to that pixel. */
+        if (way > 0) {
+            if (a >= (int64_t)size)
+                a = size - 1;
+            b = a + 1;
+        } else {
+            if (a <= 0)
+                a = 1;
+            b = a - 1;
+        }
+    }
+    int64_t first = way > 0 ? -a : a - size;
+    int64_t last = way > 0 ? b - size : -b;
+    if (first >= (b - a) * way || last >= (b - a) * way)
+        return FALSE;
+    if (first > 0) {
+        a += way * first;
+        c += scaled(first, from, to);
+    }
+    if (last > 0) {
+        b -= way * last;
+        d -= scaled(last, from, to);
+    }
+    if (c >= d || (b - a) * way <= 0)
+        return FALSE;
+    *s0 = (GLint)a;
+    *s1 = (GLint)b;
+    *d0 = (GLint)c;
+    *d1 = (GLint)d;
+    return TRUE;
+}
+
+static BOOL blit_complete(GlContext *ctx, GlFramebuffer *f, GlTarget *target)
+{
+    if (!f)
+        return target->valid;
+    uint32_t samples = 0;
+    for (unsigned i = 0; i < MIME_GPU_MAX_COLORS + 2; i++) {
+        const GlAttachment *a = i < MIME_GPU_MAX_COLORS ? &f->color[i] :
+                                i == MIME_GPU_MAX_COLORS ? &f->depth : &f->stencil;
+        if (!a->type)
+            continue;
+        MimeGpuAttachment image;
+        uint32_t w, h, n;
+        uint16_t format;
+        if (!resolve_attachment(ctx, a, &image, &format, &w, &h, &n) || !w || !h ||
+            (samples && samples != n) ||
+            (i < MIME_GPU_MAX_COLORS && gl_format_is_depth(format)) ||
+            (i == MIME_GPU_MAX_COLORS && !target->depth.id) ||
+            (i > MIME_GPU_MAX_COLORS && !target->stencil.id))
+            return FALSE;
+        samples = n;
+    }
+    target->samples = samples;
+    return samples != 0;
+}
+
+/* Texture views can also expose the signed and unsigned integer siblings. */
+static int integer_color(uint32_t format)
+{
+    switch (format) {
+    case 13: case 23: case 33: case 53: case 63: case 73: case 91: case 103: case 113: case 123:
+        return 1;
+    case 14: case 24: case 34: case 54: case 64: case 74: case 104: case 114: case 124:
+        return -1;
+    default:
+        return 0;
+    }
+}
+
+static BOOL same_length(GLint a, GLint b, GLint c, GLint d)
+{
+    int64_t s = (int64_t)b - a, t = (int64_t)d - c;
+    return s == t || s == -t;
+}
+
+static void blit_planes(GlContext *ctx, MimeGpuBlit rect, GLbitfield mask, GLenum filter, BOOL stretch)
+{
+    GlTarget src, dst;
+    const void *owner;
+    uint32_t serial;
+    gl_resolve_target(ctx, FALSE, &src, &owner, &serial);
+    gl_resolve_target(ctx, TRUE, &dst, &owner, &serial);
+    GlFramebuffer *read = ctx->read_fbo ? gl_framebuffer(ctx, ctx->read_fbo) : nullptr;
+    GlFramebuffer *draw = ctx->draw_fbo ? gl_framebuffer(ctx, ctx->draw_fbo) : nullptr;
+    if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) {
+        gl_error(ctx, GL_INVALID_VALUE);
+        return;
+    }
+    if (filter != GL_NEAREST && filter != GL_LINEAR) {
+        gl_error(ctx, GL_INVALID_ENUM);
+        return;
+    }
+    if ((ctx->read_fbo && !read) || (ctx->draw_fbo && !draw) ||
+        !blit_complete(ctx, read, &src) || !blit_complete(ctx, draw, &dst)) {
+        gl_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION);
+        return;
+    }
+    BOOL depth = (mask & GL_DEPTH_BUFFER_BIT) && src.depth.id && dst.depth.id;
+    BOOL stencil = (mask & GL_STENCIL_BUFFER_BIT) && src.stencil.id && dst.stencil.id;
+    BOOL same_size = same_length(rect.src_x0, rect.src_x1, rect.dst_x0, rect.dst_x1) &&
+                     same_length(rect.src_y0, rect.src_y1, rect.dst_y0, rect.dst_y1);
+    if ((filter != GL_NEAREST && (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))) ||
+        (depth && !gl_same_depth(src.depth_format, dst.depth_format)) ||
+        (dst.samples > 1 && src.samples != dst.samples) ||
+        (src.samples > 1 && !same_size && !stretch) ||
+        (src.samples > 1 && dst.samples == 1 && (depth || stencil) &&
+         !gl_host_has(MIME_GPU_FEATURE_DS_RESOLVE))) {
+        gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
+
+    /* A fallback to float backing must not erase a logical precision mismatch. */
+    if (depth && read && draw) {
+        GLenum a = attachment_format(ctx, &read->depth);
+        GLenum b = attachment_format(ctx, &draw->depth);
+        if (gl_format_size(a, GL_TEXTURE_DEPTH_SIZE) != gl_format_size(b, GL_TEXTURE_DEPTH_SIZE) ||
+            gl_format_size(a, GL_TEXTURE_DEPTH_TYPE) != gl_format_size(b, GL_TEXTURE_DEPTH_TYPE)) {
+            gl_error(ctx, GL_INVALID_OPERATION);
+            return;
+        }
+    }
+
+    MimeGpuAttachment color = {};
+    uint32_t rf = 0, rw = 0, rh = 0;
+    BOOL have_color = (mask & GL_COLOR_BUFFER_BIT) && (read || ctx->read_buffer != GL_NONE) &&
+                      (draw || ctx->draw_buffer != GL_NONE) && gl_read_source(ctx, &color, &rf, &rw, &rh);
+    if (have_color) {
+        for (unsigned i = 0; i < MIME_GPU_MAX_COLORS; i++) {
+            if (dst.color[i].id &&
+                (integer_color(rf) != integer_color(dst.color_format[i]) ||
+                 (integer_color(rf) && filter == GL_LINEAR) ||
+                 (dst.samples > 1 && rf != dst.color_format[i]))) {
+                gl_error(ctx, GL_INVALID_OPERATION);
+                return;
+            }
+        }
+    }
+
+    /* Only coalesce identical pairs of subresources, including the surface
+     * selector. A separate S8 attachment has its own extent and invalidation. */
+    BOOL both = depth && stencil && !memcmp(&src.depth, &src.stencil, sizeof(src.depth)) &&
+                !memcmp(&dst.depth, &dst.stencil, sizeof(dst.depth));
+    int64_t low[2] = {}, high[2] = {dst.width, dst.height};
+    if (ctx->scissor_test) {
+        for (int i = 0; i < 2; i++) {
+            int64_t end = (int64_t)ctx->scissor[i] + ctx->scissor[i + 2];
+            if (ctx->scissor[i] > low[i]) low[i] = ctx->scissor[i];
+            if (end < high[i]) high[i] = end;
+        }
+    }
+    MimeGpuBlit plans[MIME_GPU_MAX_COLORS + 2];
+    unsigned count = 0;
+    for (unsigned i = 0; i < MIME_GPU_MAX_COLORS + 2; i++) {
+        MimeGpuBlit b = rect;
+        uint32_t w = rw, h = rh;
+        if (i < MIME_GPU_MAX_COLORS) {
+            if (!have_color || !dst.color[i].id)
+                continue;
+            b.src = color;
+            b.dst = dst.color[i];
+            b.mask = MIME_GPU_CLEAR_COLOR;
+            b.linear = filter == GL_LINEAR || stretch;
+        } else {
+            BOOL st = i != MIME_GPU_MAX_COLORS;
+            if (st ? !stencil || both : !depth)
+                continue;
+            b.src = st ? src.stencil : src.depth;
+            b.dst = st ? dst.stencil : dst.depth;
+            b.mask = st ? MIME_GPU_CLEAR_STENCIL : MIME_GPU_CLEAR_DEPTH;
+            if (both)
+                b.mask |= MIME_GPU_CLEAR_STENCIL;
+            w = src.width;
+            h = src.height;
+            if (read) {
+                uint16_t fmt;
+                uint32_t samples;
+                if (!resolve_attachment(ctx, st ? &read->stencil : &read->depth,
+                                        &b.src, &fmt, &w, &h, &samples))
+                    return;
+            }
+        }
+        if (!clip_axis(&b.src_x0, &b.src_x1, &b.dst_x0, &b.dst_x1, w, low[0], high[0]) ||
+            !clip_axis(&b.src_y0, &b.src_y1, &b.dst_y0, &b.dst_y1, h, low[1], high[1]))
+            continue;
+        if (dst.samples > 1 && (b.src_x1 < b.src_x0 || b.src_y1 < b.src_y0 ||
+            (b.mask & MIME_GPU_CLEAR_DEPTH && src.depth_format != dst.depth_format) ||
+            (b.mask & MIME_GPU_CLEAR_STENCIL && src.stencil_format != dst.stencil_format))) {
+            gl_error(ctx, GL_INVALID_OPERATION);
+            return;
+        }
+        plans[count++] = b;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        MimeGpuBlit *cmd = gl_emit(MIME_GPU_BLIT, sizeof(*cmd));
+        plans[i].cmd = cmd->cmd;
+        *cmd = plans[i];
+        uint32_t bits = plans[i].mask;
+        if (!draw) {
+            if (bits & MIME_GPU_CLEAR_COLOR) ctx->surface->invalidated &= ~GL_INVALID_COLOR;
+            if (bits & MIME_GPU_CLEAR_DEPTH) ctx->surface->invalidated &= ~GL_INVALID_DEPTH;
+            if (bits & MIME_GPU_CLEAR_STENCIL) ctx->surface->invalidated &= ~GL_INVALID_STENCIL;
+        } else {
+            if (bits & MIME_GPU_CLEAR_DEPTH) consume_invalid(ctx, &draw->depth, GL_INVALID_DEPTH);
+            if (bits & MIME_GPU_CLEAR_STENCIL) consume_invalid(ctx, &draw->stencil, GL_INVALID_STENCIL);
+            if (bits & MIME_GPU_CLEAR_COLOR)
+                for (unsigned j = 0; j < MIME_GPU_MAX_COLORS; j++) {
+                    GLenum db = draw->draw_buffers[j];
+                    if (db >= GL_COLOR_ATTACHMENT0 && db < GL_COLOR_ATTACHMENT0 + MIME_GPU_MAX_COLORS &&
+                        !memcmp(&plans[i].dst, &dst.color[j], sizeof(plans[i].dst)))
+                        consume_invalid(ctx, &draw->color[db - GL_COLOR_ATTACHMENT0], GL_INVALID_COLOR);
+                }
+        }
+    }
+}
+
 GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1,
                                       GLint dy1, GLbitfield mask, GLenum filter)
 {
@@ -1006,7 +1344,7 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     if ((!ctx->read_fbo || !ctx->draw_fbo) && ctx->surface && ctx->dc)
         gl_surface_refresh(ctx->surface, ctx->dc);
     BOOL stretch = FALSE;
-    if (!ctx->draw_fbo && ctx->surface && !ctx->surface->memory &&
+    if ((!gl_wave4_formats() || mask == GL_COLOR_BUFFER_BIT) && !ctx->draw_fbo && ctx->surface && !ctx->surface->memory &&
         (ctx->surface->info.Flags & MIME_GPU_SURFACE_FULLSCREEN) && current_image_is_mewgenics()) {
         ULONG sw = ctx->surface->info.Width, sh = ctx->surface->info.Height;
         int64_t dw = (int64_t)dx1 - dx0, dh = (int64_t)dy1 - dy0;
@@ -1017,6 +1355,15 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
             dy0 = 0;
             dy1 = (GLint)sh;
         }
+    }
+    if (gl_wave4_formats()) {
+        MimeGpuBlit rect = {
+            .src_x0 = sx0, .src_x1 = sx1, .src_y0 = sy0, .src_y1 = sy1,
+            .dst_x0 = dx0, .dst_x1 = dx1, .dst_y0 = dy0, .dst_y1 = dy1
+        };
+        blit_planes(ctx, rect, mask, filter, stretch);
+        gl_device_unlock();
+        return;
     }
     GlTarget src, dst;
     const void *so, *dow;

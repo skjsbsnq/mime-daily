@@ -198,7 +198,7 @@ static void arena_free(void *ctx, void *ptr)
 }
 
 #define D12_SHADER_CACHE_MAGIC 0x56505344u /* "DSPV" */
-#define D12_SHADER_CACHE_VERSION 2u
+#define D12_SHADER_CACHE_VERSION 3u
 #define D12_SHADER_CACHE_MAX_RAM (96ull << 20)
 #define D12_SHADER_CACHE_MAX_FILE (768ull << 20)
 #define D12_SHADER_CHUNK_SIZE (2u << 20)
@@ -468,7 +468,7 @@ void D12ShaderCacheInit(D12Device *device)
     _snwprintf(dir, MAX_PATH - 1, L"%ls\\Mime", root);
     dir[MAX_PATH - 1] = 0;
     CreateDirectoryW(dir, nullptr);
-    _snwprintf(path, MAX_PATH - 1, L"%ls\\d3d12_spirv_v2.cache", dir);
+    _snwprintf(path, MAX_PATH - 1, L"%ls\\d3d12_spirv_v3.cache", dir);
     path[MAX_PATH - 1] = 0;
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

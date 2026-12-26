@@ -329,8 +329,6 @@ struct D3dResource {
     UINT64 last_use;
     /* unique monotonic id, so context hazard tables never hold dangling pointers. */
     UINT64 id;
-    /* the last recording command list to note its use, so each list notes it once. */
-    UINT64 list_mark;
     /* incremented whenever CPU or GPU commands modify a non-shared texture, queried by d2d1.dll. */
     volatile LONG64 write_serial;
     /* buffer bytes live in a buffer block, or in the ring once renamed. */
@@ -351,6 +349,8 @@ struct D3dResource {
         UINT cb_cbv;
         D3dResource *cb_prev, *cb_next;
         UINT64 alloc_serial;
+        /* GPU writes to the current mapped DEFAULT constant buffer, including list copyback. */
+        UINT64 copyback_serial;
         UINT map_count;
         /* stream output targets keep their written byte count here, after the data. */
         VkDeviceSize so_counter;
@@ -867,6 +867,7 @@ void D3dDefer(D3dDevice *device, UINT64 serial, D3dGarbageType type, UINT64 hand
 void D3dDeferFree(D3dDevice *device, UINT64 serial, D3dAllocation *alloc);
 HRESULT D3dMemoryInit(D3dDevice *device);
 UINT D3dCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, BOOL pinned);
+UINT D3dListCbvIndex(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size);
 void D3dCbvForgetBuffer(D3dDevice *device, VkBuffer buffer);
 void D3dCbvForgetRange(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, UINT64 serial);
 void D3dCbvSweep(D3dDevice *device, UINT64 completed, BOOL aggressive);
@@ -878,6 +879,8 @@ void D3dChildInit(D3dChild *child, D3dDevice *device);
 void D3dChildRelease(D3dChild *child);
 
 /* the device's queue and timeline. */
+UINT64 D3dSubmitBatch(D3dDevice *device, const VkCommandBuffer *commands, UINT command_count,
+                      const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal, BOOL checked);
 UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
                  const VkSemaphoreSubmitInfo *signal, BOOL checked);
 UINT64 D3dCompleted(D3dDevice *device);
@@ -933,6 +936,17 @@ UINT D3dFormatSupport(D3dDevice *device, DXGI_FORMAT format, UINT *support2);
 VkImageUsageFlags D3dImageUsage(UINT bind, UINT misc, D3D11_USAGE usage);
 
 /* ------------------------------------------------------------------ the context */
+
+/* Both indices are one-based. Each recording owns its lookup and retains each resource once. */
+typedef struct D3dListEntry {
+    UINT resource, cb;
+} D3dListEntry;
+
+typedef struct D3dListCb {
+    D3dResource *resource; /* retained in list_resources */
+    D3dRingSlice slice;
+    BOOL needs_import, written;
+} D3dListCb;
 
 typedef struct D3dStageState {
     D3dShader *shader;
@@ -1059,6 +1073,7 @@ struct D3dContext {
     BOOL ia_dirty, vertex_input_dirty;
 
     D3dStageState stages[D3D_STAGES];
+    UINT shader_stages, direct_cb_stages;
     BOOL shaders_dirty;
 
     /* the rasterizer and output merger. */
@@ -1090,6 +1105,10 @@ struct D3dContext {
     UINT list_chunk_count, list_chunk_capacity;
     D3dResource **list_resources;
     UINT list_resource_count, list_resource_capacity;
+    D3dListEntry *list_lookup;
+    D3dListCb *list_cbs;
+    UINT list_cb_count, list_cb_capacity;
+    HRESULT list_error;
     UINT64 list_id;
     /* dynamic buffers a deferred context discarded, replaced by the list's own bytes. */
     struct D3dListRange {
@@ -1207,9 +1226,17 @@ static inline void D3dContextUse(D3dContext *context, D3dResource *resource)
 BOOL D3dContextRingAlloc(D3dContext *context, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
 const D3dRingSlice *D3dContextListRange(const D3dContext *context, const D3dResource *resource);
 const D3dRingSlice *D3dContextListDiscard(D3dContext *context, D3dResource *resource);
-/* the vulkan range of a buffer as the commands being recorded see it. */
-void D3dContextBufferRange(const D3dContext *context, const D3dResource *resource, VkBuffer *buffer,
-                           VkDeviceSize *offset);
+/* resource.c always allocates these buffers from coherent upload memory. Test the
+ * immutable description, since another context may be renaming the live mapping. */
+static inline BOOL D3dDefaultCb(const D3dResource *r)
+{
+    return r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && r->usage == D3D11_USAGE_DEFAULT &&
+           r->bind == D3D11_BIND_CONSTANT_BUFFER;
+}
+/* A zero write size denotes a read. The first access determines whether to import. */
+BOOL D3dContextBufferRange(D3dContext *context, D3dResource *resource, UINT write_size,
+                           VkBuffer *buffer, VkDeviceSize *offset);
+void D3dContextHold(D3dContext *context, IUnknown *object);
 void D3dBarrier(VkCommandBuffer cmd, D3dDevice *device);
 void D3dBarrierScoped(VkCommandBuffer cmd, D3dDevice *device, VkPipelineStageFlags2 src_stage,
                       VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);

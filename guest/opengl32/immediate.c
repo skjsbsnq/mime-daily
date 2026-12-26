@@ -1,52 +1,170 @@
 /*
  * glBegin and glEnd, the fixed function client arrays and glArrayElement. vertices between glBegin and glEnd are
- * collected here and drawn at glEnd in one draw by gl_draw_immediate in draw.c.
+ * collected here and drawn at glEnd or in whole primitive runs for long blocks.
  */
 #include "immediate.h"
 
-BOOL gl_ff_grow(GlFixed *f)
+/* The local program ABI has no index reflection. Use the sources saved at
+ * link time, never the currently attached shaders. Treat token pasting,
+ * line splicing and unavailable sources as potentially using the built-ins. */
+static BOOL reads_index(const char *s, const char *name)
 {
-    uint32_t cap = f->vertex_cap ? f->vertex_cap * 2 : 256;
-    if (cap < f->vertex_cap || cap > (0x40000000u / sizeof(GlFfVertex)))
+    return !s || strstr(s, name) || strstr(s, "##") || strstr(s, "\\") || strstr(s, "#include");
+}
+
+BOOL gl_reads_vertex_id(const GlProgram *p)
+{
+    const char *vs = p->main_source[0];
+    return reads_index(vs, "gl_VertexID") || strstr(vs, "gl_VertexIndex") || strstr(vs, "gl_BaseVertex");
+}
+
+BOOL gl_ff_batchable(GlContext *ctx)
+{
+    GlFixed *f = &ctx->ff;
+    if (ctx->dl.mode || ctx->dl.depth || ctx->error || ctx->debug || f->render_mode != GL_RENDER ||
+        f->window_draw || ctx->st.pipeline || ctx->st.skip || ctx->st.condition ||
+        ctx->elapsed_query || (ctx->st.xfb && ctx->st.xfb->active))
         return FALSE;
-    GlFfVertex *v = gl_realloc(f->vertices, (SIZE_T)cap * sizeof(GlFfVertex));
-    if (!v)
+    if (f->begin_mode >= GL_LINES && f->begin_mode <= GL_LINE_STRIP &&
+        (ctx->line_width > 1.0f || gl_ff_stored(ctx, GL_LINE_STIPPLE)))
         return FALSE;
-    f->vertices = v;
-    f->vertex_cap = cap;
+    for (unsigned i = 0; i < 8; i++)
+        for (unsigned j = 0; j < 4; j++)
+            if (ctx->st.active_query[i][j])
+                return FALSE;
+
+    GlProgram *p = ctx->current_program;
+    if (!p)
+        return TRUE;
+    /* Only the four stored attributes can vary with the vertices. */
+    return gl_program_ready(p) && p->stage_mask == 0x11 && p->cg_attribs &&
+           !(p->attrib_mask & ~0x10du) && !p->images && !p->storage_count &&
+           !p->counter_buffer_count && !p->block_count && !gl_reads_vertex_id(p) &&
+           !reads_index(p->main_source[0], "gl_PrimitiveID") &&
+           !reads_index(p->main_source[1], "gl_PrimitiveID");
+}
+
+/* Every glEnd already has a complete draw in the channel. Settling just
+ * drops the option to append, with no deferred work for readers or WGL. */
+void gl_ff_settle(GlContext *ctx)
+{
+    GlImmediateBatch *b = gl_ff_batch(&ctx->ff);
+    if (b)
+        b->parts = 0;
+}
+
+static BOOL draw_piece(GlContext *ctx)
+{
+    GlFixed *f = &ctx->ff;
+    uint32_t count = f->vertex_count, drawn = count, keep;
+    BOOL fan = FALSE;
+    switch (f->begin_mode) {
+    case GL_POINTS:
+    case GL_LINES:
+    case GL_TRIANGLES:
+    case GL_QUADS:
+        drawn -= count % 12;
+        keep = count - drawn;
+        break;
+    case GL_LINE_STRIP:
+        keep = 1;
+        break;
+    case GL_TRIANGLE_STRIP:
+    case GL_QUAD_STRIP:
+        drawn &= ~1u; /* keep the winding of the next strip */
+        keep = count - drawn + 2;
+        break;
+    case GL_TRIANGLE_FAN:
+    case GL_POLYGON:
+        fan = TRUE;
+        keep = 1;
+        break;
+    default:
+        return FALSE; /* a loop closes only at its actual end */
+    }
+    if (gl_lines_wanted(ctx, f->begin_mode) || !gl_ff_batchable(ctx))
+        return FALSE;
+
+    gl_ff_settle(ctx);
+    gl_ff_batch(f)->split = TRUE;
+    gl_draw_vertices(ctx, f->begin_mode, f->vertices, drawn, f->varying);
+    memmove(f->vertices + fan, f->vertices + count - keep, (SIZE_T)keep * sizeof(GlFfVertex));
+    f->vertex_count = fan + keep;
     return TRUE;
 }
 
-GLAPI void APIENTRY glBegin(GLenum mode)
+BOOL gl_ff_grow(GlContext *ctx)
 {
-    GL_CONTEXT_OR_RETURN();
-    if (mode > GL_POLYGON) {
-        gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
     GlFixed *f = &ctx->ff;
+    if (f->vertex_count >= PIECE && draw_piece(ctx))
+        return TRUE;
+
+    uint32_t cap = f->vertex_cap ? f->vertex_cap * 2 : 256;
+    if (cap < f->vertex_cap || cap > (0x40000000u / sizeof(GlFfVertex)))
+        return FALSE;
+    /* rt.c's gl_realloc releases the old allocation even on failure.
+     * Retain it until the new vertices and their metadata are available. */
+    GlFfVertex *v = gl_alloc((SIZE_T)cap * sizeof(*v) + sizeof(GlImmediateBatch));
+    if (!v)
+        return FALSE;
+    if (f->vertex_count)
+        memcpy(v, f->vertices, (SIZE_T)f->vertex_count * sizeof(*v));
+    gl_free(f->vertices);
+    f->vertices = v;
+    f->vertex_cap = cap;
+    GlImmediateBatch *b = gl_ff_batch(f);
+    b->parts = 0;
+    b->split = FALSE;
+    return TRUE;
+}
+
+static void begin(GlContext *ctx, GLenum mode)
+{
+    GlFixed *f = &ctx->ff;
+    if (mode != f->begin_mode || ctx->error)
+        gl_ff_settle(ctx);
+    GlImmediateBatch *b = gl_ff_batch(f);
+    if (b)
+        b->split = FALSE;
     f->in_begin = TRUE;
     f->begin_mode = mode;
     f->vertex_count = 0;
     f->varying = 0;
 }
 
-GLAPI void APIENTRY glEnd(void)
+static void end(GlContext *ctx)
 {
-    GL_CONTEXT_ALLOWED_IN_BEGIN();
     GlFixed *f = &ctx->ff;
-    if (!f->in_begin) {
-        gl_error(ctx, GL_INVALID_OPERATION);
-        return;
-    }
     f->in_begin = FALSE;
     gl_draw_immediate(ctx);
-    /* a huge batch does not keep its memory. */
-    if (f->vertex_cap > (1u << 16)) {
+    /* An unsplittable block must not disable PIECE for the next one. */
+    if (f->vertex_cap > PIECE) {
         gl_free(f->vertices);
         f->vertices = nullptr;
         f->vertex_cap = 0;
     }
+}
+
+GLAPI void APIENTRY glBegin(GLenum mode)
+{
+    GL_CONTEXT_OR_RETURN();
+    if (mode > GL_POLYGON) {
+        gl_ff_settle(ctx);
+        gl_error(ctx, GL_INVALID_ENUM);
+        return;
+    }
+    begin(ctx, mode);
+}
+
+GLAPI void APIENTRY glEnd(void)
+{
+    GL_CONTEXT_ALLOWED_IN_BEGIN();
+    if (!ctx->ff.in_begin) {
+        gl_ff_settle(ctx);
+        gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
+    end(ctx);
 }
 
 GLAPI void APIENTRY glEdgeFlag(GLboolean flag)
@@ -64,17 +182,12 @@ GLAPI void APIENTRY glEdgeFlagv(const GLboolean *flag)
 /* a rectangle is a polygon of four vertices. */
 static void rectangle(GlContext *ctx, GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
 {
-    GlFixed *f = &ctx->ff;
-    f->in_begin = TRUE;
-    f->begin_mode = GL_POLYGON;
-    f->vertex_count = 0;
-    f->varying = 0;
+    begin(ctx, GL_POLYGON);
     gl_ff_vertex(ctx, x1, y1, 0, 1);
     gl_ff_vertex(ctx, x2, y1, 0, 1);
     gl_ff_vertex(ctx, x2, y2, 0, 1);
     gl_ff_vertex(ctx, x1, y2, 0, 1);
-    f->in_begin = FALSE;
-    gl_draw_immediate(ctx);
+    end(ctx);
 }
 
 GLAPI void APIENTRY glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
@@ -367,13 +480,15 @@ GLAPI void APIENTRY glInterleavedArrays(GLenum format, GLsizei stride, const voi
 /* reads vertex i of an array as floats, scaled to the range of an integer type when the array is normalized. */
 int gl_read_array(GlContext *ctx, const GlVertexAttrib *a, GLint i, GLfloat *out)
 {
-    if (!a->enabled)
+    if (!a->enabled || i < 0)
         return 0;
+    uint64_t available = 0;
     const uint8_t *base = a->pointer;
     if (a->buffer) {
         GlBuffer *b = gl_buffer(ctx, a->buffer);
-        if (!b || !b->mem.ptr)
+        if (!b || !b->mem.ptr || (ULONG_PTR)a->pointer > b->size)
             return 0;
+        available = b->size - (ULONG_PTR)a->pointer;
         gl_buffer_read_ready(b);
         base = b->mem.ptr + (ULONG_PTR)a->pointer;
     }
@@ -397,7 +512,11 @@ int gl_read_array(GlContext *ctx, const GlVertexAttrib *a, GLint i, GLfloat *out
         break;
     }
     uint32_t stride = a->stride ? (uint32_t)a->stride : elem * (uint32_t)a->size;
-    const uint8_t *p = base + (uint64_t)i * stride;
+    uint64_t offset = (uint64_t)i * stride;
+    uint64_t end = offset + elem * (uint32_t)a->size;
+    if ((a->buffer && end > available) || end > UINTPTR_MAX - (uintptr_t)base)
+        return 0;
+    const uint8_t *p = base + offset;
     for (int c = 0; c < a->size; c++) {
         const uint8_t *q = p + c * elem;
         double v;
