@@ -3640,12 +3640,21 @@ HWND NTAPI NtUserGetAncestor(HWND hwnd, UINT flags)
     return h;
 }
 
+/* Only the owning process can read or replace a window procedure. */
+static BOOLEAN proc_hidden(const WND *w)
+{
+    if (!w->Thread || w->Thread->Process == W32GetProcess())
+        return FALSE;
+    W32SetLastError(ERROR_ACCESS_DENIED);
+    return TRUE;
+}
+
 static LONG_PTR get_long(WND *w, int index, BOOL ansi, BOOLEAN *ok)
 {
     *ok = TRUE;
     switch (index) {
     case GWLP_WNDPROC:
-        return (LONG_PTR)w->Proc;
+        return proc_hidden(w) ? 0 : (LONG_PTR)w->Proc;
     case GWLP_HINSTANCE:
         return (LONG_PTR)w->Instance;
     case GWLP_HWNDPARENT:
@@ -3675,6 +3684,8 @@ static LONG_PTR set_long(WND *w, int index, LONG_PTR value, BOOL ansi, SIZE_T si
     LONG_PTR old;
     switch (index) {
     case GWLP_WNDPROC:
+        if (proc_hidden(w))
+            return 0;
         old = (LONG_PTR)CallProcShown(w->Class, w->Proc, w->Ansi, ansi != 0);
         w->Proc = (WNDPROC)value;
         w->Ansi = ansi != 0;
@@ -4304,6 +4315,8 @@ ULONG_PTR NTAPI NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, ULONG routine)
         goto out;
     switch (routine) {
     case MIME_HWNDPARAM_GETWINDOWPROC:
+        if (proc_hidden(w))
+            break;
         r = CallProcShown(w->Class, w->Proc, w->Ansi, param != 0);
         break;
     case MIME_HWNDPARAM_GETCLASSPROC:

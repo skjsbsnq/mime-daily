@@ -99,6 +99,8 @@ typedef struct D9Memory {
     DWORD lock_flags;
     RECT lock_rect;
     UINT lock_front, lock_back;
+    /* Managed bytes since the last full upload, or an independently written SYSTEMMEM mip. */
+    BOOL changed;
 } D9Memory;
 
 /* a texture level or face, or a standalone surface. */
@@ -136,6 +138,17 @@ typedef struct D9Volume {
     UINT width, height, depth;
 } D9Volume;
 
+/*
+ * the parts of level 0 that changed since they were last copied. like Windows, a seventh box makes it all of the
+ * texture, even one within the others.
+ */
+enum { D9_DIRTY_BOXES = 6, D9_ALL_DIRTY };
+
+typedef struct D9Dirty {
+    UINT count;
+    D3DBOX boxes[D9_DIRTY_BOXES];
+} D9Dirty;
+
 struct D9Texture {
     union {
         IDirect3DBaseTexture9 base;
@@ -155,6 +168,8 @@ struct D9Texture {
     D9Surface **surfaces;
     D9Volume **volumes;
     D9Memory *memory;
+    /* One per face for system memory and managed textures. */
+    D9Dirty *dirty;
     ID3D11ShaderResourceView *srv, *srv_srgb;
 };
 
@@ -164,7 +179,10 @@ typedef struct D9Buffer {
         IDirect3DIndexBuffer9 ib;
     } iface;
     D9Resource base;
+    /* the one drawn with, of the two below. updates of the ordered one follow the gpu's order, the direct one is
+     * mapped. */
     ID3D11Buffer *buffer;
+    ID3D11Buffer *ordered, *direct;
     UINT size;
     DWORD fvf;
     /* null for mapped buffers. the dirty range covers what locks changed. */
@@ -172,6 +190,9 @@ typedef struct D9Buffer {
     UINT dirty_lo, dirty_hi;
     BYTE *mapped_bytes;
     UINT locks;
+    /* Only a contiguous batch with one consistent write promise may use direct storage. */
+    BOOL discards, nooverwrite, ordered_write;
+    UINT fallbacks;
     BOOL mapped_once;
     /* drawn with since the last discard. */
     BOOL used;
@@ -181,9 +202,10 @@ D9Texture *D9TextureFrom(IDirect3DBaseTexture9 *iface);
 HRESULT D9CreateTexture(D9Device *device, D3DRESOURCETYPE type, UINT width, UINT height, UINT depth, UINT levels,
                         DWORD usage, D3DFORMAT format, D3DPOOL pool, HANDLE *shared, D9Texture **out);
 ID3D11ShaderResourceView *D9TextureSrv(D9Texture *texture, BOOL srgb);
-void D9TexturePrepare(D9Texture *texture);
+BOOL D9TexturePrepare(D9Texture *texture);
 HRESULT D9UpdateTexture(D9Device *device, D9Texture *source, D9Texture *dest);
-void D9UploadLevel(D9Texture *texture, UINT sub, UINT index, const RECT *rect);
+/* a null box is all of the texture. */
+void D9TextureDirty(D9Texture *texture, UINT face, const D3DBOX *box);
 D9Buffer *D9BufferFrom(void *iface);
 HRESULT D9CreateBuffer(D9Device *device, BOOL index, UINT size, DWORD usage, DWORD fvf, D3DFORMAT format,
                        D3DPOOL pool, D9Buffer **out);
@@ -243,17 +265,21 @@ void D9ForgetSwapChain(D9Device *device, D9SwapChain *swapchain);
 #define D9_VS_CONSTANTS 256
 #define D9_PS_CONSTANTS 224
 
+/* bytes of draws from memory. the context reads them from the start, so that draws of one stride need no new binding.
+ */
 typedef struct D9Ring {
     ID3D11Buffer *buffer;
     UINT size, used;
+    BOOL discard;
 } D9Ring;
 
-/* render state groups, so draws rebuild only the state objects that changed. */
+/* render state groups, so draws rebuild only the state objects that changed. SETUP is all the rest a draw sets up. */
 #define D9_STATES_BLEND 1u
 #define D9_STATES_DEPTH 2u
 #define D9_STATES_RASTER 4u
 #define D9_STATES_INTERNAL 8u
-#define D9_STATES_ALL 15u
+#define D9_STATES_SETUP 16u
+#define D9_STATES_ALL 31u
 UINT D9RenderStateGroups(D3DRENDERSTATETYPE state);
 
 typedef struct D9StateEntry {
@@ -319,11 +345,14 @@ struct D9Device {
     float ps_f[D9_PS_CONSTANTS][4];
     int ps_i[16][4];
     BOOL ps_b[16];
-    BOOL targets_dirty, viewport_dirty, states_dirty, ff_dirty, vs_consts_dirty, ps_consts_dirty;
+    BOOL targets_dirty, viewport_dirty, ff_dirty, vs_consts_dirty, ps_consts_dirty;
     /* D9_STATES_* groups changed since the last draw. */
     UINT state_groups;
-    UINT samplers_dirty, textures_dirty, streams_dirty;
+    UINT streams_dirty, streams_bound;
     BOOL indices_dirty;
+    /* shaders, their layout, textures or samplers changed since the last draw, which was of setup_type. */
+    BOOL setup_dirty;
+    D3DPRIMITIVETYPE setup_type;
     HCURSOR cursor;
     BOOL cursor_shown;
 
@@ -339,6 +368,9 @@ struct D9Device {
     UINT bound_bucket[2];
     ID3D11Buffer *zeros;
     D9Ring up_vertices, up_indices;
+    /* what the context reads from the rings, 0 for the program's own stream 0 and indices. */
+    UINT up_stride;
+    DXGI_FORMAT up_format;
     /* ProcessVertices' stream output and its readback copy. */
     ID3D11Buffer *processed, *processed_read;
     UINT processed_size;
@@ -349,7 +381,7 @@ struct D9Device {
     D3D11_PRIMITIVE_TOPOLOGY bound_topology;
     ID3D11ShaderResourceView *bound_srvs[D9_MAX_SAMPLERS];
     ID3D11SamplerState *bound_samplers[D9_MAX_SAMPLERS];
-    BOOL bound_srgb, bound_vs_ff;
+    BOOL bound_srgb, bound_vs_ff, bound_ps_ff;
     ID3D11BlendState *bound_blend;
     ID3D11DepthStencilState *bound_depth;
     ID3D11RasterizerState *bound_raster;
@@ -373,6 +405,8 @@ struct D9Device {
 };
 
 D9Device *D9DeviceFrom(IDirect3DDevice9 *iface);
+BOOL D9StageTexture(D9Device *device, ID3D11Resource *dst, UINT sub, const D3D11_BOX *box, const void *data,
+                    UINT row_pitch, UINT depth_pitch);
 void D9DeviceTrack(D9Device *device);
 void D9DeviceUntrack(D9Device *device);
 BOOL D9MaximizedWindowedModeShim(void);
@@ -420,9 +454,9 @@ ID3D11RenderTargetView *D9SurfaceRtv(D9Surface *surface, BOOL srgb);
 ID3D11DepthStencilView *D9SurfaceDsv(D9Surface *surface);
 /* copy texels between the gpu and the surface's memory. */
 HRESULT D9SurfaceDownload(D9Surface *surface);
-void D9SurfaceUpload(D9Surface *surface, const RECT *rect);
+BOOL D9MemoryFits(const D9Format *format, UINT width, UINT height, UINT depth);
 RECT D9SurfaceBlockRect(const D9Surface *surface, const RECT *rect);
-void D9SurfaceUploadBytes(D9Surface *surface, const RECT *rect, const BYTE *bytes, UINT pitch);
+BOOL D9SurfaceUploadBytes(D9Surface *surface, const RECT *rect, const BYTE *bytes, UINT pitch);
 void D9SurfaceWritten(D9Surface *surface);
 UINT D9SurfaceSubresource(const D9Surface *surface);
 HRESULT D9SurfaceLock(D9Surface *surface, D3DLOCKED_RECT *locked, const RECT *rect, DWORD flags);

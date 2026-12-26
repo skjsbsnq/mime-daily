@@ -56,15 +56,7 @@ HRESULT D3dCheckResult(D3dDevice *device, VkResult result)
     default:
         return E_FAIL;
     }
-    AcquireSRWLockExclusive(&device->removed_lock);
-    if (InterlockedCompareExchange((volatile LONG *)&device->removed, DXGI_ERROR_DEVICE_REMOVED, S_OK) == S_OK) {
-        D3dLog("d3d11: the device was lost");
-        for (UINT i = 0; i < D3D_REMOVED_EVENTS; i++)
-            if (device->removed_events[i].event)
-                SetEvent(device->removed_events[i].event);
-    }
-    ReleaseSRWLockExclusive(&device->removed_lock);
-    return DXGI_ERROR_DEVICE_REMOVED;
+    return D3dDeviceLost(device);
 }
 
 UINT64 D3dCompleted(D3dDevice *device)
@@ -114,7 +106,9 @@ void D3dWaitPresentSerial(D3dDevice *device, UINT64 serial)
 UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
                  const VkSemaphoreSubmitInfo *signal, BOOL checked)
 {
-    VkCommandBuffer init = D3dTakeInitCommands(device);
+    VkCommandBuffer init;
+    if (!D3dTakeInitCommands(device, &init))
+        return 0;
     AcquireSRWLockExclusive(device->queue_lock);
     UINT64 serial = device->next_serial;
     VkCommandBufferSubmitInfo buffers[2];
@@ -159,7 +153,7 @@ UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmit
     VkResult submitted = send ? send(device->queue, 1, &submit, VK_NULL_HANDLE) : VK_ERROR_DEVICE_LOST;
     if (submitted != VK_SUCCESS) {
         D3dLog("d3d11: vkQueueSubmit2 failed (%d)", (int)submitted);
-        D3dCheckResult(device, VK_ERROR_DEVICE_LOST);
+        D3dDeviceLost(device);
         ReleaseSRWLockExclusive(device->queue_lock);
         if (init)
             D3dInitDone(device);
@@ -184,7 +178,8 @@ void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value)
             return;
         }
         ReleaseSRWLockExclusive(device->queue_lock);
-        D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr, FALSE);
+        if (!D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr, FALSE))
+            return;
     }
 }
 
@@ -196,10 +191,14 @@ VkCommandBuffer D3dInitCommands(D3dDevice *device)
     D3dCommandBuffer *c = &device->init_cmd[device->init_index];
     if (!device->init_recording) {
         D3dWaitSerial(device, c->serial);
-        vk->vkResetCommandBuffer(c->buffer, 0);
         VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk->vkBeginCommandBuffer(c->buffer, &begin);
+        if (FAILED(device->removed) || vk->vkResetCommandBuffer(c->buffer, 0) != VK_SUCCESS ||
+            vk->vkBeginCommandBuffer(c->buffer, &begin) != VK_SUCCESS) {
+            /* The caller pairs every acquisition with InitDone, including a null recording. */
+            D3dDeviceLost(device);
+            return VK_NULL_HANDLE;
+        }
         device->init_recording = TRUE;
     }
     return c->buffer;
@@ -207,22 +206,29 @@ VkCommandBuffer D3dInitCommands(D3dDevice *device)
 
 void D3dInitDone(D3dDevice *device) { LeaveCriticalSection(&device->init_lock); }
 
-/* the lock stays held until D3dInitDone. NULL when nothing was recorded. */
-VkCommandBuffer D3dTakeInitCommands(D3dDevice *device)
+/* Only a successfully ended recording transfers the init lock to D3dSubmit. */
+BOOL D3dTakeInitCommands(D3dDevice *device, VkCommandBuffer *out)
 {
+    *out = VK_NULL_HANDLE;
     EnterCriticalSection(&device->init_lock);
-    if (!device->init_recording) {
-        LeaveCriticalSection(&device->init_lock);
-        return VK_NULL_HANDLE;
+    BOOL ok = SUCCEEDED(device->removed);
+    if (!device->init_recording || !ok) {
+        D3dInitDone(device);
+        return ok;
     }
     D3dCommandBuffer *c = &device->init_cmd[device->init_index];
     D3dBarrier(c->buffer, device);
-    device->vk.vkEndCommandBuffer(c->buffer);
     device->init_recording = FALSE;
+    if (device->vk.vkEndCommandBuffer(c->buffer) != VK_SUCCESS) {
+        D3dDeviceLost(device);
+        D3dInitDone(device);
+        return FALSE;
+    }
     c->serial = device->next_serial;
     if (++device->init_index == device->init_count)
         device->init_index = 0;
-    return c->buffer;
+    *out = c->buffer;
+    return TRUE;
 }
 
 /* a scoped memory barrier between specific pipeline stages and accesses. */
@@ -463,7 +469,7 @@ static HRESULT STDMETHODCALLTYPE device_query(ID3D11Device5 *iface, REFIID riid,
         *out = &device->dxgi;
     else if (IsEqualGUID(riid, &IID_IMimeDXGIPresenter))
         *out = &device->presenter;
-    else if (IsEqualGUID(riid, &IID_IMimeD3D11Device))
+    else if (IsEqualGUID(riid, &IID_IMimeD3D11Device) || IsEqualGUID(riid, &IID_IMimeD3D11Device1))
         *out = &device->mime;
     else if (IsEqualGUID(riid, &IID_IMimeD3D11CompositionDevice))
         *out = &device->composition_device;
@@ -1964,13 +1970,18 @@ static void STDMETHODCALLTYPE mime_clear_depth_stencil(IMimeD3D11Device *iface, 
     D3dCtxClearDepthStencilRects(mime_impl(iface)->immediate, view, flags, depth, stencil, rects, count);
 }
 
-static const IMimeD3D11DeviceVtbl mime_vtbl = {
-    mime_query,
-    mime_add_ref,
-    mime_release,
-    mime_create_swizzled_view,
-    mime_blit,
-    mime_clear_depth_stencil,
+static BOOL STDMETHODCALLTYPE mime_update_texture(IMimeD3D11Device *iface, ID3D11Resource *dst, UINT sub,
+                                                   const D3D11_BOX *box, const void *data, UINT row_pitch,
+                                                   UINT depth_pitch)
+{
+    D3dContext *c = mime_impl(iface)->immediate;
+    D3D_SYNC(c);
+    return D3dCtxUpdateTexture(c, D3dResourceFrom(dst), sub, box, data, row_pitch, depth_pitch);
+}
+
+static const IMimeD3D11Device1Vtbl mime_vtbl = {
+    {mime_query, mime_add_ref, mime_release, mime_create_swizzled_view, mime_blit, mime_clear_depth_stencil},
+    mime_update_texture,
 };
 
 static D3dDevice *composition_impl(IMimeD3D11CompositionDevice *iface)
@@ -2083,7 +2094,7 @@ HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEV
     device->iface.lpVtbl = &device_vtbl;
     device->dxgi.lpVtbl = &dxgi_vtbl;
     device->presenter.lpVtbl = &presenter_vtbl;
-    device->mime.lpVtbl = &mime_vtbl;
+    device->mime.lpVtbl = &mime_vtbl.base;
     device->composition_device.lpVtbl = &composition_vtbl;
     device->multithread.lpVtbl = &mt_vtbl;
     device->refs = 1;

@@ -102,6 +102,7 @@ NTSTATUS CmpMapRegistryView(CM_KEY_BODY *root, ULONG view, PWCHAR path, ULONG *l
 
     static const WCHAR marker[] = L"\\Wow6432Node";
     const ULONG marker_length = RTL_NUMBER_OF(marker) - 1;
+canonicalize:
     /* SOFTWARE\Wow6432Node\Classes is the node of the classes, SOFTWARE\Classes\Wow6432Node. measured on windows. */
     static const WCHAR node_classes[] = L"\\Machine\\Software\\Wow6432Node\\Classes";
     if (prefix(full, chars, node_classes)) {
@@ -113,6 +114,18 @@ NTSTATUS CmpMapRegistryView(CM_KEY_BODY *root, ULONG view, PWCHAR path, ULONG *l
     if (!classes)
         point = prefix(full, chars, L"\\Machine\\Software");
     BOOLEAN named = point && prefix(full + point, chars - point, marker);
+
+    /* A recursive create can name the view already chosen for SOFTWARE. */
+    if (view == 32 && !*physical && named &&
+        root_length == point + marker_length &&
+        prefix(full + root_length, chars - root_length, marker)) {
+        chars -= marker_length;
+        memmove(full + root_length, full + root_length + marker_length,
+                (chars - root_length) * sizeof(WCHAR));
+        *physical = TRUE;
+        goto canonicalize;
+    }
+
     /*
      * windows keeps a link below Wow6432Node for each subtree the views share, which leads to the one key both have,
      * however the node was reached: the wow64 of a 32-bit program writes the node into every path below SOFTWARE and

@@ -81,6 +81,8 @@ typedef struct Compiler {
     const char *error;
     /* compact table position plus one of each entry the code reads. */
     uint16_t table_map[DXBC_TABLE_DWORDS];
+    /* literal word of the private stage-table length in SECTION_GLOBALS. */
+    size_t table_length;
 
     /* double types are made at first use, with their capability. */
     uint32_t t_void, t_bool, t_f32, t_u32, t_i32;
@@ -2203,6 +2205,22 @@ static int prepass(Compiler *c)
     return 0;
 }
 
+/* spv_type_array_unique still interns its length. Give the table its
+ * own constant so closing it cannot change another use of uint(1).
+ * Keep an index, since emitting more globals can move the section. */
+static uint32_t make_table_array(Compiler *c)
+{
+    SpvBuilder *b = &c->b;
+    uint32_t length = spv_id(b);
+    uint32_t constant[] = {c->t_u32, length, 1};
+    c->table_length = b->sections[SECTION_GLOBALS].count + 3;
+    spv_emit(b, SECTION_GLOBALS, SpvOpConstant, constant, 3);
+    uint32_t array = spv_id(b);
+    uint32_t type[] = {array, c->t_vec[K_UINT][4], length};
+    spv_emit(b, SECTION_GLOBALS, SpvOpTypeArray, type, 3);
+    return array;
+}
+
 static void make_registers(Compiler *c)
 {
     uint32_t v4 = c->t_vec[K_FLOAT][4];
@@ -2229,7 +2247,7 @@ static void make_registers(Compiler *c)
             c->tgsm[i] = global(c, SpvStorageClassWorkgroup, spv_type_array(&c->b, c->t_u32, c->tgsm_size[i]), 0);
     /* the stage's table, which direct3d 12 replaces with its root signature. */
     if (!c->options || !c->options->root_signature) {
-        uint32_t array = spv_type_array_unique(&c->b, c->t_vec[K_UINT][4], DXBC_TABLE_DWORDS / 4);
+        uint32_t array = make_table_array(c);
         decorate1(c, array, SpvDecorationArrayStride, 16);
         uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
         uint32_t offset = 0;
@@ -4544,6 +4562,10 @@ static void make_types(Compiler *c)
 {
     SpvBuilder *b = &c->b;
     c->t_void = spv_type_void(b);
+    /* The first type allocates both the cache and the globals section.
+     * A failed emit can leave a cache entry without backing words. */
+    if (b->failed)
+        return;
     c->t_bool = spv_type_bool(b);
     c->t_f32 = spv_type_float(b, 32);
     c->t_u32 = spv_type_int(b, 32, 0);
@@ -4568,10 +4590,19 @@ static int build(Compiler *c)
     SpvBuilder *b = &c->b;
     spv_capability(b, SpvCapabilityShader);
     spv_capability(b, SpvCapabilityRuntimeDescriptorArray);
+    /* Stop before a later cache lookup can use an unemitted global. */
+    if (b->failed)
+        return fail(c, "out of memory");
     make_types(c);
+    if (b->failed)
+        return fail(c, "out of memory");
     if (prepass(c))
         return -1;
+    if (b->failed)
+        return fail(c, "out of memory");
     make_registers(c);
+    if (b->failed)
+        return fail(c, "out of memory");
 
     /* the body, or a hull shader's phases, then the subroutines. */
     uint32_t void_fn = spv_type_function(b, c->t_void, nullptr, 0);
@@ -4637,6 +4668,9 @@ static int build(Compiler *c)
     spv_function_end(b);
     if (c->error)
         return -1;
+    /* A zero-length OpTypeArray is invalid. Leave an unused table at one. */
+    if (c->table && c->info->table_count && !b->failed)
+        b->sections[SECTION_GLOBALS].words[c->table_length] = (c->info->table_count + 3u) / 4u;
 
     static const uint32_t MODELS[] = {[DXBC_PIXEL] = SpvExecutionModelFragment,
                                       [DXBC_VERTEX] = SpvExecutionModelVertex,

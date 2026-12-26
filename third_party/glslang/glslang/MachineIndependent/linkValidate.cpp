@@ -125,6 +125,18 @@ static inline bool isSameInterface(TIntermSymbol* symbol, EShLanguage stage, TIn
 }
 
 static bool isSameSymbol(TIntermSymbol* symbol1, EShLanguage stage1, TIntermSymbol* symbol2, EShLanguage stage2) {
+    // Explicit cross-stage I/O matches by location and component, even
+    // when the producer and consumer use different variable names.
+    const TQualifier& qualifier1 = symbol1->getQualifier();
+    const TQualifier& qualifier2 = symbol2->getQualifier();
+    if (stage1 != stage2 && (qualifier1.isPipeInput() || qualifier1.isPipeOutput()) &&
+        isSameInterface(symbol1, stage1, symbol2, stage2) &&
+        qualifier1.hasLocation() && qualifier2.hasLocation()) {
+        const auto component1 = qualifier1.hasComponent() ? qualifier1.layoutComponent : 0;
+        const auto component2 = qualifier2.hasComponent() ? qualifier2.layoutComponent : 0;
+        return qualifier1.layoutLocation == qualifier2.layoutLocation && component1 == component2;
+    }
+
     // If they are both blocks in the same shader interface,
     // match by the block-name, not the identifier name.
     if (symbol1->getType().getBasicType() == EbtBlock && symbol2->getType().getBasicType() == EbtBlock) {
@@ -161,7 +173,7 @@ void TIntermediate::checkStageIO(TInfoSink& infoSink, TIntermediate& unit) {
 
     // Check that all of our inputs have matching outputs from the previous stage.
     // Only do this for Vulkan, since GL_ARB_separate_shader_objects allows for
-    // the in/out to not match
+    // the in/out to not match, and so do drivers without it. Relaxed rules are for shaders made for OpenGL.
     if (spvVersion.vulkan > 0) {
         for (auto& nextStageInterm : unitLinkerObjects) {
             auto* nextStageSymbol = nextStageInterm->getAsSymbolNode();
@@ -1151,7 +1163,15 @@ void TIntermediate::mergeErrorCheck(TInfoSink& infoSink, const TIntermSymbol& sy
         error(infoSink, "Layout location qualifier must match:", unitStage);
         layoutQualifierError = true;
     }
-    if (symbol.getQualifier().layoutComponent != unitSymbol.getQualifier().layoutComponent) {
+    // Explicit OpenGL stage I/O treats an omitted component as zero, as in isSameSymbol.
+    const bool glStageIO = spvVersion.vulkanRelaxed && getStage() != unitStage &&
+        symbol.getQualifier().hasLocation() && unitSymbol.getQualifier().hasLocation() &&
+        ((symbol.getQualifier().isPipeOutput() && unitSymbol.getQualifier().isPipeInput()) ||
+         (symbol.getQualifier().isPipeInput() && unitSymbol.getQualifier().isPipeOutput()));
+    const auto component = [glStageIO](const TQualifier& q) {
+        return glStageIO && !q.hasComponent() ? 0 : int(q.layoutComponent);
+    };
+    if (component(symbol.getQualifier()) != component(unitSymbol.getQualifier())) {
         error(infoSink, "Layout component qualifier must match:", unitStage);
         layoutQualifierError = true;
     }

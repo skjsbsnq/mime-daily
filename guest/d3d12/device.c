@@ -243,6 +243,9 @@ VkCommandBuffer D12InitCommands(D12Device *device)
   D12Vk *vk = &device->vk;
 
   EnterCriticalSection(&device->init_lock);
+  /* InitDone releases this acquisition even when no buffer can be returned. */
+  if (FAILED(__atomic_load_n(&device->removed, __ATOMIC_ACQUIRE)))
+    return VK_NULL_HANDLE;
 
   if (!device->init_recording) {
     init_refresh_completed(device);
@@ -272,8 +275,10 @@ VkCommandBuffer D12InitCommands(D12Device *device)
     }
 
     if (slot < 0) {
-      if (!device->init_batch_count)
+      if (!device->init_batch_count) {
+        D12DeviceFail(device, E_OUTOFMEMORY);
         return VK_NULL_HANDLE;
+      }
       UINT oldest = 0;
       for (UINT i = 1; i < device->init_batch_count; i++) {
         if (
@@ -305,12 +310,17 @@ VkCommandBuffer D12InitCommands(D12Device *device)
     );
 
     D12InitBatch *batch = &device->init_batches[slot];
-    vk->vkResetCommandBuffer(batch->cmd, 0);
     VkCommandBufferBeginInfo begin = {
       VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
     };
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk->vkBeginCommandBuffer(batch->cmd, &begin);
+    VkResult result = vk->vkResetCommandBuffer(batch->cmd, 0);
+    if (result == VK_SUCCESS)
+      result = vk->vkBeginCommandBuffer(batch->cmd, &begin);
+    if (result != VK_SUCCESS) {
+      D12DeviceFail(device, D12VkError(result));
+      return VK_NULL_HANDLE;
+    }
     device->init_active = slot;
     device->init_recording = TRUE;
   }
@@ -340,27 +350,33 @@ void D12InitDone(D12Device *device)
 
 /* A recorded batch keeps the init lock until its submission has a result.
  * No caller can reuse its command buffer before the serial is published. */
-VkCommandBuffer D12TakeInitCommands(D12Device *device, UINT64 *serial)
+BOOL D12TakeInitCommands(D12Device *device, UINT64 *serial, VkCommandBuffer *out)
 {
+    *out = VK_NULL_HANDLE;
     EnterCriticalSection(&device->init_lock);
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (device->init_recording && device->init_active >= 0) {
-        D12InitBatch *batch = &device->init_batches[device->init_active];
-        D12Barrier(device, batch->cmd);
-        device->vk.vkEndCommandBuffer(batch->cmd);
-        device->init_recording = FALSE;
-        UINT64 next = device->init_serial + 1;
-        batch->serial = next;
-        device->init_last = device->init_active;
-        device->init_active = -1;
-        cmd = batch->cmd;
-        *serial = next;
-    } else {
-        *serial = device->init_serial;
-    }
-    if (!cmd)
+    *serial = device->init_serial;
+    BOOL ok = SUCCEEDED(__atomic_load_n(&device->removed, __ATOMIC_ACQUIRE));
+    INT slot = device->init_active;
+    if (!device->init_recording || !ok || slot < 0) {
+        BOOL empty = !device->init_recording;
         LeaveCriticalSection(&device->init_lock);
-    return cmd;
+        return ok && empty;
+    }
+
+    D12InitBatch *batch = &device->init_batches[slot];
+    D12Barrier(device, batch->cmd);
+    VkResult result = device->vk.vkEndCommandBuffer(batch->cmd);
+    device->init_recording = FALSE;
+    device->init_active = -1;
+    if (result != VK_SUCCESS) {
+        D12DeviceFail(device, D12VkError(result));
+        D12InitDone(device);
+        return FALSE;
+    }
+    device->init_last = slot;
+    batch->serial = *serial = device->init_serial + 1;
+    *out = batch->cmd;
+    return TRUE;
 }
 
 void D12Barrier(D12Device *device, VkCommandBuffer cmd)
@@ -540,7 +556,8 @@ static HRESULT init_device(D12Device *device, IDXGIAdapter *adapter)
         return E_FAIL;
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
-    vk->vkBeginCommandBuffer(device->boundary_cmd, &begin);
+    if (vk->vkBeginCommandBuffer(device->boundary_cmd, &begin) != VK_SUCCESS)
+        return E_FAIL;
     D12Barrier(device, device->boundary_cmd);
     if (vk->vkEndCommandBuffer(device->boundary_cmd) != VK_SUCCESS)
         return E_FAIL;

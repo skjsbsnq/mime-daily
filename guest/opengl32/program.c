@@ -598,6 +598,69 @@ static BOOL link_program(GlProgram *p, const char *vs, const char *fs, BOOL comp
     return TRUE;
 }
 
+/* Ignore comments and longer identifiers when selecting the legacy color stand-in. */
+static BOOL uses_front_color(const char *s)
+{
+    unsigned disabled = 0;
+    while (*s) {
+        /* Skip literal #if 0 regions, including nested directives. Leave
+         * macro expressions to the compiler. */
+        if (*s == '#') {
+            s++;
+            while (*s == ' ' || *s == '\t')
+                s++;
+            const char *word = s;
+            while (*s >= 'a' && *s <= 'z')
+                s++;
+            SIZE_T n = (SIZE_T)(s - word);
+            BOOL is_if = n == 2 && !memcmp(word, "if", 2);
+            BOOL is_elif = n == 4 && !memcmp(word, "elif", 4);
+            if (disabled) {
+                if (is_if || (n == 5 && !memcmp(word, "ifdef", 5)) || (n == 6 && !memcmp(word, "ifndef", 6)))
+                    disabled++;
+                else if (n == 5 && !memcmp(word, "endif", 5))
+                    disabled--;
+                else if (disabled == 1 && (is_elif || (n == 4 && !memcmp(word, "else", 4))))
+                    disabled = 0;
+            }
+            if (!disabled && (is_if || is_elif)) {
+                while (*s == ' ' || *s == '\t')
+                    s++;
+                if (*s == '0') {
+                    const char *end = s + 1;
+                    while (*end == ' ' || *end == '\t')
+                        end++;
+                    if (!*end || *end == '\n' || *end == '\r' || (end[0] == '/' && end[1] == '/'))
+                        disabled = 1;
+                }
+            }
+            continue;
+        }
+        if (s[0] == '/' && s[1] == '/') {
+            while (*s && *s != '\n')
+                s++;
+        }
+        else if (s[0] == '/' && s[1] == '*') {
+            const char *end = strstr(s + 2, "*/");
+            if (!end)
+                return FALSE;
+            s = end + 2;
+        }
+        else {
+            const char *start = s;
+            while ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+                   (*s >= '0' && *s <= '9') || *s == '_')
+                s++;
+            if (s == start)
+                s++;
+            else if (!disabled && (SIZE_T)(s - start) == sizeof("gl_FrontColor") - 1 &&
+                     !memcmp(start, "gl_FrontColor", sizeof("gl_FrontColor") - 1))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 /* links the sources of the stages, which have had their subroutines taken out. */
 static void link_stages(GlProgram *p, const char *vs, const char *fs, const char *control, const char *evaluation,
                         const char *geometry)
@@ -624,8 +687,10 @@ static void link_stages(GlProgram *p, const char *vs, const char *fs, const char
     char *standin = nullptr;
     if (p->separable && !vs)
         vs = fs ? (standin = gl_standin_vertex(fs)) : "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n";
-    if (!fs && (p->separable || vs))
-        fs = "#version 330 core\nvoid main() { }\n";
+    /* without a fragment shader only depth and stencil are defined, or the colors of the compatibility profile. */
+    if (vs && !fs)
+        fs = !p->separable && uses_front_color(vs) ? "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n" :
+             "#version 330 core\nvoid main() { }\n";
     link_program(p, vs, fs, FALSE);
     gl_free(standin);
 }
@@ -860,7 +925,7 @@ static void take_reflection(GlProgram *p)
 }
 
 /* waits for an asynchronous link; TRUE when the program is usable. */
-BOOL gl_program_ready(GlProgram *p)
+static BOOL gl_program_linked(GlProgram *p)
 {
     if (p->linking) {
         volatile MimeGpuProgramInfo *info = (volatile MimeGpuProgramInfo *)p->info.ptr;
@@ -879,6 +944,13 @@ BOOL gl_program_ready(GlProgram *p)
         if (info->size)
             take_reflection(p);
     }
+    return p->linked && p->link_status;
+}
+
+BOOL gl_program_ready(GlProgram *p)
+{
+    if (p->linking)
+        return gl_program_linked(p);
     return p->linked && p->link_status;
 }
 
@@ -1421,7 +1493,7 @@ static void put_uniform(GlContext *ctx, GlProgram *p, GLint location,
 
   int cols, rows, class;
   shape(u->type, &cols, &rows, &class);
-  uint32_t size = class == 2 ? 8 : 4;
+  uint32_t size = class == VALUES_DOUBLE ? 8 : 4;
   uint32_t stride = u->array_stride ? u->array_stride : (uint32_t)rows * size;
   uint32_t bytes = (uint32_t)n * size;
   for (GLsizei i = 0; i < count; i++) {
@@ -1433,6 +1505,8 @@ static void put_uniform(GlContext *ctx, GlProgram *p, GLint location,
       const uint8_t *src = (const uint8_t *)values + (SIZE_T)i * bytes;
       if (bytes == 4)
         __builtin_memcpy(dst, src, 4);
+      else if (bytes == 16)
+        __builtin_memcpy(dst, src, 16);
       else
         memcpy(dst, src, bytes);
       continue;

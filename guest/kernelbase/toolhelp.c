@@ -448,8 +448,12 @@ WINBASEAPI HANDLE WINAPI CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             out_process->cntThreads = p->NumberOfThreads;
             out_process->th32ParentProcessID = (DWORD)(ULONG_PTR)p->InheritedFromUniqueProcessId;
             out_process->pcPriClassBase = p->BasePriority;
-            if (p->ImageName.Buffer)
+            if (p->ImageName.Buffer && p->ImageName.Length) {
                 copy_name(out_process->szExeFile, MAX_PATH, p->ImageName.Buffer, p->ImageName.Length);
+            } else if (!p->UniqueProcessId) {
+                static const WCHAR idle_name[] = L"[System Process]";
+                copy_name(out_process->szExeFile, MAX_PATH, idle_name, sizeof(idle_name) - sizeof(WCHAR));
+            }
             out_process++;
         }
         if (threads) {

@@ -159,6 +159,25 @@ static void init_clock(uint32_t bits, bool khr)
     g_clock_bits = width;
 }
 
+/* A failed cache load can leave a byte count without a payload. Only
+ * submit a complete pair, and keep the cache optional on driver failure. */
+static VkPipelineCache create_pipeline_cache(VkDevice device, const void *data, size_t size)
+{
+    VkPipelineCacheCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache cache;
+    if (data && size) {
+        info.pInitialData = data;
+        info.initialDataSize = size;
+        if (g_vk.fn.vkCreatePipelineCache(device, &info, nullptr, &cache) == VK_SUCCESS)
+            return cache;
+        info.pInitialData = nullptr;
+        info.initialDataSize = 0;
+    }
+    if (g_vk.fn.vkCreatePipelineCache(device, &info, nullptr, &cache) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return cache;
+}
+
 static void init_device(void)
 {
     glslang_initialize_process();
@@ -488,8 +507,7 @@ static void init_device(void)
       init_clock(families[g_family].timestampValidBits, clock_khr);
     PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)g_vk.gipa(g_vk.instance, "vkGetDeviceProcAddr");
     g_host_pointer = (PFN_vkGetMemoryHostPointerPropertiesEXT)gdpa(device, "vkGetMemoryHostPointerPropertiesEXT");
-    VkPipelineCacheCreateInfo cache = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    g_vk.fn.vkCreatePipelineCache(device, &cache, nullptr, &g_cache);
+    g_cache = create_pipeline_cache(device, nullptr, 0);
     g_clear_vs = internal_module(GLSLANG_STAGE_VERTEX,
                                  "#version 450\n"
                                  "layout(push_constant) uniform P { vec4 color; float depth; } p;\n"
@@ -1243,9 +1261,7 @@ typedef struct Channel {
     uint32_t queries_cap;
     uint32_t active_queries[16];
     uint32_t active_query_count;
-    VkQueryPool query_pool[3];
-    uint32_t *query_free[3];
-    uint32_t query_free_count[3];
+    struct QueryPool *query_pools[3];
     struct QueryDone *query_done;
     uint32_t query_done_count, query_done_cap;
     TimerBlock *timers, *timer_head, *timer_tail, *free_timers;
@@ -3667,6 +3683,10 @@ static void pipeline_drop(Channel *c, Pipeline *pl)
 static void pipeline_create(Channel *c, const MimeGpuPipelineCreate *pc)
 {
     Pipeline *pl = SLOT(c, pipelines, pc->id);
+    if (!pl) {
+        lose(c, "cannot allocate pipeline state");
+        return;
+    }
     if (c->st.pipeline_id == pc->id) {
         c->st.pipeline_id = 0;
         c->st.bound = VK_NULL_HANDLE;
@@ -3706,6 +3726,10 @@ static VkFilter filter(uint8_t f)
 static void sampler_create(Channel *c, const MimeGpuSamplerCreate *s)
 {
     VkSampler *slotp = SLOT(c, samplers, s->id);
+    if (!slotp) {
+        lose(c, "cannot allocate sampler state");
+        return;
+    }
     if (*slotp) {
         /* descriptor sets in flight may name it. */
         commit(c, 0);
@@ -4760,6 +4784,10 @@ static bool flush_state(Channel *c)
         c->st.topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
         c->st.program = pl->program;
         d |= DIRTY_BIND;
+        /* A masked clear unbinds the draw pipeline. Resume only at the
+         * next draw so consecutive clears cannot consume the query pool. */
+        if (c->active_query_count)
+            scopes_resume(c);
     }
     xfb_enter(c);
     if (d & (DIRTY_DEPTH | DIRTY_PIPELINE)) {
@@ -4998,6 +5026,9 @@ static void clear(Channel *c, const MimeGpuClear *cl)
                                    (mask & MIME_GPU_CLEAR_STENCIL) != 0);
     if (!ps)
         return;
+    /* Stop feedback before rebinding the pipeline. No query counts a clear. */
+    bool interrupted_xfb = c->xfb.inside;
+    scopes_suspend(c);
     g_vk.fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ps);
     c->st.bound = VK_NULL_HANDLE;
     VkViewport vp = {0, 0, (float)c->render_extent.width, (float)c->render_extent.height, 0, 1};
@@ -5028,6 +5059,9 @@ static void clear(Channel *c, const MimeGpuClear *cl)
                                sizeof(push), push);
     g_vk.fn.vkCmdDraw(cb, 3, 1, 0, 0);
     c->st.dirty |= DIRTY_STATE | DIRTY_BIND;
+    /* The next pass_barrier must cover counter and vertex reads outside rendering. */
+    if (interrupted_xfb)
+        end_rendering(c);
 }
 
 /* ---------------------------------------------------------------- blits */
@@ -5635,17 +5669,29 @@ static uint32_t draw_indexed(Channel *c, const MimeGpuDrawIndexed *d,
  */
 #define QUERY_SLOTS 2048
 
+/* A segment keeps its pool until the last batch of the query retires. */
+typedef struct QueryPool {
+    struct QueryPool *next;
+    VkQueryPool handle;
+    uint32_t free_count, slots[QUERY_SLOTS];
+} QueryPool;
+
+typedef struct QuerySlot {
+    QueryPool *pool;
+    uint32_t index;
+} QuerySlot;
+
 typedef struct HostQuery {
     bool used, active, inside;
     uint32_t type, stream;
-    uint32_t *slots;
+    QuerySlot *slots;
     uint32_t slot_count, slot_cap;
 } HostQuery;
 
 typedef struct QueryDone {
     uint64_t value; /* the batch whose completion makes the result final. */
     uint32_t type, kind;
-    uint32_t *slots;
+    QuerySlot *slots;
     uint32_t slot_count;
     MimeGpuMem result;
 } QueryDone;
@@ -5658,69 +5704,103 @@ static int query_kind(uint32_t type)
                                                                                    : 1;
 }
 
-static bool query_pool_ready(Channel *c, int kind)
+/* Only the recording thread grows this list. Retirements return indices
+ * to their original pool under query_lock. */
+static QueryPool *query_pool_create(Channel *c, int kind)
 {
-    if (c->query_pool[kind])
-        return true;
     VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
                                 kind == 2   ? VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT
                                 : kind == 1 ? VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
                                             : VK_QUERY_TYPE_OCCLUSION,
                                 QUERY_SLOTS};
-    if (!g_queries || (kind && !g_xfb) ||
-        g_vk.fn.vkCreateQueryPool(g_vk.device, &qi, nullptr, &c->query_pool[kind]) != VK_SUCCESS) {
-        c->query_pool[kind] = VK_NULL_HANDLE;
-        return false;
+    if (!g_queries || (kind && !g_xfb))
+        return nullptr;
+    QueryPool *pool = malloc(sizeof(*pool));
+    if (!pool)
+        return nullptr;
+    if (g_vk.fn.vkCreateQueryPool(g_vk.device, &qi, nullptr, &pool->handle) != VK_SUCCESS) {
+        free(pool);
+        return nullptr;
     }
-    c->query_free[kind] = malloc(QUERY_SLOTS * sizeof(uint32_t));
     for (uint32_t i = 0; i < QUERY_SLOTS; i++)
-        c->query_free[kind][i] = QUERY_SLOTS - 1 - i;
-    c->query_free_count[kind] = QUERY_SLOTS;
-    return true;
-}
-
-static HostQuery *query_of(Channel *c, uint32_t id)
-{
-    return SLOT(c, queries, id);
+        pool->slots[i] = QUERY_SLOTS - 1 - i;
+    pool->free_count = QUERY_SLOTS;
+    pool->next = c->query_pools[kind];
+    c->query_pools[kind] = pool;
+    return pool;
 }
 
 /* begins a slot inside the rendering that is open. */
 static void query_enter(Channel *c, uint32_t id)
 {
-    HostQuery *q = query_of(c, id);
+    HostQuery *q = &c->queries[id]; /* only IDs registered by query_begin */
+    if (q->inside || !c->rendering)
+        return;
     int kind = query_kind(q->type);
-    if (q->inside || !c->rendering || !query_pool_ready(c, kind))
-        return;
+    /* A resumed query needs a fresh slot. Reserve space before beginning it. */
+    if (q->slot_count == q->slot_cap) {
+        if (q->slot_cap > UINT32_MAX / 2) {
+            lose(c, "too many query segments");
+            return;
+        }
+        uint32_t cap = q->slot_cap ? q->slot_cap * 2 : 8;
+        QuerySlot *slots = realloc(q->slots, cap * sizeof(*slots));
+        if (!slots) {
+            lose(c, "cannot allocate query segments");
+            return;
+        }
+        q->slots = slots;
+        q->slot_cap = cap;
+    }
     pthread_mutex_lock(&c->query_lock);
-    uint32_t slot = c->query_free_count[kind] ? c->query_free[kind][--c->query_free_count[kind]] : UINT32_MAX;
+    /* Reserve one completion per active query before starting its first
+     * slot. Ending a query must not depend on another allocation. */
+    if (!q->slot_count && c->query_done_count + c->active_query_count > c->query_done_cap) {
+        uint32_t cap = c->query_done_cap ? c->query_done_cap * 2 : 16;
+        QueryDone *done = realloc(c->query_done, cap * sizeof(*done));
+        if (!done) {
+            pthread_mutex_unlock(&c->query_lock);
+            lose(c, "cannot reserve query completion");
+            return;
+        }
+        c->query_done = done;
+        c->query_done_cap = cap;
+    }
+    QueryPool *pool = c->query_pools[kind];
+    while (pool && !pool->free_count)
+        pool = pool->next;
+    if (!pool) {
+        pthread_mutex_unlock(&c->query_lock);
+        pool = query_pool_create(c, kind);
+        if (!pool) {
+            lose(c, "cannot allocate query pool");
+            return;
+        }
+        pthread_mutex_lock(&c->query_lock);
+    }
+    uint32_t slot = pool->slots[--pool->free_count];
     pthread_mutex_unlock(&c->query_lock);
-    if (slot == UINT32_MAX)
-        return;
-    g_vk.fn.vkResetQueryPool(g_vk.device, c->query_pool[kind], slot, 1);
+    g_vk.fn.vkResetQueryPool(g_vk.device, pool->handle, slot, 1);
     if (kind != 1)
-        g_vk.fn.vkCmdBeginQuery(cbuf(c), c->query_pool[kind], slot,
+        g_vk.fn.vkCmdBeginQuery(cbuf(c), pool->handle, slot,
                                 q->type == MIME_GPU_QUERY_SAMPLES ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     else
-        g_vk.fn.vkCmdBeginQueryIndexedEXT(cbuf(c), c->query_pool[kind], slot, 0, q->stream);
-    if (q->slot_count == q->slot_cap) {
-        q->slot_cap = q->slot_cap ? q->slot_cap * 2 : 8;
-        q->slots = realloc(q->slots, q->slot_cap * sizeof(uint32_t));
-    }
-    q->slots[q->slot_count++] = slot;
+        g_vk.fn.vkCmdBeginQueryIndexedEXT(cbuf(c), pool->handle, slot, 0, q->stream);
+    q->slots[q->slot_count++] = (QuerySlot){pool, slot};
     q->inside = true;
 }
 
 static void query_leave(Channel *c, uint32_t id)
 {
-    HostQuery *q = query_of(c, id);
+    HostQuery *q = &c->queries[id];
     if (!q->inside)
         return;
     int kind = query_kind(q->type);
-    uint32_t slot = q->slots[q->slot_count - 1];
+    QuerySlot slot = q->slots[q->slot_count - 1];
     if (kind != 1)
-        g_vk.fn.vkCmdEndQuery(cbuf(c), c->query_pool[kind], slot);
+        g_vk.fn.vkCmdEndQuery(cbuf(c), slot.pool->handle, slot.index);
     else
-        g_vk.fn.vkCmdEndQueryIndexedEXT(cbuf(c), c->query_pool[kind], slot, q->stream);
+        g_vk.fn.vkCmdEndQueryIndexedEXT(cbuf(c), slot.pool->handle, slot.index, q->stream);
     q->inside = false;
 }
 
@@ -5844,15 +5924,20 @@ static void xfb_control(Channel *c, const MimeGpuXfbControl *x)
 
 static void query_begin(Channel *c, const MimeGpuQuery *m)
 {
-    HostQuery *q = query_of(c, m->id);
+    HostQuery *q = SLOT(c, queries, m->id);
+    if (!q || c->active_query_count >= 16) {
+        lose(c, "cannot register active query");
+        return;
+    }
+    if (q->active)
+        return;
     q->used = true;
     q->active = true;
     q->inside = false;
     q->type = m->type;
     q->stream = m->stream;
     q->slot_count = 0;
-    if (c->active_query_count < 16)
-        c->active_queries[c->active_query_count++] = m->id;
+    c->active_queries[c->active_query_count++] = m->id;
     if (c->rendering)
         query_enter(c, m->id);
 }
@@ -5942,9 +6027,11 @@ static void finish_timers(Channel *c, TimerBlock *t)
 
 static void query_end(Channel *c, const MimeGpuQuery *m)
 {
-    HostQuery *q = query_of(c, m->id);
-    if (!q->active)
+    HostQuery *q = m->id < c->queries_cap ? &c->queries[m->id] : nullptr;
+    if (!q || !q->active) {
+        query_write(c, &m->result, 0);
         return;
+    }
     query_leave(c, m->id);
     q->active = false;
     for (uint32_t i = 0; i < c->active_query_count; i++) {
@@ -5960,10 +6047,6 @@ static void query_end(Channel *c, const MimeGpuQuery *m)
     /* The slots are read once the batch holding the last stretch finishes. */
     uint64_t ready_val = c->batch ? c->submitted + 1 : c->submitted;
     pthread_mutex_lock(&c->query_lock);
-    if (c->query_done_count == c->query_done_cap) {
-        c->query_done_cap = c->query_done_cap ? c->query_done_cap * 2 : 16;
-        c->query_done = realloc(c->query_done, c->query_done_cap * sizeof(QueryDone));
-    }
     c->query_done[c->query_done_count++] = (QueryDone){ready_val, q->type, (uint32_t)query_kind(q->type), q->slots,
                                                        q->slot_count, m->result};
     pthread_mutex_unlock(&c->query_lock);
@@ -6000,10 +6083,16 @@ static void queries_finish(Channel *c, uint64_t completed)
         c->query_done[i] = c->query_done[--c->query_done_count];
         pthread_mutex_unlock(&c->query_lock);
         uint64_t sum = 0;
+        bool valid = true;
         for (uint32_t k = 0; k < d.slot_count; k++) {
+            QuerySlot slot = d.slots[k];
             uint64_t r[2] = {0, 0};
-            g_vk.fn.vkGetQueryPoolResults(g_vk.device, c->query_pool[d.kind], d.slots[k], 1, sizeof(r), r, sizeof(r),
-                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (g_vk.fn.vkGetQueryPoolResults(g_vk.device, slot.pool->handle, slot.index, 1, sizeof(r), r, sizeof(r),
+                                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+                lose(c, "cannot read query segment");
+                valid = false;
+                break;
+            }
             /* a feedback stream query answers written, then needed. */
             if (d.type == MIME_GPU_QUERY_OVERFLOW)
                 sum |= r[1] > r[0];
@@ -6012,10 +6101,13 @@ static void queries_finish(Channel *c, uint64_t completed)
         }
         if (d.type == MIME_GPU_QUERY_ANY_SAMPLES)
             sum = sum != 0;
-        query_write(c, &d.result, sum);
+        if (valid)
+            query_write(c, &d.result, sum);
         pthread_mutex_lock(&c->query_lock);
-        for (uint32_t k = 0; k < d.slot_count; k++)
-            c->query_free[d.kind][c->query_free_count[d.kind]++] = d.slots[k];
+        for (uint32_t k = 0; k < d.slot_count; k++) {
+            QuerySlot slot = d.slots[k];
+            slot.pool->slots[slot.pool->free_count++] = slot.index;
+        }
         pthread_mutex_unlock(&c->query_lock);
         free(d.slots);
     }
@@ -6034,9 +6126,13 @@ static void destroy_queries(Channel *c)
     }
   }
   for (int i = 0; i < 3; i++) {
-    if (c->query_pool[i])
-      g_vk.fn.vkDestroyQueryPool(g_vk.device, c->query_pool[i], nullptr);
-    free(c->query_free[i]);
+    QueryPool *pool = c->query_pools[i];
+    while (pool) {
+      QueryPool *next = pool->next;
+      g_vk.fn.vkDestroyQueryPool(g_vk.device, pool->handle, nullptr);
+      free(pool);
+      pool = next;
+    }
   }
   for (uint32_t i = 0; i < c->queries_cap; i++)
     free(c->queries[i].slots);
@@ -7084,10 +7180,16 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
         NEED(MimeGpuPipelineCreate);
         pipeline_create(c, BODY(MimeGpuPipelineCreate));
         break;
-    case MIME_GPU_DEPTH_STENCIL_CREATE:
+    case MIME_GPU_DEPTH_STENCIL_CREATE: {
         NEED(MimeGpuDepthStencilCreate);
-        *SLOT(c, depth_states, BODY(MimeGpuDepthStencilCreate)->id) = *BODY(MimeGpuDepthStencilCreate);
+        const MimeGpuDepthStencilCreate *d = BODY(MimeGpuDepthStencilCreate);
+        MimeGpuDepthStencilCreate *state = SLOT(c, depth_states, d->id);
+        if (!state)
+            lose(c, "cannot allocate depth stencil state");
+        else
+            *state = *d;
         break;
+    }
     case MIME_GPU_SAMPLER_CREATE:
         NEED(MimeGpuSamplerCreate);
         sampler_create(c, BODY(MimeGpuSamplerCreate));

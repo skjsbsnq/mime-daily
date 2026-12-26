@@ -770,7 +770,7 @@ void D12DescriptorsRemoveQueue(D12Queue *queue);
  * signals serial on the queue's timeline to run first; VK_NULL_HANDLE when there is nothing to copy.
  */
 void D12DescriptorsSweep(D12Device *device);
-VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial);
+BOOL D12DescriptorsUpload(D12Queue *queue, UINT64 serial, VkCommandBuffer *out);
 D12Queue *D12QueueFrom(ID3D12CommandQueue *iface);
 UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
                       UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count);
@@ -1260,7 +1260,7 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle);
 /* runs the device's own commands before the next submission of any queue. */
 VkCommandBuffer D12InitCommands(D12Device *device);
 void D12InitDone(D12Device *device);
-VkCommandBuffer D12TakeInitCommands(D12Device *device, UINT64 *serial);
+BOOL D12TakeInitCommands(D12Device *device, UINT64 *serial, VkCommandBuffer *out);
 void D12Barrier(D12Device *device, VkCommandBuffer cmd);
 UINT D12FormatSupport(D12Device *device, DXGI_FORMAT format, UINT *support2);
 

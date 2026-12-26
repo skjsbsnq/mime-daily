@@ -8,6 +8,7 @@
 #ifndef D3D11_PRIVATE_H
 #define D3D11_PRIVATE_H
 
+#ifndef MIME_BUILD_D3D9
 #define MIME_BUILD_D3D11
 #include <mime/win32/winbase.h>
 #include <mime/win32/winuser.h>
@@ -842,6 +843,24 @@ struct D3dDevice {
 };
 
 /* notes a lost device from a vulkan result; returns the result as an HRESULT for the program. */
+/* writes to the kernel debugger log. */
+void D3dLog(const char *format, ...);
+
+/* Recording failures can lose work even when Vulkan reports an allocation error.
+ * Use the same one-shot removal notification as a lost queue. */
+static inline HRESULT D3dDeviceLost(D3dDevice *device)
+{
+    AcquireSRWLockExclusive(&device->removed_lock);
+    if (InterlockedCompareExchange((volatile LONG *)&device->removed, DXGI_ERROR_DEVICE_REMOVED, S_OK) == S_OK) {
+        D3dLog("d3d11: the device was lost");
+        for (UINT i = 0; i < D3D_REMOVED_EVENTS; i++)
+            if (device->removed_events[i].event)
+                SetEvent(device->removed_events[i].event);
+    }
+    ReleaseSRWLockExclusive(&device->removed_lock);
+    return DXGI_ERROR_DEVICE_REMOVED;
+}
+
 HRESULT D3dCheckResult(D3dDevice *device, VkResult result);
 
 void D3dDefer(D3dDevice *device, UINT64 serial, D3dGarbageType type, UINT64 handle);
@@ -867,7 +886,7 @@ void D3dWaitSerial(D3dDevice *device, UINT64 serial);
 void D3dWaitPresentSerial(D3dDevice *device, UINT64 serial);
 VkCommandBuffer D3dInitCommands(D3dDevice *device);
 void D3dInitDone(D3dDevice *device);
-VkCommandBuffer D3dTakeInitCommands(D3dDevice *device);
+BOOL D3dTakeInitCommands(D3dDevice *device, VkCommandBuffer *out);
 
 /* memory.c. */
 HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size, VkDeviceSize align,
@@ -1218,6 +1237,8 @@ HRESULT D3dCreateView(D3dDevice *device, D3dViewKind kind, ID3D11Resource *resou
                       UINT swizzle, D3dView **out);
 void D3dCtxClearDepthStencilRects(D3dContext *c, ID3D11DepthStencilView *iface, UINT flags, FLOAT depth,
                                   UINT8 stencil, const D3D11_RECT *rects, UINT count);
+BOOL D3dCtxUpdateTexture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_BOX *box, const void *data,
+                         UINT row_pitch, UINT depth_pitch);
 void D3dCtxBlit(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, const RECT *dst_rect, ID3D11Resource *src,
                 UINT src_sub, const RECT *src_rect, BOOL linear);
 void D3dCtxCopyResource(D3dContext *c, ID3D11Resource *dst, ID3D11Resource *src);
@@ -1280,11 +1301,18 @@ HRESULT D3dVideoCreateOutputView(D3dDevice *device, ID3D11Resource *resource,
                                  const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC *desc,
                                  ID3D11VideoProcessorOutputView **out);
 
-/* writes to the kernel debugger log. */
-void D3dLog(const char *format, ...);
-
 /* warp.c: the device for warp on a machine without a gpu. */
 HRESULT D3dCreateSoftwareDevice(UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count, ID3D11Device **device,
                                 D3D_FEATURE_LEVEL *level);
+
+#endif /* !MIME_BUILD_D3D9 */
+
+/* D3D9 queries this IID before using the extended private vtable. Keep the original prefix for older clients. */
+MIME_DEFINE_GUID(IID_IMimeD3D11Device1, 0x29E42F1C, 0x6E21, 0x4980, 0xB5, 0xAD, 0x76, 0xCF, 0x87, 0x50, 0x21, 0x13);
+typedef struct IMimeD3D11Device1Vtbl {
+    IMimeD3D11DeviceVtbl base;
+    BOOL(STDMETHODCALLTYPE *UpdateTexture)(IMimeD3D11Device *iface, ID3D11Resource *dst, UINT sub,
+                                          const D3D11_BOX *box, const void *data, UINT row_pitch, UINT depth_pitch);
+} IMimeD3D11Device1Vtbl;
 
 #endif

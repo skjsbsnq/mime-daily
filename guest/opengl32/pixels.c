@@ -141,6 +141,11 @@ static BOOL integer_format(GLenum format)
 
 GLenum gl_pixel_transfer_error(uint32_t mtl, GLenum format, GLenum type)
 {
+    if (!components(format))
+        return GL_INVALID_ENUM;
+    if (!gl_client_pixel_bytes(format, type) ||
+        (format == GL_DEPTH_STENCIL && type != GL_UNSIGNED_INT_24_8 && type != GL_FLOAT_32_UNSIGNED_INT_24_8_REV))
+        return GL_INVALID_OPERATION;
     BOOL integer = mtl == MTL_RGBA8UI || mtl == MTL_R32UI;
     if (integer != integer_format(format))
         return GL_INVALID_OPERATION;
@@ -150,15 +155,23 @@ GLenum gl_pixel_transfer_error(uint32_t mtl, GLenum format, GLenum type)
     return GL_NO_ERROR;
 }
 
+/* Pixel store alignment can be one byte, including for PBO offsets. */
+typedef uint16_t UnalignedU16 __attribute__((aligned(1), may_alias));
+typedef int16_t UnalignedI16 __attribute__((aligned(1), may_alias));
+typedef uint32_t UnalignedU32 __attribute__((aligned(1), may_alias));
+typedef int32_t UnalignedI32 __attribute__((aligned(1), may_alias));
+typedef float UnalignedFloat __attribute__((aligned(1), may_alias));
+
 static int64_t integer_component(const uint8_t *source, GLenum type, int component)
 {
     switch (type) {
     case GL_BYTE: return ((const int8_t *)source)[component];
     case GL_UNSIGNED_BYTE: return source[component];
-    case GL_SHORT: return ((const int16_t *)source)[component];
-    case GL_UNSIGNED_SHORT: return ((const uint16_t *)source)[component];
-    case GL_INT: return ((const int32_t *)source)[component];
-    default: return ((const uint32_t *)source)[component];
+    case GL_SHORT: return ((const UnalignedI16 *)source)[component];
+    case GL_UNSIGNED_SHORT: return ((const UnalignedU16 *)source)[component];
+    case GL_INT: return ((const UnalignedI32 *)source)[component];
+    case GL_UNSIGNED_INT: return ((const UnalignedU32 *)source)[component];
+    default: return 0;
     }
 }
 
@@ -171,16 +184,17 @@ static void store_integer(uint8_t *destination, GLenum type, int component, int6
     case GL_SHORT: minimum = -32768; maximum = 32767; break;
     case GL_UNSIGNED_SHORT: minimum = 0; maximum = 65535; break;
     case GL_INT: minimum = -2147483647 - 1; maximum = 2147483647; break;
-    default: minimum = 0; maximum = 0xffffffffll; break;
+    case GL_UNSIGNED_INT: minimum = 0; maximum = 0xffffffffll; break;
+    default: return;
     }
     value = value < minimum ? minimum : value > maximum ? maximum : value;
     switch (type) {
     case GL_BYTE: ((int8_t *)destination)[component] = (int8_t)value; break;
     case GL_UNSIGNED_BYTE: destination[component] = (uint8_t)value; break;
-    case GL_SHORT: ((int16_t *)destination)[component] = (int16_t)value; break;
-    case GL_UNSIGNED_SHORT: ((uint16_t *)destination)[component] = (uint16_t)value; break;
-    case GL_INT: ((int32_t *)destination)[component] = (int32_t)value; break;
-    default: ((uint32_t *)destination)[component] = (uint32_t)value; break;
+    case GL_SHORT: ((UnalignedI16 *)destination)[component] = (int16_t)value; break;
+    case GL_UNSIGNED_SHORT: ((UnalignedU16 *)destination)[component] = (uint16_t)value; break;
+    case GL_INT: ((UnalignedI32 *)destination)[component] = (int32_t)value; break;
+    case GL_UNSIGNED_INT: ((UnalignedU32 *)destination)[component] = (uint32_t)value; break;
     }
 }
 
@@ -215,7 +229,7 @@ static void pack_integer(uint32_t mtl, const uint8_t *src, GLenum format, GLenum
     for (uint32_t x = 0; x < width; x++, src += 4, dst += destination_bytes) {
         int64_t value[4] = {0, 0, 0, 1};
         if (mtl == MTL_R32UI)
-            value[0] = *(const uint32_t *)src;
+            value[0] = *(const UnalignedU32 *)src;
         else
             for (int i = 0; i < 4; i++)
                 value[i] = src[i];
@@ -315,19 +329,21 @@ uint32_t gl_client_pixel_bytes(GLenum format, GLenum type)
     switch (type) {
     case GL_UNSIGNED_SHORT_5_6_5:
     case GL_UNSIGNED_SHORT_5_6_5_REV:
+        return format == GL_RGB ? 2 : 0;
     case GL_UNSIGNED_SHORT_4_4_4_4:
     case GL_UNSIGNED_SHORT_4_4_4_4_REV:
     case GL_UNSIGNED_SHORT_5_5_5_1:
     case GL_UNSIGNED_SHORT_1_5_5_5_REV:
-        return 2;
+        return format == GL_RGBA || format == GL_BGRA ? 2 : 0;
     case GL_UNSIGNED_INT_8_8_8_8:
     case GL_UNSIGNED_INT_8_8_8_8_REV:
     case GL_UNSIGNED_INT_10_10_10_2:
     case GL_UNSIGNED_INT_2_10_10_10_REV:
+        return format == GL_RGBA || format == GL_BGRA ? 4 : 0;
     case GL_UNSIGNED_INT_24_8:
-        return 4;
+        return format == GL_DEPTH_STENCIL ? 4 : 0;
     case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
-        return 8;
+        return format == GL_DEPTH_STENCIL ? 8 : 0;
     default:
         break;
     }
@@ -340,8 +356,12 @@ uint32_t gl_client_pixel_bytes(GLenum format, GLenum type)
     case GL_SHORT:
     case GL_HALF_FLOAT:
         return (uint32_t)n * 2;
-    default:
+    case GL_UNSIGNED_INT:
+    case GL_INT:
+    case GL_FLOAT:
         return (uint32_t)n * 4;
+    default:
+        return 0;
     }
 }
 
@@ -358,14 +378,21 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
     float c[4] = {0, 0, 0, 1};
     switch (type) {
     case GL_UNSIGNED_SHORT_5_6_5: {
-        uint16_t v = *(const uint16_t *)p;
+        uint16_t v = *(const UnalignedU16 *)p;
         c[0] = unorm(v >> 11, 5);
         c[1] = unorm((v >> 5) & 63, 6);
         c[2] = unorm(v & 31, 5);
         goto order;
     }
+    case GL_UNSIGNED_SHORT_5_6_5_REV: {
+        uint16_t v = *(const UnalignedU16 *)p;
+        c[0] = unorm(v & 31, 5);
+        c[1] = unorm((v >> 5) & 63, 6);
+        c[2] = unorm(v >> 11, 5);
+        goto order;
+    }
     case GL_UNSIGNED_SHORT_4_4_4_4: {
-        uint16_t v = *(const uint16_t *)p;
+        uint16_t v = *(const UnalignedU16 *)p;
         c[0] = unorm(v >> 12, 4);
         c[1] = unorm((v >> 8) & 15, 4);
         c[2] = unorm((v >> 4) & 15, 4);
@@ -373,7 +400,7 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
         goto order;
     }
     case GL_UNSIGNED_SHORT_4_4_4_4_REV: {
-        uint16_t v = *(const uint16_t *)p;
+        uint16_t v = *(const UnalignedU16 *)p;
         c[0] = unorm(v & 15, 4);
         c[1] = unorm((v >> 4) & 15, 4);
         c[2] = unorm((v >> 8) & 15, 4);
@@ -381,7 +408,7 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
         goto order;
     }
     case GL_UNSIGNED_SHORT_5_5_5_1: {
-        uint16_t v = *(const uint16_t *)p;
+        uint16_t v = *(const UnalignedU16 *)p;
         c[0] = unorm(v >> 11, 5);
         c[1] = unorm((v >> 6) & 31, 5);
         c[2] = unorm((v >> 1) & 31, 5);
@@ -389,7 +416,7 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
         goto order;
     }
     case GL_UNSIGNED_SHORT_1_5_5_5_REV: {
-        uint16_t v = *(const uint16_t *)p;
+        uint16_t v = *(const UnalignedU16 *)p;
         c[0] = unorm(v & 31, 5);
         c[1] = unorm((v >> 5) & 31, 5);
         c[2] = unorm((v >> 10) & 31, 5);
@@ -397,7 +424,7 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
         goto order;
     }
     case GL_UNSIGNED_INT_8_8_8_8: {
-        uint32_t v = *(const uint32_t *)p;
+        uint32_t v = *(const UnalignedU32 *)p;
         c[0] = unorm(v >> 24, 8);
         c[1] = unorm((v >> 16) & 255, 8);
         c[2] = unorm((v >> 8) & 255, 8);
@@ -405,23 +432,35 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
         goto order;
     }
     case GL_UNSIGNED_INT_8_8_8_8_REV: {
-        uint32_t v = *(const uint32_t *)p;
+        uint32_t v = *(const UnalignedU32 *)p;
         c[0] = unorm(v & 255, 8);
         c[1] = unorm((v >> 8) & 255, 8);
         c[2] = unorm((v >> 16) & 255, 8);
         c[3] = unorm(v >> 24, 8);
         goto order;
     }
+    case GL_UNSIGNED_INT_10_10_10_2: {
+        uint32_t v = *(const UnalignedU32 *)p;
+        c[0] = unorm(v >> 22, 10);
+        c[1] = unorm((v >> 12) & 1023, 10);
+        c[2] = unorm((v >> 2) & 1023, 10);
+        c[3] = unorm(v & 3, 2);
+        goto order;
+    }
     case GL_UNSIGNED_INT_2_10_10_10_REV: {
-        uint32_t v = *(const uint32_t *)p;
+        uint32_t v = *(const UnalignedU32 *)p;
         c[0] = unorm(v & 1023, 10);
         c[1] = unorm((v >> 10) & 1023, 10);
         c[2] = unorm((v >> 20) & 1023, 10);
         c[3] = unorm(v >> 30, 2);
         goto order;
     }
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
+        c[0] = *(const UnalignedFloat *)p;
+        c[1] = (float)(*(const UnalignedU32 *)(p + 4) & 255);
+        break;
     case GL_UNSIGNED_INT_24_8: {
-        uint32_t v = *(const uint32_t *)p;
+        uint32_t v = *(const UnalignedU32 *)p;
         c[0] = unorm(v >> 8, 24);
         c[1] = (float)(v & 255);
         break;
@@ -438,22 +477,22 @@ static void decode(GLenum format, GLenum type, const uint8_t *p, float out[4])
                 v[i] = ((const int8_t *)p)[i] / 127.0f;
                 break;
             case GL_UNSIGNED_SHORT:
-                v[i] = ((const uint16_t *)p)[i] / 65535.0f;
+                v[i] = ((const UnalignedU16 *)p)[i] / 65535.0f;
                 break;
             case GL_SHORT:
-                v[i] = ((const int16_t *)p)[i] / 32767.0f;
+                v[i] = ((const UnalignedI16 *)p)[i] / 32767.0f;
                 break;
             case GL_UNSIGNED_INT:
-                v[i] = (float)(((const uint32_t *)p)[i] / 4294967295.0);
+                v[i] = (float)(((const UnalignedU32 *)p)[i] / 4294967295.0);
                 break;
             case GL_INT:
-                v[i] = (float)(((const int32_t *)p)[i] / 2147483647.0);
+                v[i] = (float)(((const UnalignedI32 *)p)[i] / 2147483647.0);
                 break;
             case GL_HALF_FLOAT:
-                v[i] = half_to_float(((const uint16_t *)p)[i]);
+                v[i] = half_to_float(((const UnalignedU16 *)p)[i]);
                 break;
-            default:
-                v[i] = ((const float *)p)[i];
+            case GL_FLOAT:
+                v[i] = ((const UnalignedFloat *)p)[i];
                 break;
             }
         }
@@ -502,7 +541,7 @@ order:
 
 static uint8_t to8(float v)
 {
-    v = v < 0 ? 0 : v > 1 ? 1 : v;
+    v = !(v > 0) ? 0 : v > 1 ? 1 : v;
     return (uint8_t)(v * 255.0f + 0.5f);
 }
 
@@ -638,6 +677,22 @@ static void decode_texel(uint32_t f, const uint8_t *s, float c[4])
     }
 }
 
+static uint32_t pack_unorm(float v, unsigned bits)
+{
+    uint32_t max = (1u << bits) - 1;
+    return !(v > 0) ? 0 : v >= 1 ? max : (uint32_t)((double)v * max + 0.5);
+}
+
+/* Component order comes from format. REV puts the first field in the low bits. */
+static uint32_t pack_color(const float v[4], unsigned r, unsigned g, unsigned b, unsigned a, BOOL rev)
+{
+    uint32_t x = pack_unorm(v[0], r), y = pack_unorm(v[1], g), z = pack_unorm(v[2], b);
+    uint32_t w = a ? pack_unorm(v[3], a) : 0;
+    if (rev)
+        return x | y << r | z << (r + g) | w << (r + g + b);
+    return x << (g + b + a) | y << (b + a) | z << a | w;
+}
+
 /* writes rgba floats as one client pixel. */
 static void encode_client(GLenum format, GLenum type, const float c[4], uint8_t *p)
 {
@@ -672,17 +727,42 @@ static void encode_client(GLenum format, GLenum type, const float c[4], uint8_t 
         break;
     }
     if (type == GL_UNSIGNED_INT_8_8_8_8_REV) {
-        *(uint32_t *)p = to8(v[0]) | (uint32_t)to8(v[1]) << 8 | (uint32_t)to8(v[2]) << 16 | (uint32_t)to8(v[3]) << 24;
+        *(UnalignedU32 *)p = to8(v[0]) | (uint32_t)to8(v[1]) << 8 | (uint32_t)to8(v[2]) << 16 | (uint32_t)to8(v[3]) << 24;
         return;
     }
     if (type == GL_UNSIGNED_INT_8_8_8_8) {
-        *(uint32_t *)p = to8(v[3]) | (uint32_t)to8(v[2]) << 8 | (uint32_t)to8(v[1]) << 16 | (uint32_t)to8(v[0]) << 24;
+        *(UnalignedU32 *)p = to8(v[3]) | (uint32_t)to8(v[2]) << 8 | (uint32_t)to8(v[1]) << 16 | (uint32_t)to8(v[0]) << 24;
         return;
     }
-    if (type == GL_UNSIGNED_SHORT_5_6_5) {
-        *(uint16_t *)p = (uint16_t)((uint32_t)(v[0] * 31 + 0.5f) << 11 | (uint32_t)(v[1] * 63 + 0.5f) << 5 |
-                                    (uint32_t)(v[2] * 31 + 0.5f));
+    switch (type) {
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_5_6_5_REV:
+        *(UnalignedU16 *)p = (uint16_t)pack_color(v, 5, 6, 5, 0, type == GL_UNSIGNED_SHORT_5_6_5_REV);
         return;
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_4_4_4_4_REV:
+        *(UnalignedU16 *)p = (uint16_t)pack_color(v, 4, 4, 4, 4, type == GL_UNSIGNED_SHORT_4_4_4_4_REV);
+        return;
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+    case GL_UNSIGNED_SHORT_1_5_5_5_REV:
+        *(UnalignedU16 *)p = (uint16_t)pack_color(v, 5, 5, 5, 1, type == GL_UNSIGNED_SHORT_1_5_5_5_REV);
+        return;
+    case GL_UNSIGNED_INT_10_10_10_2:
+    case GL_UNSIGNED_INT_2_10_10_10_REV:
+        *(UnalignedU32 *)p = pack_color(v, 10, 10, 10, 2, type == GL_UNSIGNED_INT_2_10_10_10_REV);
+        return;
+    case GL_UNSIGNED_INT_24_8:
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: {
+        /* Depth is normalized. The stencil component is already an integer. */
+        uint32_t stencil = !(v[1] > 0) ? 0 : v[1] >= 255 ? 255 : (uint32_t)v[1];
+        if (type == GL_UNSIGNED_INT_24_8)
+            *(UnalignedU32 *)p = (pack_unorm(v[0], 24) << 8) | stencil;
+        else {
+            *(UnalignedFloat *)p = v[0];
+            *(UnalignedU32 *)(p + 4) = stencil;
+        }
+        return;
+    }
     }
     for (int i = 0; i < n; i++) {
         switch (type) {
@@ -693,22 +773,22 @@ static void encode_client(GLenum format, GLenum type, const float c[4], uint8_t 
             ((int8_t *)p)[i] = (int8_t)(v[i] * 127.0f);
             break;
         case GL_UNSIGNED_SHORT:
-            ((uint16_t *)p)[i] = to16(v[i]);
+            ((UnalignedU16 *)p)[i] = to16(v[i]);
             break;
         case GL_SHORT:
-            ((int16_t *)p)[i] = (int16_t)(v[i] * 32767.0f);
+            ((UnalignedI16 *)p)[i] = (int16_t)(v[i] * 32767.0f);
             break;
         case GL_UNSIGNED_INT:
-            ((uint32_t *)p)[i] = (uint32_t)((double)(v[i] < 0 ? 0 : v[i] > 1 ? 1 : v[i]) * 4294967295.0);
+            ((UnalignedU32 *)p)[i] = (uint32_t)((double)(v[i] < 0 ? 0 : v[i] > 1 ? 1 : v[i]) * 4294967295.0);
             break;
         case GL_INT:
-            ((int32_t *)p)[i] = (int32_t)((double)v[i] * 2147483647.0);
+            ((UnalignedI32 *)p)[i] = (int32_t)((double)v[i] * 2147483647.0);
             break;
         case GL_HALF_FLOAT:
-            ((uint16_t *)p)[i] = float_to_half(v[i]);
+            ((UnalignedU16 *)p)[i] = float_to_half(v[i]);
             break;
-        default:
-            ((float *)p)[i] = v[i];
+        case GL_FLOAT:
+            ((UnalignedFloat *)p)[i] = v[i];
             break;
         }
     }
@@ -716,7 +796,20 @@ static void encode_client(GLenum format, GLenum type, const float c[4], uint8_t 
 
 /* ---------------------------------------------------------------- rows */
 
-void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width)
+/* Intrinsic luminance-alpha stores red and alpha in RG8, even for an RG source. */
+void gl_unpack_row_la(uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width)
+{
+    uint32_t sb = gl_client_pixel_bytes(format, type);
+    for (uint32_t x = 0; x < width; x++, src += sb, dst += 2) {
+        float c[4];
+        decode(format, type, src, c);
+        dst[0] = to8(c[0]);
+        dst[1] = to8(c[3]);
+    }
+}
+
+void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type,
+                   const uint8_t *src, uint32_t width)
 {
     GlPixelOp op = gl_pixel_op(dst_format, format, type);
     if (op != PIXEL_CONVERT) {
@@ -772,8 +865,14 @@ void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum 
     if (format == GL_STENCIL_INDEX) {
         /* stencil values go out as integers, not normalized. */
         for (uint32_t x = 0; x < width; x++, src += sb, dst += db) {
-            if (type == GL_FLOAT)
-                *(float *)dst = src[0];
+            if (type == GL_FLOAT) {
+                float value = (float)src[0];
+                memcpy(dst, &value, sizeof(value));
+            }
+            else if (type == GL_HALF_FLOAT) {
+                uint16_t value = float_to_half((float)src[0]);
+                memcpy(dst, &value, sizeof(value));
+            }
             else
                 store_integer(dst, type, 0, src[0]);
         }

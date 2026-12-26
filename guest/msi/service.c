@@ -1138,7 +1138,7 @@ static BOOL has_rows(MIME_MSI_PACKAGE *package, PCWSTR name, UINT *error)
     return !*error && table && table->Rows;
 }
 
-/* the actions that create, configure and start services wait for the files, those that stop and delete do not. */
+/* Create, configure and start at their script positions. Stop and delete run immediately. */
 UINT MimeMsiServiceAction(MIME_MSI_PACKAGE *package, PCWSTR action)
 {
     static const struct {
@@ -1164,7 +1164,7 @@ UINT MimeMsiServiceAction(MIME_MSI_PACKAGE *package, PCWSTR action)
         if (!package->TransactionActive || (package->Options & MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE))
             return ERROR_FUNCTION_NOT_CALLED;
         if (actions[i].Run)
-            return MimeMsiQueueAction(package, run_queued, actions[i].Run);
+            return MimeMsiQueueAction(package, MIME_MSI_SCRIPT_SERVICE, run_queued, actions[i].Run);
         return control_services(package, actions[i].Kind);
     }
     return UINT32_MAX;

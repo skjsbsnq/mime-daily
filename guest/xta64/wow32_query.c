@@ -13,6 +13,7 @@
 enum {
     ProcessExceptionPort = 8,
     ProcessDeviceMap = 23,
+    ProcessCommandLineInformation = 60,
     ThreadSetTlsArrayAddress = 15,
     ThreadGroupInformation = 30,
     ThreadNameInformation = 38,
@@ -115,6 +116,19 @@ static void narrow_string(const UNICODE_STRING *in, PVOID out)
  */
 typedef NTSTATUS (*STRING_QUERY)(HANDLE handle, ULONG klass, PVOID info, ULONG length, PULONG returned);
 
+/* Keep the faulting copies in a call covered by the caller's SEH scope, even at -O3. */
+static __declspec(noinline) NTSTATUS query_string_into32(STRING_QUERY query, const ULONG *a, PVOID native, ULONG length)
+{
+    ULONG needed = 0;
+    NTSTATUS status = query(handle32(a[0]), a[1], native, length + 8, &needed);
+    if (NT_SUCCESS(status) && length < sizeof(MIME_STRING32))
+        status = STATUS_INFO_LENGTH_MISMATCH;
+    if (NT_SUCCESS(status))
+        narrow_string(native, pointer32(a[2]));
+    store32(a[4], needed > 8 ? needed - 8 : needed);
+    return status;
+}
+
 static NTSTATUS query_string32(STRING_QUERY query, const ULONG *a)
 {
     ULONG length = a[3];
@@ -123,14 +137,12 @@ static NTSTATUS query_string32(STRING_QUERY query, const ULONG *a)
     PVOID native = Mx32Scratch((SIZE_T)length + 8);
     if (!native)
         return STATUS_NO_MEMORY;
-    ULONG needed = 0;
-    NTSTATUS status = query(handle32(a[0]), a[1], native, length + 8, &needed);
-    if (NT_SUCCESS(status) && length < sizeof(MIME_STRING32))
-        status = STATUS_INFO_LENGTH_MISMATCH;
-    if (NT_SUCCESS(status))
-        narrow_string(native, pointer32(a[2]));
-    store32(a[4], needed > 8 ? needed - 8 : needed);
-    Mx32FreeScratch(native);
+    NTSTATUS status;
+    __try {
+        status = query_string_into32(query, a, native, length);
+    } __finally {
+        Mx32FreeScratch(native);
+    }
     return status;
 }
 
@@ -151,13 +163,29 @@ static NTSTATUS query_object_string(HANDLE handle, ULONG klass, PVOID info, ULON
 
 /* ------------------------------------------------------------ processes */
 
+/* Publish the handle last, so a fault on ReturnLength cannot leave a closed handle in out. */
+static __declspec(noinline) void deliver_debug_object(PULONG out, ULONG returned, HANDLE object)
+{
+    store32(returned, sizeof(ULONG));
+    *out = (ULONG)(ULONG_PTR)object;
+}
+
 NTSTATUS Mx32QueryInformationProcess(const ULONG *a)
 {
     HANDLE process = handle32(a[0]);
     ULONG klass = a[1], length = a[3];
     PULONG out = pointer32(a[2]);
     NTSTATUS status;
-    /* the return length is checked first, as the native service does. */
+    /* Native queries probe the nonempty output before ReturnLength. For these conversions
+     * the kernel sees only our aligned local buffer, never the address supplied by the caller. */
+    if (klass == ProcessBasicInformation || klass == ProcessDebugPort || klass == ProcessDebugObjectHandle ||
+        klass == ProcessCommandLineInformation) {
+        if (length && (a[2] & 3))
+            return STATUS_DATATYPE_MISALIGNMENT;
+        if ((length && (ULONG64)a[2] + length > Mx32AddressLimit()) ||
+            (a[4] && (ULONG64)a[4] + sizeof(ULONG) > Mx32AddressLimit()))
+            return STATUS_ACCESS_VIOLATION;
+    }
     if (a[4] & 3)
         return STATUS_DATATYPE_MISALIGNMENT;
     switch (klass) {
@@ -166,14 +194,22 @@ NTSTATUS Mx32QueryInformationProcess(const ULONG *a)
         BOOLEAN extended = length == 32;
         if (length != 24 && !extended)
             return STATUS_INFO_LENGTH_MISMATCH;
-        PROCESS_BASIC_INFORMATION info;
-        status = NtQueryInformationProcess(process, klass, &info, sizeof(info), nullptr);
+        struct {
+            SIZE_T Size;
+            PROCESS_BASIC_INFORMATION BasicInfo;
+            ULONG Flags;
+        } ext = {.Size = sizeof(ext)};
+        if (extended)
+            status = NtQueryInformationProcess(process, klass, &ext, sizeof(ext), nullptr);
+        else
+            status = NtQueryInformationProcess(process, klass, &ext.BasicInfo, sizeof(ext.BasicInfo), nullptr);
         if (!NT_SUCCESS(status))
             return status;
+        PROCESS_BASIC_INFORMATION info = ext.BasicInfo;
         ULONG peb32 = peb32_of(process, info.UniqueProcessId);
         if (extended) {
             out[0] = 32;
-            out[7] = (peb32 ? 0x2u : 0u) | (info.ExitStatus != STATUS_PENDING ? 0x4u : 0u);
+            out[7] = ext.Flags;
             out++;
         }
         out[0] = (ULONG)info.ExitStatus;
@@ -197,13 +233,24 @@ NTSTATUS Mx32QueryInformationProcess(const ULONG *a)
         return status;
     }
     case ProcessDebugObjectHandle: {
+        if (length != sizeof(ULONG)) {
+            store32(a[4], sizeof(ULONG));
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        ULONG returned = a[4];
         HANDLE object = nullptr;
         status = NtQueryInformationProcess(process, klass, &object, sizeof(object), nullptr);
-        if (length != sizeof(ULONG))
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        else if (NT_SUCCESS(status) || status == STATUS_PORT_NOT_SET)
-            out[0] = (ULONG)(ULONG_PTR)object;
-        store32(a[4], sizeof(ULONG));
+        if (NT_SUCCESS(status) || status == STATUS_PORT_NOT_SET) {
+            __try {
+                deliver_debug_object(out, returned, object);
+                object = nullptr;
+            } __finally {
+                if (object)
+                    NtClose(object);
+            }
+        } else {
+            store32(returned, sizeof(ULONG));
+        }
         return status;
     }
     case ProcessWow64Information:
@@ -259,6 +306,7 @@ NTSTATUS Mx32QueryInformationProcess(const ULONG *a)
     }
     case ProcessImageFileName:
     case ProcessImageFileNameWin32:
+    case ProcessCommandLineInformation:
         return query_string32(query_process_string, a);
     default:
         if (!listed(process_same, sizeof(process_same), klass))

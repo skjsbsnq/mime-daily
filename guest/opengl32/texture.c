@@ -5,6 +5,8 @@
  */
 #include "opengl32.h"
 
+void gl_unpack_row_la(uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width);
+
 /* unit slots by target. */
 enum { SLOT_2D, SLOT_CUBE, SLOT_3D, SLOT_2D_ARRAY, SLOT_RECT, SLOT_1D, SLOT_2D_MS, SLOT_1D_ARRAY, SLOT_CUBE_ARRAY, SLOT_BUFFER, SLOT_COUNT };
 
@@ -838,8 +840,10 @@ static void upload_pixels(GlContext *ctx, GlTexture *t, GLint level,
   uint32_t row = (compressed ? (w + 3) / 4 : w) * bpp;
   uint32_t rows = compressed ? (h + 3) / 4 : h;
   uint64_t image = (uint64_t)row * rows;
-  GlPixelOp op = compressed ? PIXEL_COPY :
-                 gl_pixel_op(t->mtl_format, format, type);
+  BOOL la = t->swizzle == SWIZZLE(SW_R, SW_R, SW_R, SW_G);
+  GlPixelOp op = compressed ? PIXEL_COPY : gl_pixel_op(t->mtl_format, format, type);
+  if (la && !compressed)
+    op = format == GL_LUMINANCE_ALPHA && type == GL_UNSIGNED_BYTE ? PIXEL_COPY : PIXEL_CONVERT;
 
   gl_device_lock();
   outside_pass(ctx);
@@ -881,6 +885,8 @@ static void upload_pixels(GlContext *ctx, GlTexture *t, GLint level,
           const uint8_t *at = src->ptr + k * src->image + r * src->stride;
           if (op != PIXEL_CONVERT)
             gl_copy_bytes(dst, at, row, op, TRUE);
+          else if (la)
+            gl_unpack_row_la(dst, format, type, at, w);
           else
             gl_unpack_row(t->mtl_format, dst, format, type, at, w);
         }
@@ -1307,22 +1313,21 @@ GLAPI void APIENTRY glCopyTexSubImage2D(GLenum target, GLint level, GLint dx, GL
 static void tex_parameter(GlContext *ctx, GlTexture *t, GLenum pname, const GLfloat *v)
 {
     GlSamplerState *s = &t->sampler;
-    GLenum e = (GLenum)v[0];
     switch (pname) {
     case GL_TEXTURE_MIN_FILTER:
-        s->min_filter = e;
+        s->min_filter = (GLenum)v[0];
         break;
     case GL_TEXTURE_MAG_FILTER:
-        s->mag_filter = e;
+        s->mag_filter = (GLenum)v[0];
         break;
     case GL_TEXTURE_WRAP_S:
-        s->wrap_s = e;
+        s->wrap_s = (GLenum)v[0];
         break;
     case GL_TEXTURE_WRAP_T:
-        s->wrap_t = e;
+        s->wrap_t = (GLenum)v[0];
         break;
     case GL_TEXTURE_WRAP_R:
-        s->wrap_r = e;
+        s->wrap_r = (GLenum)v[0];
         break;
     case GL_TEXTURE_MIN_LOD:
         s->min_lod = v[0];
@@ -1340,10 +1345,10 @@ static void tex_parameter(GlContext *ctx, GlTexture *t, GLenum pname, const GLfl
         t->max_level = (GLint)v[0];
         break;
     case GL_TEXTURE_COMPARE_MODE:
-        s->compare_mode = e;
+        s->compare_mode = (GLenum)v[0];
         break;
     case GL_TEXTURE_COMPARE_FUNC:
-        s->compare_func = e;
+        s->compare_func = (GLenum)v[0];
         break;
     case GL_TEXTURE_MAX_ANISOTROPY_EXT:
         s->max_anisotropy = v[0];
@@ -1432,6 +1437,36 @@ GLAPI void APIENTRY glTexParameteriv(GLenum target, GLenum pname, const GLint *p
     glTexParameterfv(target, pname, v);
 }
 
+static GLint sampler_integer(double value)
+{
+    if (value != value)
+        return 0;
+    if (value >= INT32_MAX)
+        return INT32_MAX;
+    if (value <= INT32_MIN)
+        return INT32_MIN;
+    return (GLint)(value + (value < 0 ? -0.5 : 0.5));
+}
+
+static int texture_sampler_value(const GlSamplerState *s, GLenum pname, GLfloat *v)
+{
+    switch (pname) {
+    case GL_TEXTURE_MIN_FILTER: v[0] = (GLfloat)s->min_filter; return 1;
+    case GL_TEXTURE_MAG_FILTER: v[0] = (GLfloat)s->mag_filter; return 1;
+    case GL_TEXTURE_WRAP_S: v[0] = (GLfloat)s->wrap_s; return 1;
+    case GL_TEXTURE_WRAP_T: v[0] = (GLfloat)s->wrap_t; return 1;
+    case GL_TEXTURE_WRAP_R: v[0] = (GLfloat)s->wrap_r; return 1;
+    case GL_TEXTURE_MIN_LOD: v[0] = s->min_lod; return 1;
+    case GL_TEXTURE_MAX_LOD: v[0] = s->max_lod; return 1;
+    case GL_TEXTURE_LOD_BIAS: v[0] = s->lod_bias; return 1;
+    case GL_TEXTURE_COMPARE_MODE: v[0] = (GLfloat)(s->compare_mode ? s->compare_mode : GL_NONE); return 1;
+    case GL_TEXTURE_COMPARE_FUNC: v[0] = (GLfloat)s->compare_func; return 1;
+    case GL_TEXTURE_MAX_ANISOTROPY: v[0] = s->max_anisotropy; return 1;
+    case GL_TEXTURE_BORDER_COLOR: memcpy(v, s->border, sizeof(s->border)); return 4;
+    default: return 0;
+    }
+}
+
 GLAPI void APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *params)
 {
     GL_CONTEXT_OR_RETURN();
@@ -1453,47 +1488,37 @@ GLAPI void APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *para
         for (int i = 0; i < 4; i++)
             params[i] = (GLint)t->component_swizzle[i];
         break;
-    case GL_TEXTURE_MIN_FILTER:
-        *params = (GLint)t->sampler.min_filter;
-        break;
-    case GL_TEXTURE_MAG_FILTER:
-        *params = (GLint)t->sampler.mag_filter;
-        break;
-    case GL_TEXTURE_WRAP_S:
-        *params = (GLint)t->sampler.wrap_s;
-        break;
-    case GL_TEXTURE_WRAP_T:
-        *params = (GLint)t->sampler.wrap_t;
-        break;
-    case GL_TEXTURE_WRAP_R:
-        *params = (GLint)t->sampler.wrap_r;
-        break;
     case GL_TEXTURE_BASE_LEVEL:
         *params = t->base_level;
         break;
     case GL_TEXTURE_MAX_LEVEL:
         *params = t->max_level;
         break;
-    case GL_TEXTURE_COMPARE_MODE:
-        *params = (GLint)t->sampler.compare_mode;
-        break;
-    case GL_TEXTURE_COMPARE_FUNC:
-        *params = (GLint)t->sampler.compare_func;
-        break;
-    case GL_TEXTURE_IMMUTABLE_FORMAT:
-        *params = 0;
-        break;
     case GL_GENERATE_MIPMAP:
         *params = t->generate_mipmap;
         break;
-    default:
-        *params = 0;
+    default: {
+        GLfloat v[4] = {};
+        int count = texture_sampler_value(&t->sampler, pname, v);
+        if (!count)
+            *params = 0;
+        for (int i = 0; i < count; i++)
+            params[i] = sampler_integer(pname == GL_TEXTURE_BORDER_COLOR ? v[i] * 2147483647.0 : v[i]);
         break;
+    }
     }
 }
 
 GLAPI void APIENTRY glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params)
 {
+    GL_CONTEXT_OR_RETURN();
+    GlTexture *t = bound(ctx, target);
+    GLfloat f[4];
+    int values = t ? texture_sampler_value(&t->sampler, pname, f) : 0;
+    if (values) {
+        memcpy(params, f, (SIZE_T)values * sizeof(*f));
+        return;
+    }
     GLint v[4] = {};
     glGetTexParameteriv(target, pname, v);
     int count = pname == GL_TEXTURE_SWIZZLE_RGBA ? 4 : 1;
@@ -2439,7 +2464,7 @@ GLAPI void APIENTRY glGetTexParameterIiv(GLenum target, GLenum pname, GLint *par
     GlTexture *t = bound(ctx, target);
     if (t && pname == GL_TEXTURE_BORDER_COLOR) {
         for (int i = 0; i < 4; i++)
-            params[i] = (GLint)t->sampler.border[i];
+            params[i] = sampler_integer(t->sampler.border[i]);
         return;
     }
     glGetTexParameteriv(target, pname, params);
@@ -2451,7 +2476,8 @@ GLAPI void APIENTRY glGetTexParameterIuiv(GLenum target, GLenum pname, GLuint *p
     GlTexture *t = bound(ctx, target);
     if (t && pname == GL_TEXTURE_BORDER_COLOR) {
         for (int i = 0; i < 4; i++)
-            params[i] = (GLuint)t->sampler.border[i];
+            params[i] = !(t->sampler.border[i] > 0) ? 0 :
+                        (double)t->sampler.border[i] >= UINT32_MAX ? UINT32_MAX : (GLuint)t->sampler.border[i];
         return;
     }
     GLint v[4] = {};

@@ -24,7 +24,7 @@ void gl_device_unlock(void)
   gl_unlock(&GlDev.lock);
 }
 
-static void heap_add_range(uint32_t block, uint64_t offset, uint64_t size);
+static void heap_add_block(uint32_t block, uint64_t offset, uint64_t size);
 
 BOOL gl_host_has(uint64_t features)
 {
@@ -55,7 +55,7 @@ BOOL gl_device_open(void)
             GlDev.block_size[0] = size;
             GlDev.block_count = 1;
             if (size > HEAP0_OFFSET)
-              heap_add_range(0, HEAP0_OFFSET, size - HEAP0_OFFSET);
+              heap_add_block(0, HEAP0_OFFSET, size - HEAP0_OFFSET);
             GlDev.open = TRUE;
         }
     }
@@ -312,81 +312,208 @@ typedef struct Range {
     uint64_t fence; /* free once the gpu passed it. */
 } Range;
 
-static Range *g_ranges;
-static uint32_t g_range_count, g_range_cap;
-static Range *g_retired;
-static uint32_t g_retired_count, g_retired_cap;
+/* A heap block is partitioned into live, retired, binned and free ranges.
+ * Reserve space for every part before splitting or adding a block, so a free
+ * never has to wait for a fence in the batch still being recorded. */
+#define INITIAL_RANGES 64u
+static Range g_initial[2 * INITIAL_RANGES];
+static Range *g_ranges = g_initial;
+static uint32_t g_range_count, g_parts;
 
-static BOOL push_range(Range **list, uint32_t *count, uint32_t *cap, Range r)
+/* Retirement order need not be fence order while a batch is open. */
+static struct {
+    Range *items;
+    uint32_t head, count, cap;
+} g_retired = {.items = g_initial + INITIAL_RANGES, .cap = INITIAL_RANGES};
+
+static Range *retired(uint32_t i)
 {
-  if (*count == *cap) {
-    uint32_t n = *cap ? *cap * 2 : 64;
-    Range *l = gl_realloc(*list, n * sizeof(Range));
-    if (!l)
-      return FALSE;
-    *list = l;
-    *cap = n;
-  }
-  (*list)[(*count)++] = r;
-  return TRUE;
+    return &g_retired.items[(g_retired.head + i) & (g_retired.cap - 1)];
+}
+
+static void *alloc_array(uint32_t count, SIZE_T stride)
+{
+    if (count > (SIZE_T)-1 / stride)
+        return nullptr;
+    return gl_alloc((SIZE_T)count * stride);
+}
+
+static BOOL reserve_range(void)
+{
+    if (g_parts < g_retired.cap)
+        return TRUE;
+    if (g_retired.cap > UINT32_MAX / 2)
+        return FALSE;
+    uint32_t cap = g_retired.cap * 2;
+    Range *ranges = alloc_array(cap, 2 * sizeof(Range));
+    if (!ranges)
+        return FALSE;
+    memcpy(ranges, g_ranges, g_range_count * sizeof(Range));
+    for (uint32_t i = 0; i < g_retired.count; i++)
+        ranges[cap + i] = *retired(i);
+    if (g_ranges != g_initial)
+        gl_free(g_ranges);
+    g_ranges = ranges;
+    g_retired.items = ranges + cap;
+    g_retired.cap = cap;
+    g_retired.head = 0;
+    return TRUE;
+}
+
+#define BIN_STEP 256u
+#define BINS 64
+typedef struct RangeBin {
+    Range *items;
+    uint32_t count, cap;
+} RangeBin;
+static RangeBin g_bins[BINS];
+
+static BOOL push_bin(RangeBin *bin, Range r)
+{
+    if (bin->count == bin->cap) {
+        if (bin->cap > UINT32_MAX / 2)
+            return FALSE;
+        uint32_t cap = bin->cap ? bin->cap * 2 : 64;
+        /* gl_realloc frees the old allocation even on failure. */
+        Range *items = alloc_array(cap, sizeof(Range));
+        if (!items)
+            return FALSE;
+        if (bin->count)
+            memcpy(items, bin->items, bin->count * sizeof(Range));
+        gl_free(bin->items);
+        bin->items = items;
+        bin->cap = cap;
+    }
+    bin->items[bin->count++] = r;
+    return TRUE;
+}
+
+static BOOL before(const Range *r, uint32_t block, uint64_t offset)
+{
+    return r->block < block || (r->block == block && r->offset < offset);
 }
 
 /* keeps free ranges sorted by block and offset, merged with their neighbors. */
 static void heap_add_range(uint32_t block, uint64_t offset, uint64_t size)
 {
-    uint32_t i = 0;
-    while (i < g_range_count && (g_ranges[i].block < block || (g_ranges[i].block == block && g_ranges[i].offset < offset)))
-        i++;
-    if (i > 0 && g_ranges[i - 1].block == block && g_ranges[i - 1].offset + g_ranges[i - 1].size == offset) {
-        g_ranges[i - 1].size += size;
-        if (i < g_range_count && g_ranges[i].block == block && offset + size == g_ranges[i].offset) {
-            g_ranges[i - 1].size += g_ranges[i].size;
-            memmove(&g_ranges[i], &g_ranges[i + 1], (g_range_count - i - 1) * sizeof(Range));
+    uint32_t i = 0, end = g_range_count;
+    while (i < end) {
+        uint32_t mid = i + (end - i) / 2;
+        if (before(&g_ranges[mid], block, offset))
+            i = mid + 1;
+        else
+            end = mid;
+    }
+
+    Range *next = i < g_range_count ? &g_ranges[i] : nullptr;
+    Range *last = i ? &g_ranges[i - 1] : nullptr;
+    BOOL joins_next = next && next->block == block && offset + size == next->offset;
+    if (last && last->block == block && last->offset + last->size == offset) {
+        last->size += size;
+        g_parts--;
+        if (joins_next) {
+            last->size += next->size;
+            g_parts--;
+            memmove(next, next + 1, (g_range_count - i - 1) * sizeof(Range));
             g_range_count--;
         }
         return;
     }
-    if (i < g_range_count && g_ranges[i].block == block && offset + size == g_ranges[i].offset) {
-        g_ranges[i].offset = offset;
-        g_ranges[i].size += size;
+    if (joins_next) {
+        next->offset = offset;
+        next->size += size;
+        g_parts--;
         return;
     }
-    if (!push_range(&g_ranges, &g_range_count, &g_range_cap, (Range){0}))
-      return;
-    memmove(&g_ranges[i + 1], &g_ranges[i], (g_range_count - 1 - i) * sizeof(Range));
+
+    memmove(&g_ranges[i + 1], &g_ranges[i], (g_range_count - i) * sizeof(Range));
     g_ranges[i] = (Range){block, offset, size, 0};
+    g_range_count++;
+}
+
+static void heap_add_block(uint32_t block, uint64_t offset, uint64_t size)
+{
+    g_parts++;
+    heap_add_range(block, offset, size);
+}
+
+static void give(Range r)
+{
+    uint64_t bin = r.size / BIN_STEP - 1;
+    if (bin >= BINS || !push_bin(&g_bins[bin], r))
+        heap_add_range(r.block, r.offset, r.size);
+}
+
+static void empty_bins(void)
+{
+    for (uint32_t i = 0; i < BINS; i++) {
+        while (g_bins[i].count) {
+            Range *r = &g_bins[i].items[--g_bins[i].count];
+            heap_add_range(r->block, r->offset, r->size);
+        }
+    }
 }
 
 static void reclaim(void)
 {
-    for (uint32_t i = 0; i < g_retired_count;) {
-        if (gl_fence_done(g_retired[i].fence)) {
-            heap_add_range(g_retired[i].block, g_retired[i].offset, g_retired[i].size);
-            g_retired[i] = g_retired[--g_retired_count];
-        } else {
-            i++;
-        }
+    while (g_retired.count && gl_fence_done(retired(0)->fence)) {
+        give(*retired(0));
+        g_retired.head = (g_retired.head + 1) & (g_retired.cap - 1);
+        g_retired.count--;
     }
 }
 
-static BOOL take(uint64_t size, GlMem *mem)
+/* An open batch can hold back older ranges that were freed after its own. */
+static void reclaim_all(void)
+{
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < g_retired.count; i++) {
+        Range r = *retired(i);
+        if (gl_fence_done(r.fence))
+            give(r);
+        else
+            *retired(keep++) = r;
+    }
+    g_retired.count = keep;
+}
+
+static BOOL first_fit(uint64_t size, GlMem *mem)
 {
     for (uint32_t i = 0; i < g_range_count; i++) {
-        if (g_ranges[i].size >= size) {
-            mem->block = g_ranges[i].block;
-            mem->offset = g_ranges[i].offset;
-            mem->ptr = GlDev.block_base[mem->block] + mem->offset;
-            mem->size = size;
-            g_ranges[i].offset += size;
-            g_ranges[i].size -= size;
-            if (!g_ranges[i].size) {
-                memmove(&g_ranges[i], &g_ranges[i + 1], (g_range_count - i - 1) * sizeof(Range));
-                g_range_count--;
-            }
-            return TRUE;
+        Range *r = &g_ranges[i];
+        if (r->size < size)
+            continue;
+        if (r->size != size) {
+            if (!reserve_range())
+                continue;
+            r = &g_ranges[i];
+            g_parts++;
         }
+        *mem = (GlMem){.block = r->block, .offset = r->offset};
+        r->offset += size;
+        r->size -= size;
+        if (!r->size) {
+            memmove(r, r + 1, (g_range_count - i - 1) * sizeof(Range));
+            g_range_count--;
+        }
+        return TRUE;
     }
     return FALSE;
+}
+
+/* size is a multiple of BIN_STEP. */
+static BOOL take(uint64_t size, GlMem *mem)
+{
+    uint64_t bin = size / BIN_STEP - 1;
+    if (bin < BINS && g_bins[bin].count) {
+        const Range *r = &g_bins[bin].items[--g_bins[bin].count];
+        *mem = (GlMem){.block = r->block, .offset = r->offset};
+    } else if (!first_fit(size, mem)) {
+        return FALSE;
+    }
+    mem->ptr = GlDev.block_base[mem->block] + mem->offset;
+    mem->size = size;
+    return TRUE;
 }
 
 static BOOL grow(uint64_t size)
@@ -394,7 +521,7 @@ static BOOL grow(uint64_t size)
     uint64_t min_block = 16u << 20;
     while (min_block < size)
         min_block <<= 1;
-    if (min_block > MIME_GPU_MAX_BLOCK_SIZE)
+    if (min_block > MIME_GPU_MAX_BLOCK_SIZE || !reserve_range())
         return FALSE;
     uint32_t shift = GlDev.block_count / 4;
     if (shift > 5)
@@ -412,7 +539,7 @@ static BOOL grow(uint64_t size)
             GlDev.block_size[index] = block;
             if (index >= GlDev.block_count)
                 GlDev.block_count = index + 1;
-            heap_add_range(index, 0, block);
+            heap_add_block(index, 0, block);
             return TRUE;
         }
     }
@@ -505,15 +632,18 @@ BOOL gl_heap_alloc(uint64_t size, GlMem *mem)
     gl_device_lock();
     reclaim();
     BOOL ok = take(size, mem);
-    if (!ok && g_array_bytes) {
-      trim_arrays();
-      ok = take(size, mem);
+    if (!ok) {
+        trim_arrays();
+        reclaim_all();
+        empty_bins();
+        ok = take(size, mem);
     }
-    if (!ok && g_retired_count) {
-      /* A nested allocation can belong to an unfinished draw. */
-      gl_wait(GlDev.lock.Depth == 1 ? gl_fence() : GlDev.fence);
-      reclaim();
-      ok = take(size, mem);
+    if (!ok && g_retired.count) {
+        /* A nested allocation can belong to an unfinished draw. */
+        gl_wait(GlDev.lock.Depth == 1 ? gl_fence() : GlDev.fence);
+        reclaim_all();
+        empty_bins();
+        ok = take(size, mem);
     }
     if (!ok && grow(size))
         ok = take(size, mem);
@@ -527,10 +657,11 @@ void gl_heap_free(GlMem *mem, uint64_t fence)
         return;
     gl_device_lock();
     uint64_t size = (mem->size + 255) & ~255ull;
+    Range r = {mem->block, mem->offset, size, fence};
     if (gl_fence_done(fence))
-        heap_add_range(mem->block, mem->offset, size);
+        give(r);
     else
-        push_range(&g_retired, &g_retired_count, &g_retired_cap, (Range){mem->block, mem->offset, size, fence});
+        *retired(g_retired.count++) = r;
     gl_device_unlock();
     memset(mem, 0, sizeof(*mem));
 }
@@ -545,9 +676,18 @@ typedef struct CacheEntry {
     void *key;
 } CacheEntry;
 
+/* Callers retain IDs across draws and contexts. Keep emergency keys immutable
+ * so a later miss cannot replace a pipeline or sampler still in use. */
+typedef struct ReserveEntry {
+    uint32_t id, size;
+    uint8_t key[sizeof(MimeGpuPipelineDesc)];
+} ReserveEntry;
+
 static struct {
     CacheEntry *entries;
     uint32_t count, cap; /* cap is a power of two. */
+    uint32_t reserve_count;
+    ReserveEntry reserve[8];
 } g_cache[ID_KINDS];
 
 uint64_t gl_cache_lookup(int kind, const void *key, SIZE_T size, BOOL *created)
@@ -555,9 +695,16 @@ uint64_t gl_cache_lookup(int kind, const void *key, SIZE_T size, BOOL *created)
     uint64_t h = gl_hash(key, size, (uint64_t)kind);
     *created = FALSE;
     gl_device_lock();
-    if (g_cache[kind].count * 2 >= g_cache[kind].cap) {
+    for (uint32_t i = 0; i < g_cache[kind].reserve_count; i++) {
+        const ReserveEntry *r = &g_cache[kind].reserve[i];
+        if (r->size == size && !memcmp(r->key, key, size)) {
+            gl_device_unlock();
+            return r->id;
+        }
+    }
+    if (g_cache[kind].count >= g_cache[kind].cap / 2 && g_cache[kind].cap <= UINT32_MAX / 2) {
         uint32_t cap = g_cache[kind].cap ? g_cache[kind].cap * 2 : 256;
-        CacheEntry *e = gl_alloc(cap * sizeof(CacheEntry));
+        CacheEntry *e = alloc_array(cap, sizeof(CacheEntry));
         for (uint32_t i = 0; e && i < g_cache[kind].cap; i++) {
             CacheEntry *o = &g_cache[kind].entries[i];
             if (!o->id)
@@ -573,25 +720,50 @@ uint64_t gl_cache_lookup(int kind, const void *key, SIZE_T size, BOOL *created)
             g_cache[kind].cap = cap;
         }
     }
+    if (!g_cache[kind].cap)
+        goto reserve;
     uint32_t j = (uint32_t)h & (g_cache[kind].cap - 1);
     for (;;) {
         CacheEntry *e = &g_cache[kind].entries[j];
         if (!e->id) {
+            /* Leave the old table searchable if growth failed. */
+            if (g_cache[kind].count >= g_cache[kind].cap / 2)
+                break;
+            e->key = gl_alloc(size);
+            if (!e->key)
+                break;
+            memcpy(e->key, key, size);
             e->hash = h;
             e->size = (uint32_t)size;
-            e->key = gl_alloc(size);
-            if (e->key)
-                memcpy(e->key, key, size);
             e->id = gl_new_id(kind);
             g_cache[kind].count++;
             *created = TRUE;
+            uint32_t id = e->id;
             gl_device_unlock();
-            return e->id;
+            return id;
         }
         if (e->hash == h && e->size == size && e->key && !memcmp(e->key, key, size)) {
+            uint32_t id = e->id;
             gl_device_unlock();
-            return e->id;
+            return id;
         }
         j = (j + 1) & (g_cache[kind].cap - 1);
     }
+
+reserve:
+    if (g_cache[kind].reserve_count == sizeof(g_cache[kind].reserve) / sizeof(ReserveEntry) ||
+        size > sizeof(g_cache[kind].reserve[0].key)) {
+        gl_device_unlock();
+        GlContext *ctx = gl_current();
+        if (ctx)
+            gl_error(ctx, GL_OUT_OF_MEMORY);
+        return 0;
+    }
+    ReserveEntry *r = &g_cache[kind].reserve[g_cache[kind].reserve_count++];
+    memcpy(r->key, key, size);
+    r->size = (uint32_t)size;
+    r->id = gl_new_id(kind);
+    *created = TRUE;
+    gl_device_unlock();
+    return r->id;
 }

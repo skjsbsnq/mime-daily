@@ -304,10 +304,12 @@ void KiForeignLeave(ULONG64 took)
         return;
     ULONG64 s = KiDisableInterrupts();
     PKPCR pcr = KeGetPcr();
-    pop_frame(pcr->Prcb.CurrentThread);
+    PKTHREAD thread = pcr->Prcb.CurrentThread;
+    pop_frame(thread);
     if (KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
         if (pcr->Irql >= DISPATCH_LEVEL || !(s & 0x200)) {
-            pcr->Prcb.CurrentThread->ForeignKept = TRUE;
+            /* any other thread lets go of the lock at the end of its service, and the mark would outlive it. */
+            thread->ForeignKept = thread->ForeignUnlocked;
             g_unlocked.Kept++;
         } else {
             if (pcr->FlushPending)

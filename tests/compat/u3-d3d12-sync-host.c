@@ -13,8 +13,12 @@ static SRWLOCK native_lock;
 static PSRWLOCK locks[3];
 static UINT held, submits, binds, waits, commands, signals;
 static UINT64 signaled, sparse_wait;
-static UINT sweeps;
-static BOOL upload, reject;
+/* Only the counting sweep stub sees this list, never the real retirement code. */
+static struct D12StagedGrave {
+    struct D12StagedGrave *next;
+} grave;
+static UINT sweeps, uploads, rejections, takes;
+static BOOL upload, reject, fail_upload, fail_init;
 static HRESULT status;
 
 void AcquireSRWLockExclusive(PSRWLOCK lock)
@@ -38,20 +42,30 @@ HRESULT D12DeviceStatus(D12Device *d, BOOL drain) { return status; }
 HRESULT D12DeviceFail(D12Device *d, HRESULT error) { return status = error; }
 HRESULT D12VkError(VkResult result) { return E_FAIL; }
 void D12Log(const char *fmt, ...) {}
-void D12DescriptorsRejectUpload(D12Queue *queue) { abort(); }
+void D12DescriptorsRejectUpload(D12Queue *queue)
+{
+    assert(queue == &q && held == 1 && upload && !rejections);
+    rejections++;
+}
 void D12DescriptorsSweep(D12Device *d)
 {
-    assert(d == &device);
+    assert(d == &device && d->graves == &grave);
     sweeps++;
 }
-VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
+BOOL D12DescriptorsUpload(D12Queue *queue, UINT64 serial, VkCommandBuffer *out)
 {
-    return upload ? (VkCommandBuffer)1 : VK_NULL_HANDLE;
+    assert(queue == &q && serial == q.next_serial && held == 1);
+    uploads++;
+    *out = upload && !fail_upload ? (VkCommandBuffer)1 : VK_NULL_HANDLE;
+    return !fail_upload;
 }
-VkCommandBuffer D12TakeInitCommands(D12Device *d, UINT64 *serial)
+BOOL D12TakeInitCommands(D12Device *d, UINT64 *serial, VkCommandBuffer *out)
 {
+    assert(d == &device && held == 1);
+    takes++;
     *serial = d->init_serial;
-    return VK_NULL_HANDLE;
+    *out = VK_NULL_HANDLE;
+    return !fail_init;
 }
 void D12InitDone(D12Device *d) { abort(); }
 BOOL D12TileAt(const D12Resource *r, UINT tile, D12TilePlace *place)
@@ -66,6 +80,8 @@ static VkResult VKAPI_CALL on_submit(VkQueue queue, UINT count, const VkSubmitIn
     submits++;
     waits = info->waitSemaphoreInfoCount;
     commands = info->commandBufferInfoCount;
+    if (commands == 2 && upload)
+        assert(info->pCommandBufferInfos[0].commandBuffer == (VkCommandBuffer)1);
     signals = info->signalSemaphoreInfoCount;
     if (waits == 10) {
         const VkSemaphoreSubmitInfo *w = info->pWaitSemaphoreInfos;
@@ -93,13 +109,15 @@ static VkResult VKAPI_CALL on_bind(VkQueue queue, UINT count, const VkBindSparse
     return VK_SUCCESS;
 }
 
-static void reset_queue(void)
+static void reset_queue(UINT has_graves)
 {
     assert(!held);
-    sweeps = submits = binds = waits = commands = signals = 0;
+    sweeps = uploads = submits = binds = waits = commands = signals = 0;
     signaled = sparse_wait = 0;
     status = S_OK;
-    upload = reject = FALSE;
+    rejections = takes = 0;
+    upload = reject = fail_upload = fail_init = FALSE;
+    device.graves = has_graves ? &grave : nullptr;
     device.init_serial = 0;
     q = (D12Queue){.child.device = &device, .queue_lock = &native_lock, .next_serial = 1, .timeline = (VkSemaphore)2};
 }
@@ -119,35 +137,58 @@ static void map_tile(void)
     assert(!held && current.tile == (reject ? 0 : 7));
 }
 
-int main(void)
+static void test_rejection(UINT has_graves)
 {
-    device.submit_slot = MVK_D12_NO_SLOT;
-    device.init_timeline = (VkSemaphore)1;
-    device.vk.vkQueueSubmit2 = on_submit;
-    device.vk.vkQueueBindSparse = on_bind;
-    reset_queue();
+    /* Fail during upload, while ending init after upload, or at native submit. */
+    for (UINT step = 0; step < 3; step++) {
+        reset_queue(has_graves);
+        upload = TRUE;
+        fail_upload = step == 0;
+        fail_init = step == 1;
+        reject = step == 2;
+        device.init_serial = 5;
+        q.bind_serial = 1;
+        q.next_serial = 2;
+        VkCommandBuffer cmd = (VkCommandBuffer)3;
+        UINT64 serial = 99;
+        AcquireSRWLockExclusive(&device.submit_lock);
+        BOOL ok = submit(&q, &cmd, 1, nullptr, 0, nullptr, 0, TRUE, FALSE, TRUE, &serial);
+        ReleaseSRWLockExclusive(&device.submit_lock);
+        assert(!ok && FAILED(status) && !held && !serial && !binds);
+        assert(sweeps == has_graves && uploads == 1 && takes == (step != 0));
+        assert(submits == (step == 2) && commands == (step == 2 ? 2u : 0u));
+        assert(rejections == (step != 0) && q.next_serial == 2 && q.bind_serial == 1);
+        assert(!q.seen_init_serial && device.init_serial == 5 && !q.unsignaled_work);
+    }
+}
+
+static void test_submissions(UINT has_graves)
+{
+    test_rejection(has_graves);
+    reset_queue(has_graves);
+    upload = TRUE;
     VkCommandBuffer present = (VkCommandBuffer)3;
     assert(D12QueueSubmit(&q, &present, 1, nullptr, 0, nullptr, 0) == 1);
-    assert(sweeps == 1 && submits == 1 && commands == 1);
+    assert(sweeps == has_graves && uploads == 0 && submits == 1 && commands == 1);
     for (UINT i = 0; i < 2; i++) {
-        reset_queue();
+        reset_queue(has_graves);
         upload = i;
         execute();
         map_tile();
-        assert(sweeps == 1 && submits == 1 && commands == 1 + i && signals == 1);
+        assert(sweeps == has_graves && uploads == 1 && submits == 1 && commands == 1 + i && signals == 1);
         assert(binds == 1 && sparse_wait == 1 && q.bind_serial == 2 && q.next_serial == 3);
     }
 
-    reset_queue();
+    reset_queue(has_graves);
     execute();
     D12QueueOp *done = D12QueueLock(&q, FALSE);
     D12QueueUnlock(&q, done);
-    assert(submits == 1 && !signals && q.unsignaled_work);
+    assert(sweeps == has_graves && uploads == 1 && submits == 1 && !signals && q.unsignaled_work);
     map_tile();
-    assert(sweeps == 1 && submits == 2 && !commands && signals == 1 && sparse_wait == 1);
+    assert(sweeps == has_graves && uploads == 1 && submits == 2 && !commands && signals == 1 && sparse_wait == 1);
 
     for (UINT fail = 0; fail < 2; fail++) {
-        reset_queue();
+        reset_queue(has_graves);
         q.bind_serial = 1;
         q.next_serial = 2;
         device.init_serial = 5;
@@ -158,11 +199,21 @@ int main(void)
         execute();
         reject = fail;
         map_tile();
-        assert(submits == 1 && waits == 10 && commands == 1);
+        assert(sweeps == has_graves && uploads == 1 && submits == 1 && waits == 10 && commands == 1);
         if (fail)
             assert(FAILED(status) && !binds && q.bind_serial == 1 && !q.seen_init_serial && q.next_serial == 2);
         else
             assert(binds == 1 && sparse_wait == 2 && q.bind_serial == 3 && q.seen_init_serial == 5);
     }
-    puts("u3-d3d12-sync-host: PASS (sparse ordering, prior flush, ten waits, rejected submit)");
+}
+
+int main(void)
+{
+    device.submit_slot = MVK_D12_NO_SLOT;
+    device.init_timeline = (VkSemaphore)1;
+    device.vk.vkQueueSubmit2 = on_submit;
+    device.vk.vkQueueBindSparse = on_bind;
+    test_submissions(0);
+    test_submissions(1);
+    puts("u3-d3d12-sync-host: PASS (sweeps, uploads, sparse ordering, prior flush, ten waits, recording and submit failures)");
 }

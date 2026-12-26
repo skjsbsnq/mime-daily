@@ -164,15 +164,31 @@ void gl_log(const char *fmt, ...)
     NtDisplayString(&s);
 }
 
+static uint64_t mix(uint64_t h, const uint8_t *p, SIZE_T size)
+{
+    uint64_t word = 0;
+    memcpy(&word, p, size);
+    h = (h ^ word) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
+}
+
+/* The two halves of a block do not wait for each other. */
 uint64_t gl_hash(const void *data, SIZE_T size, uint64_t seed)
 {
     const uint8_t *p = data;
-    uint64_t h = 0xCBF29CE484222325ull ^ seed;
-    for (SIZE_T i = 0; i < size; i++) {
-        h ^= p[i];
-        h *= 0x100000001B3ull;
+    uint64_t a = seed ^ size, b = 0;
+    for (; size >= 16; size -= 16, p += 16) {
+        a = mix(a, p, 8);
+        b = mix(b, p + 8, 8);
     }
-    return h;
+    if (size >= 8) {
+        a = mix(a, p, 8);
+        size -= 8;
+        p += 8;
+    }
+    if (size)
+        b = mix(b, p, size);
+    return mix(a, (const uint8_t *)&b, 8);
 }
 
 void *gl_name_get(GlNames *n, GLuint name)

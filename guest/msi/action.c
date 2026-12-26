@@ -55,7 +55,7 @@ static UINT action_start(MSIHANDLE handle, PCWSTR action)
     MimeMsiFree(template);
     if (!error) {
         int response = MsiProcessMessage(handle, INSTALLMESSAGE_ACTIONSTART, record);
-        if (response == 2)
+        if (response == IDCANCEL)
             error = ERROR_INSTALL_USEREXIT;
         else if (response < 0)
             error = ERROR_INSTALL_FAILURE;
@@ -92,13 +92,61 @@ static BOOL standard_name(PCWSTR action)
     return FALSE;
 }
 
-/* absent is set when the package has no such action and the installer of Windows knows none of that name. */
+/* Called with the installer lock held. Keep the original installation error. */
+static void abort_transaction(MIME_MSI_PACKAGE *package)
+{
+    package->ScriptRunning = TRUE;
+    ReleaseSRWLockExclusive(&MimeMsiLock);
+    UINT actions = MimeMsiRunRollback(package);
+    AcquireSRWLockExclusive(&MimeMsiLock);
+    UINT undo = MimeMsiFinishTransaction(package, FALSE);
+    MimeMsiClearScript(package);
+    package->ScriptRunning = FALSE;
+    if (actions || undo)
+        DbgPrint("msi: rollback actions returned %u, journal undo returned %u\n", actions, undo);
+}
+
+static UINT execute_script(MSIHANDLE handle, MIME_MSI_PACKAGE *package, BOOL finalize)
+{
+    package->ScriptRunning = TRUE;
+    UINT error = MimeMsiRunScript(handle, package);
+    if (error) {
+        abort_transaction(package);
+        return error;
+    }
+    if (finalize) {
+        /* A commit callback failure is reported after the journal is closed. */
+        error = MimeMsiFinishTransaction(package, TRUE);
+        if (!error) {
+            ReleaseSRWLockExclusive(&MimeMsiLock);
+            error = MimeMsiRunCommit(package);
+            AcquireSRWLockExclusive(&MimeMsiLock);
+        }
+        MimeMsiClearScript(package);
+    }
+    package->ScriptRunning = FALSE;
+    return error;
+}
+
+/* Only a sequence supplies absent, to distinguish a missing action from an action that failed. */
 static UINT do_action(MSIHANDLE handle, LPCWSTR action, BOOL *absent)
 {
+    BOOL finalize = !wcscmp(action, L"InstallFinalize");
+    BOOL script = finalize || !wcscmp(action, L"InstallExecute");
+    ULONG64 generation = 0;
     AcquireSRWLockExclusive(&MimeMsiLock);
     MIME_MSI_PACKAGE *package = (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_PACKAGE);
-    if (package)
+    if (package) {
+        /* Reserve the drain before ACTIONSTART can call back into this package. */
+        if (package->ScriptRunning || (script && package->SequenceRunning && !absent)) {
+            ReleaseSRWLockExclusive(&MimeMsiLock);
+            return ERROR_INSTALL_ALREADY_RUNNING;
+        }
+        if (script)
+            package->ScriptRunning = TRUE;
+        generation = package->ScriptGeneration;
         package->Object.References++;
+    }
     ReleaseSRWLockExclusive(&MimeMsiLock);
     if (!package)
         return ERROR_INVALID_HANDLE;
@@ -106,19 +154,30 @@ static UINT do_action(MSIHANDLE handle, LPCWSTR action, BOOL *absent)
     PWSTR message = nullptr;
     MIME_MSI_CA_ROW row = {};
     BOOL custom = FALSE, shown = FALSE;
-    BOOL finalize = !wcscmp(action, L"InstallFinalize");
     AcquireSRWLockExclusive(&MimeMsiLock);
+    if (script) {
+        package->ScriptRunning = FALSE;
+        if (error && package->TransactionActive)
+            abort_transaction(package);
+    } else if (!error && (package->ScriptRunning || generation != package->ScriptGeneration))
+        error = ERROR_INSTALL_ALREADY_RUNNING;
     if (!error) {
+        BOOL files_queued = package->FilesQueued != nullptr;
         error = MimeMsiStandardAction(package, action);
         if (error == UINT32_MAX)
             error = MimeMsiExtraAction(package, action);
-        if (error == UINT32_MAX) {
+        if (error == MIME_MSI_SCRIPT_PENDING)
+            error = execute_script(handle, package, finalize);
+        else if (error == UINT32_MAX) {
             error = MimeMsiCustomActionLookup(package, action, &row);
             custom = !error;
             if (error == ERROR_FUNCTION_NOT_CALLED && MimeMsiDialogExists(package, action))
                 shown = TRUE;
-            else if (error == ERROR_FUNCTION_NOT_CALLED && !standard_name(action))
+            else if (absent && error == ERROR_FUNCTION_NOT_CALLED && !standard_name(action))
                 *absent = TRUE;
+        } else if (error && files_queued && !package->FilesQueued && package->TransactionActive) {
+            /* A direct action can fail while forcing files outside a sequence. */
+            abort_transaction(package);
         }
     }
     ReleaseSRWLockExclusive(&MimeMsiLock);
@@ -126,31 +185,8 @@ static UINT do_action(MSIHANDLE handle, LPCWSTR action, BOOL *absent)
         error = MimeMsiDialogAction(handle, package, action);
     else if (error == MIME_MSI_UNLOCKED_PENDING)
         error = MimeMsiRunUnlocked(handle, package, action);
-    else if (error == MIME_MSI_SCRIPT_PENDING) {
-        /* the script runs without the lock because its actions call back into the installer. */
-        UINT script_error = MimeMsiRunScript(handle, package);
-        if (script_error) {
-            MimeMsiRunRollback(package);
-            AcquireSRWLockExclusive(&MimeMsiLock);
-            UINT rollback = MimeMsiFinishTransaction(package, FALSE);
-            if (rollback)
-                DbgPrint("msi: script rollback failed with error %u\n", rollback);
-            MimeMsiClearScript(package);
-            ReleaseSRWLockExclusive(&MimeMsiLock);
-            error = script_error;
-        } else if (finalize) {
-            AcquireSRWLockExclusive(&MimeMsiLock);
-            error = MimeMsiFinishTransaction(package, TRUE);
-            ReleaseSRWLockExclusive(&MimeMsiLock);
-            if (!error)
-                error = MimeMsiRunCommit(package);
-            AcquireSRWLockExclusive(&MimeMsiLock);
-            MimeMsiClearScript(package);
-            ReleaseSRWLockExclusive(&MimeMsiLock);
-        } else
-            error = ERROR_SUCCESS;
-    } else if (custom) {
-        error = MimeMsiRunCustomAction(handle, package, &row, &message);
+    else if (custom) {
+        error = MimeMsiRunCustomAction(handle, package, &row, generation, &message);
         MimeMsiCustomActionFree(&row);
     }
     AcquireSRWLockExclusive(&MimeMsiLock);
@@ -175,10 +211,9 @@ static UINT do_action(MSIHANDLE handle, LPCWSTR action, BOOL *absent)
 UINT WINAPI MsiDoActionW(MSIHANDLE handle, LPCWSTR action)
 {
     MIME_REMOTE(PROXY_DoActionW, UINT, MIME_ARG(handle), MIME_ARG(action));
-    BOOL absent = FALSE;
     if (!action || !*action)
         return ERROR_INVALID_PARAMETER;
-    return do_action(handle, action, &absent);
+    return do_action(handle, action, nullptr);
 }
 
 static void action_not_found(MSIHANDLE handle, PCWSTR action)
@@ -230,7 +265,8 @@ static UINT run_sequence(MSIHANDLE handle, LPCWSTR name, BOOL ui)
 {
     AcquireSRWLockExclusive(&MimeMsiLock);
     MIME_MSI_PACKAGE *package = (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_PACKAGE);
-    UINT error = !package ? ERROR_INVALID_HANDLE : package->SequenceRunning ? ERROR_INSTALL_ALREADY_RUNNING : ERROR_SUCCESS;
+    UINT error = !package ? ERROR_INVALID_HANDLE :
+                 package->SequenceRunning || package->ScriptRunning ? ERROR_INSTALL_ALREADY_RUNNING : ERROR_SUCCESS;
     if (error) {
         ReleaseSRWLockExclusive(&MimeMsiLock);
         return error;
@@ -299,6 +335,13 @@ static UINT run_sequence(MSIHANDLE handle, LPCWSTR name, BOOL ui)
         int exit_sequence = error == ERROR_INSTALL_USEREXIT ? -2 : error ? -3 : -1;
         for (ULONG row = 0; row < table->Rows; row++) {
             if ((int)MimeMsiCell(table, row, 2) - 0x8000 == exit_sequence) {
+                /* A failure exit row must not execute or commit the remaining script. */
+                if (error) {
+                    AcquireSRWLockExclusive(&MimeMsiLock);
+                    if (package->TransactionActive && !package->ScriptRunning)
+                        abort_transaction(package);
+                    ReleaseSRWLockExclusive(&MimeMsiLock);
+                }
                 UINT exit_error = run_sequence_row(handle, package, table, row);
                 if (!error)
                     error = exit_error;
@@ -309,15 +352,8 @@ static UINT run_sequence(MSIHANDLE handle, LPCWSTR name, BOOL ui)
     MimeMsiFree(next);
     MimeMsiFree(heads);
     AcquireSRWLockExclusive(&MimeMsiLock);
-    if (error && package->TransactionActive) {
-        ReleaseSRWLockExclusive(&MimeMsiLock);
-        MimeMsiRunRollback(package);
-        AcquireSRWLockExclusive(&MimeMsiLock);
-        UINT rollback = MimeMsiFinishTransaction(package, FALSE);
-        MimeMsiClearScript(package);
-        if (rollback)
-            DbgPrint("msi: sequence rollback failed with error %u\n", rollback);
-    }
+    if (error && package->TransactionActive && !package->ScriptRunning)
+        abort_transaction(package);
 #ifndef _WIN64
     if (redirected)
         Wow64RevertWow64FsRedirection(redirection);

@@ -136,7 +136,8 @@ static void update_vb_high(D3dContext *c)
 /* the command list's execution tells when the gpu is done with the resource. */
 void D3dContextUseList(D3dContext *c, D3dResource *r)
 {
-    if (r->list_mark == c->list_id)
+    /* Other deferred contexts can replace the hint. Extra retains are balanced by list release. */
+    if (__atomic_load_n(&r->list_mark, __ATOMIC_RELAXED) == c->list_id)
         return;
     if (c->list_resource_count == c->list_resource_capacity) {
         UINT capacity = c->list_resource_capacity ? c->list_resource_capacity * 2 : 64;
@@ -148,9 +149,9 @@ void D3dContextUseList(D3dContext *c, D3dResource *r)
         c->list_resources = list;
         c->list_resource_capacity = capacity;
     }
-    r->list_mark = c->list_id;
     D3dResourceAddRef(r);
     c->list_resources[c->list_resource_count++] = r;
+    __atomic_store_n(&r->list_mark, c->list_id, __ATOMIC_RELAXED);
 }
 
 /* the immediate context allocates from the ring, a deferred one from its own chunks. */
@@ -194,9 +195,17 @@ const D3dRingSlice *D3dContextListRange(const D3dContext *c, const D3dResource *
     return nullptr;
 }
 
+static void begin_commands(D3dContext *c);
+
 /* a deferred discard gives the buffer new bytes owned by the list, which later commands read. */
 const D3dRingSlice *D3dContextListDiscard(D3dContext *c, D3dResource *r)
 {
+    /* Map can be the first operation. Retain the buffer under this recording's list ID. */
+    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED && !c->cmd) {
+        begin_commands(c);
+        if (!c->cmd)
+            return nullptr;
+    }
     D3dRingSlice slice;
     if (!D3dContextRingAlloc(c, r->buf.size, 256, &slice))
         return nullptr;
@@ -262,26 +271,36 @@ static BOOL begin_list(D3dContext *c)
         else
             break;
     }
+    VkResult result;
     if (pool) {
-        vk->vkResetCommandPool(vk->device, pool, 0);
-        c->list_pool = pool;
-        c->list_cmd.buffer = cmd;
+        result = vk->vkResetCommandPool(vk->device, pool, 0);
     } else {
         VkCommandPoolCreateInfo pinfo = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pinfo.queueFamilyIndex = device->queue_family;
-        if (vk->vkCreateCommandPool(vk->device, &pinfo, nullptr, &c->list_pool) != VK_SUCCESS)
+        result = vk->vkCreateCommandPool(vk->device, &pinfo, nullptr, &pool);
+        if (result != VK_SUCCESS) {
+            D3dCheckResult(device, result);
             return FALSE;
+        }
         VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        alloc.commandPool = c->list_pool;
+        alloc.commandPool = pool;
         alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         alloc.commandBufferCount = 1;
-        if (vk->vkAllocateCommandBuffers(vk->device, &alloc, &c->list_cmd.buffer) != VK_SUCCESS)
-            return FALSE;
+        result = vk->vkAllocateCommandBuffers(vk->device, &alloc, &cmd);
     }
-    /* a list may be executed again while it still runs. */
-    VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
-    vk->vkBeginCommandBuffer(c->list_cmd.buffer, &begin);
+    /* A list may be executed again while it still runs. */
+    if (result == VK_SUCCESS) {
+        VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+        result = vk->vkBeginCommandBuffer(cmd, &begin);
+    }
+    if (result != VK_SUCCESS) {
+        D3dCheckResult(device, result);
+        vk->vkDestroyCommandPool(vk->device, pool, nullptr);
+        return FALSE;
+    }
+    c->list_pool = pool;
+    c->list_cmd.buffer = cmd;
     c->list_cmd.serial = UINT64_MAX;
     c->list_id = (UINT64)InterlockedIncrement64(&g_list_ids);
     c->cmd = &c->list_cmd;
@@ -301,6 +320,8 @@ static void begin_commands(D3dContext *c)
             return;
         goto fresh;
     }
+    if (FAILED(device->removed))
+        return;
     UINT64 completed = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
     D3dCommandBuffer *cmd = nullptr;
     for (UINT pass = 0; pass < 2 && !cmd; pass++) {
@@ -328,12 +349,17 @@ static void begin_commands(D3dContext *c)
             c->buffer_count--;
             return;
         }
-    } else {
-        vk->vkResetCommandBuffer(cmd->buffer, 0);
+    } else if (vk->vkResetCommandBuffer(cmd->buffer, 0) != VK_SUCCESS) {
+        D3dDeviceLost(device);
+        return;
     }
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk->vkBeginCommandBuffer(cmd->buffer, &begin);
+    if (vk->vkBeginCommandBuffer(cmd->buffer, &begin) != VK_SUCCESS) {
+        cmd->serial = 0;
+        D3dDeviceLost(device);
+        return;
+    }
     cmd->serial = UINT64_MAX;
     c->cmd = cmd;
     /* Prune hazards from finished submissions and flush their writes once. */
@@ -465,8 +491,10 @@ static VkAccessFlags2 stage_access(VkPipelineStageFlags2 stages)
     if (stages & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT))
         a |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     if (stages & (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
-                  VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT))
+                  VK_PIPELINE_STAGE_2_RESOLVE_BIT))
         a |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    if (stages & VK_PIPELINE_STAGE_2_CLEAR_BIT)
+        a |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     if (stages & VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT)
         a |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
              VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
@@ -519,7 +547,8 @@ static void emit_scoped_barrier(D3dContext *c, VkCommandBuffer cmd, VkPipelineSt
     D3dBarrierScoped(cmd, c->child.device, src_s, src_a, dst_s, dst_a);
     for (UINT i = 0; i < c->hazard_count; i++) {
         struct D3dHazardEntry *e = &c->hazards[c->hazard_active[i]];
-        if (src_a && e->write_stages && (e->write_stages & src_s) == e->write_stages)
+        /* the stages may be there for a read, without this write. */
+        if (e->write_stages && !(e->write_stages & ~src_s) && !(e->write_access & ~src_a))
             e->visible_to |= dst_s;
     }
 }
@@ -640,10 +669,10 @@ static void end_rendering(D3dContext *c)
                     mark_write(c, c->so[i], ~0u, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
                                VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
                                    VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT);
-        c->rp_dsv_store = c->rp_wrote_uav = c->rp_wrote_so = FALSE;
     } else {
         c->pending_barrier = D3D_BARRIER_FULL;
     }
+    c->rp_dsv_store = c->rp_wrote_uav = c->rp_wrote_so = FALSE;
 }
 
 void D3dContextEndRendering(D3dContext *c) { end_rendering(c); }
@@ -869,7 +898,12 @@ UINT64 D3dContextSubmitChecked(D3dContext *c, const VkSemaphoreSubmitInfo *wait,
                                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
             reset_hazards(c);
         }
-        device->vk.vkEndCommandBuffer(c->cmd->buffer);
+        if (device->vk.vkEndCommandBuffer(c->cmd->buffer) != VK_SUCCESS) {
+            c->cmd->serial = 0;
+            c->cmd = nullptr;
+            D3dDeviceLost(device);
+            return 0;
+        }
         cmd = c->cmd->buffer;
     }
     UINT64 serial = D3dSubmit(device, cmd, wait, signal, checked);
@@ -1042,8 +1076,8 @@ static void set_shader(D3dContext *c, D3dStage stage, void *iface)
     D3dShader *shader = D3dShaderFrom(iface, stage);
     if (c->stages[stage].shader == shader)
         return;
-    /* transform feedback ends with the geometry shader it began for. */
-    if (stage == D3D_GS && c->xfb_active)
+    /* End XFB with its original shader. A new pixel shader can start using previously idle UAVs. */
+    if ((stage == D3D_GS && c->xfb_active) || (stage == D3D_PS && shader && shader->info.uav_mask))
         end_rendering(c);
     ref_D3dShader(c, &c->stages[stage].shader, shader);
     c->stages[stage].table_valid = FALSE;
@@ -2688,7 +2722,7 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
         return FALSE;
     VkCommandBuffer cmd = c->cmd->buffer;
     BOOL so = streams_out(c);
-    if ((c->targets_dirty || (c->xfb_active && !so)) && c->rendering)
+    if (c->rendering && (c->targets_dirty || c->xfb_active != so))
         end_rendering(c);
     if (!c->rendering && c->pending_clear_count)
         flush_other_clears(c);
@@ -2704,6 +2738,12 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
             check_read_hazard(c, indirect, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, &src_s, &src_a, &dst_s);
         for (UINT st = D3D_VS; st <= D3D_PS; st++)
             check_stage_hazards(c, st, !c->rendering && st == D3D_PS, &src_s, &src_a, &dst_s);
+        if (src_s && c->rendering) {
+            /* Closing the pass publishes new attachment, UAV and stream-output writes. */
+            end_rendering(c);
+            if (writes_views(c))
+                check_stage_hazards(c, D3D_PS, TRUE, &src_s, &src_a, &dst_s);
+        }
         if (!c->rendering) {
             for (UINT i = 0; i < c->rtv_count; i++)
                 if (c->rtv[i]) {
@@ -2725,26 +2765,8 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
                         check_write_hazard(c, c->so[i], ~0u, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT, &src_s,
                                            &src_a, &dst_s);
         }
-        if (src_s) {
-            if (c->rendering) {
-                end_rendering(c);
-                for (UINT i = 0; i < c->rtv_count; i++)
-                    if (c->rtv[i]) {
-                        check_read_hazard(c, c->rtv[i]->resource, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                          &src_s, &src_a, &dst_s);
-                        check_write_hazard(c, c->rtv[i]->resource, ~0u, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                           &src_s, &src_a, &dst_s);
-                    }
-                if (c->dsv) {
-                    VkPipelineStageFlags2 ds_st =
-                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-                    check_read_hazard(c, c->dsv->resource, ds_st, &src_s, &src_a, &dst_s);
-                    if (!dsv_read_only(c))
-                        check_write_hazard(c, c->dsv->resource, ~0u, ds_st, &src_s, &src_a, &dst_s);
-                }
-            }
+        if (src_s)
             emit_scoped_barrier(c, cmd, src_s, src_a, dst_s);
-        }
     }
     if (!c->rendering) {
         if (c->pending_barrier) {
@@ -3474,6 +3496,43 @@ static D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE get_type(ID3D11DeviceContext4
 
 static UINT STDMETHODCALLTYPE get_context_flags(ID3D11DeviceContext4 *iface) { return 0; }
 
+/* The recording's storage has either moved to a list or been freed after a failed finish. */
+static void reset_deferred_recording(D3dContext *c)
+{
+    c->list_pool = VK_NULL_HANDLE;
+    c->list_cmd.buffer = VK_NULL_HANDLE;
+    c->cmd = nullptr;
+    c->list_chunks = nullptr;
+    c->list_chunk_count = c->list_chunk_capacity = 0;
+    c->list_resources = nullptr;
+    c->list_resource_count = c->list_resource_capacity = 0;
+    c->list_held = nullptr;
+    c->list_held_count = c->list_held_capacity = 0;
+    c->list_map_count = 0;
+    c->list_range_count = 0;
+    c->clear_image_count = 0;
+    c->pending_barrier = D3D_BARRIER_NONE;
+    reset_hazards(c);
+}
+
+static void discard_deferred_recording(D3dContext *c)
+{
+    D3dDevice *device = c->child.device;
+    for (UINT i = 0; i < c->list_chunk_count; i++)
+        D3dRingChunkRelease(device, c->list_chunks[i], 0);
+    for (UINT i = 0; i < c->list_resource_count; i++)
+        D3dResourceRelease(c->list_resources[i]);
+    for (UINT i = 0; i < c->list_held_count; i++)
+        c->list_held[i]->lpVtbl->Release(c->list_held[i]);
+    if (c->list_pool)
+        device->vk.vkDestroyCommandPool(device->vk.device, c->list_pool, nullptr);
+    HeapFree(GetProcessHeap(), 0, c->list_chunks);
+    HeapFree(GetProcessHeap(), 0, c->list_resources);
+    HeapFree(GetProcessHeap(), 0, c->list_held);
+    reset_deferred_recording(c);
+    InterlockedDecrement(&device->deferred_active);
+}
+
 /* the recording becomes a command list and the context starts a new one. */
 static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface, BOOL restore,
                                                      ID3D11CommandList **out)
@@ -3491,12 +3550,15 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     D3dCommandList *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*list));
     if (!list)
         return E_OUTOFMEMORY;
-    if (c->rendering) {
-        device->vk.vkCmdEndRendering(c->cmd->buffer);
-        c->rendering = FALSE;
-    }
+    end_rendering(c);
     D3dBarrier(c->cmd->buffer, device);
-    device->vk.vkEndCommandBuffer(c->cmd->buffer);
+    VkResult result = device->vk.vkEndCommandBuffer(c->cmd->buffer);
+    if (result != VK_SUCCESS) {
+        HRESULT hr = D3dCheckResult(device, result);
+        HeapFree(GetProcessHeap(), 0, list);
+        discard_deferred_recording(c);
+        return hr;
+    }
     list->iface.lpVtbl = &list_vtbl;
     D3dChildInit(&list->child, device);
     list->pool = c->list_pool;
@@ -3505,8 +3567,6 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     list->chunk_count = c->list_chunk_count;
     list->resources = c->list_resources;
     list->resource_count = c->list_resource_count;
-    c->list_pool = VK_NULL_HANDLE;
-    c->cmd = nullptr;
     /* the list also owns what stays bound: it holds a reference, or clearing the state hands one over. */
     if (restore) {
         for (UINT s = 0; s < D3D_STAGES; s++) {
@@ -3536,15 +3596,7 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     }
     list->held = c->list_held;
     list->held_count = c->list_held_count;
-    c->list_held = nullptr;
-    c->list_held_count = c->list_held_capacity = 0;
-    c->list_chunks = nullptr;
-    c->list_chunk_count = c->list_chunk_capacity = 0;
-    c->list_resources = nullptr;
-    c->list_resource_count = c->list_resource_capacity = 0;
-    c->list_map_count = 0;
-    c->list_range_count = 0;
-    c->pending_barrier = D3D_BARRIER_NONE;
+    reset_deferred_recording(c);
     *out = &list->iface;
     return S_OK;
 }

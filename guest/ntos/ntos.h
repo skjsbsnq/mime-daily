@@ -208,6 +208,13 @@ typedef struct _KTHREAD {
     BOOLEAN KernelApcInProgress;
 } KTHREAD;
 
+MIME_STATIC_ASSERT(sizeof(KTHREAD) == 928, "kthread size");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, Teb) == 88, "kthread teb");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, Teb32) == 96, "kthread teb32");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, ForeignKept) == 584, "kthread foreign kept");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, XSaveArea) == 864, "kthread xsave area");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, KernelApcInProgress) == 921, "kthread apc progress");
+
 typedef struct _KPROCESS {
     DISPATCHER_HEADER Header;
     ULONG64 DirectoryTableBase; /* the root table's physical address, with the asid in bits 63:48 on arm64. */
@@ -271,6 +278,15 @@ typedef struct _KPRCB {
     volatile ULONG64 EvictCr3;   /* non-zero physical CR3 an idle processor must switch off before it is freed. */
 } KPRCB, *PKPRCB;
 
+MIME_STATIC_ASSERT(sizeof(KPRCB) == 392, "kprcb size");
+MIME_STATIC_ASSERT(offsetof(KPRCB, Number) == 0, "kprcb number");
+MIME_STATIC_ASSERT(offsetof(KPRCB, CurrentThread) == 8, "kprcb thread");
+MIME_STATIC_ASSERT(offsetof(KPRCB, DeferredIpis) == 160, "kprcb deferred ipis");
+MIME_STATIC_ASSERT(offsetof(KPRCB, DispatcherDepth) == 200, "kprcb dispatcher depth");
+MIME_STATIC_ASSERT(offsetof(KPRCB, ActiveAsid) == 368, "kprcb active asid");
+MIME_STATIC_ASSERT(offsetof(KPRCB, ActiveCr3) == 376, "kprcb active cr3");
+MIME_STATIC_ASSERT(offsetof(KPRCB, EvictCr3) == 384, "kprcb evict cr3");
+
 #define KI_UNLOCK_TIMER 1 /* the timer is to be set to TimerArmed. */
 #define KI_UNLOCK_IPI 2   /* DeferredIpis are to be sent, when the kernel lock is not held too. */
 
@@ -300,7 +316,10 @@ MIME_STATIC_ASSERT(offsetof(KPCR, Self) == KPCR_SELF, "pcr self");
 MIME_STATIC_ASSERT(offsetof(KPCR, KernelRsp) == KPCR_KERNEL_RSP, "pcr kernel rsp");
 MIME_STATIC_ASSERT(offsetof(KPCR, Irql) == KPCR_IRQL, "pcr irql");
 MIME_STATIC_ASSERT(offsetof(KPCR, FlushPending) == KPCR_FLUSH_PENDING, "pcr flush");
+MIME_STATIC_ASSERT(offsetof(KPCR, FlushPending) == 0x53, "pcr flush pending layout");
+MIME_STATIC_ASSERT(offsetof(KPCR, ApicId) == 0x54, "pcr apic id layout");
 MIME_STATIC_ASSERT(offsetof(KPCR, Prcb) == KPCR_PRCB, "pcr prcb");
+MIME_STATIC_ASSERT(sizeof(KPCR) == 776, "kpcr x64 size");
 MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.CurrentThread) == KPCR_CURRENT_THREAD, "pcr thread");
 #else
 typedef struct _KPCR {
@@ -329,6 +348,11 @@ FORCEINLINE UCHAR KiCurrentIrql(void)
 MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.Number) == KPCR_NUMBER, "pcr number");
 MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.DeferredIpis) == KPCR_DEFERRED_IPIS, "pcr deferred ipis");
 MIME_STATIC_ASSERT(offsetof(KPCR, UserMode) == KPCR_USER_MODE, "pcr user mode");
+#ifndef __x86_64__
+MIME_STATIC_ASSERT(sizeof(KPCR) == 432, "kpcr arm64 size");
+MIME_STATIC_ASSERT(offsetof(KPCR, UserMode) == 17, "kpcr arm64 user mode layout");
+MIME_STATIC_ASSERT(offsetof(KPCR, Prcb) == 40, "kpcr arm64 prcb layout");
+#endif
 
 extern KPCR KiBootPcr;
 extern PKPRCB KiProcessorBlock[MAXIMUM_PROCESSORS];
@@ -1438,7 +1462,7 @@ typedef struct _ETHREAD {
     KTHREAD Tcb;
     CLIENT_ID Cid;
     PVOID WorkerFactory; /* referenced until thread rundown */
-    BOOLEAN WorkerReady, WorkerWaited;
+    BOOLEAN WorkerReady, WorkerWaited, RegistryNotify;
     PVOID StartAddress;
     PVOID Win32StartAddress;
     PVOID TopLevelIrp;          /* IoSetTopLevelIrp's, for file systems and filters. */
@@ -1478,6 +1502,15 @@ typedef struct _ETHREAD {
     LIST_ENTRY KernelQueueLink;
     BOOLEAN KernelQueueActive, ResumeQueueSlot;
 } ETHREAD;
+
+MIME_STATIC_ASSERT(sizeof(ETHREAD) == 1184, "ethread size");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, Tcb) == 0, "ethread tcb");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, Cid) == 928, "ethread cid");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, WorkerReady) == 952, "ethread worker ready");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, WorkerWaited) == 953, "ethread worker waited");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, RegistryNotify) == 954, "ethread registry notify");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, StartAddress) == 960, "ethread start address");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, ResumeQueueSlot) == 1177, "ethread resume queue slot");
 
 #define MIME_IMAGE_NAME_CHARS 260
 

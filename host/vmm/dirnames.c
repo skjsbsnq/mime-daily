@@ -394,9 +394,21 @@ static void *arena_alloc(DirNames *d, size_t bytes)
     return p;
 }
 
-static bool slot_add(DirNames *d, const char *name)
+static bool slot_add(DirNames *d, const char *name, bool live)
 {
+    size_t length = strlen(name);
+    if (length > 255)
+        return false;
     uint32_t hash = fold_hash(name);
+    if (d->buckets) {
+        for (DirName *n = d->table[hash & (d->buckets - 1)]; n; n = n->next) {
+            if (n->hash == hash && !strcmp(n->name, name))
+                return true;
+        }
+    }
+    /* Scans can evict an older slot. Live updates must preserve the watch traversal. */
+    if (d->count >= DIR_NAMES_MAX_DIRECTORY || (live && g_total >= DIR_NAMES_MAX_TOTAL))
+        return false;
     if (!d->buckets || d->count >= d->buckets / 2) {
         uint32_t buckets = d->buckets ? d->buckets * 2 : 256;
         DirName **table = calloc(buckets, sizeof(*table));
@@ -414,11 +426,6 @@ static bool slot_add(DirNames *d, const char *name)
         d->table = table;
         d->buckets = buckets;
     }
-    for (DirName *n = d->table[hash & (d->buckets - 1)]; n; n = n->next) {
-        if (n->hash == hash && !strcmp(n->name, name))
-            return true;
-    }
-    size_t length = strlen(name);
     DirName *n = arena_alloc(d, sizeof(*n) + length + 1);
     if (!n)
         return false;
@@ -525,7 +532,7 @@ static void drain(void)
                         d->watch = 0;
                     slot_free(d);
                 } else if ((e->mask & (IN_CREATE | IN_MOVED_TO)) && e->len) {
-                    if (!slot_add(d, e->name))
+                    if (!slot_add(d, e->name, true))
                         slot_free(d);
                 } else if ((e->mask & (IN_DELETE | IN_MOVED_FROM)) && e->len) {
                     slot_remove(d, e->name);
@@ -640,7 +647,7 @@ bool mime_dir_spelling(const char *dir, const char *component, char *spelling, b
     complete = handle != nullptr;
     struct dirent *e;
     while (complete && (e = readdir(handle))) {
-        if (strlen(e->d_name) > 255 || d->count >= DIR_NAMES_MAX_DIRECTORY || !slot_add(d, e->d_name)) {
+        if (!slot_add(d, e->d_name, false)) {
             complete = false;
             break;
         }

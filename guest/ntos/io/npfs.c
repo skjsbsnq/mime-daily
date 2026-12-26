@@ -1262,7 +1262,7 @@ static NTSTATUS NTAPI np_query(PDEVICE_OBJECT device, PIRP irp)
     PFILE_OBJECT file = stack->FileObject;
     PVOID buf = irp->AssociatedIrp.SystemBuffer;
     ULONG length = stack->Parameters.QueryFile.Length;
-    NP_INSTANCE *in = file->FsContext;
+    NP_INSTANCE *in = file->FsContext2 == END_ROOT ? nullptr : file->FsContext;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     ULONG_PTR info = 0;
     lock();
@@ -1328,7 +1328,9 @@ static NTSTATUS NTAPI np_query(PDEVICE_OBJECT device, PIRP irp)
             FILE_STANDARD_INFORMATION *s = buf;
             memset(s, 0, sizeof(*s));
             s->NumberOfLinks = 1;
-            if (in) {
+            if (file->FsContext2 == END_ROOT) {
+                s->Directory = TRUE;
+            } else if (in) {
                 s->EndOfFile.QuadPart = read_queue(in, file)->Bytes;
                 s->AllocationSize.QuadPart = in->Pipe->InQuota + in->Pipe->OutQuota;
             }

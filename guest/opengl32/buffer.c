@@ -62,6 +62,29 @@ GLAPI void APIENTRY glGenBuffers(GLsizei n, GLuint *buffers)
 
 static GlBuffer *make(GlContext *ctx, GLuint name);
 
+/* Cache promotion excludes small, dynamic and mapped buffers. Check the
+ * current VAO directly, including separate bindings and fixed-function arrays. */
+static BOOL vertex_source(const GlVertexArray *vao, GLuint name)
+{
+    if (vao->element_buffer == name)
+        return TRUE;
+    for (int i = 0; i < MIME_GPU_MAX_ATTRIBS; i++)
+        if (vao->attribs[i].buffer == name || vao->bindings[i].buffer == name)
+            return TRUE;
+    for (int i = 0; i < FF_ARRAYS; i++)
+        if (vao->legacy[i].buffer == name)
+            return TRUE;
+    return FALSE;
+}
+
+static void buffer_changed(GlContext *ctx, GlBuffer *b)
+{
+    /* Always invalidate the shared fence, even for a different context's VAO. */
+    gl_buffer_changed(b);
+    if (!(ctx->dirty & DIRTY_VERTEX) && vertex_source(ctx->vao, b->name))
+        ctx->dirty |= DIRTY_VERTEX;
+}
+
 GLAPI void APIENTRY glCreateBuffers(GLsizei n, GLuint *buffers)
 {
     GL_CONTEXT_OR_RETURN();
@@ -384,8 +407,7 @@ GLAPI void APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *dat
     }
     if (data && size)
         gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY, TRUE);
-    gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    buffer_changed(ctx, b);
 }
 
 #define STORAGE_FLAGS (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | \
@@ -413,8 +435,7 @@ GLAPI void APIENTRY glBufferStorage(GLenum target, GLsizeiptr size, const void *
     b->usage = GL_STATIC_DRAW;
     b->immutable = TRUE;
     b->storage_flags = flags;
-    gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    buffer_changed(ctx, b);
 }
 
 static BOOL prepare_write(GlContext *ctx, GlBuffer *b, uint64_t size)
@@ -448,8 +469,7 @@ GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr s
     if (!prepare_write(ctx, b, (uint64_t)size))
       return;
     gl_copy_bytes(b->mem.ptr + offset, data, (SIZE_T)size, PIXEL_COPY, TRUE);
-    gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    buffer_changed(ctx, b);
 }
 
 /* Reading a counter should leave the rest of the buffer on the GPU.
@@ -525,7 +545,7 @@ GLAPI void *APIENTRY glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr
     b->map_access = access;
     b->map_offset = (uint64_t)offset;
     b->map_length = (uint64_t)length;
-    gl_buffer_changed(b);
+    buffer_changed(ctx, b);
     return b->mem.ptr + offset;
 }
 
@@ -552,7 +572,7 @@ GLAPI GLboolean APIENTRY glUnmapBuffer(GLenum target)
         return GL_FALSE;
     }
     b->mapped = FALSE;
-    ctx->dirty |= DIRTY_VERTEX;
+    buffer_changed(ctx, b);
     return GL_TRUE;
 }
 
@@ -575,8 +595,7 @@ void gl_buffer_flush_range(GlContext *ctx, GlBuffer *b, GLintptr offset,
     return;
 
   __atomic_thread_fence(__ATOMIC_RELEASE);
-  gl_buffer_changed(b);
-  ctx->dirty |= DIRTY_VERTEX;
+  buffer_changed(ctx, b);
 }
 
 GLAPI void APIENTRY glFlushMappedBufferRange(GLenum target, GLintptr offset,
@@ -814,7 +833,7 @@ GLAPI void APIENTRY glClearBufferSubData(GLenum target, GLenum internal, GLintpt
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    if (offset < 0 || size < 0 || (uint64_t)(offset + size) > b->size || (offset % bytes) || (size % bytes)) {
+    if (offset < 0 || size < 0 || (uint64_t)offset + size > b->size || (offset % bytes) || (size % bytes)) {
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -828,8 +847,7 @@ GLAPI void APIENTRY glClearBufferSubData(GLenum target, GLenum internal, GLintpt
     gl_buffer_wait(b);
     for (GLsizeiptr at = 0; at < size; at += bytes)
         memcpy(b->mem.ptr + offset + at, element, bytes);
-    gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    buffer_changed(ctx, b);
 }
 
 GLAPI void APIENTRY glClearBufferData(GLenum target, GLenum internal, GLenum format, GLenum type, const void *data)

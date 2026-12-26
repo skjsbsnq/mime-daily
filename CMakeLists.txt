@@ -486,7 +486,10 @@ if(MIME_DRIVER_POLICY_HEADER)
 endif()
 mime_glob(rtl_sources guest/rtl/*.c)
 mime_glob(crt_sources guest/crt/*.c)
+set(crt_kernel_options ${ntos_options} -fno-builtin)
 if(MIME_GUEST_ARCH STREQUAL "x64")
+    # Clang can still emit XMM instructions for scalar CRT loops in the kernel.
+    list(APPEND crt_kernel_options -mgeneral-regs-only)
     mime_glob(crt_kernel_asm guest/crt/x64/*.S)
 else()
     mime_glob(crt_kernel_asm guest/crt/*.S)
@@ -501,7 +504,7 @@ mime_objects(kernel-ntos kernel SOURCES ${ktm_sources} guest/tm/kernel/support.c
     guest/lib/crypto/bignum.c guest/lib/crypto/rsa.c
     OPTIONS ${ntos_options} INCLUDES guest/ntos guest/lib)
 mime_objects(kernel-rtl kernel SOURCES ${rtl_sources} OPTIONS ${ntos_options} INCLUDES guest/ntos)
-mime_objects(kernel-crt kernel SOURCES ${crt_sources} ${crt_kernel_asm} OPTIONS -fno-builtin)
+mime_objects(kernel-crt kernel SOURCES ${crt_sources} ${crt_kernel_asm} OPTIONS ${crt_kernel_options})
 mime_objects(kernel-services kernel SOURCES ${MIME_GEN}/ntos_services.c OPTIONS ${ntos_options} -Wno-unused-function
     INCLUDES guest/ntos)
 

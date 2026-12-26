@@ -610,9 +610,15 @@ static BOOL submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, 
     /* The submit lock keeps the queue serial stable across descriptor recording. */
     if (count && __atomic_load_n(&device->graves, __ATOMIC_ACQUIRE))
         D12DescriptorsSweep(device);
-    VkCommandBuffer upload = count && upload_descriptors ? D12DescriptorsUpload(queue, queue->next_serial) : VK_NULL_HANDLE;
+    VkCommandBuffer upload = VK_NULL_HANDLE, init;
     UINT64 init_serial;
-    VkCommandBuffer init = D12TakeInitCommands(device, &init_serial);
+    if ((count && upload_descriptors && !D12DescriptorsUpload(queue, queue->next_serial, &upload)) ||
+        !D12TakeInitCommands(device, &init_serial, &init)) {
+        D12DeviceFail(device, DXGI_ERROR_DEVICE_REMOVED);
+        if (upload)
+            D12DescriptorsRejectUpload(queue);
+        return FALSE;
+    }
     VkCommandBufferSubmitInfo init_cmd = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
     VkSemaphoreSubmitInfo init_signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, device->init_timeline,
                                          init_serial, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};

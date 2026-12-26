@@ -2,8 +2,8 @@
  * IDirect3DTexture9, IDirect3DCubeTexture9 and IDirect3DVolumeTexture9: a
  * d3d11 texture with a surface or volume object per level and face, which
  * use the texture's references. system memory textures are only bytes.
- * managed ones also keep a copy in memory, which locks change and unlocks
- * upload. textures that make their own mips show programs one level.
+ * managed ones also keep a copy in memory, which locks change and the next
+ * draw uploads. textures that make their own mips show programs one level.
  */
 #include "d3d9_private.h"
 
@@ -12,6 +12,11 @@ static D9Texture *impl(IDirect3DBaseTexture9 *iface) { return CONTAINING_RECORD(
 D9Texture *D9TextureFrom(IDirect3DBaseTexture9 *iface) { return iface ? impl(iface) : nullptr; }
 
 static UINT sub_count(const D9Texture *t) { return t->levels * t->faces; }
+
+static UINT mip(UINT size, UINT level)
+{
+    return D9_MAX(size >> level, 1);
+}
 
 static void destroy(D9Texture *t)
 {
@@ -43,6 +48,7 @@ static void destroy(D9Texture *t)
     HeapFree(GetProcessHeap(), 0, t->surfaces);
     HeapFree(GetProcessHeap(), 0, t->volumes);
     HeapFree(GetProcessHeap(), 0, t->memory);
+    HeapFree(GetProcessHeap(), 0, t->dirty);
     if (t->srv)
         t->srv->lpVtbl->Release(t->srv);
     if (t->srv_srgb)
@@ -100,15 +106,134 @@ static void drop_views(D9Texture *t)
     t->srv = t->srv_srgb = nullptr;
 }
 
-/* generates pending mips before the texture is drawn with. */
-void D9TexturePrepare(D9Texture *t)
+/* ------------------------------------------------------------------ uploads */
+
+void D9TextureDirty(D9Texture *t, UINT face, const D3DBOX *box)
 {
-    if (!t->autogen_dirty || !(t->base.usage & D3DUSAGE_AUTOGENMIPMAP))
+    if (!t->dirty || face >= t->faces)
         return;
-    t->autogen_dirty = FALSE;
-    ID3D11ShaderResourceView *srv = D9TextureSrv(t, FALSE);
-    if (srv && t->d3d_levels > 1)
+    D9Dirty *d = &t->dirty[face];
+    if (box && d->count < D9_DIRTY_BOXES)
+        d->boxes[d->count++] = *box;
+    else
+        d->count = D9_ALL_DIRTY;
+    if (t->base.pool == D3DPOOL_MANAGED && t->base.binds)
+        t->base.device->setup_dirty = TRUE;
+}
+
+/* uploads in gpu order, after the work queued before it. */
+static BOOL upload(D9Texture *t, UINT sub, const D9Memory *m, const D3DBOX *b)
+{
+    const D9Format *f = t->base.format;
+    UINT width = b->Right - b->Left, rows = D9FormatRows(f, b->Bottom - b->Top), slices = b->Back - b->Front;
+    const BYTE *bytes = D9MemoryAt(m, f, b->Left, b->Top, b->Front);
+    UINT pitch = m->pitch, slice = m->slice;
+    BYTE *converted = nullptr;
+    if (f->stored != f->bytes) {
+        UINT out_pitch = D9_ALIGN(width * f->stored, 4);
+        converted = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)out_pitch * rows * slices);
+        if (!converted)
+            return FALSE;
+        for (UINT z = 0; z < slices; z++)
+            D9ConvertUpload(f, bytes + (SIZE_T)z * slice, pitch, converted + (SIZE_T)z * out_pitch * rows, out_pitch,
+                            width, rows);
+        bytes = converted;
+        pitch = out_pitch;
+        slice = out_pitch * rows;
+    }
+    D3D11_BOX box = {b->Left, b->Top, b->Front, b->Right, b->Bottom, b->Back};
+    BOOL staged = D9StageTexture(t->base.device, t->resource, sub, &box, bytes, pitch, slice);
+    HeapFree(GetProcessHeap(), 0, converted);
+    if (!staged)
+        return FALSE;
+    if (t->base.pool == D3DPOOL_DEFAULT && t->surfaces)
+        D9SurfaceWritten(t->surfaces[(sub / t->d3d_levels) * t->levels + sub % t->d3d_levels]);
+    else if (!(sub % t->d3d_levels) && (t->base.usage & D3DUSAGE_AUTOGENMIPMAP)) {
+        t->autogen_dirty = TRUE;
+        if (t->base.pool == D3DPOOL_DEFAULT && t->base.binds)
+            t->base.device->setup_dirty = TRUE;
+    }
+    return TRUE;
+}
+
+static BOOL holds(const D3DBOX *a, const D3DBOX *b)
+{
+    return a->Left <= b->Left && a->Top <= b->Top && a->Front <= b->Front && a->Right >= b->Right &&
+           a->Bottom >= b->Bottom && a->Back >= b->Back;
+}
+
+static UINT shrink(UINT end, UINT shift, UINT align, UINT size)
+{
+    UINT64 scale = 1ull << shift;
+    UINT64 small = ((UINT64)end + scale - 1) >> shift;
+    UINT64 rounded = (small + align - 1) & ~((UINT64)align - 1);
+    return (UINT)D9_MIN(rounded, (UINT64)size);
+}
+
+/* what changed, in the level that shift halvings of the boxes make. */
+static BOOL upload_dirty(D9Texture *t, UINT face, UINT level, const D9Memory *m, const D9Dirty *d, UINT shift)
+{
+    UINT block = D9_MAX(t->base.format->block, 1), sub = face * t->d3d_levels + level;
+    UINT w = mip(t->width, level), h = mip(t->height, level), depth = mip(t->depth, level);
+    if (d->count == D9_ALL_DIRTY) {
+        return upload(t, sub, m, &(D3DBOX){0, 0, w, h, 0, depth});
+    }
+    for (UINT i = 0; i < d->count; i++) {
+        const D3DBOX *b = &d->boxes[i];
+        BOOL held = FALSE;
+        for (UINT k = 0; k < d->count && !held; k++)
+            held = k != i && holds(&d->boxes[k], b) && (k < i || !holds(b, &d->boxes[k]));
+        if (held)
+            continue;
+        UINT left = (b->Left >> shift) & ~(block - 1), top = (b->Top >> shift) & ~(block - 1);
+        D3DBOX small = {D9_MIN(left, w),
+                        D9_MIN(top, h),
+                        shrink(b->Right, shift, block, w),
+                        shrink(b->Bottom, shift, block, h),
+                        D9_MIN(b->Front >> shift, depth),
+                        shrink(b->Back, shift, 1, depth)};
+        if (small.Left < small.Right && small.Top < small.Bottom && small.Front < small.Back &&
+            !upload(t, sub, m, &small))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* A partial upload may leave unreported writes for a later explicit dirty region. */
+static BOOL upload_managed(D9Texture *t)
+{
+    for (UINT face = 0; face < t->faces; face++) {
+        D9Dirty *d = &t->dirty[face];
+        if (!d->count)
+            continue;
+        for (UINT l = 0; l < t->levels; l++) {
+            D9Memory *m = &t->memory[face * t->levels + l];
+            if (!m->changed)
+                continue;
+            if (!upload_dirty(t, face, l, m, d, l))
+                return FALSE;
+            if (d->count == D9_ALL_DIRTY)
+                m->changed = FALSE;
+        }
+        d->count = 0;
+    }
+    return TRUE;
+}
+
+BOOL D9TexturePrepare(D9Texture *t)
+{
+    if (t->base.pool == D3DPOOL_MANAGED && !upload_managed(t))
+        return FALSE;
+    if (!t->autogen_dirty || !(t->base.usage & D3DUSAGE_AUTOGENMIPMAP))
+        return TRUE;
+    if (t->d3d_levels > 1) {
+        ID3D11ShaderResourceView *srv = D9TextureSrv(t, FALSE);
+        if (!srv)
+            return FALSE;
         t->base.device->context->lpVtbl->GenerateMips(t->base.device->context, srv);
+    }
+    t->autogen_dirty = FALSE;
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ IDirect3DBaseTexture9 */
@@ -183,7 +308,7 @@ static DWORD STDMETHODCALLTYPE texture_set_lod(IDirect3DBaseTexture9 *iface, DWO
     if (lod != t->lod) {
         t->lod = lod;
         drop_views(t);
-        t->base.device->textures_dirty = ~0u;
+        t->base.device->setup_dirty = TRUE;
     }
     D9Unlock(t->base.device);
     return old;
@@ -213,7 +338,8 @@ static void STDMETHODCALLTYPE texture_generate_mip_sub_levels(IDirect3DBaseTextu
     D9Texture *t = impl(iface);
     D9Lock(t->base.device);
     t->autogen_dirty = TRUE;
-    D9TexturePrepare(t);
+    if (!D9TexturePrepare(t))
+        t->base.device->setup_dirty = TRUE;
     D9Unlock(t->base.device);
 }
 
@@ -292,7 +418,21 @@ static HRESULT STDMETHODCALLTYPE tex_unlock_rect(IDirect3DTexture9 *iface, UINT 
     return unlock_level(impl((IDirect3DBaseTexture9 *)iface), 0, level);
 }
 
-static HRESULT STDMETHODCALLTYPE tex_add_dirty_rect(IDirect3DTexture9 *iface, const RECT *rect) { return D3D_OK; }
+static HRESULT add_dirty(D9Texture *t, UINT face, const RECT *rect)
+{
+    RECT r;
+    if (face >= t->faces || !D9LockRect(t->base.format, t->width, t->height, rect, &r))
+        return D3DERR_INVALIDCALL;
+    D9Lock(t->base.device);
+    D9TextureDirty(t, face, rect ? &(D3DBOX){r.left, r.top, r.right, r.bottom, 0, 1} : nullptr);
+    D9Unlock(t->base.device);
+    return D3D_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE tex_add_dirty_rect(IDirect3DTexture9 *iface, const RECT *rect)
+{
+    return add_dirty(impl((IDirect3DBaseTexture9 *)iface), 0, rect);
+}
 
 static HRESULT STDMETHODCALLTYPE cube_get_level_desc(IDirect3DCubeTexture9 *iface, UINT level,
                                                      D3DSURFACE_DESC *desc)
@@ -320,7 +460,7 @@ static HRESULT STDMETHODCALLTYPE cube_unlock_rect(IDirect3DCubeTexture9 *iface, 
 static HRESULT STDMETHODCALLTYPE cube_add_dirty_rect(IDirect3DCubeTexture9 *iface, D3DCUBEMAP_FACES face,
                                                      const RECT *rect)
 {
-    return D3D_OK;
+    return add_dirty(impl((IDirect3DBaseTexture9 *)iface), face, rect);
 }
 
 /* ------------------------------------------------------------------ volumes */
@@ -401,6 +541,14 @@ static HRESULT STDMETHODCALLTYPE volume_get_desc(IDirect3DVolume9 *iface, D3DVOL
     return D3D_OK;
 }
 
+static BOOL box_fits(const D9Volume *v, const D3DBOX *b)
+{
+    UINT block = v->container->base.format->block;
+    return b->Left < b->Right && b->Top < b->Bottom && b->Front < b->Back && b->Right <= v->width &&
+           b->Bottom <= v->height && b->Back <= v->depth && !(b->Left % block) && !(b->Top % block) &&
+           (b->Right == v->width || !(b->Right % block)) && (b->Bottom == v->height || !(b->Bottom % block));
+}
+
 static HRESULT lock_box(D9Volume *v, D3DLOCKED_BOX *locked, const D3DBOX *box, DWORD flags)
 {
     D9Texture *t = v->container;
@@ -411,8 +559,7 @@ static HRESULT lock_box(D9Volume *v, D3DLOCKED_BOX *locked, const D3DBOX *box, D
     locked->pBits = nullptr;
     locked->RowPitch = locked->SlicePitch = 0;
     D3DBOX b = box ? *box : (D3DBOX){0, 0, v->width, v->height, 0, v->depth};
-    if (m->locked || b.Left >= b.Right || b.Top >= b.Bottom || b.Front >= b.Back || b.Right > v->width ||
-        b.Bottom > v->height || b.Back > v->depth ||
+    if (m->locked || !box_fits(v, &b) ||
         (t->resource && t->base.pool != D3DPOOL_MANAGED && !(t->base.usage & D3DUSAGE_DYNAMIC)))
         return D3DERR_INVALIDCALL;
     if (!m->bytes && FAILED(D9AllocMemory(m, f, v->width, v->height, v->depth)))
@@ -422,37 +569,16 @@ static HRESULT lock_box(D9Volume *v, D3DLOCKED_BOX *locked, const D3DBOX *box, D
     m->lock_rect = (RECT){(LONG)b.Left, (LONG)b.Top, (LONG)b.Right, (LONG)b.Bottom};
     m->lock_front = b.Front;
     m->lock_back = b.Back;
+    if (t->base.pool == D3DPOOL_SYSTEMMEM && !(flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE))) {
+        if (v->level)
+            m->changed = TRUE;
+        else
+            D9TextureDirty(t, 0, &b);
+    }
     locked->pBits = D9MemoryAt(m, f, b.Left, b.Top, b.Front);
     locked->RowPitch = m->pitch;
     locked->SlicePitch = m->slice;
     return D3D_OK;
-}
-
-/* uploads in gpu order, after the work queued before it. */
-static void upload_box(D9Texture *t, UINT level, const RECT *r, UINT front, UINT back)
-{
-    const D9Format *f = t->base.format;
-    D9Memory *m = &t->memory[level];
-    D3D11_BOX box = {(UINT)r->left, (UINT)r->top, front, (UINT)r->right, (UINT)r->bottom, back};
-    UINT width = r->right - r->left, rows = D9FormatRows(f, r->bottom - r->top);
-    const BYTE *bytes = D9MemoryAt(m, f, r->left, r->top, front);
-    UINT pitch = m->pitch, slice = m->slice;
-    BYTE *converted = nullptr;
-    if (f->stored != f->bytes) {
-        UINT out_pitch = D9_ALIGN(width * f->stored, 4), slices = back - front;
-        converted = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)out_pitch * rows * slices);
-        if (!converted)
-            return;
-        for (UINT z = 0; z < slices; z++)
-            D9ConvertUpload(f, bytes + (SIZE_T)z * slice, pitch, converted + (SIZE_T)z * out_pitch * rows, out_pitch,
-                            width, rows);
-        bytes = converted;
-        pitch = out_pitch;
-        slice = out_pitch * rows;
-    }
-    ID3D11DeviceContext1 *ctx = t->base.device->context;
-    ctx->lpVtbl->UpdateSubresource(ctx, t->resource, level, &box, bytes, pitch, slice);
-    HeapFree(GetProcessHeap(), 0, converted);
 }
 
 static HRESULT unlock_box(D9Volume *v)
@@ -462,8 +588,25 @@ static HRESULT unlock_box(D9Volume *v)
     if (!m->locked)
         return D3DERR_INVALIDCALL;
     m->locked = FALSE;
-    if (t->resource && !(m->lock_flags & D3DLOCK_READONLY))
-        upload_box(t, v->level, &m->lock_rect, m->lock_front, m->lock_back);
+    if (!t->resource || (m->lock_flags & D3DLOCK_READONLY))
+        return D3D_OK;
+    const RECT *r = &m->lock_rect;
+    D3DBOX b = {r->left, r->top, r->right, r->bottom, m->lock_front, m->lock_back};
+    if (t->base.pool == D3DPOOL_MANAGED) {
+        m->changed = TRUE;
+        if (m->lock_flags & D3DLOCK_NO_DIRTY_UPDATE)
+            return D3D_OK;
+        if (!v->level) {
+            D9TextureDirty(t, 0, &b);
+            return D3D_OK;
+        }
+    }
+    /* An isolated managed mip has no level-zero region to project. */
+    if (!upload(t, v->level, m, &b)) {
+        if (t->base.pool == D3DPOOL_MANAGED)
+            D9TextureDirty(t, 0, nullptr);
+        return E_OUTOFMEMORY;
+    }
     return D3D_OK;
 }
 
@@ -531,7 +674,16 @@ static HRESULT STDMETHODCALLTYPE vol_unlock_box(IDirect3DVolumeTexture9 *iface, 
     return volume_unlock_box(&t->volumes[level]->iface);
 }
 
-static HRESULT STDMETHODCALLTYPE vol_add_dirty_box(IDirect3DVolumeTexture9 *iface, const D3DBOX *box) { return D3D_OK; }
+static HRESULT STDMETHODCALLTYPE vol_add_dirty_box(IDirect3DVolumeTexture9 *iface, const D3DBOX *box)
+{
+    D9Texture *t = impl((IDirect3DBaseTexture9 *)iface);
+    if (box && !box_fits(t->volumes[0], box))
+        return D3DERR_INVALIDCALL;
+    D9Lock(t->base.device);
+    D9TextureDirty(t, 0, box);
+    D9Unlock(t->base.device);
+    return D3D_OK;
+}
 
 /* ------------------------------------------------------------------ vtables */
 
@@ -626,13 +778,12 @@ static HRESULT make_resource(D9Texture *t, HANDLE *shared)
     return hr;
 }
 
-static UINT mip(UINT size, UINT level) { return D9_MAX(size >> level, 1); }
-
 HRESULT D9CreateTexture(D9Device *device, D3DRESOURCETYPE type, UINT width, UINT height, UINT depth, UINT levels,
                         DWORD usage, D3DFORMAT format, D3DPOOL pool, HANDLE *shared, D9Texture **out)
 {
     const D9Format *f = D9GetFormat(format);
-    if (!width || !height || !depth || f->d3d == D3DFMT_UNKNOWN || (f->flags & D9_FORMAT_NULL) || D9FormatPlain(f))
+    if (f->d3d == D3DFMT_UNKNOWN || (f->flags & D9_FORMAT_NULL) || D9FormatPlain(f) ||
+        !D9MemoryFits(f, width, height, depth))
         return D3DERR_INVALIDCALL;
     if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) && pool != D3DPOOL_DEFAULT)
         return D3DERR_INVALIDCALL;
@@ -674,6 +825,13 @@ HRESULT D9CreateTexture(D9Device *device, D3DRESOURCETYPE type, UINT width, UINT
     t->memory = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, subs * sizeof(*t->memory));
     if (!t->memory)
         hr = E_OUTOFMEMORY;
+    if (pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_MANAGED) {
+        t->dirty = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, t->faces * sizeof(*t->dirty));
+        if (!t->dirty)
+            hr = E_OUTOFMEMORY;
+        for (UINT face = 0; t->dirty && face < t->faces; face++)
+            t->dirty[face].count = D9_ALL_DIRTY;
+    }
     if (SUCCEEDED(hr) && pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_SCRATCH)
         hr = make_resource(t, pool == D3DPOOL_DEFAULT && type == D3DRTYPE_TEXTURE ? shared : nullptr);
     if (SUCCEEDED(hr) && type == D3DRTYPE_VOLUMETEXTURE) {
@@ -723,63 +881,36 @@ HRESULT D9CreateTexture(D9Device *device, D3DRESOURCETYPE type, UINT width, UINT
     return D3D_OK;
 }
 
-/* UpdateTexture: system memory levels to the matching levels of a gpu texture. */
+/* UpdateTexture: what changed in system memory levels to the matching levels of a gpu texture. */
 HRESULT D9UpdateTexture(D9Device *device, D9Texture *s, D9Texture *t)
 {
-    if (!s || !t || s->base.pool != D3DPOOL_SYSTEMMEM || t->base.pool != D3DPOOL_DEFAULT ||
-        s->base.type != t->base.type || s->base.d3d_format != t->base.d3d_format || !t->resource)
+    if (!s || !t || s->base.device != device || t->base.device != device || s->base.pool != D3DPOOL_SYSTEMMEM ||
+        t->base.pool != D3DPOOL_DEFAULT || s->base.type != t->base.type || s->base.d3d_format != t->base.d3d_format ||
+        !t->resource)
         return D3DERR_INVALIDCALL;
     /* the source may have more levels: skip to the one matching the destination's top size. */
     UINT skip = 0;
-    while (skip < s->levels && mip(s->width, skip) > t->width)
+    while (skip < s->levels &&
+           (mip(s->width, skip) > t->width || mip(s->height, skip) > t->height || mip(s->depth, skip) > t->depth))
         skip++;
     if (skip >= s->levels || mip(s->width, skip) != t->width || mip(s->height, skip) != t->height ||
         mip(s->depth, skip) != t->depth || s->levels - skip < t->levels)
         return D3DERR_INVALIDCALL;
-    for (UINT face = 0; face < t->faces; face++)
+    static const D9Dirty whole = {D9_ALL_DIRTY};
+    for (UINT face = 0; face < t->faces; face++) {
+        const D9Dirty *dirty = &s->dirty[face];
         for (UINT l = 0; l < t->levels; l++) {
-            D9Memory *m = &s->memory[face * s->levels + l + skip];
-            UINT w = mip(t->width, l), h = mip(t->height, l), dd = mip(t->depth, l);
-            RECT r = {0, 0, (LONG)w, (LONG)h};
-            D9Memory *saved = &t->memory[face * t->levels + l];
-            D9Memory keep = *saved;
-            /* upload the destination level straight from the source's memory. */
-            *saved = *m;
-            if (t->base.format->block > 1) {
-                r.right = D9_ALIGN(w, t->base.format->block);
-                r.bottom = D9_ALIGN(h, t->base.format->block);
-            }
-            UINT sub = face * t->d3d_levels + l;
-            if (t->base.type == D3DRTYPE_VOLUMETEXTURE)
-                upload_box(t, l, &r, 0, dd);
-            else
-                D9UploadLevel(t, sub, face * t->levels + l, &r);
-            *saved = keep;
+            const D9Memory *m = &s->memory[face * s->levels + skip + l];
+            /* A write to a smaller mip can lie outside every projected level-zero region. */
+            if ((dirty->count || m->changed) && !upload_dirty(t, face, l, m, m->changed ? &whole : dirty, skip + l))
+                return E_OUTOFMEMORY;
         }
-    t->autogen_dirty = TRUE;
-    return D3D_OK;
-}
-
-/* index is the level's place in memory, sub its subresource. */
-void D9UploadLevel(D9Texture *t, UINT sub, UINT index, const RECT *r)
-{
-    const D9Format *f = t->base.format;
-    D9Memory *m = &t->memory[index];
-    D3D11_BOX box = {(UINT)r->left, (UINT)r->top, 0, (UINT)r->right, (UINT)r->bottom, 1};
-    UINT width = r->right - r->left, rows = D9FormatRows(f, r->bottom - r->top);
-    const BYTE *bytes = D9MemoryAt(m, f, r->left, r->top, 0);
-    UINT pitch = m->pitch;
-    BYTE *converted = nullptr;
-    if (f->stored != f->bytes) {
-        UINT out_pitch = D9_ALIGN(width * f->stored, 4);
-        converted = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)out_pitch * rows);
-        if (!converted)
-            return;
-        D9ConvertUpload(f, bytes, pitch, converted, out_pitch, width, rows);
-        bytes = converted;
-        pitch = out_pitch;
     }
-    ID3D11DeviceContext1 *ctx = t->base.device->context;
-    ctx->lpVtbl->UpdateSubresource(ctx, t->resource, sub, &box, bytes, pitch, 0);
-    HeapFree(GetProcessHeap(), 0, converted);
+    /* Do not consume any work until all faces have succeeded. */
+    for (UINT face = 0; face < t->faces; face++) {
+        s->dirty[face].count = 0;
+        for (UINT l = 0; l < t->levels; l++)
+            s->memory[face * s->levels + skip + l].changed = FALSE;
+    }
+    return D3D_OK;
 }

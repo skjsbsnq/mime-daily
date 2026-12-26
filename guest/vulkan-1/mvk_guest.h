@@ -54,6 +54,8 @@ struct VkQueue_T {
 typedef struct MvkStreamPool MvkStreamPool;
 typedef struct MvkDeviceCache MvkDeviceCache;
 
+#define MVK_BEGIN_MAX 512
+
 struct VkDevice_T {
     MvkObject obj;
     VkPhysicalDevice physical;
@@ -67,13 +69,16 @@ struct VkCommandBuffer_T {
     VkDevice device;
     uint64_t pool;
     struct VkCommandBuffer_T *pool_next;
+    VkCommandBufferLevel level;
     /* guest memory chunks the host reads when the buffer ends. */
     MvkStreamChunk *first, *last;
     uint64_t first_pa, last_pa;
     uint64_t bytes;
-    VkCommandBufferBeginInfo begin;
-    VkCommandBufferInheritanceInfo inheritance;
-    int has_inheritance;
+    uint32_t begin_size;
+    _Alignas(8) uint8_t begin[MVK_BEGIN_MAX];
+    uint8_t *begin_heap;
+    size_t begin_capacity;
+    int record_failed;
     int recording;
     /* the record being encoded is in the stream's last chunk or in scratch memory. */
     struct Stream *stream;
@@ -139,7 +144,8 @@ void mvk_cmd_end_slow(VkCommandBuffer buffer, MvkEncoder *e);
 static inline MvkEncoder *mvk_cmd_begin(VkCommandBuffer buffer, uint32_t op)
 {
     MvkStreamChunk *mem;
-    if (__builtin_expect(buffer && buffer->recording && (mem = buffer->cur_chunk) != nullptr, 1)) {
+    if (__builtin_expect(buffer && buffer->recording && !buffer->record_failed &&
+                         (mem = buffer->cur_chunk) != nullptr, 1)) {
         uint32_t used = mem->used;
         size_t room = (MVK_STREAM_CHUNK - sizeof(MvkStreamChunk)) - used;
         if (__builtin_expect(room >= 256u, 1)) {

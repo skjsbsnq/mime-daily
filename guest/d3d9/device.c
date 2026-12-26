@@ -1,5 +1,14 @@
 /* IDirect3DDevice9Ex over a d3d11 device and its immediate context. */
 #include "d3d9_private.h"
+#include "../d3d11/d3d11_private.h"
+
+BOOL D9StageTexture(D9Device *device, ID3D11Resource *dst, UINT sub, const D3D11_BOX *box, const void *data,
+                    UINT row_pitch, UINT depth_pitch)
+{
+    IMimeD3D11Device *mime = device->mime;
+    const IMimeD3D11Device1Vtbl *vtbl = (const IMimeD3D11Device1Vtbl *)mime->lpVtbl;
+    return vtbl->UpdateTexture(mime, dst, sub, box, data, row_pitch, depth_pitch);
+}
 
 D9Device *D9DeviceFrom(IDirect3DDevice9 *iface)
 {
@@ -150,6 +159,7 @@ void D9DeviceSetStream(D9Device *d, UINT stream, D9Buffer *b, UINT offset, UINT 
     d->streams[stream].offset = b ? offset : 0;
     d->streams[stream].stride = b ? stride : 0;
     d->streams_dirty |= 1u << stream;
+    d->streams_bound = (d->streams_bound & ~(1u << stream)) | (UINT) !!b << stream;
 }
 
 void D9DeviceSetIndices(D9Device *d, D9Buffer *b)
@@ -192,8 +202,9 @@ static void unbind_resources(D9Device *d)
         d->stream_freq[i] = 1;
     }
     set_buffer(&d->indices, nullptr);
-    d->textures_dirty = ~0u;
+    d->setup_dirty = TRUE;
     d->streams_dirty = ~0u;
+    d->streams_bound = 0;
     d->indices_dirty = TRUE;
 }
 
@@ -297,7 +308,7 @@ HRESULT D9CreateDevice(IDirect3D9Ex *d3d, BOOL ex, UINT adapter, D3DDEVTYPE type
     dxgi_adapter->lpVtbl->Release(dxgi_adapter);
     if (SUCCEEDED(hr)) {
         d3d11->lpVtbl->QueryInterface(d3d11, &IID_ID3D11Device1, (void **)&d->d3d11);
-        d3d11->lpVtbl->QueryInterface(d3d11, &IID_IMimeD3D11Device, (void **)&d->mime);
+        d3d11->lpVtbl->QueryInterface(d3d11, &IID_IMimeD3D11Device1, (void **)&d->mime);
         context->lpVtbl->QueryInterface(context, &IID_ID3D11DeviceContext1, (void **)&d->context);
         d3d11->lpVtbl->Release(d3d11);
         context->lpVtbl->Release(context);
@@ -755,33 +766,19 @@ static HRESULT STDMETHODCALLTYPE device_update_surface(IDirect3DDevice9Ex *iface
         return D3DERR_INVALIDCALL;
     POINT at = point ? *point : (POINT){0, 0};
     LONG w = r.right - r.left, h = r.bottom - r.top;
-    if (at.x < 0 || at.y < 0 || at.x + w > (LONG)t->width || at.y + h > (LONG)t->height)
-        return D3DERR_INVALIDCALL;
     const D9Format *f = s->base.format;
+    if (at.x < 0 || at.y < 0 || at.x > (LONG)t->width - w || at.y > (LONG)t->height - h || (at.x % f->block) ||
+        (at.y % f->block))
+        return D3DERR_INVALIDCALL;
+    RECT dst = {at.x, at.y, at.x + w, at.y + h};
+    dst = D9SurfaceBlockRect(t, &dst);
     D9Lock(d);
-    D3D11_BOX box = {(UINT)at.x, (UINT)at.y, 0, (UINT)(at.x + w), (UINT)(at.y + h), 1};
-    if (f->block > 1) {
-        box.right = D9_MIN(D9_ALIGN(box.right, f->block), D9_ALIGN(t->width, f->block));
-        box.bottom = D9_MIN(D9_ALIGN(box.bottom, f->block), D9_ALIGN(t->height, f->block));
-    }
     const BYTE *bytes = D9MemoryAt(s->memory, f, r.left, r.top, 0);
-    UINT pitch = s->memory->pitch;
-    BYTE *converted = nullptr;
-    if (f->stored != f->bytes) {
-        UINT rows = D9FormatRows(f, h), out_pitch = D9_ALIGN(w * f->stored, 4);
-        converted = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)out_pitch * rows);
-        if (converted)
-            D9ConvertUpload(f, bytes, pitch, converted, out_pitch, w, rows);
-        bytes = converted;
-        pitch = out_pitch;
-    }
-    if (bytes)
-        d->context->lpVtbl->UpdateSubresource(d->context, (ID3D11Resource *)t->texture, D9SurfaceSubresource(t), &box,
-                                              bytes, pitch, 0);
-    HeapFree(GetProcessHeap(), 0, converted);
-    D9SurfaceWritten(t);
+    BOOL uploaded = D9SurfaceUploadBytes(t, &dst, bytes, s->memory->pitch);
+    if (uploaded)
+        D9SurfaceWritten(t);
     D9Unlock(d);
-    return D3D_OK;
+    return uploaded ? D3D_OK : E_OUTOFMEMORY;
 }
 
 static HRESULT STDMETHODCALLTYPE device_update_texture(IDirect3DDevice9Ex *iface, IDirect3DBaseTexture9 *source,
@@ -809,6 +806,12 @@ static HRESULT STDMETHODCALLTYPE device_get_render_target_data(IDirect3DDevice9E
         for (UINT y = 0; y < rows; y++)
             memcpy(t->memory->bytes + (SIZE_T)y * t->memory->pitch, s->memory->bytes + (SIZE_T)y * s->memory->pitch,
                    D9_MIN(s->memory->pitch, t->memory->pitch));
+        if (t->container) {
+            if (t->level)
+                t->memory->changed = TRUE;
+            else
+                D9TextureDirty(t->container, t->face, nullptr);
+        }
     }
     D9Unlock(d);
     return hr;
@@ -897,7 +900,8 @@ static HRESULT STDMETHODCALLTYPE device_color_fill(IDirect3DDevice9Ex *iface, ID
     if (!s || s->base.pool != D3DPOOL_DEFAULT || (s->base.format->flags & D9_FORMAT_DEPTH))
         return D3DERR_INVALIDCALL;
     RECT r = rect ? *rect : (RECT){0, 0, (LONG)s->width, (LONG)s->height};
-    if (r.left < 0 || r.top < 0 || r.right > (LONG)s->width || r.bottom > (LONG)s->height)
+    if (r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top || r.right > (LONG)s->width ||
+        r.bottom > (LONG)s->height)
         return D3DERR_INVALIDCALL;
     D9Lock(d);
     ID3D11RenderTargetView *rtv = D9SurfaceRtv(s, FALSE);
@@ -920,9 +924,11 @@ static HRESULT STDMETHODCALLTYPE device_color_fill(IDirect3DDevice9Ex *iface, ID
             for (UINT y = 0; y < rows; y++)
                 for (UINT x = 0; x < columns; x++)
                     memcpy(bytes + (SIZE_T)y * pitch + x * f->bytes, block, f->bytes);
-            D9SurfaceUploadBytes(s, &b, bytes, pitch);
+            if (D9SurfaceUploadBytes(s, &b, bytes, pitch))
+                D9SurfaceWritten(s);
+            else
+                hr = E_OUTOFMEMORY;
             HeapFree(GetProcessHeap(), 0, bytes);
-            D9SurfaceWritten(s);
         } else {
             hr = D3DERR_INVALIDCALL;
         }
@@ -1319,7 +1325,6 @@ static HRESULT STDMETHODCALLTYPE device_set_render_state(IDirect3DDevice9Ex *ifa
     D9Lock(d);
     if (d->render_states[state] != value) {
         d->render_states[state] = value;
-        d->states_dirty = TRUE;
         d->state_groups |= D9RenderStateGroups(state);
     }
     D9Unlock(d);
@@ -1440,7 +1445,7 @@ static HRESULT STDMETHODCALLTYPE device_set_texture(IDirect3DDevice9Ex *iface, D
     }
     if (d->textures[slot] != t) {
         set_texture(&d->textures[slot], t);
-        d->textures_dirty |= 1u << slot;
+        d->setup_dirty = TRUE;
     }
     D9Unlock(d);
     return D3D_OK;
@@ -1500,7 +1505,7 @@ static HRESULT STDMETHODCALLTYPE device_set_sampler_state(IDirect3DDevice9Ex *if
     D9Lock(d);
     if (d->sampler_states[slot][type] != value) {
         d->sampler_states[slot][type] = value;
-        d->samplers_dirty |= 1u << slot;
+        d->setup_dirty = TRUE;
     }
     D9Unlock(d);
     return D3D_OK;
@@ -1679,6 +1684,7 @@ static HRESULT STDMETHODCALLTYPE device_set_vertex_declaration(IDirect3DDevice9E
         return D3D_OK;
     }
     set_decl(&d->decl, D9VertexDeclFrom(declaration));
+    d->setup_dirty = TRUE;
     D9Unlock(d);
     return D3D_OK;
 }
@@ -1727,8 +1733,10 @@ static HRESULT STDMETHODCALLTYPE device_set_fvf(IDirect3DDevice9Ex *iface, DWORD
     }
     if (v && d->recording)
         D9RecordDecl(d->recording, v);
-    else if (v)
+    else if (v) {
         set_decl(&d->decl, v);
+        d->setup_dirty = TRUE;
+    }
     D9Unlock(d);
     return hr;
 }
@@ -1773,6 +1781,7 @@ static HRESULT STDMETHODCALLTYPE device_set_vertex_shader(IDirect3DDevice9Ex *if
         return D3D_OK;
     }
     set_shader(&d->vs, s);
+    d->setup_dirty = TRUE;
     d->vs_consts_dirty = TRUE;
     D9Unlock(d);
     return D3D_OK;
@@ -1898,11 +1907,14 @@ static HRESULT STDMETHODCALLTYPE device_set_stream_source_freq(IDirect3DDevice9E
     D9Device *d = impl(iface);
     if (stream >= D9_MAX_STREAMS)
         return D3DERR_INVALIDCALL;
+    D9Lock(d);
     if (d->recording) {
         D9RecordStreamFreq(d->recording, stream, setting);
-        return D3D_OK;
+    } else {
+        d->stream_freq[stream] = setting;
+        d->setup_dirty = TRUE;
     }
-    d->stream_freq[stream] = setting;
+    D9Unlock(d);
     return D3D_OK;
 }
 
@@ -1911,7 +1923,9 @@ static HRESULT STDMETHODCALLTYPE device_get_stream_source_freq(IDirect3DDevice9E
     D9Device *d = impl(iface);
     if (stream >= D9_MAX_STREAMS || !setting)
         return D3DERR_INVALIDCALL;
+    D9Lock(d);
     *setting = d->stream_freq[stream];
+    D9Unlock(d);
     return D3D_OK;
 }
 
@@ -1963,6 +1977,7 @@ static HRESULT STDMETHODCALLTYPE device_set_pixel_shader(IDirect3DDevice9Ex *ifa
         return D3D_OK;
     }
     set_shader(&d->ps, s);
+    d->setup_dirty = TRUE;
     d->ps_consts_dirty = TRUE;
     D9Unlock(d);
     return D3D_OK;

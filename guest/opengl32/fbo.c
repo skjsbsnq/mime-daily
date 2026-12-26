@@ -769,7 +769,9 @@ static void begin(GlContext *ctx, const GlTarget *t, const void *owner,
 void gl_begin_pass(GlContext *ctx)
 {
     gl_take_channel(ctx);
-    if (ctx->pass_open && !GlDev.attachments_dirty) {
+    /* A clear of another target has to run before a draw can read it. */
+    BOOL open = ctx->pass_open && !ctx->pending_clear.mask;
+    if (open && !GlDev.attachments_dirty) {
       if (ctx->draw_fbo) {
         GlFramebuffer *f = gl_framebuffer(ctx, ctx->draw_fbo);
         if (f && f == ctx->target_owner && f->serial == ctx->target_serial)
@@ -787,7 +789,7 @@ void gl_begin_pass(GlContext *ctx)
         check_surface(ctx);
     gl_resolve_target(ctx, TRUE, &t, &owner, &serial);
     GlDev.attachments_dirty = FALSE;
-    if (ctx->pass_open && owner == ctx->target_owner && serial == ctx->target_serial &&
+    if (open && owner == ctx->target_owner && serial == ctx->target_serial &&
         !memcmp(&t, &ctx->target, sizeof(t)))
         return;
     gl_end_pass(ctx);
@@ -839,8 +841,8 @@ void gl_flush_clears(GlContext *ctx)
 static BOOL scissor_covers(GlContext *ctx, const GlTarget *t)
 {
     return !ctx->scissor_test || (ctx->scissor[0] <= 0 && ctx->scissor[1] <= 0 &&
-                                  ctx->scissor[0] + ctx->scissor[2] >= (GLint)t->width &&
-                                  ctx->scissor[1] + ctx->scissor[3] >= (GLint)t->height);
+                                  (int64_t)ctx->scissor[0] + ctx->scissor[2] >= t->width &&
+                                  (int64_t)ctx->scissor[1] + ctx->scissor[3] >= t->height);
 }
 
 GLAPI void APIENTRY glClear(GLbitfield mask)
@@ -864,17 +866,27 @@ GLAPI void APIENTRY glClear(GLbitfield mask)
     BOOL foldable = scissor_covers(ctx, &t) && (!(mask & GL_COLOR_BUFFER_BIT) || full_color) &&
                     (!(mask & GL_DEPTH_BUFFER_BIT) || ctx->depth_mask) &&
                     (!(mask & GL_STENCIL_BUFFER_BIT) || (ctx->stencil_write_mask[0] & 0xFF) == 0xFF);
-    BOOL same_target = owner == ctx->target_owner && serial == ctx->target_serial;
+    GLbitfield incoming = mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    if (!incoming) {
+        gl_device_unlock();
+        return;
+    }
+    BOOL same_target = owner == ctx->target_owner && serial == ctx->target_serial &&
+                       !memcmp(&ctx->target, &t, sizeof(t));
     if (foldable && !(ctx->pass_open && same_target)) {
         /* nothing drawn yet: the next pass starts cleared. */
-        if (!(ctx->pending_clear.mask && ctx->pending_clear.owner == owner && ctx->pending_clear.serial == serial)) {
+        BOOL pending = ctx->pending_clear.mask && ctx->pending_clear.owner == owner &&
+                       ctx->pending_clear.serial == serial &&
+                       !memcmp(&ctx->pending_clear.target, &t, sizeof(t));
+        if (!pending)
             gl_flush_clears(ctx);
-            ctx->pending_clear.mask = 0;
-        }
-        ctx->pending_clear.mask |= mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-        memcpy(ctx->pending_clear.color, ctx->clear_color, sizeof(ctx->clear_color));
-        ctx->pending_clear.depth = (GLfloat)ctx->clear_depth;
-        ctx->pending_clear.stencil = ctx->clear_stencil;
+        if (incoming & GL_COLOR_BUFFER_BIT)
+            memcpy(ctx->pending_clear.color, ctx->clear_color, sizeof(ctx->clear_color));
+        if (incoming & GL_DEPTH_BUFFER_BIT)
+            ctx->pending_clear.depth = (GLfloat)ctx->clear_depth;
+        if (incoming & GL_STENCIL_BUFFER_BIT)
+            ctx->pending_clear.stencil = ctx->clear_stencil;
+        ctx->pending_clear.mask |= incoming;
         ctx->pending_clear.owner = owner;
         ctx->pending_clear.surface = !ctx->draw_fbo;
         ctx->pending_clear.serial = serial;

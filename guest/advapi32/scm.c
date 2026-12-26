@@ -827,14 +827,24 @@ ADVAPI BOOL WINAPI QueryServiceConfigW(SC_HANDLE service, LPQUERY_SERVICE_CONFIG
     const WCHAR *deps = ScmGetChars(r, &deps_n);
     const WCHAR *account = ScmGetChars(r, &account_n);
     const WCHAR *display = ScmGetChars(r, &display_n);
-    /* terminated strings follow the structure; the dependency list ends with an empty name. */
-    DWORD total = sizeof(QUERY_SERVICE_CONFIGW) + (path_n + 1) * 2 + (group_n + 1) * 2 + (deps ? deps_n * 2 + 2 : 2) +
-                  (account ? (account_n + 1) * 2 : 0) + (display_n + 1) * 2;
-    BOOL ok = TRUE;
     if (r->Failed) {
-        error = ERROR_INVALID_DATA;
-        ok = FALSE;
-    } else if (!config || size < total) {
+        reply_free(&reply);
+        return fail(ERROR_INVALID_DATA);
+    }
+    /* The wire list may already have terminators. Keep the separators between entries. */
+    while (deps_n && !deps[deps_n - 1])
+        deps_n--;
+    ULONGLONG chars = (ULONGLONG)path_n + 1 + group_n + 1 + deps_n + 2 + display_n + 1;
+    if (account)
+        chars += (ULONGLONG)account_n + 1;
+    ULONGLONG bytes = sizeof(QUERY_SERVICE_CONFIGW) + chars * sizeof(WCHAR);
+    if (bytes > 0xFFFFFFFFu) {
+        reply_free(&reply);
+        return fail(ERROR_ARITHMETIC_OVERFLOW);
+    }
+    DWORD total = (DWORD)bytes;
+    BOOL ok = TRUE;
+    if (!config || size < total) {
         *needed = total;
         error = ERROR_INSUFFICIENT_BUFFER;
         ok = FALSE;
@@ -846,16 +856,12 @@ ADVAPI BOOL WINAPI QueryServiceConfigW(SC_HANDLE service, LPQUERY_SERVICE_CONFIG
         config->lpBinaryPathName = place(&at, path, path_n);
         config->lpLoadOrderGroup = place(&at, group, group_n);
         config->dwTagId = tag;
-        if (deps && deps_n) {
-            config->lpDependencies = (WCHAR *)at;
+        config->lpDependencies = (WCHAR *)at;
+        if (deps_n)
             memcpy(at, deps, deps_n * sizeof(WCHAR));
-            ((WCHAR *)at)[deps_n] = 0;
-            at += (deps_n + 1) * sizeof(WCHAR);
-        } else {
-            config->lpDependencies = (WCHAR *)at;
-            ((WCHAR *)at)[0] = 0;
-            at += sizeof(WCHAR);
-        }
+        config->lpDependencies[deps_n] = 0;
+        config->lpDependencies[deps_n + 1] = 0;
+        at += (deps_n + 2) * sizeof(WCHAR);
         config->lpServiceStartName = account ? place(&at, account, account_n) : nullptr;
         config->lpDisplayName = place(&at, display, display_n);
         *needed = total;
@@ -882,21 +888,30 @@ ADVAPI BOOL WINAPI QueryServiceConfigA(SC_HANDLE service, LPQUERY_SERVICE_CONFIG
         AdvFree(wide);
         return FALSE;
     }
-    const WCHAR *strings[4] = {wide->lpBinaryPathName, wide->lpLoadOrderGroup, wide->lpServiceStartName,
-                               wide->lpDisplayName};
-    DWORD lengths[4];
-    DWORD total = sizeof(QUERY_SERVICE_CONFIGA);
-    for (int i = 0; i < 4; i++) {
-        lengths[i] = strings[i] ? (DWORD)WideCharToMultiByte(CP_ACP, 0, strings[i], -1, nullptr, 0, nullptr, nullptr) : 0;
+    /* The packed W answer places the next string immediately after both dependency terminators. */
+    const WCHAR *after_deps = wide->lpServiceStartName ? wide->lpServiceStartName : wide->lpDisplayName;
+    int deps_chars = (int)(after_deps - wide->lpDependencies);
+    const WCHAR *strings[] = {wide->lpBinaryPathName, wide->lpLoadOrderGroup, wide->lpServiceStartName,
+                              wide->lpDisplayName, wide->lpDependencies};
+    const int counts[] = {-1, -1, -1, -1, deps_chars};
+    int lengths[RTL_NUMBER_OF(strings)];
+    ULONGLONG total = sizeof(QUERY_SERVICE_CONFIGA);
+    for (DWORD i = 0; i < RTL_NUMBER_OF(strings); i++) {
+        if (!strings[i])
+            continue;
+        lengths[i] = WideCharToMultiByte(CP_ACP, 0, strings[i], counts[i], nullptr, 0, nullptr, nullptr);
+        if (!lengths[i]) {
+            DWORD error = GetLastError();
+            AdvFree(wide);
+            return fail(error);
+        }
         total += lengths[i];
     }
-    DWORD deps_chars = 0;
-    if (wide->lpDependencies)
-        while (wide->lpDependencies[deps_chars])
-            deps_chars += (DWORD)wcslen(wide->lpDependencies + deps_chars) + 1;
-    DWORD deps_bytes = deps_chars ? (DWORD)WideCharToMultiByte(CP_ACP, 0, wide->lpDependencies, (int)deps_chars + 1, nullptr, 0, nullptr, nullptr) : 1;
-    total += deps_bytes;
-    *needed = total;
+    if (total > 0xFFFFFFFFu) {
+        AdvFree(wide);
+        return fail(ERROR_ARITHMETIC_OVERFLOW);
+    }
+    *needed = (DWORD)total;
     if (!config || size < total) {
         AdvFree(wide);
         return fail(ERROR_INSUFFICIENT_BUFFER);
@@ -906,22 +921,21 @@ ADVAPI BOOL WINAPI QueryServiceConfigA(SC_HANDLE service, LPQUERY_SERVICE_CONFIG
     config->dwStartType = wide->dwStartType;
     config->dwErrorControl = wide->dwErrorControl;
     config->dwTagId = wide->dwTagId;
-    LPSTR *targets[4] = {&config->lpBinaryPathName, &config->lpLoadOrderGroup, &config->lpServiceStartName,
-                         &config->lpDisplayName};
-    for (int i = 0; i < 4; i++) {
+    LPSTR *targets[] = {&config->lpBinaryPathName, &config->lpLoadOrderGroup, &config->lpServiceStartName,
+                        &config->lpDisplayName, &config->lpDependencies};
+    for (DWORD i = 0; i < RTL_NUMBER_OF(strings); i++) {
         if (!strings[i]) {
             *targets[i] = nullptr;
             continue;
         }
         *targets[i] = (LPSTR)at;
-        WideCharToMultiByte(CP_ACP, 0, strings[i], -1, (LPSTR)at, (int)lengths[i], nullptr, nullptr);
+        if (!WideCharToMultiByte(CP_ACP, 0, strings[i], counts[i], (LPSTR)at, lengths[i], nullptr, nullptr)) {
+            DWORD error = GetLastError();
+            AdvFree(wide);
+            return fail(error);
+        }
         at += lengths[i];
     }
-    config->lpDependencies = (LPSTR)at;
-    if (deps_chars)
-        WideCharToMultiByte(CP_ACP, 0, wide->lpDependencies, (int)deps_chars + 1, (LPSTR)at, (int)deps_bytes, nullptr, nullptr);
-    else
-        *at = 0;
     AdvFree(wide);
     return TRUE;
 }

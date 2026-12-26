@@ -10,6 +10,10 @@
 typedef uint64_t __attribute__((may_alias, aligned(1))) u64u;
 typedef uint32_t __attribute__((may_alias, aligned(1))) u32u;
 
+#if defined(__SSE2__) && !defined(MIME_KERNEL) && !defined(MIME_KERNEL_LAYOUT)
+typedef uint64_t __attribute__((vector_size(16), may_alias, aligned(1))) v16u;
+#endif
+
 void *memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst;
@@ -20,6 +24,16 @@ void *memcpy(void *dst, const void *src, size_t n)
         const void *si = s;
         size_t cx = n;
         __asm__ volatile("rep movsb" : "+D"(di), "+S"(si), "+c"(cx) : : "memory");
+        return dst;
+    }
+#endif
+#if defined(__SSE2__) && !defined(MIME_KERNEL) && !defined(MIME_KERNEL_LAYOUT)
+    if (n >= 16 && n < 1024) {
+        /* A forward memmove can overwrite the source tail before the last store. */
+        v16u last = *(const v16u *)(s + n - 16);
+        for (size_t i = 0; i + 16 < n; i += 16)
+            *(v16u *)(d + i) = *(const v16u *)(s + i);
+        *(v16u *)(d + n - 16) = last;
         return dst;
     }
 #endif
@@ -82,6 +96,15 @@ void *memset(void *dst, int c, size_t n)
     v |= v << 8;
     v |= v << 16;
     v |= v << 32;
+#if defined(__SSE2__) && !defined(MIME_KERNEL) && !defined(MIME_KERNEL_LAYOUT)
+    if (n >= 16 && n < 1024) {
+        v16u all = {v, v};
+        for (size_t i = 0; i + 16 < n; i += 16)
+            *(v16u *)(d + i) = all;
+        *(v16u *)(d + n - 16) = all;
+        return dst;
+    }
+#endif
     while (n >= 32) {
         ((u64u *)d)[0] = v;
         ((u64u *)d)[1] = v;
@@ -103,6 +126,18 @@ void *memset(void *dst, int c, size_t n)
 int memcmp(const void *a, const void *b, size_t n)
 {
     const uint8_t *x = a, *y = b;
+#if defined(__SSE2__) && !defined(MIME_KERNEL) && !defined(MIME_KERNEL_LAYOUT)
+    if (n < 1024) {
+        while (n >= 16) {
+            v16u differ = *(const v16u *)x ^ *(const v16u *)y;
+            if (differ[0] | differ[1])
+                break;
+            x += 16;
+            y += 16;
+            n -= 16;
+        }
+    }
+#endif
     while (n >= 8 && *(const u64u *)x == *(const u64u *)y) {
         x += 8;
         y += 8;

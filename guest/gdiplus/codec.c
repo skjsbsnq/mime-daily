@@ -1061,6 +1061,10 @@ static GpStatus load_file(const WCHAR *file, GImage **image)
 
 static GpStatus load_stream(IStream *stream, GImage **image)
 {
+    /* A freshly written image may be at EOF. Nonseekable streams still read from their current position. */
+    LARGE_INTEGER zero = {};
+    stream->lpVtbl->Seek(stream, zero, STREAM_SEEK_SET, nullptr);
+
     BYTE *data;
     SIZE_T size;
     GpStatus st = gp_read_stream(stream, &data, &size);

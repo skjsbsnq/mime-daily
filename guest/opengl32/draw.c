@@ -1385,10 +1385,16 @@ static uint32_t read_index(const void *indices, GLenum type, uint32_t i)
     switch (type) {
     case GL_UNSIGNED_BYTE:
         return ((const uint8_t *)indices)[i];
-    case GL_UNSIGNED_SHORT:
-        return ((const uint16_t *)indices)[i];
-    default:
-        return ((const uint32_t *)indices)[i];
+    case GL_UNSIGNED_SHORT: {
+        uint16_t value;
+        memcpy(&value, (const uint8_t *)indices + (SIZE_T)i * sizeof(value), sizeof(value));
+        return value;
+    }
+    default: {
+        uint32_t value;
+        memcpy(&value, (const uint8_t *)indices + (SIZE_T)i * sizeof(value), sizeof(value));
+        return value;
+    }
     }
 }
 
@@ -1399,12 +1405,12 @@ static BOOL needs_conversion(GLenum mode, GlIndexOrder order)
     case GL_TRIANGLE_FAN:
     case GL_POLYGON:
     case GL_QUADS:
+    case GL_QUAD_STRIP:
       return TRUE;
     case GL_LINES:
     case GL_LINE_STRIP:
     case GL_TRIANGLES:
     case GL_TRIANGLE_STRIP:
-    case GL_QUAD_STRIP:
       return order != INDEX_KEEP;
     default:
       return FALSE;
@@ -1564,16 +1570,17 @@ FORCEINLINE GlProgram *begin_draw(GlContext *ctx, GlVertexInput *in,
       return nullptr;
   }
   /* Quads need one provoking vertex for both triangles. Polygons
-   * always take the first vertex. Other draws can use native selection. */
-  in->provoking_last = FALSE;
+   * always take the first vertex. Other draws can use native selection,
+   * also when nothing is flat: it moves the depth of a pixel by a bit, and
+   * a pass over the same surface can be flat. */
+  BOOL last = ctx->provoking_vertex == GL_LAST_VERTEX_CONVENTION;
+  BOOL quad = mode == GL_QUADS || mode == GL_QUAD_STRIP;
+  in->provoking_last = last && !quad && mode != GL_POLYGON &&
+                       gl_host_has(MIME_GPU_FEATURE_PROVOKING_LAST);
   in->order = INDEX_KEEP;
   BOOL flat = in->fixed ? ctx->ff.shade_model == GL_FLAT : p->flat_inputs;
-  if (flat && mode != GL_POLYGON) {
-    BOOL last = ctx->provoking_vertex == GL_LAST_VERTEX_CONVENTION;
-    BOOL quad = mode == GL_QUADS || mode == GL_QUAD_STRIP;
-    if (last && !quad && gl_host_has(MIME_GPU_FEATURE_PROVOKING_LAST))
-      in->provoking_last = TRUE;
-    else if (!p->stage.control_vertices && !p->stage.geometry_vertices) {
+  if (flat && mode != GL_POLYGON && !in->provoking_last) {
+    if (!p->stage.control_vertices && !p->stage.geometry_vertices) {
       if (last)
         in->order = INDEX_LAST;
       else if (mode == GL_TRIANGLE_FAN || mode == GL_QUAD_STRIP)
@@ -1879,10 +1886,10 @@ static void draw_elements(GLenum mode, GLsizei count, GLenum type,
                      ? gl_buffer(ctx, ctx->vao->element_buffer)
                      : nullptr;
   const uint8_t *data;
-  if (eb) {
-    if (!eb->mem.ptr ||
-        (uint64_t)(ULONG_PTR)indices + (uint64_t)count * index_size(type) >
-            eb->size) {
+  if (ctx->vao->element_buffer) {
+    uint64_t off = (ULONG_PTR)indices;
+    if (!eb || !eb->mem.ptr || off > eb->size ||
+        (uint64_t)count * index_size(type) > eb->size - off) {
       gl_device_unlock();
       return;
     }
@@ -2109,8 +2116,10 @@ static void indirect_draw(GlContext *ctx, GLenum mode, GLenum type,
     if (type) {
       DrawElementsCommand c;
       memcpy(&c, at, sizeof(c));
-      ULONG_PTR first = (ULONG_PTR)c.first_index * index_size(type);
-      draw_elements(mode, (GLsizei)c.count, type, (const void *)first,
+      uint64_t first = (uint64_t)c.first_index * index_size(type);
+      if (first > UINTPTR_MAX)
+        continue;
+      draw_elements(mode, (GLsizei)c.count, type, (const void *)(ULONG_PTR)first,
                     (GLsizei)c.instances, c.base_vertex, c.base_instance);
     }
     else {

@@ -922,30 +922,217 @@ static BOOL dns_matches(LPCWSTR pattern, LPCWSTR host)
     return !_wcsicmp(pattern, host);
 }
 
+/* Winsock strict mode accepts four decimal octets, including zero padding. */
+static BOOL parse_ipv4(LPCWSTR p, LPCWSTR end, BYTE out[4])
+{
+    for (int i = 0; i < 4; i++) {
+        if (i && (p == end || *p++ != L'.'))
+            return FALSE;
+        LPCWSTR start = p;
+        unsigned value = 0;
+        while (p < end && *p >= L'0' && *p <= L'9') {
+            value = value * 10 + (*p++ - L'0');
+            if (value > 255)
+                return FALSE;
+        }
+        if (p == start)
+            return FALSE;
+        out[i] = (BYTE)value;
+    }
+    return p == end;
+}
+
+static BOOL parse_ipv6(LPCWSTR p, LPCWSTR end, BYTE out[16])
+{
+    if (*p == L'[' && end[-1] == L']') {
+        p++;
+        end--;
+    }
+    int used = 0, gap = -1;
+    if (end - p >= 2 && p[0] == L':' && p[1] == L':') {
+        gap = 0;
+        p += 2;
+    }
+    while (p < end) {
+        if (used == 16)
+            return FALSE;
+        LPCWSTR start = p;
+        unsigned value = 0;
+        while (p < end && *p != L':') {
+            if (*p == L'.')
+                break;
+            if (p - start == 4)
+                return FALSE;
+            WCHAR ch = *p++;
+            value <<= 4;
+            if (ch >= L'0' && ch <= L'9')
+                value |= ch - L'0';
+            else if (ch >= L'a' && ch <= L'f')
+                value |= ch - L'a' + 10;
+            else if (ch >= L'A' && ch <= L'F')
+                value |= ch - L'A' + 10;
+            else
+                return FALSE;
+        }
+        if (p == start)
+            return FALSE;
+        if (p < end && *p == L'.') {
+            if (used > 12 || !parse_ipv4(start, end, out + used))
+                return FALSE;
+            used += 4;
+            break;
+        }
+        out[used++] = (BYTE)(value >> 8);
+        out[used++] = (BYTE)value;
+        if (p == end)
+            break;
+        if (++p == end)
+            return FALSE;
+        if (*p == L':') {
+            if (gap >= 0)
+                return FALSE;
+            gap = used;
+            p++;
+        }
+    }
+    if (gap < 0)
+        return used == 16;
+    if (used == 16)
+        return FALSE;
+    memmove(out + gap + (16 - used), out + gap, used - gap);
+    memset(out + gap, 0, 16 - used);
+    return TRUE;
+}
+
+/* Select the first CN in the last RDN containing one, as put_attr does. Keep the encoded
+ * value too: the Unicode decoder ignores incomplete BMPString and UniversalString units. */
+static BOOL common_name_matches(const CERT_NAME_INFO *name, der_reader rdns, LPCWSTR host)
+{
+    const CERT_RDN_ATTR *cn = nullptr;
+    der_item value = {};
+    for (DWORD i = 0; i < name->cRDN; i++) {
+        const CERT_RDN *rdn = &name->rgRDN[i];
+        der_item item;
+        if (DerExpect(&rdns, ASN_SET, &item))
+            return FALSE;
+        der_reader attrs;
+        DerOpen(&attrs, &item);
+        BOOL selected = FALSE;
+        for (DWORD j = 0; j < rdn->cRDNAttr; j++) {
+            const CERT_RDN_ATTR *attr = &rdn->rgRDNAttr[j];
+            if (DerExpect(&attrs, ASN_SEQUENCE, &item))
+                return FALSE;
+            if (selected || strcmp(attr->pszObjId, szOID_COMMON_NAME))
+                continue;
+            der_reader fields;
+            DerOpen(&fields, &item);
+            if (DerExpect(&fields, ASN_OID, &item) || DerRead(&fields, &value) || fields.n)
+                return FALSE;
+            cn = attr;
+            selected = TRUE;
+        }
+        if (attrs.n)
+            return FALSE;
+    }
+    if (rdns.n || !cn || !cn->Value.pbData || !cn->Value.cbData || cn->Value.cbData % sizeof(WCHAR))
+        return FALSE;
+    DWORD type = cn->dwValueType & CERT_RDN_TYPE_MASK;
+    if (type < CERT_RDN_NUMERIC_STRING || type > CERT_RDN_UTF8_STRING ||
+        (type == CERT_RDN_BMP_STRING && value.length % 2) ||
+        (type == CERT_RDN_UNIVERSAL_STRING && value.length % 4))
+        return FALSE;
+    if (type == CERT_RDN_BMP_STRING || type == CERT_RDN_UNIVERSAL_STRING) {
+        DWORD width = type == CERT_RDN_BMP_STRING ? 2 : 4;
+        for (size_t i = 0; i < value.length; i += width) {
+            DWORD c = 0;
+            for (DWORD j = 0; j < width; j++)
+                c = (c << 8) | value.content[i + j];
+            if ((c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF)
+                return FALSE;
+        }
+    }
+    LPCWSTR text = (LPCWSTR)cn->Value.pbData;
+    DWORD count = cn->Value.cbData / sizeof(WCHAR);
+    if (type == CERT_RDN_UTF8_STRING &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)value.content, value.length, nullptr, 0) != (int)count)
+        return FALSE;
+    for (DWORD i = 0; i < count; i++)
+        if (!text[i])
+            return FALSE;
+    return dns_matches(text, host);
+}
+
 static BOOL server_name_matches(PCCERT_CONTEXT cert, LPCWSTR host)
 {
+    BYTE ip[16];
+    DWORD ip_len = 0;
+    LPCWSTR end = host + wcslen(host);
+    if (wcschr(host, L':')) {
+        if (!parse_ipv6(host, end, ip))
+            return FALSE;
+        ip_len = 16;
+    } else if (parse_ipv4(host, end, ip)) {
+        ip_len = 4;
+    }
+
     const CERT_INFO *info = cert->pCertInfo;
     PCERT_EXTENSION ext = CertFindExtension(szOID_SUBJECT_ALT_NAME2, info->cExtension, info->rgExtension);
-    BOOL had_dns = FALSE, found = FALSE;
+    BOOL had_san = FALSE, found = FALSE;
     if (ext) {
+        der_reader r = {ext->Value.pbData, ext->Value.cbData};
+        der_item item;
+        if (DerExpect(&r, ASN_SEQUENCE, &item) || r.n || !item.length)
+            return FALSE;
+        DerOpen(&r, &item);
         DWORD size;
         CERT_ALT_NAME_INFO *names = CrDecodeAlloc(X509_ALTERNATE_NAME, ext->Value.pbData, ext->Value.cbData, 0, &size);
-        for (DWORD i = 0; names && i < names->cAltEntry && !found; i++)
-            if (names->rgAltEntry[i].dwAltNameChoice == CERT_ALT_NAME_DNS_NAME) {
-                had_dns = TRUE;
-                found = dns_matches(names->rgAltEntry[i].pwszDNSName, host);
+        if (!names)
+            return FALSE;
+        BOOL valid = TRUE;
+        for (DWORD i = 0; i < names->cAltEntry; i++) {
+            const CERT_ALT_NAME_ENTRY *entry = &names->rgAltEntry[i];
+            if (DerRead(&r, &item)) {
+                valid = FALSE;
+                break;
             }
+            if (entry->dwAltNameChoice == CERT_ALT_NAME_DNS_NAME) {
+                /* The decoder widens each IA5 byte. Never match a prefix before an embedded NUL. */
+                if (!item.length || wcslen(entry->pwszDNSName) != item.length) {
+                    valid = FALSE;
+                    break;
+                }
+                had_san = TRUE;
+                if (!ip_len && dns_matches(entry->pwszDNSName, host))
+                    found = TRUE;
+            } else if (entry->dwAltNameChoice == CERT_ALT_NAME_IP_ADDRESS) {
+                const CRYPT_DATA_BLOB *addr = &entry->IPAddress;
+                if ((addr->cbData != 4 && addr->cbData != 16) || !addr->pbData) {
+                    valid = FALSE;
+                    break;
+                }
+                had_san = TRUE;
+                if (addr->cbData == ip_len && !memcmp(addr->pbData, ip, ip_len))
+                    found = TRUE;
+            }
+        }
         CrFree(names);
+        if (!valid || r.n)
+            return FALSE;
     }
-    if (found || had_dns)
+    if (had_san || ip_len)
         return found;
-    DWORD n = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, szOID_COMMON_NAME, nullptr, 0);
-    WCHAR *cn = CrAlloc(n * sizeof(WCHAR));
-    if (!cn)
+    const CERT_NAME_BLOB *subject = &info->Subject;
+    der_reader r = {subject->pbData, subject->cbData};
+    der_item item;
+    if (!r.p || DerExpect(&r, ASN_SEQUENCE, &item) || r.n)
         return FALSE;
-    CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, szOID_COMMON_NAME, cn, n);
-    found = cn[0] && dns_matches(cn, host);
-    CrFree(cn);
+    DWORD size;
+    CERT_NAME_INFO *name = CrDecodeAlloc(X509_UNICODE_NAME, subject->pbData, subject->cbData, 0, &size);
+    if (!name)
+        return FALSE;
+    DerOpen(&r, &item);
+    found = common_name_matches(name, r, host);
+    CrFree(name);
     return found;
 }
 

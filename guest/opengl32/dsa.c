@@ -534,12 +534,22 @@ GLAPI void APIENTRY glGetTextureParameteriv(GLuint texture, GLenum pname, GLint 
 
 GLAPI void APIENTRY glGetTextureParameterIiv(GLuint texture, GLenum pname, GLint *params)
 {
-    glGetTextureParameteriv(texture, pname, params);
+    GL_CONTEXT_OR_RETURN();
+    TexBind b;
+    if (!tex_bind(ctx, texture, &b))
+        return;
+    glGetTexParameterIiv(b.t->target, pname, params);
+    tex_unbind(ctx, &b);
 }
 
 GLAPI void APIENTRY glGetTextureParameterIuiv(GLuint texture, GLenum pname, GLuint *params)
 {
-    glGetTextureParameteriv(texture, pname, (GLint *)params);
+    GL_CONTEXT_OR_RETURN();
+    TexBind b;
+    if (!tex_bind(ctx, texture, &b))
+        return;
+    glGetTexParameterIuiv(b.t->target, pname, params);
+    tex_unbind(ctx, &b);
 }
 
 GLAPI void APIENTRY glGetTextureLevelParameteriv(GLuint texture, GLint level, GLenum pname, GLint *params)

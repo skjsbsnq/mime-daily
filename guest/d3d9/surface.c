@@ -124,6 +124,19 @@ ID3D11DepthStencilView *D9SurfaceDsv(D9Surface *s)
 
 static BOOL in_gpu(const D9Surface *s) { return s->texture != nullptr; }
 
+/* Check the largest locked or converted layout before the UINT allocation and signed lock pitches. */
+BOOL D9MemoryFits(const D9Format *f, UINT width, UINT height, UINT depth)
+{
+    if (!width || !height || !depth || !f->block || width > 0x7fffffffu || height > 0x7fffffffu || depth > 0x7fffffffu)
+        return FALSE;
+    UINT64 columns = (width + f->block - 1) / f->block;
+    UINT64 pitch = (columns * D9_MAX(f->bytes, f->stored) + 3) & ~3ull;
+    if (pitch > 0x7fffffffu)
+        return FALSE;
+    UINT64 slice = pitch * D9FormatRows(f, height);
+    return slice <= 0x7fffffffu && slice * depth <= ~0u;
+}
+
 /* whether the memory copy is current without reading back from the gpu. */
 static BOOL memory_current(const D9Surface *s)
 {
@@ -193,23 +206,14 @@ RECT D9SurfaceBlockRect(const D9Surface *s, const RECT *rect)
     if (f->block > 1) {
         r.left &= ~(LONG)(f->block - 1);
         r.top &= ~(LONG)(f->block - 1);
-        r.right = D9_MIN((LONG)D9_ALIGN((UINT)r.right, f->block), (LONG)D9_ALIGN(s->width, f->block));
-        r.bottom = D9_MIN((LONG)D9_ALIGN((UINT)r.bottom, f->block), (LONG)D9_ALIGN(s->height, f->block));
+        r.right = (LONG)D9_MIN(D9_ALIGN((UINT)r.right, f->block), s->width);
+        r.bottom = (LONG)D9_MIN(D9_ALIGN((UINT)r.bottom, f->block), s->height);
     }
     return r;
 }
 
-/* uploads in gpu order, after the work queued before it. */
-void D9SurfaceUpload(D9Surface *s, const RECT *rect)
-{
-    if (!in_gpu(s) || !s->memory->bytes)
-        return;
-    RECT r = D9SurfaceBlockRect(s, rect);
-    D9SurfaceUploadBytes(s, &r, D9MemoryAt(s->memory, s->base.format, r.left, r.top, 0), s->memory->pitch);
-}
-
 /* bytes in the locked layout, to a block aligned rectangle of the texture. */
-void D9SurfaceUploadBytes(D9Surface *s, const RECT *r, const BYTE *bytes, UINT pitch)
+BOOL D9SurfaceUploadBytes(D9Surface *s, const RECT *r, const BYTE *bytes, UINT pitch)
 {
     const D9Format *f = s->base.format;
     D3D11_BOX box = {(UINT)r->left, (UINT)r->top, 0, (UINT)r->right, (UINT)r->bottom, 1};
@@ -219,14 +223,15 @@ void D9SurfaceUploadBytes(D9Surface *s, const RECT *r, const BYTE *bytes, UINT p
         UINT out_pitch = D9_ALIGN(width * f->stored, 4);
         converted = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)out_pitch * rows);
         if (!converted)
-            return;
+            return FALSE;
         D9ConvertUpload(f, bytes, pitch, converted, out_pitch, width, rows);
         bytes = converted;
         pitch = out_pitch;
     }
-    ID3D11DeviceContext1 *ctx = s->base.device->context;
-    ctx->lpVtbl->UpdateSubresource(ctx, (ID3D11Resource *)s->texture, D9SurfaceSubresource(s), &box, bytes, pitch, 0);
+    BOOL staged = D9StageTexture(s->base.device, (ID3D11Resource *)s->texture, D9SurfaceSubresource(s), &box,
+                                 bytes, pitch, 0);
     HeapFree(GetProcessHeap(), 0, converted);
+    return staged;
 }
 
 /* the gpu wrote the surface, so its memory copy is stale. */
@@ -234,6 +239,11 @@ void D9SurfaceWritten(D9Surface *s)
 {
     if (s->base.pool != D3DPOOL_MANAGED)
         s->memory_valid = FALSE;
+    if (s->container && !s->level && (s->base.usage & D3DUSAGE_AUTOGENMIPMAP)) {
+        s->container->autogen_dirty = TRUE;
+        if (s->container->base.binds)
+            s->base.device->setup_dirty = TRUE;
+    }
 }
 
 /* ------------------------------------------------------------------ IDirect3DSurface9 */
@@ -348,6 +358,12 @@ HRESULT D9SurfaceLock(D9Surface *s, D3DLOCKED_RECT *locked, const RECT *rect, DW
     s->memory->locked = TRUE;
     s->memory->lock_flags = flags;
     s->memory->lock_rect = r;
+    if (s->container && s->base.pool == D3DPOOL_SYSTEMMEM && !(flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE))) {
+        if (s->level)
+            s->memory->changed = TRUE;
+        else
+            D9TextureDirty(s->container, s->face, &(D3DBOX){r.left, r.top, r.right, r.bottom, 0, 1});
+    }
     locked->pBits = D9MemoryAt(s->memory, f, r.left, r.top, 0);
     locked->Pitch = s->memory->pitch;
     return D3D_OK;
@@ -357,13 +373,31 @@ HRESULT D9SurfaceUnlock(D9Surface *s)
 {
     if (!s->memory->locked)
         return D3DERR_INVALIDCALL;
+    DWORD flags = s->memory->lock_flags;
     s->memory->locked = FALSE;
-    if (in_gpu(s) && !(s->memory->lock_flags & D3DLOCK_READONLY)) {
-        D9SurfaceUpload(s, &s->memory->lock_rect);
-        s->memory_valid = TRUE;
+    if (!in_gpu(s) || (flags & D3DLOCK_READONLY))
+        return D3D_OK;
+    const RECT *r = &s->memory->lock_rect;
+    BOOL managed = s->base.pool == D3DPOOL_MANAGED && s->container;
+    if (managed) {
+        s->memory->changed = TRUE;
+        if (flags & D3DLOCK_NO_DIRTY_UPDATE)
+            return D3D_OK;
+        if (!s->level) {
+            D9TextureDirty(s->container, s->face, &(D3DBOX){r->left, r->top, r->right, r->bottom, 0, 1});
+            return D3D_OK;
+        }
     }
-    if (s->container && !(s->memory->lock_flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE)))
-        s->container->autogen_dirty = TRUE;
+    /* Keep the immediate path for independently written managed mips. */
+    const BYTE *bytes = D9MemoryAt(s->memory, s->base.format, r->left, r->top, 0);
+    if (!D9SurfaceUploadBytes(s, r, bytes, s->memory->pitch)) {
+        if (managed)
+            D9TextureDirty(s->container, s->face, nullptr);
+        return E_OUTOFMEMORY;
+    }
+    if (!(flags & D3DLOCK_NO_DIRTY_UPDATE))
+        D9SurfaceWritten(s);
+    s->memory_valid = TRUE;
     return D3D_OK;
 }
 
@@ -494,6 +528,8 @@ HRESULT D9SurfaceMakeTexture(D9Surface *s)
 HRESULT D9NewSurface(D9Device *device, D3DFORMAT format, DWORD usage, D3DPOOL pool, UINT width, UINT height,
                      D9Surface **out)
 {
+    if (!D9MemoryFits(D9GetFormat(format), width, height, 1))
+        return D3DERR_INVALIDCALL;
     D9Surface *s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
     if (!s)
         return E_OUTOFMEMORY;

@@ -202,7 +202,8 @@ typedef struct MIME_MSI_PACKAGE {
     DWORD Options;
     PWSTR ActionFormat;
     BOOL SequenceRunning;
-    BOOL TransactionActive, TransactionCommitted, FilesQueued, CatalogRegistered;
+    BOOL TransactionActive, TransactionCommitted, ScriptRunning, CatalogRegistered;
+    ULONG64 ScriptGeneration;
     ULONG CostStage, BackupCounter;
     struct MIME_MSI_FILE_PLAN *Files;
     struct MIME_MSI_CHANGE *Changes;
@@ -223,6 +224,7 @@ typedef struct MIME_MSI_PACKAGE {
     DWORD RegistryView;
     struct MIME_MSI_SCRIPT_ACTION *Deferred, **DeferredTail;
     struct MIME_MSI_SCRIPT_ACTION *Rollback, *Commit;
+    struct MIME_MSI_SCRIPT_ACTION *FilesQueued; /* only this marker owns the current file plan */
     BOOL InScript, RollbackSession, CommitSession;
     BOOL Removing, RebootAtEnd, RebootNow;
     BOOL NoRollback;
@@ -237,7 +239,6 @@ typedef struct MIME_MSI_PACKAGE {
     MIME_MSI_COMPONENT_REQUEST *ComponentRequests;
     ULONG ComponentRequestCount;
     ULONG SessionKind;
-    struct MIME_MSI_QUEUED_ACTION *Queued;
     struct MIME_MSI_CAHOST *Host;
 } MIME_MSI_PACKAGE;
 
@@ -246,9 +247,20 @@ typedef struct MIME_MSI_CA_ROW {
     UINT Type;
 } MIME_MSI_CA_ROW;
 
-/* a deferred action, run with the script or on its rollback or commit. */
+typedef UINT (*MIME_MSI_QUEUED)(MIME_MSI_PACKAGE *package, UINT_PTR argument);
+
+typedef enum MIME_MSI_SCRIPT_KIND {
+    MIME_MSI_SCRIPT_CUSTOM,
+    MIME_MSI_SCRIPT_ROLLBACK,
+    MIME_MSI_SCRIPT_FILES,
+    MIME_MSI_SCRIPT_SERVICE,
+} MIME_MSI_SCRIPT_KIND;
+
 typedef struct MIME_MSI_SCRIPT_ACTION {
     struct MIME_MSI_SCRIPT_ACTION *Next;
+    MIME_MSI_SCRIPT_KIND Kind;
+    MIME_MSI_QUEUED Run;
+    UINT_PTR Argument;
     MIME_MSI_CA_ROW Row;
     PWSTR Data;
 } MIME_MSI_SCRIPT_ACTION;
@@ -259,7 +271,8 @@ typedef struct MIME_MSI_SCRIPT_ACTION {
 void MimeMsiDestroyPackage(MIME_MSI_OBJECT *object);
 UINT MimeMsiCustomActionLookup(MIME_MSI_PACKAGE *package, PCWSTR name, MIME_MSI_CA_ROW *row);
 void MimeMsiCustomActionFree(MIME_MSI_CA_ROW *row);
-UINT MimeMsiRunCustomAction(MSIHANDLE handle, MIME_MSI_PACKAGE *package, MIME_MSI_CA_ROW *row, PWSTR *message);
+UINT MimeMsiRunCustomAction(MSIHANDLE handle, MIME_MSI_PACKAGE *package, MIME_MSI_CA_ROW *row,
+                            ULONG64 generation, PWSTR *message);
 UINT MimeMsiRunScript(MSIHANDLE handle, MIME_MSI_PACKAGE *package);
 UINT MimeMsiServerCachePackage(MIME_MSI_PACKAGE *package, PCWSTR product, PCWSTR source);
 UINT MimeMsiServerRemovePackage(MIME_MSI_PACKAGE *package, PCWSTR product);
@@ -362,9 +375,9 @@ UINT MimeMsiRemoveDirectory(MIME_MSI_PACKAGE *package, PCWSTR path);
 UINT MimeMsiDeleteRegistryValue(MIME_MSI_PACKAGE *package, HKEY root, PCWSTR path, PCWSTR name);
 UINT MimeMsiDeleteRegistryTree(MIME_MSI_PACKAGE *package, HKEY root, PCWSTR path, ULONG depth);
 typedef UINT (*MIME_MSI_UNDO)(void *context, BOOL rollback);
-typedef UINT (*MIME_MSI_QUEUED)(MIME_MSI_PACKAGE *package, UINT_PTR argument);
 UINT MimeMsiNoteUndo(MIME_MSI_PACKAGE *package, MIME_MSI_UNDO undo, void *context);
-UINT MimeMsiQueueAction(MIME_MSI_PACKAGE *package, MIME_MSI_QUEUED run, UINT_PTR argument);
+UINT MimeMsiQueueAction(MIME_MSI_PACKAGE *package, MIME_MSI_SCRIPT_KIND kind,
+                        MIME_MSI_QUEUED run, UINT_PTR argument);
 UINT MimeMsiServiceAction(MIME_MSI_PACKAGE *package, PCWSTR action);
 UINT MimeMsiAssemblyAction(MIME_MSI_PACKAGE *package, PCWSTR action);
 UINT MimeMsiAssemblyFolder(MIME_MSI_PACKAGE *package, PCWSTR component, PWSTR *folder);

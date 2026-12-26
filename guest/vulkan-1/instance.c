@@ -523,6 +523,10 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physica
             return;
     }
     mvk_raw_vkGetPhysicalDeviceFeatures2(physical, out);
+    /* The inheritance codec carries only one depth range. Cache the guest-visible value. */
+    for (VkBaseOutStructure *s = out->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INHERITED_VIEWPORT_SCISSOR_FEATURES_NV)
+            ((VkPhysicalDeviceInheritedViewportScissorFeaturesNV *)s)->inheritedViewportScissor2D = VK_FALSE;
     if (c) {
         AcquireSRWLockExclusive(&c->lock);
         c->features = out->features;
@@ -1227,10 +1231,13 @@ VkResult mvk_device_extensions(VkPhysicalDevice physical, VkExtensionProperties 
     VkExtensionProperties *list = nullptr;
     uint32_t n = 0;
     if (r == VK_SUCCESS) {
-        n = mvk_get_u32(d);
-        list = HeapAlloc(GetProcessHeap(), 0, (n + 1) * sizeof(*list));
-        for (uint32_t i = 0; list && i < n; i++)
-            mvk_get_bytes(d, &list[i], sizeof(list[i]));
+        uint32_t host_count = mvk_get_u32(d);
+        list = HeapAlloc(GetProcessHeap(), 0, (host_count + 1) * sizeof(*list));
+        for (uint32_t i = 0; list && i < host_count; i++) {
+            mvk_get_bytes(d, &list[n], sizeof(list[n]));
+            if (strcmp(list[n].extensionName, VK_NV_INHERITED_VIEWPORT_SCISSOR_EXTENSION_NAME))
+                n++;
+        }
     }
     mvk_call_done(d);
     if (r == VK_SUCCESS && list) {

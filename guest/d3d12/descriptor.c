@@ -1236,10 +1236,13 @@ static VkCommandBuffer upload_commands(D12Queue *queue, UINT64 serial)
         queue->upload_count++;
     }
     D12Upload *upload = &queue->uploads[at];
-    upload->serial = serial;
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk->vkBeginCommandBuffer(upload->cmd, &begin);
+    if (vk->vkBeginCommandBuffer(upload->cmd, &begin) != VK_SUCCESS) {
+        upload->serial = 0;
+        return VK_NULL_HANDLE;
+    }
+    upload->serial = serial;
     /* wait for prior shader reads of descriptor buffers on this queue before overwriting dirty pages. */
     VkMemoryBarrier2 pre = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     pre.srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
@@ -1358,14 +1361,15 @@ static BOOL upload(D12Queue *queue, D12DescriptorHeap *heap, UINT64 serial, VkCo
     return TRUE;
 }
 
-VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
+BOOL D12DescriptorsUpload(D12Queue *queue, UINT64 serial, VkCommandBuffer *out)
 {
+    *out = VK_NULL_HANDLE;
     D12Device *device = queue->child.device;
     if (!device->staged || queue->stage_slot < 0)
-        return VK_NULL_HANDLE;
+        return TRUE;
     UINT slot_bit = 1u << queue->stage_slot;
     if (!(__atomic_load_n(&device->staged_dirty_mask, __ATOMIC_ACQUIRE) & slot_bit))
-        return VK_NULL_HANDLE;
+        return TRUE;
     __atomic_and_fetch(&device->staged_dirty_mask, ~slot_bit, __ATOMIC_SEQ_CST);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     BOOL ok = TRUE;
@@ -1379,7 +1383,7 @@ VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
     if (!ok)
         __atomic_or_fetch(&device->staged_dirty_mask, slot_bit, __ATOMIC_RELEASE);
     if (!cmd)
-        return VK_NULL_HANDLE;
+        return ok;
     /* the copies before every read of the descriptors in the submission. */
     VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
@@ -1392,8 +1396,13 @@ VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &barrier;
     device->vk.vkCmdPipelineBarrier2(cmd, &dep);
-    device->vk.vkEndCommandBuffer(cmd);
-    return cmd;
+    if (device->vk.vkEndCommandBuffer(cmd) != VK_SUCCESS || !ok) {
+        /* Rejection needs the staged lock exclusively. The caller fails the device. */
+        D12DescriptorsRejectUpload(queue);
+        return FALSE;
+    }
+    *out = cmd;
+    return TRUE;
 }
 
 /* The rejected upload can have replaced an older retirement serial that
@@ -1402,6 +1411,9 @@ void D12DescriptorsRejectUpload(D12Queue *queue)
 {
     D12Device *device = queue->child.device;
     UINT64 rejected = queue->next_serial;
+    for (UINT i = 0; i < queue->upload_count; i++)
+        if (queue->uploads[i].serial == rejected)
+            queue->uploads[i].serial = 0;
     AcquireSRWLockExclusive(&device->staged_lock);
     int slot = queue->stage_slot;
     for (D12DescriptorHeap *heap = device->staged; heap; heap = heap->next_staged)

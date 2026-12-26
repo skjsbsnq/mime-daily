@@ -34,6 +34,12 @@ head=r'''#define MIME_KERNEL 1
 #include <limits.h>
 #define KI_TAG(a,b,c,d) ((ULONG)(a)|(ULONG)(b)<<8|(ULONG)(c)<<16|(ULONG)(d)<<24)
 #define MIMEFS_MAX_CPUS 64
+#define MAXIMUM_PROCESSORS 1
+static struct { ULONG Number; } cpu;
+static typeof(&cpu) KeGetCurrentPrcb(void){ return &cpu; }
+static const BOOLEAN MmVerifyPool = FALSE;
+static ULONG64 KiDisableInterrupts(void){ return 0; }
+static void KiRestoreInterrupts(ULONG64 state){ (void)state; }
 static long live,alloc_count,fail_at=-1;
 PVOID NTAPI ExAllocatePool2(POOL_FLAGS flags,SIZE_T size,ULONG tag){(void)flags;(void)tag;if(alloc_count++==fail_at)return NULL;void *p=calloc(1,size);if(p)live++;return p;}
 void NTAPI ExFreePool(PVOID p){if(p){live--;free(p);}}
@@ -99,8 +105,10 @@ void NTAPI MmUnlockPages(PMDL m){m->MdlFlags&=~MDL_PAGES_LOCKED;}
 '''
 shim=out/'host-include/mime';shim.mkdir(parents=True,exist_ok=True)
 (shim/'nt.h').write_text((r/'guest/include/mime/nt.h').read_text().replace('typedef long LONG,','typedef int LONG,').replace('typedef unsigned long ULONG,','typedef unsigned int ULONG,'))
+# Include the allocator's per-CPU lookaside declarations for the single host CPU.
+text = head + io[io.index('#define IRP_LOOKASIDE_MAX_STACK'):io.index('PIRP NTAPI IoAllocateIrp(')]
+text += fn(io, 'IoAllocateIrp')
 # Host fixtures have no attached-process requestor records.
-text = head + fn(io, 'IoAllocateIrp')
 text += 'void NTAPI IoFreeIrp(PIRP irp) { ExFreePool(irp); }\n'
 text += '\n'.join(fn(io, n) for n in [
     'IofCallDriver', 'IofCompleteRequest', 'IopSetFinalCompletion', 'lock_buffer',
@@ -114,7 +122,6 @@ text+=r'''
 static MimeBootInfo boot;static MimeBootInfo *HalBootInfo=&boot;
 static NTSTATUS volume_bytes(MIMEFS_VOLUME *v,ULONGLONG *n){*n=1ull<<40;return v->Gone?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;}
 '''
-text+='static struct { ULONG Number; } cpu; static typeof(&cpu) KeGetCurrentPrcb(void){ return &cpu; }\n'
 text+=fn(fs,'complete')
 text+=fs[fs.index('#define GPT_ENTRIES'):fs.index('static NTSTATUS disk_read')]
 text+=fs[fs.index('#define IOCTL_STORAGE_QUERY_PROPERTY'):fs.index('/* the size of the host file system')]

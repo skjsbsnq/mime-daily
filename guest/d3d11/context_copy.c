@@ -253,26 +253,28 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     D3dContextUse(c, r);
 }
 
-static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_BOX *box, const void *data,
-                           UINT row_pitch, UINT depth_pitch)
+BOOL D3dCtxUpdateTexture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_BOX *box, const void *data,
+                         UINT row_pitch, UINT depth_pitch)
 {
     D3dDevice *device = c->child.device;
-    if (sub >= D3dSubresourceCount(r))
-        return;
+    if (!r || !data || FAILED(device->removed) || r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER ||
+        sub >= D3dSubresourceCount(r))
+        return FALSE;
     UINT mip, layer;
     D3dSubresourceDecompose(r, sub, &mip, &layer);
     VkExtent3D e = D3dMipExtent(r, mip);
     D3D11_BOX b = box ? *box : (D3D11_BOX){0, 0, 0, e.width, e.height, e.depth};
     if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front || b.right > e.width || b.bottom > e.height ||
         b.back > e.depth)
-        return;
+        return FALSE;
     const D3dFormat *f = r->tex.fmt;
     UINT width = b.right - b.left, height = b.bottom - b.top, depth = b.back - b.front;
     UINT row = (width + f->block - 1) / f->block * f->block_bytes;
     UINT rows = (height + f->block - 1) / f->block;
     if (r->tex.staging.mapped && !r->tex.image) {
         /* a staging texture: write its packed bytes once the gpu is done with them. */
-        wait_idle(c, r, 0);
+        if (FAILED(wait_idle(c, r, 0)))
+            return FALSE;
         BYTE *dst = r->tex.staging.mapped + r->tex.sub_offset[sub] + (SIZE_T)b.front * r->tex.sub_slice_pitch[sub] +
                     (SIZE_T)(b.top / f->block) * r->tex.sub_row_pitch[sub] + (SIZE_T)(b.left / f->block) * f->block_bytes;
         UINT stored = f->flags & D3D_FORMAT_PLANAR ? rows * 3 / 2 : rows;
@@ -280,16 +282,17 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
             for (UINT y = 0; y < stored; y++)
                 memcpy(dst + (SIZE_T)z * r->tex.sub_slice_pitch[sub] + (SIZE_T)y * r->tex.sub_row_pitch[sub],
                        (const BYTE *)data + (SIZE_T)z * depth_pitch + (SIZE_T)y * row_pitch, row);
-        return;
+        D3dResourceMarkWritten(r);
+        return TRUE;
     }
     if (f->flags & D3D_FORMAT_PLANAR) {
         /* video pictures update whole: the planes follow each other in the data, chroma half as tall. */
         if (b.left || b.top || width != e.width || height != e.height)
-            return;
+            return FALSE;
         UINT total_rows = rows + (rows + 1) / 2;
         D3dRingSlice packed;
         if (!D3dContextRingAlloc(c, (VkDeviceSize)row * total_rows, 16, &packed))
-            return;
+            return FALSE;
         if (row_pitch == row)
             memcpy(packed.mapped, data, (SIZE_T)row * total_rows);
         else
@@ -301,16 +304,17 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
              {VK_IMAGE_ASPECT_PLANE_1_BIT, mip, layer, 1}, {0, 0, 0}, {(width + 1) / 2, (height + 1) / 2, 1}}};
         VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
         if (!cmd)
-            return;
+            return FALSE;
         D3dContextSyncTransfer(c, cmd, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
         device->vk.vkCmdCopyBufferToImage(cmd, packed.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 2, copies);
         D3dContextMarkTransfer(c, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
         D3dContextUse(c, r);
-        return;
+        D3dResourceMarkWritten(r);
+        return TRUE;
     }
     D3dRingSlice slice;
     if (!D3dContextRingAlloc(c, (VkDeviceSize)row * rows * depth, D3D_MAX(f->block_bytes, 16), &slice))
-        return;
+        return FALSE;
     if (row_pitch == row && (depth == 1 || depth_pitch == row * rows)) {
         memcpy(slice.mapped, data, (SIZE_T)row * rows * depth);
     } else if (row_pitch == row) {
@@ -326,7 +330,7 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
     BOOL whole = r->backing_image && width == r->tex.width && height == r->tex.height && depth == r->tex.depth;
     VkCommandBuffer cmd = D3dContextOverwriteCommands(c, whole ? r : nullptr);
     if (!cmd)
-        return;
+        return FALSE;
     D3dContextSyncTransfer(c, cmd, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     VkBufferImageCopy copy = {};
     copy.bufferOffset = slice.offset;
@@ -338,6 +342,8 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
     device->vk.vkCmdCopyBufferToImage(cmd, slice.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
     D3dContextMarkTransfer(c, nullptr, r, sub, VK_PIPELINE_STAGE_2_COPY_BIT);
     D3dContextUse(c, r);
+    D3dResourceMarkWritten(r);
+    return TRUE;
 }
 
 void D3dCtxUpdateSubresource(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, const D3D11_BOX *box,
@@ -354,8 +360,7 @@ void D3dCtxUpdateSubresource(D3dContext *c, ID3D11Resource *dst, UINT dst_sub, c
         update_buffer(c, r, offset, size, data);
         return;
     }
-    update_texture(c, r, dst_sub, box, data, row_pitch, depth_pitch);
-    D3dResourceMarkWritten(r);
+    D3dCtxUpdateTexture(c, r, dst_sub, box, data, row_pitch, depth_pitch);
 }
 
 /* ------------------------------------------------------------------ copies */

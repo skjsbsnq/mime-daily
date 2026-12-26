@@ -78,14 +78,16 @@ UINT MimeMsiCustomActionLookup(MIME_MSI_PACKAGE *package, PCWSTR name, MIME_MSI_
 }
 
 /* logs the text verbatim: it goes in a record field, not the template, so it is not formatted. */
-static void info_message(MSIHANDLE handle, PCWSTR text)
+static int info_message(MSIHANDLE handle, PCWSTR text)
 {
     MSIHANDLE record = MsiCreateRecord(1);
     if (!record)
-        return;
+        return 0;
+    int response = 0;
     if (!MsiRecordSetStringW(record, 0, L"[1]") && !MsiRecordSetStringW(record, 1, text))
-        MsiProcessMessage(handle, INSTALLMESSAGE_INFO, record);
+        response = MsiProcessMessage(handle, INSTALLMESSAGE_INFO, record);
     MsiCloseHandle(record);
+    return response;
 }
 
 UINT MimeMsiMachineOfImage(const BYTE *data, SIZE_T size, WORD *machine)
@@ -601,10 +603,36 @@ static void free_list(MIME_MSI_SCRIPT_ACTION **list)
 
 void MimeMsiClearScript(MIME_MSI_PACKAGE *package)
 {
+    /* Initialize, finalize and rollback invalidate actions still inside ACTIONSTART or lookup. */
+    package->ScriptGeneration++;
+    package->FilesQueued = nullptr;
     free_list(&package->Deferred);
     package->DeferredTail = &package->Deferred;
     free_list(&package->Rollback);
     free_list(&package->Commit);
+}
+
+static void append_action(MIME_MSI_PACKAGE *package, MIME_MSI_SCRIPT_ACTION *action)
+{
+    if (!package->DeferredTail)
+        package->DeferredTail = &package->Deferred;
+    *package->DeferredTail = action;
+    package->DeferredTail = &action->Next;
+}
+
+UINT MimeMsiQueueAction(MIME_MSI_PACKAGE *package, MIME_MSI_SCRIPT_KIND kind,
+                        MIME_MSI_QUEUED run, UINT_PTR argument)
+{
+    MIME_MSI_SCRIPT_ACTION *action = MimeMsiAllocate(sizeof(*action));
+    if (!action)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    action->Kind = kind;
+    action->Run = run;
+    action->Argument = argument;
+    append_action(package, action);
+    if (kind == MIME_MSI_SCRIPT_FILES)
+        package->FilesQueued = action;
+    return ERROR_SUCCESS;
 }
 
 static UINT schedule(MIME_MSI_PACKAGE *package, const MIME_MSI_CA_ROW *row)
@@ -612,6 +640,7 @@ static UINT schedule(MIME_MSI_PACKAGE *package, const MIME_MSI_CA_ROW *row)
     MIME_MSI_SCRIPT_ACTION *action = MimeMsiAllocate(sizeof(*action));
     if (!action)
         return ERROR_NOT_ENOUGH_MEMORY;
+    action->Kind = row->Type & CA_ROLLBACK ? MIME_MSI_SCRIPT_ROLLBACK : MIME_MSI_SCRIPT_CUSTOM;
     action->Row.Type = row->Type;
     action->Row.Name = MimeMsiDuplicate(row->Name);
     action->Row.Source = MimeMsiDuplicate(row->Source);
@@ -622,49 +651,50 @@ static UINT schedule(MIME_MSI_PACKAGE *package, const MIME_MSI_CA_ROW *row)
         free_action(action);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    if (row->Type & CA_ROLLBACK) {
-        /* the last scheduled is the first rolled back. */
-        action->Next = package->Rollback;
-        package->Rollback = action;
-    } else if (row->Type & CA_COMMIT) {
+    if (action->Kind == MIME_MSI_SCRIPT_CUSTOM && (row->Type & CA_COMMIT)) {
         MIME_MSI_SCRIPT_ACTION **tail = &package->Commit;
         while (*tail)
             tail = &(*tail)->Next;
         *tail = action;
-    } else {
-        if (!package->DeferredTail)
-            package->DeferredTail = &package->Deferred;
-        *package->DeferredTail = action;
-        package->DeferredTail = &action->Next;
-    }
+    } else
+        append_action(package, action);
     return ERROR_SUCCESS;
 }
 
+/* Called with MimeMsiLock held. Only custom actions and their UI may reenter the installer. */
 UINT MimeMsiRunScript(MSIHANDLE handle, MIME_MSI_PACKAGE *package)
 {
     UINT error = ERROR_SUCCESS;
-    for (;;) {
-        AcquireSRWLockExclusive(&MimeMsiLock);
+    while (!error && package->Deferred) {
         MIME_MSI_SCRIPT_ACTION *action = package->Deferred;
-        if (action) {
-            package->Deferred = action->Next;
-            if (!package->Deferred)
-                package->DeferredTail = &package->Deferred;
-            action->Next = nullptr;
+        package->Deferred = action->Next;
+        if (!package->Deferred)
+            package->DeferredTail = &package->Deferred;
+        if (action->Kind == MIME_MSI_SCRIPT_ROLLBACK) {
+            /* Only a marker reached before failure participates in rollback. */
+            action->Next = package->Rollback;
+            package->Rollback = action;
+            continue;
         }
-        ReleaseSRWLockExclusive(&MimeMsiLock);
-        if (!action)
-            break;
-        UINT result = run_scheduled(package, action, 2);
-        WCHAR text[512];
-        _snwprintf(text, RTL_NUMBER_OF(text), L"Deferred action %s returned %u", action->Row.Name, result);
-        info_message(handle, text);
-        BOOL ignore = !!(action->Row.Type & CA_CONTINUE);
+        if (action->Kind == MIME_MSI_SCRIPT_FILES) {
+            /* A forced read may already have consumed this plan and queued another. */
+            if (package->FilesQueued == action)
+                error = MimeMsiInstallQueuedFiles(package);
+        } else if (action->Kind == MIME_MSI_SCRIPT_SERVICE)
+            error = action->Run(package, action->Argument);
+        else {
+            ReleaseSRWLockExclusive(&MimeMsiLock);
+            UINT result = run_scheduled(package, action, 2);
+            WCHAR text[512];
+            _snwprintf(text, RTL_NUMBER_OF(text), L"Deferred action %s returned %u", action->Row.Name, result);
+            int response = info_message(handle, text);
+            AcquireSRWLockExclusive(&MimeMsiLock);
+            if (!(action->Row.Type & CA_CONTINUE) && result != ERROR_NO_MORE_ITEMS)
+                error = result;
+            if (!error && response == IDCANCEL)
+                error = ERROR_INSTALL_USEREXIT;
+        }
         free_action(action);
-        if (result && !ignore && result != ERROR_NO_MORE_ITEMS) {
-            error = result;
-            break;
-        }
     }
     return error;
 }
@@ -698,7 +728,8 @@ UINT MimeMsiRunCommit(MIME_MSI_PACKAGE *package)
     return run_list(package, &package->Commit, 4);
 }
 
-UINT MimeMsiRunCustomAction(MSIHANDLE handle, MIME_MSI_PACKAGE *package, MIME_MSI_CA_ROW *row, PWSTR *message)
+UINT MimeMsiRunCustomAction(MSIHANDLE handle, MIME_MSI_PACKAGE *package, MIME_MSI_CA_ROW *row,
+                            ULONG64 generation, PWSTR *message)
 {
     UINT type = row->Type;
     UINT base = type & 7;
@@ -706,8 +737,11 @@ UINT MimeMsiRunCustomAction(MSIHANDLE handle, MIME_MSI_PACKAGE *package, MIME_MS
     UINT error = ERROR_SUCCESS;
     if ((type & CA_INSCRIPT) && base != CA_TEXT) {
         AcquireSRWLockExclusive(&MimeMsiLock);
-        /* outside a transaction there is no script to defer to. */
-        error = package->TransactionActive ? schedule(package, row) : ERROR_SUCCESS;
+        /* The transaction can finish and even restart after lookup releases the lock. */
+        if (package->ScriptRunning || generation != package->ScriptGeneration)
+            error = ERROR_INSTALL_ALREADY_RUNNING;
+        else if (package->TransactionActive)
+            error = schedule(package, row);
         ReleaseSRWLockExclusive(&MimeMsiLock);
         return error;
     }

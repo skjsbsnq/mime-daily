@@ -141,6 +141,11 @@ static VkResult create_device(VkPhysicalDevice physical, const VkDeviceCreateInf
         if (!found)
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INHERITED_VIEWPORT_SCISSOR_FEATURES_NV &&
+            ((const VkPhysicalDeviceInheritedViewportScissorFeaturesNV *)s)->inheritedViewportScissor2D)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+
     VkDevice device = zalloc(sizeof(*device));
     if (!device)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -524,6 +529,7 @@ static void stream_append(VkCommandBuffer buffer, const uint8_t *data, size_t n)
         if (room < n) {
             c = stream_advance(buffer, s);
             if (!c) {
+                buffer->record_failed = 1;
                 mvk_log("vulkan: out of command stream memory");
                 return;
             }
@@ -539,6 +545,7 @@ static void stream_append(VkCommandBuffer buffer, const uint8_t *data, size_t n)
         if (!room) {
             c = stream_advance(buffer, s);
             if (!c) {
+                buffer->record_failed = 1;
                 mvk_log("vulkan: out of command stream memory");
                 return;
             }
@@ -558,7 +565,7 @@ static void stream_append(VkCommandBuffer buffer, const uint8_t *data, size_t n)
  * command, including its arguments and the normal eight-byte alignment. */
 static inline void record_direct_draw(VkCommandBuffer buffer, const uint32_t *record, size_t size)
 {
-    if (!buffer || !buffer->recording || !buffer->stream)
+    if (!buffer || !buffer->recording || buffer->record_failed || !buffer->stream)
         return;
     Chunk *chunk = buffer->stream->cur;
     if (chunk && size <= MVK_STREAM_CHUNK - sizeof(MvkStreamChunk) - chunk->memory->used) {
@@ -589,10 +596,15 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint3
 static int cmd_grow(MvkEncoder *e, size_t n)
 {
     VkCommandBuffer buffer = e->owner;
-    size_t used = (size_t)(e->p - e->start);
+    size_t used = e->start ? (size_t)(e->p - e->start) : 0;
+    if (used > UINT32_MAX - 64u || n > UINT32_MAX - 64u - used)
+        return 0;
     size_t want = buffer->scratch_size ? buffer->scratch_size : 4096;
-    while (want - used < n + 64)
+    while (want < used + n + 64) {
+        if (want > SIZE_MAX / 2)
+            return 0;
         want *= 2;
+    }
     uint8_t *scratch = HeapAlloc(GetProcessHeap(), 0, want);
     if (!scratch)
         return 0;
@@ -608,6 +620,107 @@ static int cmd_grow(MvkEncoder *e, size_t n)
     return 1;
 }
 
+/* Begin follows the call header and buffer id. Its relative alignments
+ * must match those of the generated codec at that offset. Reserve space
+ * for the stream address and size that follow the aligned begin bytes. */
+static_assert((sizeof(MvkCallHeader) + sizeof(uint64_t)) % 8 == 0);
+#define BEGIN_LIMIT ((MVK_MAX_CALL - sizeof(MvkCallHeader) - 3 * sizeof(uint64_t)) & ~(size_t)7)
+
+/* The generated encoder recurses through pNext and multiplies counts by
+ * four in size_t. Check the supported inheritance nodes before encoding,
+ * including on i686. Unknown nodes must not silently drop required state. */
+static int valid_inheritance_chain(const VkBaseInStructure *node)
+{
+    unsigned depth = 0;
+    for (; node; node = node->pNext) {
+        if (++depth > 16)
+            return 0;
+        uint32_t count = 0;
+        switch (node->sType) {
+        case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT:
+        case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDER_PASS_TRANSFORM_INFO_QCOM:
+        case VK_STRUCTURE_TYPE_MULTIVIEW_PER_VIEW_ATTRIBUTES_INFO_NVX:
+            break;
+        case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO: {
+            const VkCommandBufferInheritanceRenderingInfo *r = (const void *)node;
+            count = r->colorAttachmentCount;
+            if (count && !r->pColorAttachmentFormats)
+                return 0;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT: {
+            const VkCustomResolveCreateInfoEXT *r = (const void *)node;
+            count = r->colorAttachmentCount;
+            if (count && !r->pColorAttachmentFormats)
+                return 0;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT: {
+            const VkCommandBufferInheritanceDescriptorHeapInfoEXT *h = (const void *)node;
+            /* Both optional heap records have chains of their own. */
+            if ((h->pSamplerHeapBindInfo && h->pSamplerHeapBindInfo->pNext) ||
+                (h->pResourceHeapBindInfo && h->pResourceHeapBindInfo->pNext))
+                return 0;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_ATTACHMENT_SAMPLE_COUNT_INFO_AMD: {
+            const VkAttachmentSampleCountInfoAMD *a = (const void *)node;
+            count = a->colorAttachmentCount;
+            if (count && !a->pColorAttachmentSamples)
+                return 0;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO: {
+            const VkRenderingAttachmentLocationInfo *a = (const void *)node;
+            count = a->colorAttachmentCount;
+            if (count && !a->pColorAttachmentLocations)
+                return 0;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO: {
+            const VkRenderingInputAttachmentIndexInfo *a = (const void *)node;
+            /* The color indices are optional, even for a nonzero count. */
+            count = a->colorAttachmentCount;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_VIEWPORT_SCISSOR_INFO_NV: {
+            const VkCommandBufferInheritanceViewportScissorInfoNV *v = (const void *)node;
+            /* The local codec transfers at most one viewport. */
+            if (v->viewportDepthCount != (v->pViewportDepths ? 1u : 0u))
+                return 0;
+            break;
+        }
+        default:
+            return 0;
+        }
+        if (count > BEGIN_LIMIT / sizeof(uint32_t))
+            return 0;
+    }
+    return 1;
+}
+
+static int begin_grow(MvkEncoder *e, size_t n)
+{
+    VkCommandBuffer buffer = e->owner;
+    size_t used = (size_t)(e->p - e->start);
+    if (used > BEGIN_LIMIT || n > BEGIN_LIMIT - used)
+        return 0;
+    size_t want = (size_t)(e->end - e->start);
+    while (want < used + n)
+        want = want > BEGIN_LIMIT / 2 ? BEGIN_LIMIT : want * 2;
+    uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, want);
+    if (!copy)
+        return 0;
+    memcpy(copy, e->start, used);
+    zfree(buffer->begin_heap);
+    buffer->begin_heap = copy;
+    buffer->begin_capacity = want;
+    e->start = copy;
+    e->p = copy + used;
+    e->end = copy + want;
+    return 1;
+}
+
 /* a record that outgrows the chunk continues in scratch memory. */
 int mvk_cmd_spill(MvkEncoder *e, size_t n)
 {
@@ -616,6 +729,8 @@ int mvk_cmd_spill(MvkEncoder *e, size_t n)
         return cmd_grow(e, n);
     size_t used = (size_t)(e->p - e->start);
     MvkEncoder scratch = {buffer->scratch, buffer->scratch, buffer->scratch, 0, buffer, cmd_grow};
+    if (n > UINT32_MAX - 64u - used)
+        return 0;
     if (!buffer->scratch || buffer->scratch_size < used + n + 64) {
         scratch.p = scratch.start;
         if (!cmd_grow(&scratch, used + n))
@@ -633,7 +748,7 @@ int mvk_cmd_spill(MvkEncoder *e, size_t n)
 /* slow path when the stream has no chunk yet or the current chunk is nearly full. */
 MvkEncoder *mvk_cmd_begin_slow(VkCommandBuffer buffer, uint32_t op)
 {
-    if (!buffer || !buffer->recording || !buffer->stream)
+    if (!buffer || !buffer->recording || buffer->record_failed || !buffer->stream)
         return nullptr;
     Stream *s = buffer->stream;
     Chunk *c = s->cur;
@@ -653,8 +768,10 @@ MvkEncoder *mvk_cmd_begin_slow(VkCommandBuffer buffer, uint32_t op)
         if (!buffer->scratch) {
             buffer->enc = (MvkEncoder){0};
             buffer->enc.owner = buffer;
-            if (!cmd_grow(&buffer->enc, 4096))
+            if (!cmd_grow(&buffer->enc, 4096)) {
+                buffer->record_failed = 1;
                 return nullptr;
+            }
         }
         buffer->enc = (MvkEncoder){buffer->scratch, buffer->scratch, buffer->scratch + buffer->scratch_size, 0,
                                    buffer, cmd_grow};
@@ -670,6 +787,7 @@ void mvk_cmd_end_slow(VkCommandBuffer buffer, MvkEncoder *e)
 {
     mvk_align(e, 8);
     if (e->overflow) {
+        buffer->record_failed = 1;
         mvk_log("vulkan: a recorded command does not fit");
         return;
     }
@@ -719,18 +837,28 @@ static void forget_buffer(VkCommandBuffer buffer)
         zfree(s);
     }
     zfree(buffer->scratch);
+    zfree(buffer->begin_heap);
     mvk_free_id(buffer->obj.id);
     zfree(buffer);
+}
+
+/* Teardown must reach the ring before IDs are reused, even on a thread without TLS scratch. */
+static MvkEncoder pool_call(uint8_t *data, size_t size, uint32_t op, VkCommandPool pool)
+{
+    MvkEncoder e = {data, data + sizeof(MvkCallHeader), data + size};
+    ((MvkCallHeader *)data)->op = op;
+    mvk_put_u64(&e, (uint64_t)pool);
+    return e;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyCommandPool(VkDevice device, VkCommandPool pool,
                                                 const VkAllocationCallbacks *allocator)
 {
-    if (!pool)
+    if (!pool || !mvk_connect())
         return;
-    MvkEncoder *e = mvk_call_begin(MVK_OP_DESTROY_COMMAND_POOL);
-    mvk_put_u64(e, (uint64_t)pool);
-    mvk_call_end(e);
+    alignas(8) uint8_t data[sizeof(MvkCallHeader) + sizeof(uint64_t)];
+    MvkEncoder e = pool_call(data, sizeof(data), MVK_OP_DESTROY_COMMAND_POOL, pool);
+    mvk_call_end(&e);
     Pool *p = map_take(&g_pools, (uint64_t)pool);
     while (p && p->buffers) {
         VkCommandBuffer b = p->buffers;
@@ -760,12 +888,23 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(VkDevice device, VkCommandPool
             InterlockedDecrement(&g_recording_cbs);
         }
         b->bytes = 0;
+        b->begin_size = 0;
+        b->record_failed = 0;
     }
     MvkEncoder *e = mvk_call_begin(MVK_OP_RESET_COMMAND_POOL);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, (uint64_t)pool);
     mvk_put_u32(e, flags);
     mvk_call_end(e);
     return VK_SUCCESS;
+}
+
+static void discard_command_buffers(VkCommandBuffer *out, uint32_t allocated, uint32_t count)
+{
+    for (uint32_t i = 0; i < allocated; i++)
+        forget_buffer(out[i]);
+    memset(out, 0, (size_t)count * sizeof(*out));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *info,
@@ -778,21 +917,27 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice device, const V
         if (!b || !s) {
             zfree(b);
             zfree(s);
-            for (uint32_t k = 0; k < i; k++)
-                forget_buffer(out[k]);
+            discard_command_buffers(out, i, info->commandBufferCount);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         b->obj.loader_magic = MVK_LOADER_MAGIC;
         b->obj.id = mvk_new_id();
         b->device = device;
         b->pool = (uint64_t)info->commandPool;
+        b->level = info->level;
         b->stream = s;
         out[i] = b;
     }
     MvkEncoder *e = mvk_call_begin(MVK_OP_ALLOCATE_COMMAND_BUFFERS);
-    mvk_put_VkCommandBufferAllocateInfo(e, info);
-    for (uint32_t i = 0; i < info->commandBufferCount; i++)
-        mvk_put_u64(e, out[i]->obj.id);
+    if (e) {
+        mvk_put_VkCommandBufferAllocateInfo(e, info);
+        for (uint32_t i = 0; i < info->commandBufferCount; i++)
+            mvk_put_u64(e, out[i]->obj.id);
+    }
+    if (!e || e->overflow) {
+        discard_command_buffers(out, info->commandBufferCount, info->commandBufferCount);
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     mvk_call_end(e);
     for (uint32_t i = 0; p && i < info->commandBufferCount; i++) {
         out[i]->pool_next = p->buffers;
@@ -804,16 +949,26 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice device, const V
 VKAPI_ATTR void VKAPI_CALL vkFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t count,
                                                 const VkCommandBuffer *buffers)
 {
-    MvkEncoder *e = mvk_call_begin(MVK_OP_FREE_COMMAND_BUFFERS);
-    mvk_put_u64(e, (uint64_t)pool);
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < count; i++)
-        n += buffers[i] != nullptr;
-    mvk_put_u32(e, n);
-    for (uint32_t i = 0; i < count; i++)
-        if (buffers[i])
-            mvk_put_u64(e, buffers[i]->obj.id);
-    mvk_call_end(e);
+    if (!pool || !buffers || !count || !mvk_connect())
+        return;
+    /* Pool ID, padded count and at most one batch of non-null IDs. */
+    enum { BATCH = 64 };
+    alignas(8) uint8_t data[sizeof(MvkCallHeader) + (2 + BATCH) * sizeof(uint64_t)];
+    for (uint32_t first = 0; first < count;) {
+        uint32_t end = count - first > BATCH ? first + BATCH : count;
+        uint32_t n = 0;
+        for (uint32_t i = first; i < end; i++)
+            n += buffers[i] != nullptr;
+        if (n) {
+            MvkEncoder e = pool_call(data, sizeof(data), MVK_OP_FREE_COMMAND_BUFFERS, pool);
+            mvk_put_u32(&e, n);
+            for (uint32_t i = first; i < end; i++)
+                if (buffers[i])
+                    mvk_put_u64(&e, buffers[i]->obj.id);
+            mvk_call_end(&e);
+        }
+        first = end;
+    }
     Pool *p = map_get(&g_pools, (uint64_t)pool);
     for (uint32_t i = 0; i < count; i++) {
         VkCommandBuffer b = buffers[i];
@@ -830,43 +985,60 @@ VKAPI_ATTR void VKAPI_CALL vkFreeCommandBuffers(VkDevice device, VkCommandPool p
 
 VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer buffer, const VkCommandBufferBeginInfo *info)
 {
+    if (!buffer || !info || buffer->recording)
+        return VK_ERROR_INITIALIZATION_FAILED;
     Stream *s = stream_of(buffer);
     if (s)
         stream_reset_reuse(buffer, s);
     buffer->bytes = 0;
-    buffer->begin = *info;
-    buffer->begin.pNext = nullptr;
-    buffer->has_inheritance = info->pInheritanceInfo != nullptr;
-    if (info->pInheritanceInfo) {
-        buffer->inheritance = *info->pInheritanceInfo;
-        buffer->inheritance.pNext = nullptr;
-        buffer->begin.pInheritanceInfo = &buffer->inheritance;
-    }
-    if (!buffer->recording) {
-        buffer->recording = 1;
-        InterlockedIncrement(&g_recording_cbs);
-    }
+    buffer->begin_size = 0;
+    buffer->record_failed = 0;
+
+    /* Preserve the existing outer-chain policy. Only a secondary buffer
+     * consumes inheritance, and the application owns it only until return. */
+    VkCommandBufferBeginInfo begin = *info;
+    begin.pNext = nullptr;
+    if (buffer->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+        begin.pInheritanceInfo = nullptr;
+    else if (begin.pInheritanceInfo && !valid_inheritance_chain(begin.pInheritanceInfo->pNext))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    uint8_t *data = buffer->begin_heap ? buffer->begin_heap : buffer->begin;
+    size_t capacity = buffer->begin_heap ? buffer->begin_capacity : sizeof(buffer->begin);
+    MvkEncoder e = {data, data, data + capacity, 0, buffer, begin_grow};
+    mvk_put_VkCommandBufferBeginInfo(&e, &begin);
+    if (e.overflow)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    buffer->begin_size = (uint32_t)(e.p - e.start);
+    buffer->recording = 1;
+    InterlockedIncrement(&g_recording_cbs);
     return VK_SUCCESS;
 }
 
 /* the host records the whole buffer from its stream here. */
 VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer buffer)
 {
+    if (!buffer || !buffer->recording)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    buffer->recording = 0;
+    LONG others = InterlockedDecrement(&g_recording_cbs);
+    /* Keep the stream within the host record() decoder's byte limit. */
+    if (buffer->record_failed || buffer->bytes > (1ull << 31))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     Stream *s = stream_of(buffer);
-    LONG others = 0;
-    if (buffer->recording) {
-        buffer->recording = 0;
-        others = InterlockedDecrement(&g_recording_cbs);
-    }
     MvkEncoder *e = mvk_call_begin(MVK_OP_RECORD);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, buffer->obj.id);
-    mvk_put_VkCommandBufferBeginInfo(e, &buffer->begin);
+    mvk_put_bytes(e, buffer->begin_heap ? buffer->begin_heap : buffer->begin, buffer->begin_size);
     mvk_put_u64(e, s && s->first ? s->first->pa : 0);
     mvk_put_u64(e, buffer->bytes | (others > 0 ? MVK_RECORD_PARALLEL_BIT : 0ull));
+    if (e->overflow)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_call_end(e);
     if (s)
         s->read_serial = mvk_last_serial();
-    return VK_SUCCESS;
+    return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(VkCommandBuffer buffer, VkCommandBufferResetFlags flags)
@@ -879,7 +1051,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(VkCommandBuffer buffer, VkCo
         InterlockedDecrement(&g_recording_cbs);
     }
     buffer->bytes = 0;
+    buffer->begin_size = 0;
+    buffer->record_failed = 0;
     MvkEncoder *e = mvk_call_begin(MVK_OP_RESET_COMMAND_BUFFER);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, buffer->obj.id);
     mvk_put_u32(e, flags);
     mvk_call_end(e);
