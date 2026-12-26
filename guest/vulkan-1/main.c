@@ -293,6 +293,39 @@ uint64_t mvk_last_serial(void)
     return __atomic_load_n(&g_serial, __ATOMIC_ACQUIRE);
 }
 
+VkResult mvk_build_status(uint64_t before, uint64_t last)
+{
+    MvkHeader *h = __atomic_load_n(&g_header, __ATOMIC_ACQUIRE);
+    if (!h)
+        return last ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    if (__atomic_load_n(&h->lost, __ATOMIC_ACQUIRE))
+        return VK_ERROR_DEVICE_LOST;
+    if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE) < last)
+        return VK_NOT_READY;
+    uint64_t building = __atomic_load_n(&h->building, __ATOMIC_ACQUIRE);
+    if (building && building <= last)
+        return VK_NOT_READY;
+
+    for (;;) {
+        uint64_t seq = __atomic_load_n(&h->build_fail_seq, __ATOMIC_ACQUIRE);
+        uint64_t floor = __atomic_load_n(&h->build_fail_floor, __ATOMIC_ACQUIRE);
+        /* Once an entry has been evicted the ring stays full, even if seq wraps. */
+        uint32_t count = !floor && seq < MVK_BUILD_FAIL_SLOTS ? (uint32_t)seq : MVK_BUILD_FAIL_SLOTS;
+        VkResult result = before < floor ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+        for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+            uint64_t serial = __atomic_load_n(&h->build_fail_ring[i], __ATOMIC_ACQUIRE);
+            if (serial > before && serial <= last)
+                result = VK_ERROR_UNKNOWN;
+        }
+        if (__atomic_load_n(&h->lost, __ATOMIC_ACQUIRE))
+            return VK_ERROR_DEVICE_LOST;
+        /* A slot can be overwritten just before the host publishes the new sequence. */
+        if (floor == __atomic_load_n(&h->build_fail_floor, __ATOMIC_ACQUIRE) &&
+            seq == __atomic_load_n(&h->build_fail_seq, __ATOMIC_ACQUIRE))
+            return result;
+    }
+}
+
 void mvk_wait_serial(uint64_t serial)
 {
     /* a short spin catches a quick reply without sleeping. */

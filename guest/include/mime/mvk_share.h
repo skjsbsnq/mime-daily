@@ -8,6 +8,15 @@
 
 #include <vulkan/vulkan_core.h>
 
+/* asynchronous shader and pipeline compilation progress. */
+typedef uint64_t(VKAPI_PTR *PFN_vkMxBuildSerial)(VkDevice device);
+typedef VkResult(VKAPI_PTR *PFN_vkMxBuildStatus)(VkDevice device, uint64_t before, uint64_t last);
+
+/* descriptor bytes copied back from the host driver into caller-owned ranges. */
+typedef VkResult(VKAPI_PTR *PFN_vkMxWriteDescriptors)(
+    VkDevice device, uint32_t count, const VkSamplerCreateInfo *samplers,
+    const VkResourceDescriptorInfoEXT *resources, const VkHostAddressRangeEXT *out);
+
 /* keeps memory allocated with VkExportMemoryAllocateInfo for opaque descriptors under the id. */
 typedef VkResult(VKAPI_PTR *PFN_vkMxShareExportMemory)(VkDevice device, VkDeviceMemory memory, uint64_t id);
 /* new device memory from the one kept under the id, with the exporter's size and type. */

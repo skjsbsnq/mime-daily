@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Bump when the assumptions the link-time patchers make about raw SPIR-V change. */
+#define SPIRV_PATCH_ABI 1u
 #define SPIRV_MAX_FEEDBACK 64
 
 typedef struct SpirvVertexFetch {

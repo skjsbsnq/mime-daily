@@ -2030,6 +2030,49 @@ VKAPI_ATTR void VKAPI_CALL vkGetDescriptorEXT(VkDevice device, const VkDescripto
     mvk_call_done(d);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(VkDevice device, uint32_t count,
+                                                     const VkSamplerCreateInfo *samplers,
+                                                     const VkResourceDescriptorInfoEXT *resources,
+                                                     const VkHostAddressRangeEXT *out)
+{
+    if (count && (!out || (samplers == nullptr) == (resources == nullptr)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t at = 0; at < count;) {
+        uint32_t n = count - at;
+        if (n > MVK_DESCRIPTOR_BATCH)
+            n = MVK_DESCRIPTOR_BATCH;
+        for (uint32_t i = 0; i < n; i++)
+            if (out[at + i].size && !out[at + i].address)
+                return VK_ERROR_INITIALIZATION_FAILED;
+        MvkEncoder *e = mvk_call_begin(MVK_OP_WRITE_DESCRIPTORS);
+        if (!e)
+            return VK_ERROR_DEVICE_LOST;
+        mvk_put_u64(e, 0);
+        mvk_put_u32(e, samplers != nullptr);
+        mvk_put_u32(e, n);
+        for (uint32_t i = 0; i < n; i++) {
+            const VkHostAddressRangeEXT *range = &out[at + i];
+            mvk_put_u64(e, (uint64_t)range->size);
+            if (samplers)
+                mvk_put_VkSamplerCreateInfo(e, &samplers[at + i]);
+            else
+                mvk_put_VkResourceDescriptorInfoEXT(e, &resources[at + i]);
+        }
+        MvkDecoder *d = mvk_call_wait(e);
+        VkResult result = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
+        if (result == VK_SUCCESS) {
+            for (uint32_t i = 0; i < n; i++)
+                mvk_get_bytes(d, out[at + i].address, out[at + i].size);
+        }
+        mvk_call_done(d);
+        if (result != VK_SUCCESS)
+            return result;
+        at += n;
+    }
+    (void)device;
+    return VK_SUCCESS;
+}
+
 /* capture and replay needs ids stable across runs, which the protocol does not keep. */
 VKAPI_ATTR VkResult VKAPI_CALL vkGetBufferOpaqueCaptureDescriptorDataEXT(VkDevice device,
                                                                          const VkBufferCaptureDescriptorDataInfoEXT *info,

@@ -130,6 +130,7 @@ enum {
 
 #define MIME_GPU_FEATURE_TEXEL_BUFFER (1ull << 48) /* texture buffers: TEXTURE_BUFFER. */
 #define MIME_GPU_FEATURE_TEXTURE_VIEW (1ull << 49) /* TEXTURE_VIEW. */
+#define MIME_GPU_FEATURE_DISABLE_FFP_VARIANTS (1ull << 52) /* Use the general fixed-function program. */
 
 /* 192 to 255: texture buffers and views. */
 enum {

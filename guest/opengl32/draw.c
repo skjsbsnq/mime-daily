@@ -1302,6 +1302,11 @@ static void prepare_state(GlContext *ctx, GlProgram *p,
                           const GlVertexInput *in, const Source *src)
 {
   uint32_t dirty = ctx->dirty;
+  /* A sampler-free fixed variant can clear DIRTY_TEXTURES without binding anything. */
+  if (in->fixed && p->samplers &&
+      (!ctx->pipeline_id || ctx->pipeline_desc.program != p->id ||
+       ctx->pipeline_desc.program_serial != p->serial))
+    dirty |= DIRTY_TEXTURES;
   if (src)
     emit_pipeline(ctx, p, in, src);
   if ((dirty & DIRTY_DEPTH) || !ctx->depth_id)
@@ -1637,7 +1642,7 @@ FORCEINLINE GlProgram *begin_draw(GlContext *ctx, GlVertexInput *in,
   if (!ctx->pass_open)
     return nullptr;
   if (in->fixed)
-    gl_ff_prepare(ctx, p);
+    p = gl_ff_prepare(ctx, in, mode);
   else if (p->cg_slots)
     gl_cg_prepare(ctx, p);
   return p;
@@ -2566,75 +2571,59 @@ uint32_t gl_whole_primitives(GLenum mode, uint32_t count)
     return count < minimum ? 0 : count;
 }
 
-/*
- * the vertices of glBegin are laid out for the fixed function program: position, color, normal and texture coordinate at 0
- * to 3. a program that reads the built-in inputs has them at the locations they alias, and gets the others from the current
- * values.
- */
-static uint32_t remap_stored(GlContext *ctx, GlProgram *p, Source *src)
+/* Stream a constant only when the selected program reads it. */
+static BOOL stored_constant(Source *s, const GLfloat value[4])
 {
-    Source stored[4];
-    memcpy(stored, src, sizeof(stored));
-    memset(src, 0, sizeof(Source) * MIME_GPU_MAX_ATTRIBS);
-    static const uint8_t location[4] = {0, 3, 2, 8};
-    uint32_t mask = 0;
-    for (int i = 0; i < 4; i++) {
-      if (p->attrib_mask >> location[i] & 1) {
-        src[location[i]] = stored[i];
-        mask |= 1u << location[i];
-      }
+    GlMem mem;
+    if (!gl_stream_alloc(16, 16, &mem))
+        return FALSE;
+    memcpy(mem.ptr, value, 16);
+    s->constant = TRUE;
+    s->mem = gl_mem(&mem);
+    s->format = 31;
+    return TRUE;
+}
+
+/* The fixed locations are position, color, normal and texture coordinate.
+ * Compatibility shaders read the same data at their alias locations. */
+static BOOL prepare_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in,
+                           const GlMem *mem, BOOL copied, uint32_t stride,
+                           const uint32_t at[4], const GLfloat (*constants)[4])
+{
+    static const uint8_t alias[4] = {0, 3, 2, 8};
+    Source src[MIME_GPU_MAX_ATTRIBS] = {};
+    uint32_t left = in->mask;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t l = p->cg_attribs ? alias[i] : i;
+        if (!(left >> l & 1))
+            continue;
+        left &= ~(1u << l);
+        if (i && !at[i]) {
+            if (!stored_constant(&src[l], constants[i]))
+                return FALSE;
+            continue;
+        }
+        src[l].format = 31;
+        src[l].copied = copied;
+        src[l].mem = gl_mem(mem);
+        src[l].mem.offset += at[i];
+        src[l].stride = stride;
     }
-    for (uint32_t m = p->attrib_mask, l; m; m &= m - 1) {
-        l = (uint32_t)__builtin_ctz(m);
-        if (mask >> l & 1)
-            continue;
-        GlMem mem;
-        if (!gl_stream_alloc(16, 16, &mem))
-            continue;
+    for (; left; left &= left - 1) {
+        uint32_t l = (uint32_t)__builtin_ctz(left);
         GLfloat value[4];
         if (!gl_cg_current(ctx, l, value))
             for (int c = 0; c < 4; c++)
                 value[c] = (GLfloat)ctx->generic[l][c];
-        memcpy(mem.ptr, value, 16);
-        mask |= 1u << l;
-        src[l].constant = TRUE;
-        src[l].mem = gl_mem(&mem);
-        src[l].format = 31;
-    }
-    return mask;
-}
-
-/*
- * the draw of count vertices that are in memory the gpu reads: stride bytes apart, the position first and the color, normal
- * and texture coordinate at the offsets in at when they are stored, else the three vectors of constants. a batch of a display
- * list keeps the indices it needs for its primitives.
- */
-static BOOL prepare_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in,
-                           const GlMem *mem, BOOL copied, uint32_t stride,
-                           const uint32_t at[4], const GlMem *constants)
-{
-    Source src[MIME_GPU_MAX_ATTRIBS];
-    memset(src, 0, sizeof(src));
-    for (int l = 0; l < 4; l++) {
-        src[l].format = 31;
-        if (l && !at[l]) {
-            src[l].constant = TRUE;
-            src[l].mem = gl_mem(constants);
-            src[l].mem.offset += (uint64_t)(l - 1) * 16;
-            continue;
-        }
-        src[l].copied = copied;
-        src[l].mem = gl_mem(mem);
-        src[l].mem.offset += at[l];
-        src[l].stride = stride;
+        if (!stored_constant(&src[l], value))
+            return FALSE;
     }
     in->attribs = g_no_attribs;
-    in->mask = p->cg_attribs ? remap_stored(ctx, p, src) : 0xf;
     return prepare(ctx, p, in, src);
 }
 
 static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum mode, uint32_t count, const GlMem *mem,
-                        BOOL copied, uint32_t stride, const uint32_t at[4], const GlMem *constants, GlDlBatch *batch)
+                        BOOL copied, uint32_t stride, const uint32_t at[4], const GLfloat (*constants)[4], GlDlBatch *batch)
 {
     if (!prepare_stored(ctx, p, in, mem, copied, stride, at, constants))
         return;
@@ -2848,9 +2837,17 @@ static void draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertice
     if (draw_in_pieces(ctx, mode, vertices, count, varying))
         return;
     gl_device_lock();
-    if (batch && (ctx->dirty || ctx->ff.dirty || ctx->pending_clear.mask || !ctx->pass_open))
+    /* The general shader can remain dirty for a run of variant draws.
+     * join_block checks the selected program and its own uniform state. */
+    BOOL general_dirty = ctx->ff.dirty && ctx->uniforms_of == ctx->ff.program;
+    if (batch && (ctx->dirty || general_dirty || ctx->pending_clear.mask || !ctx->pass_open))
         gl_ff_settle(ctx);
-    GlVertexInput in;
+    GLfloat constants[4][4] = {};
+    memcpy(constants[1], vertices[0].color, 16);
+    memcpy(constants[2], vertices[0].normal, 16);
+    memcpy(constants[3], vertices[0].texcoord, 16);
+    /* Joined blocks may differ even when each block has a single color. */
+    GlVertexInput in = {.constants = constants, .arrays = batch ? 0xe : (varying & 7) << 1};
     GlProgram *p = begin_draw(ctx, &in, TRUE, mode);
     if (!p) {
         gl_ff_settle(ctx);
@@ -2864,7 +2861,9 @@ static void draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertice
         }
         gl_ff_settle(ctx);
     }
-    /* attributes that vary per vertex go into the vertices, the rest become constants. */
+    /* Compatibility shaders remap the attribute locations. */
+    if (in.fixed)
+        varying &= in.mask >> 1;
     uint32_t stride = 16, color = 0, normal = 0, texcoord = 0;
     if (varying & 1) {
         color = stride;
@@ -2880,9 +2879,8 @@ static void draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertice
     }
     uint64_t bytes = (uint64_t)count * stride;
     BOOL heap = bytes > (1u << 20);
-    GlMem mem, constants;
-    if (!gl_stream_alloc(48, 16, &constants) ||
-        !(heap ? gl_heap_alloc(bytes, &mem) : gl_stream_alloc(bytes, 16, &mem))) {
+    GlMem mem;
+    if (!(heap ? gl_heap_alloc(bytes, &mem) : gl_stream_alloc(bytes, 16, &mem))) {
         gl_device_unlock();
         return;
     }
@@ -2897,11 +2895,8 @@ static void draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertice
         if (texcoord)
             memcpy(d + texcoord, v->texcoord, 16);
     }
-    memcpy(constants.ptr, vertices[0].color, 16);
-    memcpy(constants.ptr + 16, vertices[0].normal, 16);
-    memcpy(constants.ptr + 32, vertices[0].texcoord, 16);
     const uint32_t at[4] = {0, color, normal, texcoord};
-    draw_stored(ctx, p, &in, mode, count, &mem, TRUE, stride, at, &constants, nullptr);
+    draw_stored(ctx, p, &in, mode, count, &mem, TRUE, stride, at, constants, nullptr);
     if (heap)
         gl_heap_free(&mem, gl_batch_fence());
     gl_device_unlock();
@@ -2978,21 +2973,20 @@ void gl_draw_batch(GlContext *ctx, GlDlBatch *b)
         return;
     }
     gl_device_lock();
-    GlVertexInput in;
+    const uint32_t at[4] = {0, b->offset[0], b->offset[1], b->offset[2]};
+    GLfloat constants[4][4] = {};
+    GlVertexInput in = {.constants = constants};
+    for (int a = 0; a < 3; a++) {
+        memcpy(constants[a + 1], (b->dep >> a) & 1 ? ctx->ff.current[a] : b->constant[a], 16);
+        if (at[a + 1])
+            in.arrays |= 2u << a;
+    }
     GlProgram *p = begin_draw(ctx, &in, TRUE, b->mode);
     if (!p) {
         gl_device_unlock();
         return;
     }
-    GlMem constants;
-    if (!gl_stream_alloc(48, 16, &constants)) {
-        gl_device_unlock();
-        return;
-    }
-    for (int a = 0; a < 3; a++)
-        memcpy(constants.ptr + 16 * a, (b->dep >> a) & 1 ? ctx->ff.current[a] : b->constant[a], 16);
-    const uint32_t at[4] = {0, b->offset[0], b->offset[1], b->offset[2]};
-    draw_stored(ctx, p, &in, b->mode, count, &b->vb, FALSE, b->stride, at, &constants, b);
+    draw_stored(ctx, p, &in, b->mode, count, &b->vb, FALSE, b->stride, at, constants, b);
     b->last_use = gl_batch_fence();
     gl_device_unlock();
 }

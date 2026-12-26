@@ -370,7 +370,7 @@ static void restore(GlContext *ctx, const AttribEntry *e)
     }
     /* what was written has to reach the host. */
     ctx->dirty |= DIRTY_ALL;
-    f->dirty = TRUE;
+    gl_ff_changed_all(f);
 }
 
 GLAPI void APIENTRY glPushAttrib(GLbitfield mask)

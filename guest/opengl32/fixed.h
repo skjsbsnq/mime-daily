@@ -23,8 +23,8 @@ enum {
     FF_U_SHININESS = 27,
     FF_U_LIGHT = 32,       /* FF_U_LIGHT_SIZE slots per light. */
     FF_U_LIGHT_SIZE = 7,   /* ambient, diffuse, specular, position, spot direction and exponent, spot cutoff, attenuation. */
-    FF_U_CLIP = FF_U_LIGHT + FF_LIGHTS * FF_U_LIGHT_SIZE, /* FF_CLIP_PLANES planes in eye coordinates, 0 when off. */
-    FF_U_FLAGS2 = FF_U_CLIP + FF_CLIP_PLANES,              /* polygon stipple on. */
+    FF_U_CLIP = FF_U_LIGHT + FF_LIGHTS * FF_U_LIGHT_SIZE, /* FF_CLIP_PLANES planes in object coordinates, 0 when off. */
+    FF_U_FLAGS2 = FF_U_CLIP + FF_CLIP_PLANES,              /* polygon stipple on, the scales of the alpha test. */
     FF_U_STIPPLE = FF_U_FLAGS2 + 2,                        /* 16 slots, two rows of two halves each. */
     FF_U_COUNT = FF_U_STIPPLE + 16,
 };
@@ -41,18 +41,23 @@ enum { FF_RASTER_LINES, FF_RASTER_PIXELS, FF_RASTER_BITMAP };
 static_assert(FF_U_COUNT <= FF_UNIFORM_SLOTS, "GlFixed::uniforms is too small");
 
 /* in fragops.c. */
-void gl_stipple_pack(const GlContext *ctx, GLfloat (*u)[4]);
-BOOL gl_clip_planes_enabled(GlContext *ctx);
+void gl_stipple_pack(const GlContext *ctx, GLfloat (*slots)[4]);
+void gl_clip_plane(const GlFixed *f, uint32_t i, GLfloat *plane);
+BOOL gl_ff_alpha_test(const GlContext *ctx, GLfloat test[4]);
 uint8_t gl_logic_op(GlContext *ctx);
 
 /* in fixed.c. */
 double gl_ff_root(double x);
 double gl_ff_cosine(double degrees);
+void gl_ff_multiply(GLfloat *r, const GLfloat *a, const GLfloat *b);
+void gl_ff_normal_matrix(const GLfloat *m, GLfloat *n);
+int gl_ff_tracked(const GlFixed *f);
 void gl_ff_pack(GlContext *ctx, GLfloat (*u)[4]);
 BOOL gl_ff_texture_state(GlContext *ctx, uint32_t *env, uint32_t *format);
 
-/* in fixedshader.c. */
-const char *gl_ff_vertex_source(void);
-const char *gl_ff_fragment_source(void);
+/* in fixedprogram.c. */
+BOOL gl_ff_variants_enabled(void);
+GlProgram *gl_ff_program(GlContext *ctx, const GlVertexInput *in, GLenum mode);
+void gl_ff_programs_free(GlFixed *f);
 
 #endif

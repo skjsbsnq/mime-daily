@@ -97,6 +97,7 @@ MvkEncoder *mvk_call_begin(uint32_t op);
 void mvk_call_end(MvkEncoder *e);
 MvkDecoder *mvk_call_wait(MvkEncoder *e);
 VkResult mvk_call_result(MvkEncoder *e);
+VkResult mvk_build_status(uint64_t before, uint64_t last);
 void mvk_call_done(MvkDecoder *d);
 uint64_t mvk_last_serial(void);
 void mvk_wait_serial(uint64_t serial);
@@ -205,6 +206,9 @@ VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_submit_status(uint32_t slot, VkBool32 dra
 VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_queue_submit2(VkQueue, uint32_t, const VkSubmitInfo2 *, uint32_t, VkBool32);
 VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_present(VkQueue, const VkPresentInfoKHR *, uint32_t);
 VKAPI_ATTR VkResult VKAPI_CALL mvk_d12_wait_semaphores(VkDevice, const VkSemaphoreWaitInfo *, uint64_t, HANDLE);
+VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(VkDevice, uint32_t, const VkSamplerCreateInfo *,
+                                                           const VkResourceDescriptorInfoEXT *,
+                                                           const VkHostAddressRangeEXT *);
 VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d11_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                                      const VkAllocationCallbacks *allocator, VkDevice *out);
 VKAPI_ATTR VkResult VKAPI_CALL mvk_create_d3d12_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,

@@ -99,6 +99,8 @@ uint64_t gl_batch_fence(void); /* the fence that will cover the commands written
 BOOL gl_fence_done(uint64_t fence);
 void gl_want(uint64_t fence);
 void gl_wait(uint64_t fence);
+BOOL gl_wait_program(const MimeGpuProgramInfo *info);
+BOOL gl_try_program_space(uint32_t bytes, uint32_t capacity, GlMem *mem);
 
 /* Hold the device lock until the body of this record is complete. */
 static inline void *gl_emit(uint32_t op, uint32_t size)
@@ -329,6 +331,7 @@ typedef struct GlProgram {
     uint32_t frag_bindings_len;
     GlMem info;            /* MimeGpuProgramInfo written by the host. */
     BOOL linking, linked, link_status, deleted;
+    struct GlLinkWaiter *link_waiters;
     BOOL validated, validate_status;
     char *log;
     GlUniform *uniforms, *samplers, *images;
@@ -531,6 +534,9 @@ typedef struct GlRaster {
     GLfloat zoom[2];
 } GlRaster;
 
+enum { FF_PART_MATRIX, FF_PART_LIGHT, FF_PART_MATERIAL, FF_PART_STATE, FF_PARTS };
+typedef struct GlFfVariant GlFfVariant;
+
 typedef struct GlFixed {
     GLenum matrix_mode;
     GLfloat modelview[FF_MODELVIEW_DEPTH][16];
@@ -574,6 +580,13 @@ typedef struct GlFixed {
     BOOL stored[FF_STORED_CAPS]; /* capabilities that only read back what was set. */
     BOOL unused_arrays[4];
 
+    /* Each program consumes the changes since its own last use. */
+    GlFfVariant **variants, *variant;
+    uint32_t variant_count;
+    BOOL variants_enabled;
+    uint32_t version[FF_PARTS], key_state, key_light;
+    uint64_t state_key, light_key;
+
     /* the built-in program and what it was last given. */
     struct GlProgram *program;
     BOOL program_failed, dirty;
@@ -613,6 +626,7 @@ typedef struct GlVertexInput {
     const GLfloat (*constants)[4]; /* NULL: the generic attribute values of the context. */
     BOOL fixed, provoking_last;
     GlIndexOrder order;
+    uint32_t arrays; /* legacy locations with varying inputs */
     uint32_t constant_mask; /* with constants: the locations they are for, 0 for all of them. */
 } GlVertexInput;
 
@@ -967,6 +981,8 @@ BOOL gl_compute_get_indexed(GlContext *ctx, GLenum target, GLuint index, GLint *
 /* programs, program.c. */
 GlProgram *gl_program(GlContext *ctx, GLuint name);
 BOOL gl_program_ready(GlProgram *p);
+BOOL gl_program_try_finish(GlProgram *p);
+BOOL gl_program_link_variant(GlProgram *p, const char *vs, const char *fs);
 BOOL gl_program_link_sources(GlProgram *p, const char *vs, const char *fs);
 void gl_program_free_internal(GlProgram *p);
 
@@ -1027,7 +1043,19 @@ int gl_ff_get(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors);
 void gl_ff_track_color(GlContext *ctx);
 int gl_ff_unused_array(GLenum cap);
 GlProgram *gl_ff_begin_draw(GlContext *ctx, GlVertexInput *in, BOOL immediate, GLenum mode);
-void gl_ff_prepare(GlContext *ctx, GlProgram *p);
+GlProgram *gl_ff_prepare(GlContext *ctx, GlVertexInput *in, GLenum mode);
+
+static inline void gl_ff_changed(GlFixed *f, int part)
+{
+    f->dirty = TRUE;
+    f->version[part]++;
+}
+
+static inline void gl_ff_changed_all(GlFixed *f)
+{
+    for (int i = 0; i < FF_PARTS; i++)
+        gl_ff_changed(f, i);
+}
 BOOL gl_ff_stored(GlContext *ctx, GLenum cap);
 BOOL gl_ff_stored_in(const BOOL *stored, GLenum cap);
 

@@ -210,6 +210,35 @@ void gl_want(uint64_t fence)
         ;
 }
 
+/* A link can finish independently of the draw timeline. Never arm a
+ * done_fence wait for it. Only the elected reader of a program waits here. */
+BOOL gl_wait_program(const MimeGpuProgramInfo *info)
+{
+    LONG delay = 1000; /* 100 us, sleeping up to 1 ms on older channels */
+    while (GlDev.open && !__atomic_load_n(&GlDev.hdr->lost, __ATOMIC_ACQUIRE)) {
+#if defined(MIME_GPU_WAIT_PROGRAMS) && defined(MIME_GPU_FEATURE_PROGRAM_WAIT)
+        /* New channels publish size, then increment the generation. Snapshot
+         * before rechecking size so completion cannot slip past the arm. */
+        if (gl_host_has(MIME_GPU_FEATURE_PROGRAM_WAIT)) {
+            uint64_t had = __atomic_load_n(&GlDev.hdr->programs_done, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&info->size, __ATOMIC_ACQUIRE))
+                return TRUE;
+            NTSTATUS status = NtGdiMimeGpuWait(MIME_GPU_WAIT_PROGRAMS | (had + 1), 10000000);
+            if (NT_SUCCESS(status) || status == STATUS_TIMEOUT)
+                continue;
+        }
+#endif
+        /* This ABI has no compiler interrupt. Sleep between acquire loads
+         * instead of repeatedly yielding or issuing dummy GPU commands. */
+        if (__atomic_load_n(&info->size, __ATOMIC_ACQUIRE))
+            return TRUE;
+        LARGE_INTEGER interval = {.QuadPart = -delay};
+        NtDelayExecution(FALSE, &interval);
+        delay = delay < 5000 ? 2 * delay : 10000;
+    }
+    return FALSE;
+}
+
 static BOOL g_wait_slow;
 
 void gl_wait(uint64_t fence)
@@ -514,6 +543,22 @@ static BOOL take(uint64_t size, GlMem *mem)
     mem->ptr = GlDev.block_base[mem->block] + mem->offset;
     mem->size = size;
     return TRUE;
+}
+
+/* Speculative links run under the draw's device lock. Reserve only
+ * immediately available result memory and space for one create record,
+ * including the wrap padding. Neither a fence nor ring space may be awaited. */
+BOOL gl_try_program_space(uint32_t bytes, uint32_t capacity, GlMem *mem)
+{
+    if (!GlDev.open || __atomic_load_n(&GlDev.hdr->lost, __ATOMIC_ACQUIRE) || bytes > MIME_GPU_MAX_RECORD)
+        return FALSE;
+    uint32_t size = (bytes + 7) & ~7u;
+    uint32_t tail = MIME_GPU_RING_SIZE - GlDev.put % MIME_GPU_RING_SIZE;
+    uint64_t end = GlDev.put + size + (size > tail ? tail : 0);
+    if (end - __atomic_load_n(&GlDev.hdr->get, __ATOMIC_ACQUIRE) > MIME_GPU_RING_SIZE)
+        return FALSE;
+    reclaim();
+    return take((capacity + 255ull) & ~255ull, mem);
 }
 
 static BOOL grow(uint64_t size)

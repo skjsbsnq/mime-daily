@@ -8,6 +8,8 @@
  */
 #include "../gpu/gpu.h"
 #include "../gpu/shader.h"
+#include "../gpu/glsl_cache.h"
+#include "pipeline_cache.h"
 #include "../vulkan/mvk_host.h"
 #include "../vulkan/queue_sync.h"
 #include "spirv_patch.h"
@@ -77,6 +79,7 @@ static bool g_wide_lines, g_non_solid;
 static bool g_geometry, g_tessellation, g_xfb, g_queries, g_generated_query, g_fp64, g_dual_blend, g_cube_array;
 static bool g_native_doubles, g_pipeline_robustness, g_d24s8, g_d24;
 static bool g_wave4_formats, g_ds_resolve;
+static bool g_disable_ffp_variants;
 static uint32_t g_viewports = 1;
 static PFN_vkGetMemoryHostPointerPropertiesEXT g_host_pointer;
 static VkPipelineCache g_cache;
@@ -166,27 +169,11 @@ static void init_clock(uint32_t bits, bool khr)
     g_clock_bits = width;
 }
 
-/* A failed cache load can leave a byte count without a payload. Only
- * submit a complete pair, and keep the cache optional on driver failure. */
-static VkPipelineCache create_pipeline_cache(VkDevice device, const void *data, size_t size)
-{
-    VkPipelineCacheCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    VkPipelineCache cache;
-    if (data && size) {
-        info.pInitialData = data;
-        info.initialDataSize = size;
-        if (g_vk.fn.vkCreatePipelineCache(device, &info, nullptr, &cache) == VK_SUCCESS)
-            return cache;
-        info.pInitialData = nullptr;
-        info.initialDataSize = 0;
-    }
-    if (g_vk.fn.vkCreatePipelineCache(device, &info, nullptr, &cache) != VK_SUCCESS)
-        return VK_NULL_HANDLE;
-    return cache;
-}
-
 static void init_device(void)
 {
+    const char *variants = getenv("MIME_GL_FFP_VARIANTS");
+    g_disable_ffp_variants = variants && !strcmp(variants, "0");
+
     glslang_initialize_process();
     if (!mvk_internal_instance(&g_vk, VK_API_VERSION_1_3))
         goto instance_failed;
@@ -211,6 +198,11 @@ static void init_device(void)
         goto failed;
     }
     g_vk.fn.vkGetPhysicalDeviceProperties(physical, &g_props);
+    VkPhysicalDeviceIDProperties ids = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    if (g_vk.fn.vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceProperties2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids};
+        g_vk.fn.vkGetPhysicalDeviceProperties2(physical, &query);
+    }
     g_vk.fn.vkGetPhysicalDeviceMemoryProperties(physical, &g_memory);
 
     VkQueueFamilyProperties families[32];
@@ -416,7 +408,8 @@ static void init_device(void)
       VkPhysicalDeviceProperties2 properties = {
           .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &modes
       };
-      g_vk.fn.vkGetPhysicalDeviceProperties2(physical, &properties);
+      if (g_vk.fn.vkGetPhysicalDeviceProperties2)
+        g_vk.fn.vkGetPhysicalDeviceProperties2(physical, &properties);
       g_ds_resolve = (modes.supportedDepthResolveModes & modes.supportedStencilResolveModes &
                       VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) != 0;
     }
@@ -480,7 +473,7 @@ static void init_device(void)
       m5.pNext = on.pNext;
       on.pNext = &m5;
     }
-    if (pv.provokingVertexLast) {
+    if (pv.provokingVertexLast && g_vk.fn.vkGetPhysicalDeviceProperties2) {
       VkPhysicalDeviceProvokingVertexPropertiesEXT props = {
         .sType =
           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT
@@ -497,7 +490,7 @@ static void init_device(void)
         on.pNext = &pv;
       }
     }
-    if (md.multiDraw) {
+    if (md.multiDraw && g_vk.fn.vkGetPhysicalDeviceProperties2) {
       VkPhysicalDeviceMultiDrawPropertiesEXT props = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT
       };
@@ -532,7 +525,9 @@ static void init_device(void)
       init_clock(families[g_family].timestampValidBits, clock_khr);
     PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)g_vk.gipa(g_vk.instance, "vkGetDeviceProcAddr");
     g_host_pointer = (PFN_vkGetMemoryHostPointerPropertiesEXT)gdpa(device, "vkGetMemoryHostPointerPropertiesEXT");
-    g_cache = create_pipeline_cache(device, nullptr, 0);
+    g_cache = pipeline_cache_open(&g_vk, &g_props, &ids);
+    if (g_cache && atexit(pipeline_cache_shutdown) != 0)
+        pipeline_cache_shutdown();
     g_clear_vs = internal_module(GLSLANG_STAGE_VERTEX,
                                  "#version 450\n"
                                  "layout(push_constant) uniform P { vec4 color; float depth; } p;\n"
@@ -3094,6 +3089,7 @@ static bool program_objects(Program *p, MimeShaderResult *r)
         };
         if (g_vk.fn.vkCreateComputePipelines(g_vk.device, g_cache, 1, &ci, nullptr, &p->compute_pipeline) != VK_SUCCESS)
             return false;
+        pipeline_cache_built();
     }
     return true;
 }
@@ -3185,11 +3181,37 @@ static void compile_job(CompileJob *j)
                               j->extra[MIME_SHADER_EVALUATION] ? strlen(j->extra[MIME_SHADER_EVALUATION]) : 0,
                               j->extra[MIME_SHADER_GEOMETRY] ? strlen(j->extra[MIME_SHADER_GEOMETRY]) : 0};
     bool has_extra = j->extra[0] || j->extra[1] || j->extra[2];
-    if (j->compute)
-        mime_shader_compile_compute(j->vs, j->vs_len, &r);
-    else
-        mime_shader_compile_stages(j->vs, j->vs_len, j->fs, j->fs_len, has_extra ? &extra : nullptr, j->bindings,
-                                   j->bindings_len, &r);
+    bool cache = mime_glsl_cache_enabled();
+    MimeGlslKey key = {};
+    if (cache) {
+        key = mime_glsl_key();
+        key.stages = j->compute ? MIME_SHADER_BIT_VERTEX : MIME_SHADER_BIT_VERTEX | MIME_SHADER_BIT_FRAGMENT;
+        if (!j->compute) {
+            if (extra.control_len)
+                key.stages |= MIME_SHADER_BIT_CONTROL;
+            if (extra.evaluation_len)
+                key.stages |= MIME_SHADER_BIT_EVALUATION;
+            if (extra.geometry_len)
+                key.stages |= MIME_SHADER_BIT_GEOMETRY;
+        }
+        mime_glsl_key_add(&key, &j->compute, sizeof(j->compute));
+        mime_glsl_key_add(&key, j->vs, j->vs_len);
+        mime_glsl_key_add(&key, j->fs, j->fs_len);
+        mime_glsl_key_add(&key, j->bindings, j->bindings_len);
+        mime_glsl_key_add(&key, extra.control, extra.control_len);
+        mime_glsl_key_add(&key, extra.evaluation, extra.evaluation_len);
+        mime_glsl_key_add(&key, extra.geometry, extra.geometry_len);
+    }
+    if (!cache || !mime_glsl_cache_get(&key, &r)) {
+        if (j->compute)
+            mime_shader_compile_compute(j->vs, j->vs_len, &r);
+        else
+            mime_shader_compile_stages(j->vs, j->vs_len, j->fs, j->fs_len, has_extra ? &extra : nullptr,
+                                       j->bindings, j->bindings_len, &r);
+        /* All mutations below depend on link state or device capabilities. */
+        if (cache && r.ok)
+            mime_glsl_cache_put(&key, &r);
+    }
     MimeGpuStageInfo stage = {};
     SpirvFeedback fb = {};
     bool ok = r.ok;
@@ -3703,6 +3725,8 @@ static VkPipeline build_pipeline(Pipeline *pl, uint32_t fill, bool clamp,
     VkResult r = g_vk.fn.vkCreateGraphicsPipelines(g_vk.device, g_cache, 1, &info, nullptr, &pipeline);
     if (r != VK_SUCCESS)
         mime_warn("gpu: pipeline failed (%d)", (int)r);
+    else
+        pipeline_cache_built();
     return pipeline;
 }
 
@@ -4982,6 +5006,7 @@ static VkPipeline clear_pipeline(Channel *c, uint32_t color_mask, bool depth, bo
     VkPipeline pipeline = VK_NULL_HANDLE;
     if (g_vk.fn.vkCreateGraphicsPipelines(g_vk.device, g_cache, 1, &info, nullptr, &pipeline) != VK_SUCCESS)
         return VK_NULL_HANDLE;
+    pipeline_cache_built();
     int victim = (int)(key % 16);
     if (c->clear_pipelines[victim])
         defer(c, (Garbage){.pipeline = c->clear_pipelines[victim]});
@@ -8057,6 +8082,8 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
     snprintf(c->hdr->renderer, sizeof(c->hdr->renderer), "%s", g_props.deviceName);
     c->hdr->features = (g_storage ? MIME_GPU_FEATURE_COMPUTE : 0) | (g_clip_control ? MIME_GPU_FEATURE_CLIP_CONTROL : 0);
     c->hdr->features |= MIME_GPU_FEATURE_PIXEL_BUFFER;
+    if (g_disable_ffp_variants)
+        c->hdr->features |= MIME_GPU_FEATURE_DISABLE_FFP_VARIANTS;
     if (g_wave4_formats) {
         c->hdr->features |= MIME_GPU_FEATURE_GL_WAVE4;
         if (g_d24 && g_d24s8)

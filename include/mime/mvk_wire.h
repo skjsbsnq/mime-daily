@@ -41,6 +41,7 @@ size_t strlen(const char *s);
 #define MVK_MIRROR_LAZY 0x80000000u
 #define MVK_D12_SUBMIT_SLOTS 32u
 #define MVK_D12_NO_SLOT UINT32_MAX
+#define MVK_BUILD_FAIL_SLOTS 64u
 
 typedef struct MvkHeader {
     /* written by the guest. */
@@ -62,8 +63,27 @@ typedef struct MvkHeader {
     volatile int32_t d12_submit_status[MVK_D12_SUBMIT_SLOTS];
     /* One-shot requests for an event on the next advance of a selected mirror. */
     volatile uint64_t mirror_wake[MVK_MIRROR_WORDS];
+    /* asynchronous shader and pipeline compilation progress, appended after the frozen prefix. */
+    volatile uint64_t building;
+    volatile uint64_t build_failed;     /* highest failed serial, retained for older readers. */
+    volatile uint64_t build_fail_seq;   /* number of failures published in completion order. */
+    volatile uint64_t build_fail_floor; /* highest evicted serial, independent of completion order. */
+    volatile uint64_t build_fail_ring[MVK_BUILD_FAIL_SLOTS];
 } MvkHeader;
 
+_Static_assert(offsetof(MvkHeader, put) == 0, "MvkHeader put offset");
+_Static_assert(offsetof(MvkHeader, wait_serial) == 8, "MvkHeader wait serial offset");
+_Static_assert(offsetof(MvkHeader, get) == 64, "MvkHeader get offset");
+_Static_assert(offsetof(MvkHeader, done) == 72, "MvkHeader done offset");
+_Static_assert(offsetof(MvkHeader, mirror) == 128, "MvkHeader mirror offset");
+_Static_assert(offsetof(MvkHeader, d12_submit_status) == 3200, "MvkHeader D12 status offset");
+_Static_assert(offsetof(MvkHeader, mirror_wake) == 3328, "MvkHeader wake offset");
+_Static_assert(offsetof(MvkHeader, building) == 3376, "MvkHeader building offset");
+_Static_assert(offsetof(MvkHeader, build_failed) == 3384, "MvkHeader build failure offset");
+_Static_assert(offsetof(MvkHeader, build_failed) + sizeof(uint64_t) <= MVK_HEADER_SIZE, "build failure fits");
+_Static_assert(offsetof(MvkHeader, build_fail_seq) == 3392, "MvkHeader failure sequence offset");
+_Static_assert(offsetof(MvkHeader, build_fail_floor) == 3400, "MvkHeader failure floor offset");
+_Static_assert(offsetof(MvkHeader, build_fail_ring) == 3408, "MvkHeader failure ring offset");
 _Static_assert(sizeof(MvkHeader) <= MVK_HEADER_SIZE, "the header fits its page");
 
 /* NtGdiMimeVkWait with this serial bit waits for events to differ from the remaining bits. */
@@ -166,8 +186,14 @@ enum {
     MVK_OP_D12_CREATE_COMPUTE_PIPELINE,  /* host-side DXIL->SPIR-V compute pipeline creation. */
     MVK_OP_D12_SUBMIT2,
     MVK_OP_D12_PRESENT,
+    MVK_OP_WRITE_DESCRIPTORS = 0x10040,
     MVK_OP_HAND_END,
 };
+
+_Static_assert(MVK_OP_WRITE_DESCRIPTORS != MVK_OP_D12_SUBMIT2, "descriptor opcode collides with D12 submit");
+_Static_assert(MVK_OP_WRITE_DESCRIPTORS != MVK_OP_D12_PRESENT, "descriptor opcode collides with D12 present");
+
+#define MVK_DESCRIPTOR_BATCH 64u
 
 /* the stream of a command buffer: chunks of guest memory linked by guest physical address. */
 #define MVK_STREAM_CHUNK (64u << 10)

@@ -1,5 +1,11 @@
 #include "mvk_protocol.h"
 
+/* Union values use fixed-width scalar fields. Native union size and padding are never part of the wire. */
+static inline uint64_t mvk_union_ptr(const void *p)
+{
+    return (uint64_t)(uintptr_t)p;
+}
+
 void mvk_put_VkPhysicalDeviceFeatures(MvkEncoder *e, const VkPhysicalDeviceFeatures *s)
 {
     mvk_put_u32(e, (uint32_t)(s->robustBufferAccess));
@@ -4178,12 +4184,14 @@ void mvk_get_VkResourceDescriptorInfoEXT(MvkDecoder *d, VkResourceDescriptorInfo
 
 void mvk_put_VkResourceDescriptorDataEXT(MvkEncoder *e, const VkResourceDescriptorDataEXT *s)
 {
-    mvk_put_bytes(e, s, sizeof(*s));
+    mvk_put_u64(e, mvk_union_ptr(s->pImage));
 }
 
 void mvk_get_VkResourceDescriptorDataEXT(MvkDecoder *d, VkResourceDescriptorDataEXT *s)
 {
-    mvk_get_bytes(d, s, sizeof(*s));
+    uint64_t value = mvk_get_u64(d);
+    memset(s, 0, sizeof(*s));
+    s->pImage = (const VkImageDescriptorInfoEXT *)(uintptr_t)value;
 }
 
 void mvk_put_VkImageDescriptorInfoEXT(MvkEncoder *e, const VkImageDescriptorInfoEXT *s)
@@ -4490,12 +4498,32 @@ void mvk_get_VkAccelerationStructureGeometryKHR(MvkDecoder *d, VkAccelerationStr
 
 void mvk_put_VkAccelerationStructureGeometryDataKHR(MvkEncoder *e, const VkAccelerationStructureGeometryDataKHR *s)
 {
-    mvk_put_bytes(e, s, sizeof(*s));
+    const VkAccelerationStructureGeometryTrianglesDataKHR *v = &s->triangles;
+    mvk_put_u32(e, (uint32_t)v->sType);
+    mvk_put_u64(e, mvk_union_ptr(v->pNext));
+    mvk_put_u32(e, (uint32_t)v->vertexFormat);
+    mvk_put_u64(e, (uint64_t)v->vertexData.deviceAddress);
+    mvk_put_u64(e, (uint64_t)v->vertexStride);
+    mvk_put_u32(e, v->maxVertex);
+    mvk_put_u32(e, (uint32_t)v->indexType);
+    mvk_put_u64(e, (uint64_t)v->indexData.deviceAddress);
+    mvk_put_u64(e, (uint64_t)v->transformData.deviceAddress);
 }
 
 void mvk_get_VkAccelerationStructureGeometryDataKHR(MvkDecoder *d, VkAccelerationStructureGeometryDataKHR *s)
 {
-    mvk_get_bytes(d, s, sizeof(*s));
+    VkAccelerationStructureGeometryTrianglesDataKHR *v;
+    memset(s, 0, sizeof(*s));
+    v = &s->triangles;
+    v->sType = (VkStructureType)mvk_get_u32(d);
+    v->pNext = (const void *)(uintptr_t)mvk_get_u64(d);
+    v->vertexFormat = (VkFormat)mvk_get_u32(d);
+    v->vertexData.deviceAddress = (VkDeviceAddress)mvk_get_u64(d);
+    v->vertexStride = (VkDeviceSize)mvk_get_u64(d);
+    v->maxVertex = mvk_get_u32(d);
+    v->indexType = (VkIndexType)mvk_get_u32(d);
+    v->indexData.deviceAddress = (VkDeviceAddress)mvk_get_u64(d);
+    v->transformData.deviceAddress = (VkDeviceAddress)mvk_get_u64(d);
 }
 
 void mvk_put_VkAccelerationStructureGeometryTrianglesDataKHR(MvkEncoder *e, const VkAccelerationStructureGeometryTrianglesDataKHR *s)
@@ -6493,7 +6521,7 @@ void mvk_put_VkConvertCooperativeVectorMatrixInfoNV(MvkEncoder *e, const VkConve
     mvk_put_bytes(e, &s->srcData, sizeof(s->srcData));
     mvk_put_u32(e, s->pDstSize ? 1 : 0);
     if (s->pDstSize) {
-        mvk_put_bytes(e, s->pDstSize, (size_t)(1) * 8);
+        mvk_put_u64(e, (uint64_t)*s->pDstSize);
     }
     mvk_put_bytes(e, &s->dstData, sizeof(s->dstData));
     mvk_put_u32(e, (uint32_t)(s->srcComponentType));
@@ -6506,15 +6534,25 @@ void mvk_put_VkConvertCooperativeVectorMatrixInfoNV(MvkEncoder *e, const VkConve
     mvk_put_u64(e, (uint64_t)(s->dstStride));
 }
 
+static size_t mvk_get_matrix_size(MvkDecoder *d)
+{
+    uint64_t value = mvk_get_u64(d);
+    if (value > SIZE_MAX) {
+        d->error = 1;
+        return 0;
+    }
+    return (size_t)value;
+}
+
 void mvk_get_VkConvertCooperativeVectorMatrixInfoNV(MvkDecoder *d, VkConvertCooperativeVectorMatrixInfoNV *s)
 {
     s->sType = VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV;
     s->pNext = mvk_get_chain(d);
-    s->srcSize = (size_t)mvk_get_u64(d);
+    s->srcSize = mvk_get_matrix_size(d);
     mvk_get_bytes(d, &s->srcData, sizeof(s->srcData));
     if (mvk_get_u32(d)) {
-        void *items = mvk_alloc(d, (size_t)(1) * sizeof(size_t));
-        mvk_get_bytes(d, items, (size_t)(1) * sizeof(size_t));
+        size_t *items = mvk_alloc(d, sizeof(*items));
+        *items = mvk_get_matrix_size(d);
         s->pDstSize = items;
     } else {
         s->pDstSize = NULL;
@@ -6525,9 +6563,9 @@ void mvk_get_VkConvertCooperativeVectorMatrixInfoNV(MvkDecoder *d, VkConvertCoop
     s->numRows = (uint32_t)mvk_get_u32(d);
     s->numColumns = (uint32_t)mvk_get_u32(d);
     s->srcLayout = (VkCooperativeVectorMatrixLayoutNV)mvk_get_u32(d);
-    s->srcStride = (size_t)mvk_get_u64(d);
+    s->srcStride = mvk_get_matrix_size(d);
     s->dstLayout = (VkCooperativeVectorMatrixLayoutNV)mvk_get_u32(d);
-    s->dstStride = (size_t)mvk_get_u64(d);
+    s->dstStride = mvk_get_matrix_size(d);
 }
 
 void mvk_put_VkCooperativeMatrixPropertiesKHR(MvkEncoder *e, const VkCooperativeMatrixPropertiesKHR *s)
@@ -6805,12 +6843,14 @@ void mvk_get_VkClusterAccelerationStructureInputInfoNV(MvkDecoder *d, VkClusterA
 
 void mvk_put_VkClusterAccelerationStructureOpInputNV(MvkEncoder *e, const VkClusterAccelerationStructureOpInputNV *s)
 {
-    mvk_put_bytes(e, s, sizeof(*s));
+    mvk_put_u64(e, mvk_union_ptr(s->pClustersBottomLevel));
 }
 
 void mvk_get_VkClusterAccelerationStructureOpInputNV(MvkDecoder *d, VkClusterAccelerationStructureOpInputNV *s)
 {
-    mvk_get_bytes(d, s, sizeof(*s));
+    uint64_t value = mvk_get_u64(d);
+    memset(s, 0, sizeof(*s));
+    s->pClustersBottomLevel = (VkClusterAccelerationStructureClustersBottomLevelInputNV *)(uintptr_t)value;
 }
 
 void mvk_put_VkClusterAccelerationStructureClustersBottomLevelInputNV(MvkEncoder *e, const VkClusterAccelerationStructureClustersBottomLevelInputNV *s)
@@ -7115,12 +7155,14 @@ void mvk_get_VkIndirectCommandsLayoutTokenEXT(MvkDecoder *d, VkIndirectCommandsL
 
 void mvk_put_VkIndirectCommandsTokenDataEXT(MvkEncoder *e, const VkIndirectCommandsTokenDataEXT *s)
 {
-    mvk_put_bytes(e, s, sizeof(*s));
+    mvk_put_u64(e, mvk_union_ptr(s->pPushConstant));
 }
 
 void mvk_get_VkIndirectCommandsTokenDataEXT(MvkDecoder *d, VkIndirectCommandsTokenDataEXT *s)
 {
-    mvk_get_bytes(d, s, sizeof(*s));
+    uint64_t value = mvk_get_u64(d);
+    memset(s, 0, sizeof(*s));
+    s->pPushConstant = (const VkIndirectCommandsPushConstantTokenEXT *)(uintptr_t)value;
 }
 
 void mvk_put_VkIndirectCommandsPushConstantTokenEXT(MvkEncoder *e, const VkIndirectCommandsPushConstantTokenEXT *s)
@@ -7217,12 +7259,14 @@ void mvk_get_VkIndirectExecutionSetCreateInfoEXT(MvkDecoder *d, VkIndirectExecut
 
 void mvk_put_VkIndirectExecutionSetInfoEXT(MvkEncoder *e, const VkIndirectExecutionSetInfoEXT *s)
 {
-    mvk_put_bytes(e, s, sizeof(*s));
+    mvk_put_u64(e, mvk_union_ptr(s->pPipelineInfo));
 }
 
 void mvk_get_VkIndirectExecutionSetInfoEXT(MvkDecoder *d, VkIndirectExecutionSetInfoEXT *s)
 {
-    mvk_get_bytes(d, s, sizeof(*s));
+    uint64_t value = mvk_get_u64(d);
+    memset(s, 0, sizeof(*s));
+    s->pPipelineInfo = (const VkIndirectExecutionSetPipelineInfoEXT *)(uintptr_t)value;
 }
 
 void mvk_put_VkIndirectExecutionSetPipelineInfoEXT(MvkEncoder *e, const VkIndirectExecutionSetPipelineInfoEXT *s)
@@ -7684,7 +7728,7 @@ void mvk_put_VkDescriptorGetInfoEXT(MvkEncoder *e, const VkDescriptorGetInfoEXT 
             mvk_put_VkDescriptorAddressInfoEXT(e, s->data.pStorageBuffer);
         break;
     default:
-        mvk_put_bytes(e, &s->data, sizeof(s->data));
+        mvk_put_VkDescriptorDataEXT(e, &s->data);
         break;
     }
 }
@@ -7768,19 +7812,21 @@ void mvk_get_VkDescriptorGetInfoEXT(MvkDecoder *d, VkDescriptorGetInfoEXT *s)
         }
         break;
     default:
-        mvk_get_bytes(d, &s->data, sizeof(s->data));
+        mvk_get_VkDescriptorDataEXT(d, &s->data);
         break;
     }
 }
 
 void mvk_put_VkDescriptorDataEXT(MvkEncoder *e, const VkDescriptorDataEXT *s)
 {
-    mvk_put_bytes(e, s, sizeof(*s));
+    mvk_put_u64(e, (uint64_t)s->accelerationStructure);
 }
 
 void mvk_get_VkDescriptorDataEXT(MvkDecoder *d, VkDescriptorDataEXT *s)
 {
-    mvk_get_bytes(d, s, sizeof(*s));
+    uint64_t value = mvk_get_u64(d);
+    memset(s, 0, sizeof(*s));
+    s->accelerationStructure = (VkDeviceAddress)value;
 }
 
 void mvk_put_VkDescriptorAddressInfoEXT(MvkEncoder *e, const VkDescriptorAddressInfoEXT *s)
@@ -18717,8 +18763,14 @@ void mvk_put_VkDescriptorSetAndBindingMappingEXT(MvkEncoder *e, const VkDescript
     case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
         mvk_put_VkDescriptorMappingSourceShaderRecordIndexEXT(e, &s->sourceData.shaderRecordIndex);
         break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_DATA_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_DATA_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT:
+        mvk_put_u32(e, s->sourceData.pushDataOffset);
+        break;
     default:
-        mvk_put_bytes(e, &s->sourceData, sizeof(s->sourceData));
+        mvk_put_u32(e, 0);
         break;
     }
 }
@@ -18754,33 +18806,40 @@ void mvk_get_VkDescriptorSetAndBindingMappingEXT(MvkDecoder *d, VkDescriptorSetA
     case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
         mvk_get_VkDescriptorMappingSourceShaderRecordIndexEXT(d, &s->sourceData.shaderRecordIndex);
         break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_DATA_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_DATA_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT:
+        memset(&s->sourceData, 0, sizeof(s->sourceData));
+        s->sourceData.pushDataOffset = mvk_get_u32(d);
+        break;
     default:
-        mvk_get_bytes(d, &s->sourceData, sizeof(s->sourceData));
+        memset(&s->sourceData, 0, sizeof(s->sourceData));
+        (void)mvk_get_u32(d);
         break;
     }
 }
 
 void mvk_put_VkDescriptorMappingSourceDataEXT(MvkEncoder *e, const VkDescriptorMappingSourceDataEXT *s)
 {
-    mvk_put_bytes(e, s, sizeof(*s));
+    mvk_put_u32(e, s->pushDataOffset);
 }
 
 void mvk_get_VkDescriptorMappingSourceDataEXT(MvkDecoder *d, VkDescriptorMappingSourceDataEXT *s)
 {
-    mvk_get_bytes(d, s, sizeof(*s));
+    memset(s, 0, sizeof(*s));
+    s->pushDataOffset = mvk_get_u32(d);
 }
 
 void mvk_put_VkDescriptorMappingSourceConstantOffsetEXT(MvkEncoder *e, const VkDescriptorMappingSourceConstantOffsetEXT *s)
 {
-    mvk_put_u32(e, (uint32_t)(s->heapOffset));
-    mvk_put_u32(e, (uint32_t)(s->heapArrayStride));
+    mvk_put_u32(e, s->heapOffset);
+    mvk_put_u32(e, s->heapArrayStride);
     mvk_put_u32(e, s->pEmbeddedSampler ? 1 : 0);
-    if (s->pEmbeddedSampler) {
-        for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_put_VkSamplerCreateInfo(e, &s->pEmbeddedSampler[i]);
-    }
-    mvk_put_u32(e, (uint32_t)(s->samplerHeapOffset));
-    mvk_put_u32(e, (uint32_t)(s->samplerHeapArrayStride));
+    if (s->pEmbeddedSampler)
+        mvk_put_VkSamplerCreateInfo(e, s->pEmbeddedSampler);
+    mvk_put_u32(e, s->samplerHeapOffset);
+    mvk_put_u32(e, s->samplerHeapArrayStride);
 }
 
 void mvk_get_VkDescriptorMappingSourceConstantOffsetEXT(MvkDecoder *d, VkDescriptorMappingSourceConstantOffsetEXT *s)

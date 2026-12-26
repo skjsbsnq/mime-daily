@@ -138,7 +138,22 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxCreateD12ComputePipeline(VkDevice device, VkP
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR uint64_t VKAPI_CALL vkMxBuildSerial(VkDevice device)
+{
+    (void)device;
+    return mvk_last_serial();
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vkMxBuildStatus(VkDevice device, uint64_t before, uint64_t last)
+{
+    (void)device;
+    return mvk_build_status(before, last);
+}
+
 const MvkProc mvk_share_procs[] = {
+    {"vkMxBuildSerial", (PFN_vkVoidFunction)vkMxBuildSerial},
+    {"vkMxBuildStatus", (PFN_vkVoidFunction)vkMxBuildStatus},
+    {"vkMxWriteDescriptors", (PFN_vkVoidFunction)vkMxWriteDescriptors},
     {"vkMxShareExportMemory", (PFN_vkVoidFunction)vkMxShareExportMemory},
     {"vkMxShareImportMemory", (PFN_vkVoidFunction)vkMxShareImportMemory},
     {"vkMxShareExportSemaphore", (PFN_vkVoidFunction)vkMxShareExportSemaphore},

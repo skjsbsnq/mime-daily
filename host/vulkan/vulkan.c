@@ -3258,6 +3258,54 @@ static void get_descriptor(MvkCall *call)
     mvk_reply_end(call);
 }
 
+#define MVK_DESCRIPTOR_BYTES 256u
+
+static void write_descriptors(MvkCall *call)
+{
+    MvkDecoder *d = &call->in;
+    uint64_t pa = mvk_get_u64(d);
+    bool sampler = mvk_get_u32(d) != 0;
+    uint32_t n = mvk_get_u32(d);
+    (void)pa;
+    if (n > MVK_DESCRIPTOR_BATCH) {
+        mvk_malformed(call, "descriptor writes");
+        return;
+    }
+    VkSamplerCreateInfo *samplers = mvk_alloc(d, (size_t)n * sizeof(*samplers));
+    VkResourceDescriptorInfoEXT *resources = mvk_alloc(d, (size_t)n * sizeof(*resources));
+    VkHostAddressRangeEXT *out = mvk_alloc(d, (size_t)n * sizeof(*out));
+    uint8_t *bytes = mvk_alloc(d, (size_t)n * MVK_DESCRIPTOR_BYTES);
+    for (uint32_t i = 0; i < n && !d->error; i++) {
+        uint64_t size = mvk_get_u64(d);
+        if (size > MVK_DESCRIPTOR_BYTES) {
+            d->error = 1;
+            break;
+        }
+        out[i] = (VkHostAddressRangeEXT){bytes + (size_t)i * MVK_DESCRIPTOR_BYTES, (size_t)size};
+        if (sampler)
+            mvk_get_VkSamplerCreateInfo(d, &samplers[i]);
+        else
+            mvk_get_VkResourceDescriptorInfoEXT(d, &resources[i]);
+    }
+    VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!d->error && call->conn->device) {
+        if (sampler && call->fn->vkWriteSamplerDescriptorsEXT)
+            result = call->fn->vkWriteSamplerDescriptorsEXT(call->conn->device, n, samplers, out);
+        else if (!sampler && call->fn->vkWriteResourceDescriptorsEXT)
+            result = call->fn->vkWriteResourceDescriptorsEXT(call->conn->device, n, resources, out);
+    }
+    if (d->error) {
+        mvk_malformed(call, "descriptor writes");
+        return;
+    }
+    MvkEncoder *e = mvk_reply_begin(call);
+    mvk_put_u32(e, (uint32_t)result);
+    if (result == VK_SUCCESS)
+        for (uint32_t i = 0; i < n; i++)
+            mvk_put_bytes(e, out[i].address, out[i].size);
+    mvk_reply_end(call);
+}
+
 static void signal_semaphore(MvkCall *call)
 {
     VkSemaphoreSignalInfo info;
@@ -3603,6 +3651,7 @@ typedef struct MvkJob {
     struct MvkJob *next, *prev; /* connection list in call order. */
     struct MvkJob *queued; /* worker pool list. */
     MvkConnection *conn;
+    uint64_t serial;
     uint32_t op;
     VkDevice device;
     VkPipelineCache cache;
@@ -3631,6 +3680,44 @@ static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pool_work = PTHREAD_COND_INITIALIZER;
 static MvkJob *g_pool_first, *g_pool_last;
 static uint32_t g_pool_threads;
+
+/* Publishes the first incomplete asynchronous creation under job_lock. */
+/* Called under job_lock. Workers can finish in a different order from their serials. */
+static void record_build_failure(MvkHeader *h, uint64_t serial)
+{
+    uint64_t seq = __atomic_load_n(&h->build_fail_seq, __ATOMIC_RELAXED);
+    volatile uint64_t *slot = &h->build_fail_ring[seq & (MVK_BUILD_FAIL_SLOTS - 1)];
+    uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    /* A reader that sees the replacement must also see the eviction, even before seq advances. */
+    if (old > __atomic_load_n(&h->build_fail_floor, __ATOMIC_RELAXED))
+        __atomic_store_n(&h->build_fail_floor, old, __ATOMIC_RELEASE);
+    __atomic_store_n(slot, serial, __ATOMIC_RELEASE);
+    if (serial > __atomic_load_n(&h->build_failed, __ATOMIC_RELAXED))
+        __atomic_store_n(&h->build_failed, serial, __ATOMIC_RELEASE);
+    __atomic_store_n(&h->build_fail_seq, seq + 1, __ATOMIC_RELEASE);
+}
+
+static void show_building(MvkConnection *c)
+{
+    MvkJob *job = c->jobs;
+    while (job && __atomic_load_n(&job->done, __ATOMIC_ACQUIRE))
+        job = job->next;
+    __atomic_store_n(&c->header->building, job ? job->serial : 0, __ATOMIC_RELEASE);
+}
+
+static void add_job(MvkConnection *c, MvkJob *job, uint64_t serial)
+{
+    job->serial = serial;
+    pthread_mutex_lock(&c->job_lock);
+    job->prev = c->last_job;
+    if (c->last_job)
+        c->last_job->next = job;
+    else
+        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
+    c->last_job = job;
+    show_building(c);
+    pthread_mutex_unlock(&c->job_lock);
+}
 
 /*
  * MIME_VK_DUMP_SPIRV=<dir> keeps every shader module a guest makes, named by its handle, and writes the modules of each
@@ -3808,8 +3895,11 @@ static void run_job(MvkJob *job)
                        job->op < MVK_OP_GENERATED_COUNT ? mvk_generated_names[job->op] : "d12pipe", job->count,
                        (unsigned long long)(took / 1000));
         pthread_mutex_lock(&c->job_lock);
+        if (job->result != VK_SUCCESS)
+            record_build_failure(c->header, job->serial);
         __atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&c->jobs_finished, 1, __ATOMIC_RELEASE);
+        show_building(c);
         pthread_cond_broadcast(&c->job_done);
         pthread_mutex_unlock(&c->job_lock);
     }
@@ -4050,14 +4140,7 @@ static void create_pipelines_aside(MvkCall *call)
     /* the ids may be those of pipelines destroyed before: their lookups now wait for this creation. */
     for (uint32_t i = 0; i < job->count; i++)
         table_set(c, job->ids[i], 0);
-    pthread_mutex_lock(&c->job_lock);
-    job->prev = c->last_job;
-    if (c->last_job)
-        c->last_job->next = job;
-    else
-        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
-    c->last_job = job;
-    pthread_mutex_unlock(&c->job_lock);
+    add_job(c, job, call->header.serial);
     pool_push(job);
 }
 
@@ -4153,14 +4236,7 @@ static void create_d12_pipeline_aside(MvkCall *call)
     }
     table_set(c, job->ids[0], 0);
     mvk_d12pipe_preregister(c, job->d12_stage_count, job->d12_stages);
-    pthread_mutex_lock(&c->job_lock);
-    job->prev = c->last_job;
-    if (c->last_job)
-        c->last_job->next = job;
-    else
-        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
-    c->last_job = job;
-    pthread_mutex_unlock(&c->job_lock);
+    add_job(c, job, call->header.serial);
     pool_push(job);
 }
 
@@ -4754,6 +4830,7 @@ static void run_hand(MvkCall *call)
     case MVK_OP_D12_PRESENT: d12_present(call); break;
     case MVK_OP_HDR_METADATA: mvk_wsi_hdr_metadata(call); break;
     case MVK_OP_GET_DESCRIPTOR: get_descriptor(call); break;
+    case MVK_OP_WRITE_DESCRIPTORS: write_descriptors(call); break;
     case MVK_OP_WATCH_SEMAPHORES: watch_semaphores(call); break;
     case MVK_OP_MIRROR_SEMAPHORE: mirror_semaphore(call); break;
     case MVK_OP_VIDEO_CAPS: mvk_video_caps(call); break;

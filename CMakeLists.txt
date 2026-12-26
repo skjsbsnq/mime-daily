@@ -2295,7 +2295,7 @@ else()
     find_package(Threads REQUIRED)
     mime_glob(host_sources host/*.c host/linux/*.c host/vmm/*.c host/camera/*.c guest/lib/png/*.c)
     list(FILTER host_sources EXCLUDE REGEX "/host/vmm/(vm|vcpu|lazy|loader|window)[.]c$")
-    list(APPEND host_sources host/gpu/shader.c host/gpu/glsl_compat.c host/ui/pe_icon.c)
+    list(APPEND host_sources host/gpu/shader.c host/gpu/glsl_compat.c host/gpu/glsl_cache.c host/ui/pe_icon.c)
 
     # the protocols of the compositor past the core one, from the descriptions kept in third_party/wayland-protocols.
     find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
@@ -2321,6 +2321,8 @@ else()
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen};${CMAKE_SOURCE_DIR}/third_party/glslang")
     set_source_files_properties(host/linux/spirv_patch.c PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party")
+    set_source_files_properties(host/linux/pipeline_cache.c PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen}")
     set_source_files_properties(host/linux/dmabuf.c PROPERTIES
         COMPILE_OPTIONS -Wno-missing-field-initializers
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen}")

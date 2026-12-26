@@ -1,6 +1,6 @@
 /*
- * the fixed function program: one vertex and one fragment shader reading their whole state from a vec4 array laid out
- * in fixed.h, so a state change is a few uniform writes and never a new program.
+ * the general fixed function program: one vertex and one fragment shader reading their whole state from a vec4 array laid
+ * out in fixed.h, so it draws any state at once. fixedprogram.c makes the faster ones that take its place.
  */
 #include "fixed.h"
 
@@ -52,6 +52,7 @@ static const char g_vertex_body[] =
     "out vec4 vTexCoord;\n"
     "out float vFog;\n"
     "out float gl_ClipDistance[CLIP_PLANES];\n"
+    "invariant gl_Position;\n"
     "void main()\n"
     "{\n"
     "    mat4 mvp = mat4(u[U_MVP], u[U_MVP + 1], u[U_MVP + 2], u[U_MVP + 3]);\n"
@@ -62,7 +63,7 @@ static const char g_vertex_body[] =
     "    vTexCoord = texmat * aTexCoord;\n"
     "    vec4 eye = mv * aPosition;\n"
     "    vFog = abs(eye.z);\n"
-    "    for (int i = 0; i < CLIP_PLANES; i++) gl_ClipDistance[i] = dot(u[U_CLIP + i], eye);\n"
+    "    for (int i = 0; i < CLIP_PLANES; i++) gl_ClipDistance[i] = dot(u[U_CLIP + i], aPosition);\n"
     "    vec4 color = aColor;\n"
     "    vec3 secondary = vec3(0.0);\n"
     "    if (u[U_FLAGS0].x != 0.0) {\n"
@@ -192,13 +193,15 @@ static const char g_fragment_body[] =
     "    int func = int(u[U_FLAGS0].y + 0.5);\n"
     "    if (func != 7) {\n"
     "        float ref = u[U_FLAGS0].z;\n"
+    "        float a = c.a;\n"
+    "        if (u[U_FLAGS2].y != 0.0) a = ceil(floor(clamp(a, 0.0, 1.0) * u[U_FLAGS2].y) * u[U_FLAGS2].z - 0.5);\n"
     "        bool pass = func == 0 ? false\n"
-    "                  : func == 1 ? c.a < ref\n"
-    "                  : func == 2 ? c.a == ref\n"
-    "                  : func == 3 ? c.a <= ref\n"
-    "                  : func == 4 ? c.a > ref\n"
-    "                  : func == 5 ? c.a != ref\n"
-    "                  : c.a >= ref;\n"
+    "                  : func == 1 ? a < ref\n"
+    "                  : func == 2 ? a == ref\n"
+    "                  : func == 3 ? a <= ref\n"
+    "                  : func == 4 ? a > ref\n"
+    "                  : func == 5 ? a != ref\n"
+    "                  : a >= ref;\n"
     "        if (!pass) discard;\n"
     "    }\n"
     "    fragColor = c;\n"
@@ -219,18 +222,6 @@ static void build(void)
     _snprintf(g_vertex, sizeof(g_vertex), "%s%s", header, g_vertex_body);
 }
 
-const char *gl_ff_vertex_source(void)
-{
-    build();
-    return g_vertex;
-}
-
-const char *gl_ff_fragment_source(void)
-{
-    build();
-    return g_fragment;
-}
-
 /* linked on the first draw; NULL when the host refused it. */
 static GlProgram *ff_program(GlContext *ctx)
 {
@@ -245,7 +236,8 @@ static GlProgram *ff_program(GlContext *ctx)
             return nullptr;
         }
         f->program = p;
-        gl_program_link_sources(p, gl_ff_vertex_source(), gl_ff_fragment_source());
+        build();
+        gl_program_link_sources(p, g_vertex, g_fragment);
         f->dirty = TRUE;
     }
     if (f->uniform_found)
@@ -276,25 +268,27 @@ static GlProgram *ff_program(GlContext *ctx)
 GlProgram *gl_ff_begin_draw(GlContext *ctx, GlVertexInput *in, BOOL immediate, GLenum mode)
 {
     GlFixed *f = &ctx->ff;
+    const GlVertexAttrib *attribs = ctx->vao->legacy;
     /* the other render modes draw nothing, and arrays need a vertex array. */
-    if (f->render_mode != GL_RENDER || (!immediate && !ctx->vao->legacy[0].enabled))
+    if (f->render_mode != GL_RENDER || (!immediate && !attribs[0].enabled))
         return nullptr;
     GlProgram *p = ff_program(ctx);
     if (!p)
         return nullptr;
-    memcpy(f->constants[1], f->current[0], 16);
-    memcpy(f->constants[2], f->current[1], 16);
-    memcpy(f->constants[3], f->current[2], 16);
-    in->attribs = ctx->vao->legacy;
-    in->mask = 0xF;
-    in->constants = f->constants;
+    if (!immediate) {
+        memcpy(f->constants[1], f->current, sizeof(f->current));
+        in->attribs = attribs;
+        in->constants = f->constants;
+        in->arrays = 0;
+        for (uint32_t l = 1; l < 4; l++)
+            in->arrays |= attribs[l].enabled ? 1u << l : 0;
+    }
     in->fixed = TRUE;
     f->polygon_draw = mode >= GL_TRIANGLES;
     return p;
 }
 
-/* updates the program's uniforms when the state changed. */
-void gl_ff_prepare(GlContext *ctx, GlProgram *p)
+static void prepare_general(GlContext *ctx, GlProgram *p)
 {
     GlFixed *f = &ctx->ff;
     if (f->dirty) {
@@ -307,6 +301,10 @@ void gl_ff_prepare(GlContext *ctx, GlProgram *p)
     f->uniforms[FF_U_FLAGS1][0] = (GLfloat)env;
     f->uniforms[FF_U_FLAGS1][1] = (GLfloat)format;
     f->uniforms[FF_U_MISC][0] = gl_point_size(ctx);
+    GLfloat test[4];
+    gl_ff_alpha_test(ctx, test);
+    f->uniforms[FF_U_FLAGS0][2] = test[0];
+    memcpy(&f->uniforms[FF_U_FLAGS2][1], &test[1], 8);
     f->uniforms[FF_U_FLAGS2][0] =
         f->polygon_draw && !f->window_draw && ctx->polygon_mode == GL_FILL && gl_ff_stored(ctx, GL_POLYGON_STIPPLE);
     GLfloat(*u)[4] = f->uniforms;
@@ -337,4 +335,26 @@ void gl_ff_prepare(GlContext *ctx, GlProgram *p)
             p->ublock_dirty = TRUE;
         }
     }
+}
+
+/*
+ * the program a draw takes, with its uniforms up to date: the one made for the state, or the general one while there is
+ * none and for draws in window coordinates.
+ */
+GlProgram *gl_ff_prepare(GlContext *ctx, GlVertexInput *in, GLenum mode)
+{
+    GlFixed *f = &ctx->ff;
+    GlProgram *p = nullptr;
+    if (f->variants_enabled && !f->window_draw && f->render_mode == GL_RENDER && !ctx->st.pipeline &&
+        !(ctx->st.xfb && ctx->st.xfb->active) && mode <= GL_POLYGON)
+        p = gl_ff_program(ctx, in, mode);
+    if (p) {
+        in->mask = p->attrib_mask;
+        return p;
+    }
+
+    p = ctx->ff.program;
+    prepare_general(ctx, p);
+    in->mask = 0xF;
+    return p;
 }

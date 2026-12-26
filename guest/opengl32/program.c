@@ -592,9 +592,9 @@ static BOOL link_program(GlProgram *p, const char *vs, const char *fs, BOOL comp
     memcpy(body + vn, fs, fn);
     if (p->bindings_len)
         memcpy(body + vn + fn, p->bindings, p->bindings_len);
+    __atomic_store_n(&p->linking, TRUE, __ATOMIC_RELEASE);
     gl_publish();
     gl_device_unlock();
-    p->linking = TRUE;
     return TRUE;
 }
 
@@ -698,6 +698,14 @@ static void link_stages(GlProgram *p, const char *vs, const char *fs, const char
 BOOL gl_program_link_sources(GlProgram *p, const char *vs, const char *fs)
 {
     return link_program(p, vs, fs, FALSE);
+}
+
+/* Only for a fresh, private program without stage records or bindings.
+ * The caller holds the device lock until the record has been published. */
+BOOL gl_program_link_variant(GlProgram *p, const char *vs, const char *fs)
+{
+    uint32_t bytes = (uint32_t)(sizeof(MimeGpuProgramCreate) + strlen(vs) + strlen(fs));
+    return gl_try_program_space(bytes, INFO_CAPACITY, &p->info) && link_program(p, vs, fs, FALSE);
 }
 
 GLAPI void APIENTRY glLinkProgram(GLuint name)
@@ -806,6 +814,8 @@ static void take_reflection(GlProgram *p)
     }
     const MimeGpuAttribInfo *a = (const MimeGpuAttribInfo *)(base + info->attrib_offset);
     p->attribs = gl_alloc((info->attrib_count + 1) * sizeof(GlAttrib));
+    if (!p->attribs)
+        goto oom;
     for (uint32_t i = 0; i < info->attrib_count; i++) {
         /* the inputs the host made for the built-in variables of GLSL are not the program's own. */
         const char *attribute_name = (const char *)base + a[i].name_offset;
@@ -818,6 +828,8 @@ static void take_reflection(GlProgram *p)
         }
         GlAttrib *x = &p->attribs[p->attrib_count++];
         x->name = gl_strdup(attribute_name);
+        if (!x->name)
+            goto oom;
         x->type = a[i].gl_type;
         x->size = (GLint)a[i].array_size;
         x->location = (GLint)a[i].location;
@@ -830,6 +842,8 @@ static void take_reflection(GlProgram *p)
     }
     const MimeGpuUniformInfo *u = (const MimeGpuUniformInfo *)(base + info->uniform_offset);
     p->uniforms = gl_alloc((info->uniform_count + 1) * sizeof(GlUniform));
+    if (!p->uniforms)
+        goto oom;
     for (uint32_t i = 0; i < info->uniform_count; i++) {
         const char *uniform_name = (const char *)base + u[i].name_offset;
         if (!strncmp(uniform_name, MIME_GLC_PREFIX, sizeof(MIME_GLC_PREFIX) - 1)) {
@@ -842,6 +856,8 @@ static void take_reflection(GlProgram *p)
         }
         GlUniform *x = &p->uniforms[p->uniform_count++];
         x->name = gl_strdup((const char *)base + u[i].name_offset);
+        if (!x->name)
+            goto oom;
         SIZE_T n = strlen(x->name);
         x->base_len = n > 3 && !strcmp(x->name + n - 3, "[0]") ? n - 3 : n;
         x->type = u[i].gl_type;
@@ -855,6 +871,8 @@ static void take_reflection(GlProgram *p)
         x->block = u[i].block;
         if (x->texture[0] >= 0 || x->texture[1] >= 0) {
             x->units = gl_alloc((SIZE_T)x->size * sizeof(GLint));
+            if (!x->units)
+                goto oom;
             /* layout(binding = n) is the first value of the uniform. */
             for (GLint e = 0; x->units && x->binding >= 0 && e < x->size; e++)
                 x->units[e] = x->binding + e;
@@ -874,7 +892,11 @@ static void take_reflection(GlProgram *p)
     p->local_size[2] = info->local_size[2];
     const MimeGpuStorageBlockInfo *sb = (const MimeGpuStorageBlockInfo *)(base + info->storage_offset);
     p->storage = gl_alloc((info->storage_count + 1) * sizeof(GlStorageBlock));
+    if (!p->storage)
+        goto oom;
     p->counter_buffers = gl_alloc((info->storage_count + 1) * sizeof(GlCounterBuffer));
+    if (!p->counter_buffers)
+        goto oom;
     for (uint32_t i = 0; i < info->storage_count; i++) {
         if (sb[i].atomic) {
             GlCounterBuffer *buffer = &p->counter_buffers[p->counter_buffer_count++];
@@ -885,6 +907,8 @@ static void take_reflection(GlProgram *p)
         }
         GlStorageBlock *block = &p->storage[p->storage_count++];
         block->name = gl_strdup((const char *)base + sb[i].name_offset);
+        if (!block->name)
+            goto oom;
         block->bytes = sb[i].bytes;
         block->stages = sb[i].stages;
         block->variables = sb[i].variables;
@@ -893,9 +917,13 @@ static void take_reflection(GlProgram *p)
     }
     const MimeGpuCounterInfo *ci = (const MimeGpuCounterInfo *)(base + info->counter_offset);
     p->counters = gl_alloc((info->counter_count + 1) * sizeof(GlCounter));
+    if (!p->counters)
+        goto oom;
     for (uint32_t i = 0; i < info->counter_count; i++) {
         GlCounter *counter = &p->counters[p->counter_count++];
         counter->name = gl_strdup((const char *)base + ci[i].name_offset);
+        if (!counter->name)
+            goto oom;
         counter->binding = ci[i].binding;
         counter->offset = ci[i].offset;
         counter->size = ci[i].array_size ? ci[i].array_size : 1;
@@ -912,46 +940,118 @@ static void take_reflection(GlProgram *p)
     p->ublock_size = info->uniform_bytes;
     const MimeGpuUniformBlockInfo *blocks = (const MimeGpuUniformBlockInfo *)(base + info->block_offset);
     p->blocks = gl_alloc((info->block_count + 1) * sizeof(GlUniformBlock));
+    if (!p->blocks)
+        goto oom;
     for (uint32_t i = 0; i < info->block_count; i++) {
         GlUniformBlock *block = &p->blocks[p->block_count++];
         block->name = gl_strdup((const char *)base + blocks[i].name_offset);
+        if (!block->name)
+            goto oom;
         block->bytes = blocks[i].bytes;
         block->stages = blocks[i].stages;
         block->binding = blocks[i].binding >= 0 ? (GLuint)blocks[i].binding : 0;
     }
     p->ublock = gl_alloc(p->ublock_size + 16);
+    if (!p->ublock)
+        goto oom;
     p->ublock_dirty = TRUE;
     gl_program_take_stages(p, base, info);
+    return;
+
+oom:
+    free_reflection(p);
+    p->link_status = FALSE;
+    p->log = gl_strdup("out of memory reading link results\n");
 }
 
-/* waits for an asynchronous link; TRUE when the program is usable. */
-static BOOL gl_program_linked(GlProgram *p)
+/* One reader owns reflection. Other contexts sleep on their own event.
+ * The list lock protects registration and detachment, never the host wait.
+ * In particular a caller can already hold the recursive device lock. */
+typedef struct GlLinkWaiter {
+    struct GlLinkWaiter *next;
+    HANDLE event;
+    BOOL done, success;
+} GlLinkWaiter;
+
+static GL_LOCK g_link_lock;
+
+static BOOL publish_link(GlProgram *p)
 {
-    if (p->linking) {
-        volatile MimeGpuProgramInfo *info = (volatile MimeGpuProgramInfo *)p->info.ptr;
-        for (int spin = 0; !__atomic_load_n(&info->size, __ATOMIC_ACQUIRE); spin++) {
-            if (GlDev.hdr->lost)
-                break;
-            if (spin < 1000) {
-                NtYieldExecution();
-            } else {
-                LARGE_INTEGER t = {.QuadPart = -10000};
-                NtDelayExecution(FALSE, &t);
-            }
-        }
-        p->linking = FALSE;
-        p->linked = TRUE;
-        if (info->size)
-            take_reflection(p);
-    }
-    return p->linked && p->link_status;
+    p->linked = TRUE;
+    BOOL success = p->link_status;
+    __atomic_store_n(&p->linking, FALSE, __ATOMIC_RELEASE);
+    return success;
+}
+
+/* Private fixed programs have no other readers. A pending result must
+ * leave this draw immediately and cannot enter the blocking waiter path. */
+BOOL gl_program_try_finish(GlProgram *p)
+{
+    if (!__atomic_load_n(&p->linking, __ATOMIC_ACQUIRE))
+        return TRUE;
+    const MimeGpuProgramInfo *info = (const void *)p->info.ptr;
+    if (!__atomic_load_n(&info->size, __ATOMIC_ACQUIRE))
+        return FALSE;
+    take_reflection(p);
+    publish_link(p);
+    return TRUE;
 }
 
 BOOL gl_program_ready(GlProgram *p)
 {
-    if (p->linking)
-        return gl_program_linked(p);
-    return p->linked && p->link_status;
+    if (!__atomic_load_n(&p->linking, __ATOMIC_ACQUIRE))
+        return p->linked && p->link_status;
+
+    GlLinkWaiter self = {};
+    gl_lock(&g_link_lock);
+    if (!__atomic_load_n(&p->linking, __ATOMIC_ACQUIRE)) {
+        BOOL success = p->linked && p->link_status;
+        gl_unlock(&g_link_lock);
+        return success;
+    }
+    self.next = p->link_waiters;
+    p->link_waiters = &self;
+    if (self.next) {
+        /* A notification event remembers a signal before the first wait.
+         * Recheck under the list lock, including after a failed event call. */
+        if (!NT_SUCCESS(NtCreateEvent(&self.event, EVENT_ALL_ACCESS, nullptr, NotificationEvent, FALSE)))
+            self.event = nullptr;
+        while (!self.done) {
+            gl_unlock(&g_link_lock);
+            LARGE_INTEGER timeout = {.QuadPart = -10000000};
+            if (!self.event || !NT_SUCCESS(NtWaitForSingleObject(self.event, FALSE, &timeout))) {
+                LARGE_INTEGER pause = {.QuadPart = -10000};
+                NtDelayExecution(FALSE, &pause);
+            }
+            gl_lock(&g_link_lock);
+        }
+        gl_unlock(&g_link_lock);
+        if (self.event)
+            NtClose(self.event);
+        return self.success;
+    }
+    gl_unlock(&g_link_lock);
+
+    const MimeGpuProgramInfo *info = (const void *)p->info.ptr;
+    if (gl_wait_program(info))
+        take_reflection(p);
+    else
+        p->link_status = FALSE;
+
+    gl_lock(&g_link_lock);
+    GlLinkWaiter *waiters = p->link_waiters;
+    p->link_waiters = nullptr;
+    BOOL success = publish_link(p);
+    /* Publish both success and failure before waking anyone. No waiter
+     * needs to dereference the program after it leaves this list. */
+    for (GlLinkWaiter *w = waiters; w; w = w->next) {
+        w->success = success;
+        w->done = TRUE;
+        if (w->event)
+            NtSetEvent(w->event, nullptr);
+    }
+    gl_unlock(&g_link_lock);
+    return success;
 }
 
 GLAPI void APIENTRY glUseProgram(GLuint name)

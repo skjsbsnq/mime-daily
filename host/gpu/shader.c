@@ -991,6 +991,197 @@ static spvc_compiler msl_compiler(spvc_context ctx, const uint32_t *spirv, size_
     return c;
 }
 
+static bool active_stage_input(spvc_compiler c, SpvId id, bool *active)
+{
+    spvc_resources all, used;
+    spvc_set set;
+    const spvc_reflected_builtin_resource *list;
+    size_t count, matches = 0;
+
+    *active = false;
+    if (spvc_compiler_create_shader_resources(c, &all) != SPVC_SUCCESS ||
+        spvc_resources_get_builtin_resource_list_for_type(all, SPVC_BUILTIN_RESOURCE_TYPE_STAGE_INPUT, &list, &count) !=
+            SPVC_SUCCESS)
+        return false;
+    for (size_t i = 0; i < count; i++)
+        if (list[i].resource.id == id)
+            matches++;
+    if (matches != 1 || spvc_compiler_get_active_interface_variables(c, &set) != SPVC_SUCCESS ||
+        spvc_compiler_create_shader_resources_for_active_variables(c, &used, set) != SPVC_SUCCESS ||
+        spvc_resources_get_builtin_resource_list_for_type(used, SPVC_BUILTIN_RESOURCE_TYPE_STAGE_INPUT, &list, &count) !=
+            SPVC_SUCCESS)
+        return false;
+    for (size_t i = 0; i < count; i++)
+        if (list[i].resource.id == id)
+            *active = true;
+    return true;
+}
+
+static int unread_builtin_slot(uint32_t builtin)
+{
+    return builtin == SpvBuiltInInstanceIndex ? 0 : builtin == SpvBuiltInVertexIndex ? 1 : -1;
+}
+
+static bool entrypoint_name_end(const uint32_t *instruction, uint32_t length, size_t *end)
+{
+    if (length < 4)
+        return false;
+    for (size_t i = 3; i < length; i++) {
+        uint32_t word = instruction[i];
+        if (!(word & 0x000000ffu) || !(word & 0x0000ff00u) || !(word & 0x00ff0000u) || !(word & 0xff000000u)) {
+            *end = i + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_dropped_input(const uint32_t drop[2], uint32_t id)
+{
+    /* Zero marks an empty slot and can also be a literal operand. */
+    return id && (id == drop[0] || id == drop[1]);
+}
+
+/* Remove only the two vertex built-ins when linked reflection proves they are unread. */
+static void drop_unread_inputs(spvc_compiler c, uint32_t *words, size_t *count)
+{
+    uint32_t drop[2] = {};
+    bool variable[2] = {}, active[2] = {};
+    size_t n, entries = 0;
+
+    if (!c || !words || !count)
+        return;
+    n = *count;
+    if (n < 5 || words[0] != 0x07230203u || !words[3] || words[4])
+        return;
+    for (size_t i = 5; i < n;) {
+        const uint32_t *a = words + i;
+        uint32_t length = a[0] >> 16, op = a[0] & 0xffffu;
+        if (!length || length > n - i)
+            return;
+        if (op == SpvOpEntryPoint) {
+            if (length < 4 || a[1] != SpvExecutionModelVertex)
+                return;
+            entries++;
+        } else if (op == SpvOpCapability) {
+            if (length < 2 || a[1] == SpvCapabilityLinkage || a[1] == SpvCapabilityTransformFeedback)
+                return;
+        } else if (op == SpvOpExecutionMode) {
+            if (length < 3 || a[2] == SpvExecutionModeXfb)
+                return;
+        } else if (op == SpvOpDecorate) {
+            if (length < 3)
+                return;
+            if (a[2] == SpvDecorationXfbBuffer || a[2] == SpvDecorationXfbStride ||
+                a[2] == SpvDecorationLinkageAttributes)
+                return;
+            if (a[2] == SpvDecorationBuiltIn) {
+                if (length != 4)
+                    return;
+                int slot = unread_builtin_slot(a[3]);
+                if (slot >= 0) {
+                    if (drop[slot] && drop[slot] != a[1])
+                        return;
+                    drop[slot] = a[1];
+                }
+            }
+        }
+        i += length;
+    }
+    if (entries != 1 || (!drop[0] && !drop[1]))
+        return;
+
+    for (size_t i = 5; i < n;) {
+        const uint32_t *a = words + i;
+        uint32_t length = a[0] >> 16, op = a[0] & 0xffffu;
+        if (op == SpvOpVariable) {
+            if (length < 4)
+                return;
+            for (int k = 0; k < 2; k++)
+                if (drop[k] == a[2]) {
+                    if (variable[k] || a[3] != SpvStorageClassInput)
+                        return;
+                    variable[k] = true;
+                }
+        } else if (op == SpvOpDecorate && length >= 3) {
+            for (int k = 0; k < 2; k++)
+                if (drop[k] == a[1] && (a[2] == SpvDecorationLocation || a[2] == SpvDecorationComponent ||
+                                        a[2] == SpvDecorationIndex || a[2] == SpvDecorationPatch))
+                    return;
+        }
+        i += length;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (!drop[k])
+            continue;
+        if (!variable[k] || !active_stage_input(c, drop[k], &active[k]) || active[k])
+            drop[k] = 0;
+    }
+    if (!drop[0] && !drop[1])
+        return;
+
+    for (size_t i = 5; i < n;) {
+        const uint32_t *a = words + i;
+        uint32_t length = a[0] >> 16, op = a[0] & 0xffffu;
+        bool hit = false;
+        for (uint32_t k = 1; k < length; k++)
+            if (is_dropped_input(drop, a[k]))
+                hit = true;
+        if (hit) {
+            bool metadata = (op == SpvOpName || op == SpvOpDecorate) && length > 1 &&
+                            is_dropped_input(drop, a[1]);
+            bool declaration = op == SpvOpVariable && length > 2 &&
+                               is_dropped_input(drop, a[2]);
+            if (!metadata && !declaration && op != SpvOpEntryPoint)
+                return;
+            if (op == SpvOpEntryPoint) {
+                size_t first;
+                if (!entrypoint_name_end(a, length, &first))
+                    return;
+                for (size_t k = 3; k < first; k++)
+                    if (is_dropped_input(drop, a[k]))
+                        return;
+            }
+        }
+        i += length;
+    }
+
+    size_t to = 5;
+    for (size_t i = 5; i < n;) {
+        const uint32_t *a = words + i;
+        uint32_t length = a[0] >> 16, op = a[0] & 0xffffu;
+        bool remove = (op == SpvOpName || op == SpvOpDecorate) && length > 1 &&
+                      is_dropped_input(drop, a[1]);
+        remove |= op == SpvOpVariable && length > 2 && is_dropped_input(drop, a[2]);
+        if (!remove && op == SpvOpEntryPoint) {
+            size_t first;
+            if (!entrypoint_name_end(a, length, &first))
+                return;
+            uint32_t kept = (uint32_t)first;
+            for (size_t k = first; k < length; k++)
+                if (!is_dropped_input(drop, a[k]))
+                    kept++;
+            if (kept != length) {
+                memmove(words + to, a, first * sizeof(*words));
+                words[to] = (kept << 16) | op;
+                uint32_t written = (uint32_t)first;
+                for (size_t k = first; k < length; k++)
+                    if (!is_dropped_input(drop, a[k]))
+                        words[to + written++] = a[k];
+                to += kept;
+                i += length;
+                continue;
+            }
+        }
+        if (!remove) {
+            memmove(words + to, a, length * sizeof(*words));
+            to += length;
+        }
+        i += length;
+    }
+    *count = to;
+}
+
 /* writes assigned locations and bindings into SPIR-V decorations. */
 static bool patch_spirv(spvc_compiler c, uint32_t *words, size_t count)
 {
@@ -1351,6 +1542,8 @@ fail:
 /* ---------------------------------------------------------------- driver */
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+/* glslang keeps parser tables in process-global state and is not reentrant. */
+static pthread_mutex_t g_shader_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void init_glslang(void)
 {
@@ -1526,6 +1719,7 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
                                 MimeShaderResult *out)
 {
     memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&g_shader_lock);
     pthread_once(&g_once, init_glslang);
     Program p = {};
     bool ok = false;
@@ -1609,6 +1803,7 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
     free(vspv);
     free(fspv);
 #else
+    drop_unread_inputs(vc, vspv, &vwords);
     out->spirv[0] = vspv;
     out->spirv[1] = fspv;
     out->spirv_words[0] = vwords;
@@ -1724,6 +1919,7 @@ done:
     for (unsigned i = 0; i < p.counter_count; i++)
         free(p.counters[i].name);
     free(p.log.data);
+    pthread_mutex_unlock(&g_shader_lock);
     return ok;
 }
 
@@ -1731,6 +1927,7 @@ done:
 bool mime_shader_compile_compute(const char *cs, size_t cs_len, MimeShaderResult *out)
 {
     memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&g_shader_lock);
     pthread_once(&g_once, init_glslang);
     Program p = {};
     bool ok = false;
@@ -1797,6 +1994,7 @@ done:
         free(p.counters[i].name);
     free(p.uniforms);
     free(p.log.data);
+    pthread_mutex_unlock(&g_shader_lock);
     return ok;
 }
 #else
