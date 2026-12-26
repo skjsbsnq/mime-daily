@@ -14,4 +14,7 @@ const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size);
 /* the raw smbios data windows builds. */
 const UCHAR *KiFirmwareSmbios(PULONG size);
 
+/* Host panel only. The immutable slice may contain up to four EDID blocks. */
+const UCHAR *KiFirmwareEdid(PULONG size);
+
 #endif

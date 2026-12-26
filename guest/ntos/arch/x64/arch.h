@@ -239,6 +239,8 @@ extern ULONG64 KiXsaveMask;
 #define MM_KERNEL_RX (MM_PTE_GLOBAL | MM_PTE_ACCESSED)
 #define MM_PTE_UNCACHED MM_PTE_PCD
 
+#define MI_PTE_SET_WRITE_COMBINE(p) (((p) & ~MM_PTE_PCD) | MM_PTE_PWT)
+#define MI_PTE_CLEAR_WRITE_COMBINE(p) ((p) & ~MM_PTE_PWT)
 #define MI_PTE_SET_RO(p) ((p) & ~MM_PTE_RW)
 #define MI_PTE_SET_RW(p) ((p) | MM_PTE_RW)
 #define MI_PTE_IS_RO(p) (((p) & MM_PTE_RW) == 0)

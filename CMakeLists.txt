@@ -2323,7 +2323,7 @@ else()
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party")
     set_source_files_properties(host/linux/pipeline_cache.c PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen}")
-    set_source_files_properties(host/linux/dmabuf.c PROPERTIES
+    set_source_files_properties(host/linux/dmabuf.c host/linux/vram.c PROPERTIES
         COMPILE_OPTIONS -Wno-missing-field-initializers
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen}")
     set_source_files_properties(host/linux/wayland.c host/linux/dmabuf.c

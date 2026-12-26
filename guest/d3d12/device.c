@@ -75,10 +75,20 @@ HRESULT D12ChildGetDevice(D12Child *child, REFIID riid, void **out)
     return child->device->iface.lpVtbl->QueryInterface(&child->device->iface, riid, out);
 }
 
-static void destroy_object(D12Device *device, VkObjectType type, UINT64 handle)
+static void destroy_upload(D12Device *device, D12UploadCleanup *upload)
 {
     D12Vk *vk = &device->vk;
-    switch (type) {
+    vk->vkDestroyBuffer(vk->device, upload->buffer, nullptr);
+    vk->vkFreeMemory(vk->device, upload->memory, nullptr);
+    __atomic_sub_fetch(&device->upload_budget->used[upload->heap_index], upload->bytes, __ATOMIC_ACQ_REL);
+    HeapFree(GetProcessHeap(), 0, upload);
+}
+
+static void destroy_object(D12Device *device, const D12Garbage *item)
+{
+    D12Vk *vk = &device->vk;
+    UINT64 handle = item->handle;
+    switch (item->type) {
     case VK_OBJECT_TYPE_IMAGE:
         vk->vkDestroyImage(vk->device, (VkImage)handle, nullptr);
         break;
@@ -89,7 +99,10 @@ static void destroy_object(D12Device *device, VkObjectType type, UINT64 handle)
         vk->vkDestroyBuffer(vk->device, (VkBuffer)handle, nullptr);
         break;
     case VK_OBJECT_TYPE_DEVICE_MEMORY:
-        vk->vkFreeMemory(vk->device, (VkDeviceMemory)handle, nullptr);
+        if (item->upload)
+            destroy_upload(device, item->upload);
+        else
+            vk->vkFreeMemory(vk->device, (VkDeviceMemory)handle, nullptr);
         break;
     case VK_OBJECT_TYPE_SAMPLER:
         vk->vkDestroySampler(vk->device, (VkSampler)handle, nullptr);
@@ -124,12 +137,12 @@ static void destroy_object(D12Device *device, VkObjectType type, UINT64 handle)
 static void destroy_garbage(D12Device *device, D12Garbage *garbage, UINT count)
 {
     for (UINT i = 0; i < count; i++)
-        destroy_object(device, garbage[i].type, garbage[i].handle);
+        destroy_object(device, &garbage[i]);
     if (garbage)
         HeapFree(GetProcessHeap(), 0, garbage);
 }
 
-static BOOL batch_push_garbage(D12InitBatch *batch, VkObjectType type, UINT64 handle)
+static BOOL batch_push_garbage(D12InitBatch *batch, D12Garbage item)
 {
     if (batch->garbage_count == batch->garbage_capacity) {
         UINT capacity = batch->garbage_capacity ? batch->garbage_capacity * 2 : 64;
@@ -141,7 +154,7 @@ static BOOL batch_push_garbage(D12InitBatch *batch, VkObjectType type, UINT64 ha
         batch->garbage = grown;
         batch->garbage_capacity = capacity;
     }
-    batch->garbage[batch->garbage_count++] = (D12Garbage){handle, type};
+    batch->garbage[batch->garbage_count++] = item;
     return TRUE;
 }
 
@@ -179,16 +192,14 @@ static void init_sweep_locked(
   *out_n = n;
 }
 
-void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
+static void defer_object(D12Device *device, D12Garbage item)
 {
-  if (!handle)
+  if (!item.handle)
     return;
 
   D12Garbage *free_lists[D12_INIT_SLOTS];
   UINT free_counts[D12_INIT_SLOTS];
   UINT free_n = 0;
-  BOOL deferred = FALSE;
-  BOOL orphaned = FALSE;
 
   EnterCriticalSection(&device->init_lock);
 
@@ -205,19 +216,16 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
       target = &device->init_batches[device->init_last];
   }
 
-  if (target) {
-    if (batch_push_garbage(target, type, handle)) {
-      deferred = TRUE;
-    }
-    else {
-      D12Log("d3d12: no room to defer released object, retaining it until teardown");
-      if (device->init_orphan_count < RTL_NUMBER_OF(device->init_orphans)) {
-        device->init_orphans[device->init_orphan_count++] = (D12Garbage){handle, type};
-        orphaned = TRUE;
-      } else {
-        D12Log("d3d12: OOM orphan list full, intentionally leaking object to avoid freeing it while in use");
-        orphaned = TRUE;
-      }
+  if (target && !batch_push_garbage(target, item)) {
+    D12Log("d3d12: no room to defer released object, retaining it until teardown");
+    if (device->init_orphan_count < RTL_NUMBER_OF(device->init_orphans)) {
+      device->init_orphans[device->init_orphan_count++] = item;
+    } else if (item.upload) {
+      /* This record already owns both handles. No allocation can fail here. */
+      item.upload->next = device->init_upload_overflow;
+      device->init_upload_overflow = item.upload;
+    } else {
+      D12Log("d3d12: OOM orphan list full, intentionally leaking object to avoid freeing it while in use");
     }
   }
 
@@ -227,8 +235,18 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
   for (UINT i = 0; i < free_n; i++)
     destroy_garbage(device, free_lists[i], free_counts[i]);
 
-  if (!deferred && !orphaned)
-    destroy_object(device, type, handle);
+  if (!target)
+    destroy_object(device, &item);
+}
+
+void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
+{
+    defer_object(device, (D12Garbage){handle, type, nullptr});
+}
+
+void D12DeferCharged(D12Device *device, D12UploadCleanup *upload)
+{
+    defer_object(device, (D12Garbage){(UINT64)upload->memory, VK_OBJECT_TYPE_DEVICE_MEMORY, upload});
 }
 
 /* ------------------------------------------------------------------ the device's own commands */
@@ -502,6 +520,54 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
     return S_OK;
 }
 
+static SRWLOCK g_upload_lock;
+static D12UploadBudget *g_upload_budgets;
+
+static D12UploadBudget *acquire_upload_budget(D12Device *device)
+{
+    /* Before Wave 6, HOST_VISIBLE only describes imported guest RAM. */
+#ifndef MVK_BLOCK_VRAM
+    return nullptr;
+#else
+    WCHAR value[2];
+    if (device->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+        GetEnvironmentVariableW(L"MIME_D12_VRAM_UPLOAD", value, RTL_NUMBER_OF(value)) != 1 || value[0] != L'1')
+        return nullptr;
+
+    AcquireSRWLockExclusive(&g_upload_lock);
+    D12UploadBudget *budget = g_upload_budgets;
+    while (budget && budget->device != device->vk.device)
+        budget = budget->next;
+    if (!budget) {
+        budget = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*budget));
+        if (budget) {
+            budget->device = device->vk.device;
+            budget->next = g_upload_budgets;
+            g_upload_budgets = budget;
+        }
+    }
+    if (budget)
+        budget->refs++;
+    ReleaseSRWLockExclusive(&g_upload_lock);
+    return budget;
+#endif
+}
+
+static void release_upload_budget(D12UploadBudget *budget)
+{
+    if (!budget)
+        return;
+    AcquireSRWLockExclusive(&g_upload_lock);
+    if (!--budget->refs) {
+        D12UploadBudget **link = &g_upload_budgets;
+        while (*link != budget)
+            link = &(*link)->next;
+        *link = budget->next;
+        HeapFree(GetProcessHeap(), 0, budget);
+    }
+    ReleaseSRWLockExclusive(&g_upload_lock);
+}
+
 static HRESULT init_device(D12Device *device, IDXGIAdapter *adapter)
 {
     IMimeDXGIAdapter *mime = nullptr;
@@ -528,6 +594,7 @@ static HRESULT init_device(D12Device *device, IDXGIAdapter *adapter)
     HRESULT hr = create_vulkan_device(device, adapter, &v);
     if (FAILED(hr))
         return hr;
+    device->upload_budget = acquire_upload_budget(device);
     for (UINT i = 0; i < D12_MEMORY_KINDS; i++)
         device->buffer_types[i] = ~0u;
 
@@ -590,8 +657,13 @@ static void destroy_device(D12Device *device)
         }
         device->init_swept_n = 0;
         for (UINT i = 0; i < device->init_orphan_count; i++)
-            destroy_object(device, device->init_orphans[i].type, device->init_orphans[i].handle);
+            destroy_object(device, &device->init_orphans[i]);
         device->init_orphan_count = 0;
+        while (device->init_upload_overflow) {
+            D12UploadCleanup *upload = device->init_upload_overflow;
+            device->init_upload_overflow = upload->next;
+            destroy_upload(device, upload);
+        }
         for (UINT i = 0; i < device->init_batch_count; i++) {
             destroy_garbage(device, device->init_batches[i].garbage, device->init_batches[i].garbage_count);
             device->init_batches[i].garbage = nullptr;
@@ -612,6 +684,7 @@ static void destroy_device(D12Device *device)
         vk->vkDestroySemaphore(vk->device, device->init_timeline, nullptr);
         if (device->submit_slot != MVK_D12_NO_SLOT)
             vk->release_submit_slot(device->submit_slot);
+        release_upload_budget(device->upload_budget);
         MimeVkRelease(&device->shared);
     }
     if (device->adapter)

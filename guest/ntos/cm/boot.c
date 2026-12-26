@@ -7,6 +7,7 @@
 #define MIME_KERNEL_PNP
 #include <mime/pnp.h>
 #include <mime/gpu_identity.h>
+#include <mime/firmware_view.h>
 #include "../ex/firmware.h"
 
 #define NT_CURRENT_VERSION L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
@@ -558,17 +559,17 @@ static void acpi_description(void)
 static const GUID GUID_DEVINTERFACE_KEYBOARD = {0x884b96c3, 0x56ef, 0x11d1, {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}};
 static const GUID GUID_DEVINTERFACE_MOUSE = {0x378de44c, 0x56ef, 0x11d1, {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}};
 
-static void pnp_ids(PCWSTR instance, PCWSTR parent, PCWSTR desc, PCWSTR hardware, PCWSTR compatible, PCWSTR klass,
+static NTSTATUS pnp_ids(PCWSTR instance, PCWSTR parent, PCWSTR desc, PCWSTR hardware, PCWSTR compatible, PCWSTR klass,
                     PCWSTR guid, PCWSTR manufacturer, PCWSTR service, PCWSTR location)
 {
     MIME_DEVICE_PROPERTIES p = {desc, hardware, compatible, klass, guid, manufacturer, service, location, L"", desc};
-    MimePnpAddDevice(instance, parent, &p);
+    return MimePnpAddDevice(instance, parent, &p);
 }
 
-static void pnp(PCWSTR instance, PCWSTR parent, PCWSTR desc, PCWSTR hardware, PCWSTR klass, PCWSTR guid,
+static NTSTATUS pnp(PCWSTR instance, PCWSTR parent, PCWSTR desc, PCWSTR hardware, PCWSTR klass, PCWSTR guid,
                 PCWSTR manufacturer, PCWSTR service, PCWSTR location)
 {
-    pnp_ids(instance, parent, desc, hardware, hardware, klass, guid, manufacturer, service, location);
+    return pnp_ids(instance, parent, desc, hardware, hardware, klass, guid, manufacturer, service, location);
 }
 
 #if !defined(__aarch64__)
@@ -592,7 +593,77 @@ static BOOLEAN gpu_on_bus(const MimeBootGpu *gpu)
     return FALSE;
 }
 
-static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d, PCWSTR root)
+/* A GPU has no segment field in the boot ABI. Two PCI matches cannot
+ * identify a unique parent for output zero. Count failed registrations too. */
+typedef struct PrimaryAdapter {
+    WCHAR instance[160];
+    ULONG matches;
+} PrimaryAdapter;
+
+static void remember_primary(PrimaryAdapter *primary, PCWSTR instance, NTSTATUS status)
+{
+    primary->matches++;
+    if (NT_SUCCESS(status) && wcslen(instance) < RTL_NUMBER_OF(primary->instance))
+        wcscpy(primary->instance, instance);
+}
+
+#define MONITOR_INSTANCE L"DISPLAY\\MS_0025\\5&2f3c1a9b&0&UID0000"
+#define MONITOR_KEY L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\" MONITOR_INSTANCE
+#define MONITOR_CLASS L"{4d36e96e-e325-11ce-bfc1-08002be10318}"
+
+static BOOLEAN monitor_value(CM_NODE *key, PCWSTR name, ULONG type, const void *data, ULONG size)
+{
+    CM_VALUE *value = CmpFindValue(key, name, (ULONG)wcslen(name));
+    return value && value->Type == type && value->DataLength == size && value->Data &&
+           !memcmp(value->Data, data, size);
+}
+
+/* CmpLock is held during specialization, before journaling starts. An existing
+ * Enum key must belong to this output and its current adapter before PnP can
+ * replace any properties. A live collision never authorizes an EDID write. */
+static void primary_monitor(const PrimaryAdapter *primary)
+{
+    if (primary->matches != 1 || !primary->instance[0] || !HalBootInfo->gpu_count ||
+        HalBootInfo->gpu_count > MIME_BOOT_GPUS)
+        return;
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[0];
+    for (ULONG i = 1; i < HalBootInfo->gpu_count; i++) {
+        const MimeBootGpu *other = &HalBootInfo->gpus[i];
+        if (other->vendor == gpu->vendor && other->device == gpu->device &&
+            (other->slot & 0xff) == (gpu->slot & 0xff) && other->bus == gpu->bus)
+            return;
+    }
+    ULONG length;
+    const UCHAR *panel = KiFirmwareEdid(&length);
+    UCHAR edid[MIME_EDID_MAX];
+    if (!panel || length > sizeof(edid))
+        return;
+    memcpy(edid, panel, length);
+    length = mime_edid_normalize(edid, length);
+    if (!length)
+        return;
+
+    static const WCHAR hardware[] = L"MONITOR\\MS_0025\0";
+    static const WCHAR desc[] = L"Generic PnP Monitor";
+    PCWSTR parent = primary->instance;
+    CM_NODE *key = CmpOpenPath(MONITOR_KEY, FALSE);
+    if (key && (!monitor_value(key, L"Class", REG_SZ, L"Monitor", sizeof(L"Monitor")) ||
+                !monitor_value(key, L"ClassGUID", REG_SZ, MONITOR_CLASS, sizeof(MONITOR_CLASS)) ||
+                !monitor_value(key, L"HardwareID", REG_MULTI_SZ, hardware, sizeof(hardware)) ||
+                !monitor_value(key, L"Parent", REG_SZ, parent, (ULONG)(wcslen(parent) + 1) * sizeof(WCHAR))))
+        return;
+    MIME_DEVICE_PROPERTIES properties = {desc, hardware, hardware, L"Monitor", MONITOR_CLASS,
+                                         L"(Standard monitor types)", L"monitor", L"", L"", desc};
+    if (!NT_SUCCESS(MimePnpAddDevice(MONITOR_INSTANCE, parent, &properties)))
+        return;
+    if (!key)
+        set_sz(MONITOR_KEY, L"Parent", REG_SZ, parent);
+    CM_NODE *parameters = CmpOpenPath(MONITOR_KEY L"\\Device Parameters", FALSE);
+    if (parameters && !monitor_value(parameters, L"EDID", REG_BINARY, edid, length))
+        set(MONITOR_KEY L"\\Device Parameters", L"EDID", REG_BINARY, edid, length);
+}
+
+static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d, PCWSTR root, PrimaryAdapter *primary)
 {
     PCWSTR parent = d->Parent >= 0 ? list[d->Parent].Instance : root;
     WCHAR location[64] = {};
@@ -602,9 +673,10 @@ static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d, PCWS
     if (gpu) {
         WCHAR name[128];
         MimeGpuName(gpu->name, name, RTL_NUMBER_OF(name));
-        pnp_ids(d->Instance, parent, name, d->HardwareIds, d->CompatibleIds, L"Display", DISPLAY_CLASS,
-                MimeGpuProvider(gpu->vendor), gpu_service(gpu->vendor), location);
+        NTSTATUS status = pnp_ids(d->Instance, parent, name, d->HardwareIds, d->CompatibleIds, L"Display",
+                                  DISPLAY_CLASS, MimeGpuProvider(gpu->vendor), gpu_service(gpu->vendor), location);
         if (gpu == &HalBootInfo->gpus[0]) {
+            remember_primary(primary, d->Instance, status);
             WCHAR path[240] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
             wcscat(path, d->Instance);
             set_sz(path, L"Driver", REG_SZ, DISPLAY_DRIVER);
@@ -615,32 +687,34 @@ static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d, PCWS
             d->ClassGuid ? d->ClassGuid : L"", d->Manufacturer ? d->Manufacturer : L"", d->Service ? d->Service : L"",
             location);
 }
-#endif
 
-/* the host's gpus, real hardware in the machine, each where the host has it; the first is the display key's. */
-static void host_gpus(PCWSTR root)
+/* The first GPU owns the display key even when it has no enumerated PCI function. */
+static void host_gpus(PCWSTR root, PrimaryAdapter *primary)
 {
-#if !defined(__aarch64__)
     for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
         const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
         if (gpu_on_bus(gpu))
             continue;
         WCHAR instance[160], hardware[100] = {}, name[128], location[64] = {};
         gpu_instance(gpu, instance, RTL_NUMBER_OF(instance));
+        /* The fallback instance encodes the slot but not the bus. */
+        if (i && !_wcsicmp(primary->instance, instance))
+            primary->matches++;
         gpu_hardware_id(gpu, hardware, RTL_NUMBER_OF(hardware) - 1);
         MimeGpuName(gpu->name, name, RTL_NUMBER_OF(name));
         _snwprintf(location, RTL_NUMBER_OF(location) - 1, L"PCI bus %u, device %u, function %u", gpu->bus,
                    gpu->slot >> 3, gpu->slot & 7);
-        pnp(instance, root, name, hardware, L"Display", DISPLAY_CLASS, MimeGpuProvider(gpu->vendor),
-            gpu_service(gpu->vendor), location);
+        NTSTATUS status = pnp(instance, root, name, hardware, L"Display", DISPLAY_CLASS, MimeGpuProvider(gpu->vendor),
+                              gpu_service(gpu->vendor), location);
         if (i == 0) {
+            remember_primary(primary, instance, status);
             WCHAR path[220] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
             wcscat(path, instance);
             set_sz(path, L"Driver", REG_SZ, DISPLAY_DRIVER);
         }
     }
-#endif
 }
+#endif
 
 /*
  * the device tree as the firmware presents it: on x64 the real functions scanned from the host PCI bus when present
@@ -653,14 +727,16 @@ static void devices(void)
         L"Microsoft", L"pci", L"PCI bus 0");
     BOOLEAN has_pci = FALSE;
 #if !defined(__aarch64__)
+    PrimaryAdapter primary = {};
     const IOP_PCI_DEVICE *list;
     ULONG count = IopPciDevices(&list);
     if (count) {
         has_pci = TRUE;
         for (ULONG i = 0; i < count; i++)
-            pci_device(list, &list[i], root);
+            pci_device(list, &list[i], root, &primary);
     }
-    host_gpus(root);
+    host_gpus(root, &primary);
+    primary_monitor(&primary);
 #endif
     if (!has_pci) {
         pnp(L"PCI\\VEN_8086&DEV_7E00&SUBSYS_00000000&REV_01\\3&11583659&0&00", root, L"Intel(R) Host Bridge",

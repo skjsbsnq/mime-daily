@@ -45,6 +45,15 @@ struct MvkConnection {
     VkPhysicalDevice physical_device;
     MvkDispatch fn;
     bool host_import; /* the device imports guest memory. */
+#ifdef __linux__
+    struct {
+        VkPhysicalDevice physical;
+        uint32_t types;
+    } vram_caps[16];
+    uint32_t vram_types; /* probed types enabled on the actual device */
+    bool vram_failed;    /* stop reserving after a driver placement failure */
+    MvkConnection *vram_next; /* this VM's enabled connections, under window_lock */
+#endif
     bool pageable;    /* the device enabled pageable device-local memory. */
     bool timelines;   /* the device has timeline semaphores, whether the guest asked for them or not. */
     bool hdr_metadata; /* and VK_EXT_hdr_metadata. */
@@ -173,6 +182,19 @@ void mvk_prefault(void *host, uint64_t span);
 bool mvk_internal_instance(MvkConnection *c, uint32_t api);
 VkPhysicalDevice mvk_boot_physical(MvkConnection *c, uint32_t index);
 void mvk_internal_device(MvkConnection *c, VkPhysicalDevice physical, VkDevice device, uint32_t family);
+
+#ifdef __linux__
+/* linux/vram.c: the kernel reserves a range before the driver maps it. */
+/* Hold window_lock on first use. The limit is immutable for the life of the window. */
+uint64_t mime_window_file_size(MimeVm *vm);
+bool mvk_vram_probe(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, uint32_t type);
+void mvk_vram_enable(MvkConnection *c, uint32_t types);
+bool mvk_vram_disable(MvkConnection *c);
+void mvk_vram_close(MvkConnection *c);
+bool mvk_vram_place(MvkConnection *c, uint64_t pa, uint64_t size, VkDeviceMemory memory);
+bool mvk_vram_unplace(MvkConnection *c, VkDeviceMemory memory);
+bool mvk_vram_write(MvkConnection *c, uint64_t pa, const void *data, size_t size);
+#endif
 
 /* budget.c: device local memory is refused once it would leave the desktop less than its margin. */
 /* after the dispatch table is loaded: allocations of the device go through the budget, and the guest sees it. */

@@ -165,6 +165,9 @@ static VkResult load_physical_devices(VkInstance instance)
     uint32_t boot_indices[16];
     for (uint32_t i = 0; i < n && i < 16; i++)
         boot_indices[i] = d ? mvk_get_u32(d) : UINT32_MAX;
+    uint32_t vram[16] = {};
+    for (uint32_t i = 0; i < n && i < 16; i++)
+        vram[i] = d ? mvk_get_u32(d) : 0;
     mvk_call_done(d);
     if (r != VK_SUCCESS)
         return r;
@@ -176,12 +179,14 @@ static VkResult load_physical_devices(VkInstance instance)
         p->obj.id = ids[i];
         p->instance = instance;
         p->boot_index = boot_indices[i];
+        p->importable_types = importable[i];
+        p->vram_types = vram[i] & ~importable[i];
         instance->physical[instance->physical_count++] = p;
         mvk_raw_vkGetPhysicalDeviceProperties(p, &p->properties);
         if (p->properties.apiVersion > MVK_API_VERSION)
             p->properties.apiVersion = MVK_API_VERSION;
         mvk_raw_vkGetPhysicalDeviceMemoryProperties(p, &p->memory);
-        /* the guest cannot map memory the host cannot import from guest ram. */
+        /* Keep both physical masks stable. Device negotiation only affects allocations. */
         for (uint32_t t = 0; t < p->memory.memoryTypeCount; t++)
             if (!(importable[i] & (1u << t)))
                 p->memory.memoryTypes[t].propertyFlags &=
@@ -1136,6 +1141,12 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice 
                                                                VkPhysicalDeviceMemoryProperties *out)
 {
     *out = physical->memory;
+    uint32_t types = physical->vram_types;
+    if (types)
+        for (uint32_t i = 0; i < out->memoryTypeCount; i++)
+            if (types & (1u << i))
+                out->memoryTypes[i].propertyFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 }
 
 /*
@@ -1172,13 +1183,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice
         }
         ReleaseSRWLockShared(&c->lock);
         if (fresh) {
-            out->memoryProperties = physical->memory;
+            vkGetPhysicalDeviceMemoryProperties(physical, &out->memoryProperties);
             return;
         }
     }
     /* the chain, such as the memory budget, comes from the host; the types are the guest's view. */
     mvk_raw_vkGetPhysicalDeviceMemoryProperties2(physical, out);
-    out->memoryProperties = physical->memory;
+    vkGetPhysicalDeviceMemoryProperties(physical, &out->memoryProperties);
     if (c) {
         AcquireSRWLockExclusive(&c->lock);
         c->budget_known = TRUE;
@@ -1257,6 +1268,12 @@ static uint32_t VKAPI_CALL boot_adapter_index(VkPhysicalDevice physical)
     return physical->boot_index;
 }
 
+/* Private query for callers selecting ordinary imports before device creation. */
+static uint32_t VKAPI_CALL importable_memory_types(VkPhysicalDevice physical)
+{
+    return physical->importable_types;
+}
+
 static const MvkProc *bsearch_proc(const char *name)
 {
     size_t lo = 0, hi = mvk_proc_count;
@@ -1295,6 +1312,8 @@ static PFN_vkVoidFunction find_proc(const char *name)
         return (PFN_vkVoidFunction)mvk_d12_wait_semaphores;
     if (!strcmp(name, MVK_D12_PRESENT))
         return (PFN_vkVoidFunction)mvk_d12_present;
+    if (!strcmp(name, "vkMimeGetImportableMemoryTypes"))
+        return (PFN_vkVoidFunction)importable_memory_types;
     if (!strcmp(name, MVK_BOOT_ADAPTER_INDEX))
         return (PFN_vkVoidFunction)boot_adapter_index;
     const MvkProc *hit = bsearch_proc(name);

@@ -5621,7 +5621,8 @@ static BOOL read_monitor_edid(
   DWORD size = cap;
   LONG err = RegQueryValueExW(hk, L"EDID", nullptr, &type, edid, &size);
   RegCloseKey(hk);
-  if (err != 0 || type != REG_BINARY || size < 128) {
+  if (err != 0 || type != REG_BINARY || size < 128 || size > cap ||
+      size > 512 || size % 128 != 0) {
     return FALSE;
   }
   *len_out = size;
@@ -5671,7 +5672,7 @@ static BOOL monitor_cb(const PNP_DEV *d, void *raw)
   dev_id[RTL_NUMBER_OF(dev_id) - 1] = 0;
 
   ULONG width = 0, height = 0;
-  BYTE edid[256] = {};
+  BYTE edid[512] = {};
   ULONG edid_len = 0;
   WCHAR edid_name[32] = {};
   if (read_monitor_edid(d->key_path, edid, sizeof(edid), &edid_len)) {
@@ -6433,7 +6434,7 @@ static BOOL monitor_id_cb(const PNP_DEV *d, void *raw)
 
   WCHAR mfr[8] = {}, prod[8] = {}, ser[32] = {}, uname[32] = {};
   ULONG week = 0, year = 2020;
-  BYTE edid[256] = {};
+  BYTE edid[512] = {};
   ULONG edid_len = 0;
   if (read_monitor_edid(d->key_path, edid, sizeof(edid), &edid_len)) {
     USHORT m = (USHORT)((edid[8] << 8) | edid[9]);
@@ -6501,7 +6502,7 @@ static BOOL monitor_basic_cb(const PNP_DEV *d, void *raw)
   inst[RTL_NUMBER_OF(inst) - 1] = 0;
 
   BYTE input_type = 1, max_h = 53, max_v = 30, gamma = 120;
-  BYTE edid[256] = {};
+  BYTE edid[512] = {};
   ULONG edid_len = 0;
   if (read_monitor_edid(d->key_path, edid, sizeof(edid), &edid_len)) {
     input_type = (edid[20] & 0x80u) ? 1u : 0u;

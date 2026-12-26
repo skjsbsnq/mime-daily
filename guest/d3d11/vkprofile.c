@@ -54,6 +54,8 @@ typedef struct Request {
     VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional;
     VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR divisor;
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3;
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vertex_input;
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused;
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh;
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT atomic64;
@@ -85,7 +87,53 @@ typedef struct Props {
     VkPhysicalDeviceSubgroupProperties sub;
     VkPhysicalDevicePushDescriptorPropertiesKHR push_desc;
     VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR derivatives;
+    VkPhysicalDeviceExtendedDynamicState3PropertiesEXT eds3;
 } Props;
+
+/* A linked pipeline must support every dynamic state emitted for shader objects. */
+static BOOL can_link(const MimeVkProfile *p, const VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *s,
+                     BOOL vertex_input, BOOL unrestricted, BOOL logic_op)
+{
+    return p->d3d11 && p->has_maintenance5 && vertex_input && unrestricted &&
+           s->extendedDynamicState3PolygonMode && s->extendedDynamicState3DepthClampEnable &&
+           s->extendedDynamicState3RasterizationSamples && s->extendedDynamicState3SampleMask &&
+           s->extendedDynamicState3AlphaToCoverageEnable && s->extendedDynamicState3ColorBlendEnable &&
+           s->extendedDynamicState3ColorBlendEquation && s->extendedDynamicState3ColorWriteMask &&
+           (!p->has_depth_clip || s->extendedDynamicState3DepthClipEnable) &&
+           (!p->has_tessellation || (p->has_patch_points && s->extendedDynamicState3TessellationDomainOrigin)) &&
+           (!p->has_conservative || s->extendedDynamicState3ConservativeRasterizationMode) &&
+           (!p->has_transform_feedback || s->extendedDynamicState3RasterizationStream) &&
+           (!p->has_logic_op || (logic_op && s->extendedDynamicState3LogicOpEnable));
+}
+
+/* The shared profile has a fixed size and may have been created by D3D12.
+ * Repeat the two capability queries using the same predicate as device creation. */
+BOOL D3dPipelineSupported(const MIME_DXGI_VULKAN *v, const MimeVkProfile *profile)
+{
+    if (!profile->has_maintenance5)
+        return FALSE;
+    PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)v->GetInstanceProcAddr;
+    PFN_vkGetPhysicalDeviceFeatures2 features2 =
+        (PFN_vkGetPhysicalDeviceFeatures2)gipa(v->Instance, "vkGetPhysicalDeviceFeatures2");
+    PFN_vkGetPhysicalDeviceProperties2 properties2 =
+        (PFN_vkGetPhysicalDeviceProperties2)gipa(v->Instance, "vkGetPhysicalDeviceProperties2");
+    if (!features2 || !properties2)
+        return FALSE;
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT input = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, &input};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, &eds2};
+    VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &eds3};
+    VkPhysicalDeviceExtendedDynamicState3PropertiesEXT state = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &state};
+    features2(v->PhysicalDevice, &features);
+    properties2(v->PhysicalDevice, &props);
+    return can_link(profile, &eds3, input.vertexInputDynamicState, state.dynamicPrimitiveTopologyUnrestricted,
+                    eds2.extendedDynamicState2LogicOp);
+}
 
 /*
  * the union of what direct3d 11 and 12 need. each trims features it has no use for, and a feature stays off only
@@ -151,7 +199,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
                                has_extension(available, count, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
     if (has_float_controls2)
         r->names[n++] = VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME;
-    BOOL legacy = FALSE;
+    BOOL legacy = FALSE, has_eds3 = FALSE, has_vertex_input = FALSE;
 #define WANT(name, flag)                                                                                               \
     if (has_extension(available, count, name)) {                                                                     \
         r->names[n++] = name;                                                                                          \
@@ -163,8 +211,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     WANT(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME, p->has_conditional = TRUE)
     WANT(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, p->has_divisor = TRUE)
     WANT(MVK_VIDEO_DECODE_EXTENSION, p->has_video = TRUE)
-    WANT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, (void)0)
-    WANT(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, (void)0)
+    WANT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, has_eds3 = TRUE)
+    WANT(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, has_vertex_input = TRUE)
     WANT(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME, legacy = TRUE)
     WANT(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME, p->has_conservative = TRUE)
     WANT(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, p->has_patch_points = TRUE)
@@ -260,6 +308,12 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     if (p->has_patch_points) {
         SET(r->eds2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT);
         LINK(r->eds2);
+    }
+    if (has_eds3 && has_vertex_input && shader_object) {
+        SET(r->eds3, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT);
+        LINK(r->eds3);
+        SET(r->vertex_input, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT);
+        LINK(r->vertex_input);
     }
     if (p->has_unused_attachments) {
         SET(r->unused, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT);
@@ -382,7 +436,6 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         p->has_custom_border = FALSE;
     if (!r->eds2.extendedDynamicState2PatchControlPoints)
         p->has_patch_points = FALSE;
-    r->eds2.extendedDynamicState2LogicOp = FALSE;
     if (!r->unused.dynamicRenderingUnusedAttachments)
         p->has_unused_attachments = FALSE;
     /* unused features that would make shader objects set their state every draw stay off. */
@@ -456,6 +509,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         PSET(props.push_desc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR);
     if (p->has_compute_derivatives)
         PSET(props.derivatives, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR);
+    if (r->eds3.sType)
+        PSET(props.eds3, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT);
 #undef PSET
     props.base = (VkPhysicalDeviceProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, chain};
     fn->properties2(physical, &props.base);
@@ -550,6 +605,24 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
                    (props.sub.supportedStages & (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT)) ==
                        (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT);
     p->has_so_queries = p->has_transform_feedback && props.xfb.transformFeedbackQueries;
+
+    BOOL link = can_link(p, &r->eds3, r->vertex_input.vertexInputDynamicState,
+                         props.eds3.dynamicPrimitiveTopologyUnrestricted, r->eds2.extendedDynamicState2LogicOp);
+    r->vertex_input.vertexInputDynamicState = link;
+    r->eds2.extendedDynamicState2LogicOp = link && p->has_logic_op;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *state = &r->eds3;
+    *state = (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT){state->sType, state->pNext};
+    if (link) {
+        state->extendedDynamicState3PolygonMode = state->extendedDynamicState3DepthClampEnable = TRUE;
+        state->extendedDynamicState3RasterizationSamples = state->extendedDynamicState3SampleMask = TRUE;
+        state->extendedDynamicState3AlphaToCoverageEnable = state->extendedDynamicState3ColorBlendEnable = TRUE;
+        state->extendedDynamicState3ColorBlendEquation = state->extendedDynamicState3ColorWriteMask = TRUE;
+        state->extendedDynamicState3DepthClipEnable = p->has_depth_clip;
+        state->extendedDynamicState3TessellationDomainOrigin = p->has_tessellation;
+        state->extendedDynamicState3ConservativeRasterizationMode = p->has_conservative;
+        state->extendedDynamicState3RasterizationStream = p->has_transform_feedback;
+        state->extendedDynamicState3LogicOpEnable = p->has_logic_op;
+    }
 
     UINT families = 0;
     fn->queue_families(physical, &families, nullptr);

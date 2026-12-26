@@ -870,6 +870,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer commandBuffer, VkP
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkGraphicsPipelineCreateInfo * pCreateInfos, const VkAllocationCallbacks * pAllocator, VkPipeline * pPipelines)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_vkCreateGraphicsPipelines);
+    if (!e) {
+        for (uint32_t i = 0; i < createInfoCount; i++)
+            pPipelines[i] = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     mvk_put_handle(e, 1, mvk_dispatch_id(device));
     mvk_put_handle(e, 0, (uint64_t)(pipelineCache));
     mvk_put_u32(e, (uint32_t)(createInfoCount));
@@ -882,7 +887,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
         pPipelines[i] = (VkPipeline)mvk_new_id();
         mvk_put_u64(e, (uint64_t)pPipelines[i]);
     }
-    mvk_call_end(e);
+    if (!mvk_call_end(e)) {
+        for (uint32_t i = 0; i < createInfoCount; i++) {
+            mvk_free_id((uint64_t)pPipelines[i]);
+            pPipelines[i] = VK_NULL_HANDLE;
+        }
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     return VK_SUCCESS;
 }
 

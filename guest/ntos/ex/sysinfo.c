@@ -2,6 +2,7 @@
 #include "../ntos.h"
 #include "../se/se.h"
 #include "firmware.h"
+#include <mime/firmware_view.h>
 #include <mime/etwkm.h>
 #include <mime/harderror.h>
 #ifdef __aarch64__
@@ -482,17 +483,21 @@ static void fit_madt(UCHAR *madt, ULONG size)
 /* the host's own firmware, when it could read it: the guest then sees the machine it runs on, not a reference. */
 static const MimeFirmware *runtime_firmware(VOID)
 {
-    static const MimeFirmware *found;
-    static BOOLEAN looked;
-    if (!looked) {
-        looked = TRUE;
-        if (HalBootInfo->firmware_phys && HalBootInfo->firmware_size >= sizeof(MimeFirmware)) {
-            const MimeFirmware *firmware = (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
-            if (firmware && firmware->magic == MIME_FIRMWARE_MAGIC)
-                found = firmware;
+    /* The mapping is immutable. Racing first callers may validate it independently,
+     * but publish only a complete answer, including the reference-table case. */
+    static const MimeFirmware absent;
+    static const MimeFirmware *cached;
+    const MimeFirmware *found = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!found) {
+        found = &absent;
+        if (mime_firmware_in_ram(HalBootInfo)) {
+            const MimeFirmware *fw = (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
+            if (mime_firmware_valid(fw, HalBootInfo->firmware_size))
+                found = fw;
         }
+        __atomic_store_n(&cached, found, __ATOMIC_RELEASE);
     }
-    return found;
+    return found == &absent ? nullptr : found;
 }
 
 BOOLEAN KiFirmwareFromHost(VOID)
@@ -509,6 +514,8 @@ ULONG KiFirmwareAcpiCount(VOID)
 const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size)
 {
     const MimeFirmware *firmware = runtime_firmware();
+    *signature = 0;
+    *size = 0;
     if (firmware) {
         if (index >= firmware->count)
             return nullptr;
@@ -550,11 +557,19 @@ PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id,
 const UCHAR *KiFirmwareSmbios(PULONG size)
 {
     const MimeFirmware *firmware = runtime_firmware();
+    *size = 0;
     if (!firmware || !firmware->smbios_length ||
         (ULONG64)firmware->smbios_offset + firmware->smbios_length > HalBootInfo->firmware_size)
         return nullptr;
     *size = firmware->smbios_length;
     return (const UCHAR *)firmware + firmware->smbios_offset;
+}
+
+const UCHAR *KiFirmwareEdid(PULONG size)
+{
+    const MimeFirmware *firmware = runtime_firmware();
+    *size = mime_firmware_edid_size(firmware);
+    return *size ? (const UCHAR *)firmware + firmware->edid_offset : nullptr;
 }
 
 static NTSTATUS query_acpi_tables(PVOID info, ULONG length, ULONG header_size, SYSTEM_FIRMWARE_TABLE_INFORMATION *header,

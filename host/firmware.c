@@ -2,14 +2,15 @@
 #include "identity.h"
 #include "mime_host.h"
 
+#include <mime/firmware_view.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define FIRMWARE_ACPI_MAX 64
-#define FIRMWARE_TABLE_MAX 0x40000 /* a dsdt is well over 64 KiB. */
 #define FIRMWARE_DMI_MAX 0x8000
 
 static bool firmware_path(const MimePaths *paths, char *out, size_t size)
@@ -26,6 +27,22 @@ static uint8_t *firmware_alloc(void)
     return blob;
 }
 
+/* sysfs can return several short reads. Snapshot files additionally require
+ * an exact byte count and EOF at the size reported by fstat. */
+static ssize_t read_bytes(int fd, uint8_t *out, size_t cap)
+{
+    size_t total = 0;
+    while (total < cap) {
+        ssize_t n = read(fd, out + total, cap - total);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return n < 0 && !total ? -1 : (ssize_t)total;
+        total += (size_t)n;
+    }
+    return (ssize_t)total;
+}
+
 #ifdef __linux__
 
 #include <dirent.h>
@@ -35,15 +52,11 @@ static bool read_path(const char *path, uint8_t *out, size_t cap, size_t *length
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return false;
-    /* sysfs hands a binary file out a page at a time. */
-    size_t total = 0;
-    ssize_t got;
-    while (total < cap && (got = read(fd, out + total, cap - total)) > 0)
-        total += (size_t)got;
+    ssize_t total = read_bytes(fd, out, cap);
     close(fd);
-    if (!total)
+    if (total <= 0)
         return false;
-    *length = total;
+    *length = (size_t)total;
     return true;
 }
 
@@ -75,7 +88,7 @@ static void take_smbios(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at)
 /* the edid of a panel of this machine, which names the monitor of the guest as the host's. */
 static void take_edid(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at)
 {
-    if (*at + 128 > cap)
+    if (*at > cap || cap - *at < MIME_EDID_BLOCK)
         return;
     DIR *dir = opendir("/sys/class/drm");
     if (!dir)
@@ -84,25 +97,19 @@ static void take_edid(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at)
     while ((entry = readdir(dir))) {
         if (strncmp(entry->d_name, "card", 4) != 0 || !strchr(entry->d_name, '-'))
             continue;
-        char path[96];
+        char path[320];
         snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", entry->d_name);
-        size_t length = 0;
-        if (!read_path(path, blob + *at, 128, &length) || length != 128)
+        uint8_t raw[MIME_EDID_MAX] = {};
+        size_t room = MIME_MIN(cap - *at, sizeof(raw)), length = 0;
+        if (!read_path(path, raw, room - room % MIME_EDID_BLOCK, &length))
             continue;
-        const uint8_t *edid = blob + *at;
-        static const uint8_t head[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-        if (memcmp(edid, head, sizeof(head)))
+        uint32_t keep = mime_edid_normalize(raw, (uint32_t)length);
+        if (!keep)
             continue;
-        uint8_t sum = 0;
-        for (uint32_t i = 0; i < 128; i++)
-            sum = (uint8_t)(sum + edid[i]);
-        if (sum) {
-            /* the checksum of the block, last byte included. */
-            continue;
-        }
+        memcpy(blob + *at, raw, keep);
         f->edid_offset = (uint32_t)*at;
-        f->edid_length = 128;
-        *at += 128;
+        f->edid_length = keep;
+        *at += keep;
         break;
     }
     closedir(dir);
@@ -122,10 +129,10 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at, si
     DIR *dir = opendir("/sys/firmware/acpi/tables");
     if (!dir)
         return;
-    char names[FIRMWARE_ACPI_MAX][8];
+    char names[MIME_FW_TABLES_MAX][8];
     uint32_t count = 0;
     struct dirent *entry;
-    while (count < FIRMWARE_ACPI_MAX && (entry = readdir(dir))) {
+    while (count < MIME_FW_TABLES_MAX && (entry = readdir(dir))) {
         size_t n = strlen(entry->d_name);
         if (n < 4 || n > 6 || strspn(entry->d_name + 4, "0123456789") != n - 4)
             continue;
@@ -137,9 +144,9 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at, si
         char path[64];
         snprintf(path, sizeof(path), "/sys/firmware/acpi/tables/%s", names[i]);
         size_t length = 0;
-        if (*at + 4 >= cap || *at + FIRMWARE_TABLE_MAX > cap)
+        if (*at + 4 >= cap || *at + MIME_FW_TABLE_MAX > cap)
             break;
-        if (!read_path(path, blob + *at, MIME_MIN(cap - *at, FIRMWARE_TABLE_MAX), &length))
+        if (!read_path(path, blob + *at, MIME_MIN(cap - *at, MIME_FW_TABLE_MAX), &length))
             continue;
         memcpy(&tables[f->count].signature, names[i], sizeof(uint32_t));
         tables[f->count].offset = (uint32_t)*at;
@@ -161,7 +168,7 @@ bool mime_firmware_build(MimeFirmware **out, size_t *size)
     f->magic = MIME_FIRMWARE_MAGIC;
     /* the table array is walked before its count is known, so it sits at the front. */
     size_t tables_at = sizeof(MimeFirmware);
-    size_t at = tables_at + FIRMWARE_ACPI_MAX * sizeof(MimeFirmwareTable);
+    size_t at = tables_at + MIME_FW_TABLES_MAX * sizeof(MimeFirmwareTable);
     take_acpi(f, blob, MIME_FIRMWARE_MAX, &at, tables_at);
     take_smbios(f, blob, MIME_FIRMWARE_MAX, &at);
     take_edid(f, blob, MIME_FIRMWARE_MAX, &at);
@@ -272,12 +279,18 @@ bool mime_firmware_load(const MimePaths *paths, MimeFirmware **out, size_t *size
     int fd = firmware_path(paths, path, sizeof(path)) ? open(path, O_RDONLY | O_CLOEXEC) : -1;
     if (fd < 0)
         return false;
-    uint8_t *blob = firmware_alloc();
-    ssize_t got = blob ? read(fd, blob, MIME_FIRMWARE_MAX) : -1;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size < (off_t)sizeof(MimeFirmware) || (uint64_t)st.st_size > MIME_FIRMWARE_MAX) {
+        close(fd);
+        return false;
+    }
+    size_t length = (size_t)st.st_size;
+    uint8_t *blob = firmware_alloc(), extra;
+    bool complete = blob && read_bytes(fd, blob, length) == (ssize_t)length && read_bytes(fd, &extra, 1) == 0;
     close(fd);
-    if (got > (ssize_t)sizeof(MimeFirmware) && ((MimeFirmware *)blob)->magic == MIME_FIRMWARE_MAGIC) {
+    if (complete && mime_firmware_valid((const MimeFirmware *)blob, length)) {
         *out = (MimeFirmware *)blob;
-        *size = (size_t)got;
+        *size = length;
         return true;
     }
     free(blob);

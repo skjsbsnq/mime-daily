@@ -16,6 +16,10 @@ uint64_t mime_vk_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *connecti
 void mime_vk_kick(uint64_t connection);
 void mime_vk_close(uint64_t connection);
 void mime_vk_close_all(void);
+#ifdef __linux__
+uint64_t mime_vk_reserve(MimeVm *vm, uint64_t size, uint64_t connection, uint64_t *pa);
+uint64_t mime_vk_release(MimeVm *vm, uint64_t pa, uint64_t connection);
+#endif
 uint64_t mime_kmt_call(MimeVm *vm, uint64_t owner, uint64_t op, uint64_t arg, uint64_t extra, uint64_t *result);
 void mime_kmt_close_all(void);
 /* releases host storage when the last shared Direct3D resource or fence handle closes. */

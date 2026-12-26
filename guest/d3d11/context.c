@@ -237,6 +237,16 @@ BOOL D3dContextRingAlloc(D3dContext *c, VkDeviceSize size, VkDeviceSize align, D
     return context_ring_alloc_reserved(c, size, size, align, out) || list_oom(c);
 }
 
+BOOL D3dContextUploadAlloc(D3dContext *c, VkDeviceSize size, VkDeviceSize align, BOOL drawing,
+                           D3dRingSlice *out)
+{
+    if (c->child.device->vram_upload && size >= D3D_FAR_UPLOAD && !drawing &&
+        c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+        D3dRingAllocFar(c->child.device, size, align, out))
+        return TRUE;
+    return D3dContextRingAlloc(c, size, align, out);
+}
+
 const D3dRingSlice *D3dContextListRange(const D3dContext *c, const D3dResource *r)
 {
     if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE || r->usage != D3D11_USAGE_DYNAMIC)
@@ -709,6 +719,8 @@ static void mark_write(D3dContext *c, const D3dResource *r, UINT sub, VkPipeline
 void D3dContextSyncTransfer(D3dContext *c, VkCommandBuffer cmd, D3dResource *src, D3dResource *dst,
                             UINT dst_sub, VkPipelineStageFlags2 stage)
 {
+    if (c->child.device->vram_upload && dst && dst->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        __atomic_store_n(&dst->buf.gpu_written, TRUE, __ATOMIC_RELEASE);
     if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
     VkPipelineStageFlags2 src_s = 0, dst_s = 0;
@@ -2597,6 +2609,8 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
     VkExtent2D area = render_area(c, &layers);
     UINT samples = 0;
     c->rp_wrote_uav = c->rp_wrote_so = FALSE;
+    D3dPassFormats formats = {};
+    formats.color_count = c->rtv_count;
     for (UINT i = 0; i < c->rtv_count; i++) {
         colors[i] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         D3dView *v = c->rtv[i];
@@ -2606,6 +2620,7 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
         colors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        formats.colors[i] = v->format;
         samples = v->samples;
         D3dContextUse(c, v->resource);
     }
@@ -2621,11 +2636,19 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
         depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         stencil = depth;
         samples = c->dsv->samples;
-        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
+        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
             info.pDepthAttachment = &depth;
-        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
+            formats.depth = c->dsv->format;
+        }
+        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
             info.pStencilAttachment = &stencil;
+            formats.stencil = c->dsv->format;
+        }
         D3dContextUse(c, c->dsv->resource);
+    }
+    if (memcmp(&formats, &c->pass_formats, sizeof(formats))) {
+        c->pass_formats = formats;
+        c->shaders_dirty = TRUE;
     }
     /* consume any matching queued clears as LOAD_OP_CLEAR. */
     if (c->pending_clear_count) {
@@ -2847,11 +2870,12 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
 {
     D3dDevice *device = c->child.device;
     D3dVk *vk = &device->vk;
-    if (!c->stages[D3D_VS].shader || !preserve_back_buffers(c, nullptr))
+    if (FAILED(device->removed) || !c->stages[D3D_VS].shader || !preserve_back_buffers(c, nullptr))
         return FALSE;
     if (__builtin_expect(
             c->rendering && c->cmd && c->draw_hazards_clean && !indirect &&
             !c->targets_dirty && !c->shaders_dirty && !c->compute_bound &&
+            !c->pipeline_waiting &&
             !c->state_dirty && !c->rs_dirty && !c->om_dirty &&
             !c->viewports_dirty && !c->scissors_dirty && !c->vertex_input_dirty && !c->query_count &&
             !c->pending_clear_count && !c->xfb_active && !streams_out(c),
@@ -2932,10 +2956,23 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
     D3dShader *gs = c->stages[D3D_GS].shader;
     VkShaderEXT gs_shader = gs ? D3dShaderVariant(gs, input_primitive(c)) : VK_NULL_HANDLE;
     D3dShader *ps = c->stages[D3D_PS].shader;
-    VkShaderEXT ps_shader = !ps ? VK_NULL_HANDLE : dual_source(c) ? D3dShaderDual(ps) : ps->shader;
-    if (gs_shader != c->bound_gs || ps_shader != c->bound_ps)
+    BOOL dual = dual_source(c);
+    VkShaderEXT ps_shader = !ps ? VK_NULL_HANDLE : dual ? D3dShaderDual(ps) : ps->shader;
+    if (gs_shader != c->bound_gs || ps_shader != c->bound_ps || dual != c->bound_dual)
         c->shaders_dirty = TRUE;
-    if (c->shaders_dirty || c->compute_bound) {
+    BOOL rebind = c->shaders_dirty || c->compute_bound;
+    VkPipeline pipeline = rebind || c->pipeline_waiting
+                              ? D3dPipelineFor(c, dual, &c->pipeline_waiting) : VK_NULL_HANDLE;
+    if (FAILED(device->removed))
+        return FALSE;
+    if (pipeline) {
+        vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        c->bound_gs = gs_shader;
+        c->bound_ps = ps_shader;
+        c->bound_dual = dual;
+        c->shaders_dirty = FALSE;
+        c->compute_bound = FALSE;
+    } else if (rebind) {
         VkShaderStageFlagBits stages[7] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
                                            VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
                                            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_TASK_BIT_EXT,
@@ -2971,6 +3008,7 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
         vk->vkCmdBindShadersEXT(cmd, count, stages, shaders);
         c->bound_gs = gs_shader;
         c->bound_ps = ps_shader;
+        c->bound_dual = dual;
         c->shaders_dirty = FALSE;
         c->compute_bound = FALSE;
     }
@@ -3629,8 +3667,11 @@ static void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext4 *iface, 
     reset_hazards(c);
     list->last_serial = serial;
     for (UINT i = 0; i < list->cb_count; i++)
-        if (list->cbs[i].written)
+        if (list->cbs[i].written) {
             list->cbs[i].resource->buf.copyback_serial = serial;
+            if (c->child.device->vram_upload)
+                __atomic_store_n(&list->cbs[i].resource->buf.gpu_written, TRUE, __ATOMIC_RELEASE);
+        }
     for (UINT i = 0; i < list->resource_count; i++) {
         if (list->resources[i]->last_use < serial)
             list->resources[i]->last_use = serial;

@@ -616,6 +616,20 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     case MIME_HC_VK_CLOSE:
         mime_vk_close(regs[1]);
         break;
+    case MIME_HC_VK_RESERVE:
+#ifdef __linux__
+        status = mime_vk_reserve(vm, regs[1], regs[2], &value);
+#else
+        status = MIME_HC_STATUS_UNSUPPORTED;
+#endif
+        break;
+    case MIME_HC_VK_RELEASE:
+#ifdef __linux__
+        status = mime_vk_release(vm, regs[1], regs[2]);
+#else
+        status = MIME_HC_STATUS_UNSUPPORTED;
+#endif
+        break;
     case MIME_HC_KMT:
         status = mime_kmt_call(vm, regs[1], regs[2], regs[3], regs[4], &value);
         break;

@@ -15,6 +15,8 @@ typedef struct VK_BLOCK {
     SIZE_T Size;
     PVOID Section;
     PVOID User;
+    BOOLEAN Vram;
+    ULONG Connection;
 } VK_BLOCK;
 
 /* how many processes hold a connection, so the screen need not look for presenting windows when none does. */
@@ -36,6 +38,10 @@ static void free_block(VK_BLOCK *b, BOOLEAN unmap)
         ObDereferenceObject(b->Section);
     if (b->Kernel)
         MmFreeContiguousPages(b->Kernel, b->Size);
+    if (b->Vram) {
+        HalMimeHypercallUnlocked(MIME_HC_VK_RELEASE, b->Pa, b->Connection, 0, 0, 0, 0, nullptr);
+        b->Vram = FALSE;
+    }
     b->User = b->Section = b->Kernel = nullptr;
 }
 
@@ -43,14 +49,21 @@ static void free_block(VK_BLOCK *b, BOOLEAN unmap)
  * made before the user lock is taken: clearing tens of megabytes takes a tenth of a second while the host backs the
  * pages again, which no other thread waits for.
  */
-static NTSTATUS alloc_block(VK_BLOCK *b, SIZE_T size)
+static NTSTATUS alloc_block(VK_BLOCK *b, SIZE_T size, ULONG vram_connection)
 {
     memset(b, 0, sizeof(*b));
     b->Size = size;
-    b->Kernel = MmAllocateContiguousPagesUnlocked(size);
-    if (!b->Kernel)
-        return STATUS_NO_MEMORY;
-    b->Pa = (ULONG64)MmGetPhysicalAddress(b->Kernel).QuadPart;
+    if (vram_connection) {
+        if (HalMimeHypercallUnlocked(MIME_HC_VK_RESERVE, size, vram_connection, 0, 0, 0, 0, &b->Pa) != MIME_HC_STATUS_OK)
+            return STATUS_NO_MEMORY;
+        b->Connection = vram_connection;
+        b->Vram = TRUE;
+    } else {
+        b->Kernel = MmAllocateContiguousPagesUnlocked(size);
+        if (!b->Kernel)
+            return STATUS_NO_MEMORY;
+        b->Pa = (ULONG64)MmGetPhysicalAddress(b->Kernel).QuadPart;
+    }
     NTSTATUS status = MmCreatePhysicalSection(b->Pa, size, &b->Section);
     if (NT_SUCCESS(status))
         status = MmMapSharedSectionUser(b->Section, PsGetCurrentProcess(), &b->User, TRUE);
@@ -83,7 +96,7 @@ NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base)
     if (p && !v) {
         UserLeave();
         made = W32Alloc(sizeof(W32VK));
-        NTSTATUS allocated = made ? alloc_block(&made->Main, MVK_CONNECTION_SIZE) : STATUS_NO_MEMORY;
+        NTSTATUS allocated = made ? alloc_block(&made->Main, MVK_CONNECTION_SIZE, 0) : STATUS_NO_MEMORY;
         UserEnter();
         v = p->Vk;
         /* another thread of the process connected meanwhile. */
@@ -128,37 +141,41 @@ NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base)
 /* shared process memory for mapped buffers or command streams. */
 NTSTATUS NTAPI NtGdiMimeVkAlloc(SIZE_T size, PVOID *base, PULONG64 pa)
 {
-    if (size < 0x1000 || size > (256u << 20))
+    BOOLEAN vram = (size & MVK_BLOCK_VRAM) != 0;
+    size &= ~(SIZE_T)MVK_BLOCK_VRAM;
+    if (size < 0x1000 || size > (vram ? 2048u << 20 : 256u << 20))
         return STATUS_INVALID_PARAMETER;
     size = (size + 0xFFFF) & ~(SIZE_T)0xFFFF;
-    if (!process_vk())
+    W32VK *v = process_vk();
+    if (!v)
         return STATUS_INVALID_DEVICE_STATE;
     VK_BLOCK *b = W32Alloc(sizeof(VK_BLOCK));
-    NTSTATUS status = b ? alloc_block(b, size) : STATUS_NO_MEMORY;
+    if (!b)
+        return STATUS_NO_MEMORY;
+    NTSTATUS status = alloc_block(b, size, vram ? v->Connection : 0);
+    if (!NT_SUCCESS(status)) {
+        W32Free(b);
+        return status;
+    }
+    /* Publish only after both copies succeed. No other thread can free b on a failed copy. */
+    if (!NT_SUCCESS(copy_user_ptr(base, b->User)) || !NT_SUCCESS(MimeCopyToUser(pa, &b->Pa, sizeof(b->Pa))))
+        status = STATUS_ACCESS_VIOLATION;
     UserEnter();
-    W32VK *v = process_vk();
-    if (NT_SUCCESS(status) && v) {
+    if (NT_SUCCESS(status) && v != process_vk())
+        status = STATUS_INVALID_DEVICE_STATE;
+    if (NT_SUCCESS(status)) {
         b->Next = v->Blocks;
         v->Blocks = b;
-    } else if (b) {
-        if (NT_SUCCESS(status))
-            free_block(b, TRUE);
-        W32Free(b);
-        b = nullptr;
-        if (NT_SUCCESS(status))
-            status = STATUS_INVALID_DEVICE_STATE;
     }
-    PVOID user = b ? b->User : nullptr;
-    ULONG64 phys = b ? b->Pa : 0;
     UserLeave();
-    if (!NT_SUCCESS(status))
-        return status;
-    if (!NT_SUCCESS(copy_user_ptr(base, user)) || !NT_SUCCESS(MimeCopyToUser(pa, &phys, sizeof(phys))))
-        return STATUS_ACCESS_VIOLATION;
-    return STATUS_SUCCESS;
+    if (!NT_SUCCESS(status)) {
+        free_block(b, TRUE);
+        W32Free(b);
+    }
+    return status;
 }
 
-/* free only after the host stops using the block, as required by Vulkan-1.dll. */
+/* A released VRAM block remains pinned on the host until its placed mapping is gone. */
 NTSTATUS NTAPI NtGdiMimeVkFree(PVOID base)
 {
     UserEnter();
@@ -289,6 +306,10 @@ void VkFreeProcess(W32PROCESS *p)
     W32VK *v = p->Vk;
     if (!v)
         return;
+    /* Release the guest's reservations before the host can recycle the connection id. */
+    for (VK_BLOCK *b = v->Blocks; b; b = b->Next)
+        if (b->Vram)
+            free_block(b, FALSE);
     HalMimeHypercallUnlocked(MIME_HC_VK_CLOSE, v->Connection, 0, 0, 0, 0, 0, nullptr);
     while (v->Blocks) {
         VK_BLOCK *b = v->Blocks;

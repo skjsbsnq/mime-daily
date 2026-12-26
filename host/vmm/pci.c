@@ -1,6 +1,7 @@
 #include "pci.h"
 #include "vmm.h"
 #include "../firmware.h"
+#include <mime/firmware_view.h>
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -13,7 +14,6 @@
 #define PCI_RESET 0xCF9
 #define PCI_DATA 0xCFC
 #define PCI_ENABLE 0x80000000u
-#define MCFG 0x4746434Du
 
 typedef struct PciFunction {
     uint16_t domain;
@@ -25,22 +25,13 @@ typedef struct PciFunction {
     uint8_t clear[MIME_PCI_CONFIG];    /* bits a write of one clears. */
 } PciFunction;
 
-#define MIME_PCI_ECAMS 32
-
-typedef struct PciEcam {
-    uint16_t segment;
-    uint64_t base;  /* bus 0 of the mcfg window. */
-    uint64_t start; /* first mapped byte. */
-    uint64_t end;   /* exclusive end of mapped bytes. */
-} PciEcam;
-
 struct MimePciBus {
     pthread_mutex_t lock;
     uint32_t address;      /* 0xcf8 */
     uint32_t address_bits; /* those it keeps of a write. */
     uint8_t reset;         /* 0xcf9 */
     uint32_t ecam_count;
-    PciEcam ecams[MIME_PCI_ECAMS];
+    MimeEcamRange ecams[MIME_PCI_ECAMS];
     uint32_t count;
     PciFunction functions[];
 };
@@ -543,7 +534,7 @@ bool mime_pci_mmio(MimeVm *vm, uint64_t address, uint32_t size, bool write, uint
     if (!b)
         return false;
     pthread_mutex_lock(&b->lock);
-    const PciEcam *ecam = nullptr;
+    const MimeEcamRange *ecam = nullptr;
     for (uint32_t i = 0; i < b->ecam_count; i++)
         if (address >= b->ecams[i].start && address < b->ecams[i].end) {
             ecam = &b->ecams[i];
@@ -553,7 +544,7 @@ bool mime_pci_mmio(MimeVm *vm, uint64_t address, uint32_t size, bool write, uint
     if (ours) {
         for (uint32_t i = 0; i < size; i++) {
             uint64_t at = address + i;
-            if (at >= ecam->end) {
+            if (at >= ecam->end || (address & 0xfff) + i >= MIME_PCI_CONFIG) {
                 if (!write)
                     data[i] = 0xFF;
                 continue;
@@ -652,43 +643,29 @@ static MimePciCapture *load(const MimePaths *paths)
     return capture;
 }
 
-/* the mcfg the guest is served says where it looks for the configuration spaces in memory. */
+#if defined(__x86_64__)
+/* Only a nonempty inventory backs ECAM. The guest checks the published bus count. */
 static void find_ecam(MimeVm *vm, MimePciBus *b)
 {
-    MimeBootInfo *boot = vm->boot;
-    if (!boot->firmware_phys || boot->firmware_size < sizeof(MimeFirmware))
+    const MimeBootInfo *boot = vm->boot;
+    if (!b->count || !vm->ram || !mime_firmware_in_ram(boot) || boot->ram_size != vm->ram_size)
         return;
     const uint8_t *blob = vm->ram + (boot->firmware_phys - MIME_RAM_BASE);
-    const MimeFirmware *firmware = (const MimeFirmware *)blob;
-    for (uint32_t i = 0; i < firmware->count; i++) {
-        const MimeFirmwareTable *t = &firmware->tables[i];
-        if (t->signature != MCFG || (uint64_t)t->offset + t->length > boot->firmware_size)
-            continue;
-        for (uint32_t at = 44; at + 16 <= t->length; at += 16) {
-            const uint8_t *e = blob + t->offset + at;
-            uint64_t base;
-            memcpy(&base, e, sizeof(base));
-            if (e[11] < e[10] || b->ecam_count >= MIME_PCI_ECAMS)
-                continue;
-            uint64_t start = base + ((uint64_t)e[10] << 20);
-            uint64_t end = base + (((uint64_t)e[11] + 1) << 20);
-            bool ram = start < MIME_RAM_BASE + vm->ram_size && end > MIME_RAM_BASE;
-            bool windows = start < MIME_WINDOW_BASE + MIME_WINDOW_SIZE && end > MIME_WINDOW_BASE;
-            bool rom = start < MIME_ROM_BASE + boot->rom_size && end > MIME_ROM_BASE;
-            bool apic = start < MIME_APIC_BASE + 0x100000ull && end > MIME_APIC_BASE;
-            if (ram || windows || rom || apic) {
-                mime_warn("pci: the ecam window at %#llx falls on reserved guest memory, skipped",
-                          (unsigned long long)start);
-                continue;
-            }
-            b->ecams[b->ecam_count++] = (PciEcam){get16(e + 8), base, start, end};
-        }
+    const MimeFirmware *fw = (const MimeFirmware *)blob;
+    if (!mime_firmware_valid(fw, boot->firmware_size))
+        return;
+    for (uint32_t i = 0; i < fw->count && b->ecam_count < MIME_PCI_ECAMS; i++) {
+        const MimeFirmwareTable *t = &fw->tables[i];
+        b->ecam_count = mime_mcfg_append(boot, t->signature, blob + t->offset, t->length, b->ecams, b->ecam_count);
     }
 }
+#endif
 
 bool mime_pci_init(MimeVm *vm)
 {
 #if defined(__x86_64__)
+    if (vm->boot)
+        vm->boot->pci_bus_count = 0;
     bool from_snapshot = false;
     MimePciCapture *capture = mime_firmware_snapshot_valid(vm->paths) ? load(vm->paths) : nullptr;
     if (capture) {

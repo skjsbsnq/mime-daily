@@ -44,6 +44,7 @@ static ULONG STDMETHODCALLTYPE shader_add_ref(void *iface) { return InterlockedI
 static void shader_destroy(D3dShader *shader)
 {
     D3dDevice *device = shader->child.device;
+    D3dPipelinesForget(shader);
     D3dDefer(device, device->next_serial, D3D_GARBAGE_SHADER, (UINT64)shader->shader);
     for (UINT i = 0; i < RTL_NUMBER_OF(shader->next_stage_variants); i++)
         if (shader->next_stage_variants[i])
@@ -53,6 +54,7 @@ static void shader_destroy(D3dShader *shader)
             D3dDefer(device, device->next_serial, D3D_GARBAGE_SHADER, (UINT64)shader->so_variants[i]);
     if (shader->dual)
         D3dDefer(device, device->next_serial, D3D_GARBAGE_SHADER, (UINT64)shader->dual);
+    D3dShaderCodeRelease(shader->code);
     HeapFree(GetProcessHeap(), 0, shader->dual_source);
     HeapFree(GetProcessHeap(), 0, shader->so_source);
     HeapFree(GetProcessHeap(), 0, shader->so_entries);
@@ -104,7 +106,7 @@ static const DxbcProgram PROGRAMS[D3D_STAGES] = {DXBC_VERTEX, DXBC_HULL,  DXBC_D
 static const char *const STAGE_NAMES[D3D_STAGES] = {
   "vertex", "hull", "domain", "geometry", "pixel", "compute"
 };
-static const VkShaderStageFlagBits VK_STAGES[D3D_STAGES] = {
+const VkShaderStageFlagBits D3dStageBits[D3D_STAGES] = {
     VK_SHADER_STAGE_VERTEX_BIT,   VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
     VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,             VK_SHADER_STAGE_COMPUTE_BIT,
 };
@@ -205,7 +207,7 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
 {
     VkDescriptorSetLayout sets[3] = {device->heap_layout, device->table_layout, device->cb_layout};
     VkShaderCreateInfoEXT create = {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
-    create.stage = VK_STAGES[stage];
+    create.stage = D3dStageBits[stage];
     create.nextStage = next;
     create.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
     create.codeSize = info->spirv_words * 4;
@@ -222,6 +224,22 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
         return VK_NULL_HANDLE;
     }
     return shader;
+}
+
+void D3dShaderCodeRelease(D3dShaderCode *code)
+{
+    if (code && !InterlockedDecrement(&code->refs))
+        HeapFree(GetProcessHeap(), 0, code);
+}
+
+int D3dShaderCompile(D3dDevice *device, const D3dShaderCode *code, BOOL dual, DxbcShaderInfo *info)
+{
+    DxbcCompileOptions options = {};
+    options.inf_nan_widths = device->inf_nan_widths;
+    options.fast_math = device->fast_math;
+    options.direct_cb = device->cb_layout != VK_NULL_HANDLE;
+    options.dual_source = dual;
+    return dxbc_compile(code->bytes, code->length, &options, info, &g_d3d_allocator);
 }
 
 VkShaderEXT D3dShaderFeeding(D3dShader *shader, VkShaderStageFlagBits next)
@@ -349,6 +367,7 @@ static BOOL keep_declaration(D3dShader *shader, const D3D11_SO_DECLARATION_ENTRY
 static void free_shader(D3dShader *shader)
 {
     dxbc_free(&shader->info, &g_d3d_allocator);
+    D3dShaderCodeRelease(shader->code);
     HeapFree(GetProcessHeap(), 0, shader->dual_source);
     HeapFree(GetProcessHeap(), 0, shader->so_source);
     HeapFree(GetProcessHeap(), 0, shader->so_entries);
@@ -428,6 +447,18 @@ HRESULT D3dCreateShader(D3dDevice *device, D3dStage stage, const void *bytecode,
     }
     if (shader->so_source)
         shader->so_variants[3] = shader->shader;
+    /* A pipeline is optional. Keep the synchronous shader on allocation failure. */
+    if (device->has_pipelines && stage != D3D_CS && !with_so && length <= SIZE_MAX - sizeof(*shader->code)) {
+        shader->code = HeapAlloc(GetProcessHeap(), 0, sizeof(*shader->code) + length);
+        if (shader->code) {
+            shader->code->refs = 1;
+            shader->code->length = length;
+            memcpy(shader->code->bytes, bytecode, length);
+            shader->id = InterlockedIncrement64(&device->shader_ids);
+            for (UINT i = 0; stage == D3D_PS && i < shader->info.outputs.count; i++)
+                shader->second_output |= shader->info.outputs.elements[i].reg == 1;
+        }
+    }
     for (UINT i = 0; stage == D3D_PS && !shader->dual_source && i < shader->info.outputs.count; i++)
         if (shader->info.outputs.elements[i].reg == 1 && (shader->dual_source = HeapAlloc(GetProcessHeap(), 0, length))) {
             memcpy(shader->dual_source, bytecode, length);

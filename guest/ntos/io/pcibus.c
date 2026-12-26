@@ -1,5 +1,6 @@
 #include "../ntos.h"
 #include "../ex/firmware.h"
+#include <mime/firmware_view.h>
 
 PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size, MEMORY_CACHING_TYPE cache);
 void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size);
@@ -138,18 +139,11 @@ static const struct {
     {0x1120, L"Management Card"}, {0x1180, L"PCI Data Acquisition and Signal Processing Controller"},
 };
 
-typedef struct PCI_ECAM_RANGE {
-  ULONG64 Base;
-  USHORT Segment;
-  UCHAR StartBus;
-  UCHAR EndBus;
-} PCI_ECAM_RANGE;
-
 static KSPIN_LOCK g_lock;
 static KSPIN_LOCK g_cmos_lock;
 static KSPIN_LOCK g_probe_lock;
 static KSPIN_LOCK g_scan_lock;
-static PCI_ECAM_RANGE g_ecams[32];
+static MimeEcamRange g_ecams[MIME_PCI_ECAMS];
 static ULONG g_ecam_count;
 static BOOLEAN g_ecam_searched;
 static LONG g_pci_bus_scan_done;
@@ -330,9 +324,9 @@ static ULONG64 ecam_address_for(USHORT segment, UCHAR bus, ULONG devfn)
 {
   find_ecam();
   for (ULONG i = 0; i < g_ecam_count; i++) {
-    if (g_ecams[i].Segment == segment && bus >= g_ecams[i].StartBus &&
-        bus <= g_ecams[i].EndBus) {
-      return g_ecams[i].Base + ((ULONG64)bus << 20) + ((ULONG64)devfn << 12);
+    if (g_ecams[i].segment == segment && bus >= g_ecams[i].first &&
+        bus <= g_ecams[i].last) {
+      return g_ecams[i].base + ((ULONG64)bus << 20) + ((ULONG64)devfn << 12);
     }
   }
   return 0;
@@ -509,40 +503,26 @@ static void find_ecam(void)
 {
   if (__atomic_load_n(&g_ecam_searched, __ATOMIC_ACQUIRE))
     return;
-  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
-  if (!g_ecam_searched) {
-    /* Without a host firmware snapshot the reference MCFG has no host ECAM window behind it:
-       the unprivileged fallback serves PCI configuration through CF8 only. */
-    if (KiFirmwareFromHost()) {
-      for (ULONG i = 0; i < KiFirmwareAcpiCount(); i++) {
-        ULONG signature, size;
-        const UCHAR *table = KiFirmwareAcpi(i, &signature, &size);
-        if (!table || signature != 0x4746434Du)
-          continue;
-        for (ULONG at = 44; at + 16 <= size; at += 16) {
-          ULONG64 base;
-          USHORT segment;
-          memcpy(&base, table + at, sizeof(base));
-          memcpy(&segment, table + at + 8, sizeof(segment));
-          UCHAR start_bus = table[at + 10];
-          UCHAR end_bus = table[at + 11];
-          if (end_bus < start_bus)
-            continue;
-          ULONG64 start = base + ((ULONG64)start_bus << 20);
-          ULONG64 end = base + (((ULONG64)end_bus + 1) << 20);
-          BOOLEAN ram = start < HalBootInfo->ram_base + HalBootInfo->ram_size &&
-                        end > HalBootInfo->ram_base;
-          BOOLEAN windows = start < MIME_WINDOW_BASE + MIME_WINDOW_SIZE &&
-                            end > MIME_WINDOW_BASE;
-          if (ram || windows)
-            continue;
-          if (g_ecam_count < RTL_NUMBER_OF(g_ecams)) {
-            g_ecams[g_ecam_count++] =
-              (PCI_ECAM_RANGE){base, segment, start_bus, end_bus};
-          }
-        }
-      }
+  /* Neither the reference MCFG nor a firmware-only snapshot has backing.
+   * Overflow still means a populated bus, though it needs the scan fallback. */
+  MimeEcamRange ranges[MIME_PCI_ECAMS];
+  ULONG count = 0;
+  if (HalBootInfo && HalBootInfo->pci_bus_count &&
+      (HalBootInfo->pci_bus_count <= RTL_NUMBER_OF(HalBootInfo->pci_buses) ||
+       HalBootInfo->pci_bus_count == 0xFFFFFFFFu) && KiFirmwareFromHost()) {
+    ULONG tables = KiFirmwareAcpiCount();
+    for (ULONG i = 0; i < tables && count < MIME_PCI_ECAMS; i++) {
+      ULONG signature, size;
+      const UCHAR *table = KiFirmwareAcpi(i, &signature, &size);
+      if (table)
+        count = mime_mcfg_append(HalBootInfo, signature, table, size, ranges, count);
     }
+  }
+  /* Checksum immutable tables before raising IRQL and taking the CF8 lock. */
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
+  if (!__atomic_load_n(&g_ecam_searched, __ATOMIC_RELAXED)) {
+    memcpy(g_ecams, ranges, count * sizeof(ranges[0]));
+    g_ecam_count = count;
     __atomic_store_n(&g_ecam_searched, TRUE, __ATOMIC_RELEASE);
   }
   KeReleaseSpinLock(&g_lock, irql);
@@ -581,7 +561,7 @@ static BOOLEAN serial_number(USHORT segment, ULONG bus, ULONG devfn,
       ULONG header = space[at / 4];
       if (!header || header == 0xFFFFFFFF)
         break;
-      if ((header & 0xFFFF) == 3) {
+      if ((header & 0xFFFF) == 3 && at <= 0x1000 - 12) {
         *serial = space[at / 4 + 1] | (ULONG64)space[at / 4 + 2] << 32;
         found = TRUE;
       }
@@ -598,7 +578,7 @@ static BOOLEAN serial_number(USHORT segment, ULONG bus, ULONG devfn,
     ULONG header = seg_config_read(0, bus, devfn, at);
     if (!header || header == 0xFFFFFFFFu)
       break;
-    if ((header & 0xFFFFu) == 3) {
+    if ((header & 0xFFFFu) == 3 && at <= 0x1000 - 12) {
       ULONG lo = seg_config_read(0, bus, devfn, at + 4);
       ULONG hi = seg_config_read(0, bus, devfn, at + 8);
       *serial = lo | (ULONG64)hi << 32;
@@ -835,13 +815,12 @@ static void scan(void)
     }
   }
   for (ULONG r = 0; r < g_ecam_count; r++) {
-    USHORT seg = g_ecams[r].Segment;
+    USHORT seg = g_ecams[r].segment;
     if (seg == 0)
       continue;
     BOOLEAN dup = FALSE;
     for (ULONG p = 0; p < r; p++) {
-      if (g_ecams[p].Segment == seg &&
-          g_ecams[p].StartBus == g_ecams[r].StartBus) {
+      if (g_ecams[p].segment == seg) {
         dup = TRUE;
         break;
       }
@@ -856,9 +835,14 @@ static void scan(void)
           scan_segment_bfs(seg, bus, seen_seg);
       }
     } else {
-      for (ULONG bus = g_ecams[r].StartBus; bus <= g_ecams[r].EndBus; bus++) {
-        if (!seen_seg[bus] && bus_has_device(seg, bus))
-          scan_segment_bfs(seg, (UCHAR)bus, seen_seg);
+      /* A bridge can reach a bus in another range of this segment. */
+      for (ULONG p = r; p < g_ecam_count; p++) {
+        if (g_ecams[p].segment != seg)
+          continue;
+        for (ULONG bus = g_ecams[p].first; bus <= g_ecams[p].last; bus++) {
+          if (!seen_seg[bus] && bus_has_device(seg, bus))
+            scan_segment_bfs(seg, (UCHAR)bus, seen_seg);
+        }
       }
     }
   }

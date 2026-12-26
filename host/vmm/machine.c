@@ -4,6 +4,7 @@
 #include "input_queue.h"
 
 #include "../firmware.h"
+#include <mime/firmware_view.h>
 #include "../gpu/gpu.h"
 #include "../identity.h"
 #include "../locale.h"
@@ -118,6 +119,10 @@ bool mime_vm_init_boot(MimeVm *vm)
     boot->rom_phys = MIME_ROM_BASE;
     boot->rom_size = mime_rom_size();
 #if defined(__x86_64__)
+    boot->firmware_phys = 0;
+    boot->firmware_size = 0;
+    memset(boot->monitor_edid, 0, sizeof(boot->monitor_edid));
+    boot->monitor_edid_size = 0;
     if (mime_firmware_load(vm->paths, (MimeFirmware **)&vm->firmware, &vm->firmware_size)) {
         if (vm->firmware_size <= MIME_FIRMWARE_MAX) {
             /* the guest reads it through the direct map, so it lives in the ram the loader keeps free. */
@@ -125,8 +130,8 @@ bool mime_vm_init_boot(MimeVm *vm)
             boot->firmware_phys = MIME_RAM_BASE + MIME_LAYOUT_FIRMWARE;
             boot->firmware_size = (uint32_t)vm->firmware_size;
             const MimeFirmware *firmware = (const MimeFirmware *)(vm->ram + MIME_LAYOUT_FIRMWARE);
-            if (firmware->edid_length == sizeof(boot->monitor_edid) &&
-                (uint64_t)firmware->edid_offset + firmware->edid_length <= vm->firmware_size) {
+            static_assert(sizeof(boot->monitor_edid) == MIME_EDID_BLOCK);
+            if (mime_firmware_edid_size(firmware)) {
                 memcpy(boot->monitor_edid, (const uint8_t *)firmware + firmware->edid_offset, sizeof(boot->monitor_edid));
                 boot->monitor_edid_size = sizeof(boot->monitor_edid);
             }

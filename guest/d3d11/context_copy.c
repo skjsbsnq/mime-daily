@@ -96,6 +96,11 @@ HRESULT D3dCtxMap(D3dContext *c, ID3D11Resource *resource, UINT sub, D3D11_MAP t
         }
         if (FAILED(hr))
             return hr;
+        /* An application write bypasses UpdateSubresource's CPU shadow. */
+        if (device->vram_upload && type != D3D11_MAP_READ && r->buf.shadow) {
+            HeapFree(GetProcessHeap(), 0, r->buf.shadow);
+            r->buf.shadow = nullptr;
+        }
         r->buf.map_count++;
         if (mapped) {
             mapped->pData = r->buf.mapped;
@@ -208,6 +213,16 @@ void D3dContextUnmapSurface(D3dContext *c, D3dResource *r) { D3dCtxUnmap(c, r->i
 
 /* ------------------------------------------------------------------ update */
 
+static BYTE *shadow_of(D3dResource *r)
+{
+    if (!r->buf.shadow) {
+        r->buf.shadow = HeapAlloc(GetProcessHeap(), 0, r->buf.size);
+        if (r->buf.shadow)
+            memcpy(r->buf.shadow, r->buf.mapped, r->buf.size);
+    }
+    return r->buf.shadow;
+}
+
 static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size, const void *data)
 {
     D3dDevice *device = c->child.device;
@@ -216,19 +231,26 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     size = D3D_MIN(size, r->buf.size - offset);
     BOOL deferred_cb = c->type == D3D11_DEVICE_CONTEXT_DEFERRED && D3dDefaultCb(r);
     if (!deferred_cb && r->buf.mapped) {
+        BOOL part = size < r->buf.size;
         /* A partial rename reads the old mapping. Coherent memory alone does
          * not complete an earlier GPU copy into it. Full renames need no read. */
-        if (size < r->buf.size && r->buf.copyback_serial > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE) &&
+        if (part && r->buf.copyback_serial > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE) &&
             FAILED(wait_idle(c, r, 0)))
             return;
-        /* the gpu may be reading the mapped memory: take a new range and carry the old bytes over. */
+        BYTE *shadow = nullptr;
+        if (device->vram_upload && !__atomic_load_n(&r->buf.gpu_written, __ATOMIC_ACQUIRE))
+            shadow = part ? shadow_of(r) : r->buf.shadow;
         if (r->last_use > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
-            BYTE *old = r->buf.mapped;
+            BYTE *old = device->vram_upload ? shadow : r->buf.mapped;
             BOOL retired;
-            if (D3dBufferDiscardCb(device, r, &retired)) {
+            if (part && !old) {
+                /* A GPU write or a failed snapshot makes a partial rename unsafe. */
+                if (FAILED(wait_idle(c, r, 0)))
+                    return;
+            } else if (D3dBufferDiscardCb(device, r, &retired)) {
                 if (retired)
                     D3dContextFlush(c);
-                if (offset || size < r->buf.size)
+                if (part)
                     memcpy(r->buf.mapped, old, r->buf.size);
             } else if (r->buf.cb_chunk) {
                 if (FAILED(wait_idle(c, r, 0)))
@@ -236,7 +258,7 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
             } else {
                 renaming(c);
                 if (D3dBufferRename(device, r)) {
-                    if (offset || size < r->buf.size)
+                    if (part)
                         memcpy(r->buf.mapped, old, r->buf.size);
                 } else if (FAILED(wait_idle(c, r, 0))) {
                     return;
@@ -244,9 +266,13 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
             }
         }
         r->buf.copyback_serial = 0;
+        if (shadow)
+            memcpy(shadow + offset, data, size);
         memcpy(r->buf.mapped + offset, data, size);
         return;
     }
+    /* Starting a transfer may end the render pass. */
+    BOOL drawing = c->rendering;
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
@@ -254,18 +280,22 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     VkDeviceSize base;
     if (!D3dContextBufferRange(c, r, size, &buffer, &base))
         return;
-    BOOL update = !(offset % 4) && !(size % 4) && size <= 65536;
+    BOOL can_update = !(offset % 4) && !(size % 4) && size <= 65536;
+    BOOL update = can_update && (!device->vram_upload || (size <= 1024 && (size > 256 || drawing)));
+    D3dRingSlice slice;
+    if (!update && !D3dContextUploadAlloc(c, size, 16, drawing, &slice)) {
+        /* Deferred allocation failure has already latched the command list error. */
+        if (!can_update || c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+            return;
+        update = TRUE;
+    }
     VkPipelineStageFlags2 stage = update ? VK_PIPELINE_STAGE_2_CLEAR_BIT :
                                           VK_PIPELINE_STAGE_2_COPY_BIT;
     D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, stage);
     if (update) {
         /* small updates travel in the command stream itself. */
         device->vk.vkCmdUpdateBuffer(cmd, buffer, base + offset, size, data);
-    }
-    else {
-        D3dRingSlice slice;
-        if (!D3dContextRingAlloc(c, size, 16, &slice))
-            return;
+    } else {
         memcpy(slice.mapped, data, size);
         VkBufferCopy copy = {slice.offset, base + offset, size};
         device->vk.vkCmdCopyBuffer(cmd, slice.buffer, buffer, 1, &copy);
@@ -312,7 +342,7 @@ BOOL D3dCtxUpdateTexture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_BO
             return FALSE;
         UINT total_rows = rows + (rows + 1) / 2;
         D3dRingSlice packed;
-        if (!D3dContextRingAlloc(c, (VkDeviceSize)row * total_rows, 16, &packed))
+        if (!D3dContextUploadAlloc(c, (VkDeviceSize)row * total_rows, 16, c->rendering, &packed))
             return FALSE;
         if (row_pitch == row)
             memcpy(packed.mapped, data, (SIZE_T)row * total_rows);
@@ -334,7 +364,8 @@ BOOL D3dCtxUpdateTexture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_BO
         return TRUE;
     }
     D3dRingSlice slice;
-    if (!D3dContextRingAlloc(c, (VkDeviceSize)row * rows * depth, D3D_MAX(f->block_bytes, 16), &slice))
+    if (!D3dContextUploadAlloc(c, (VkDeviceSize)row * rows * depth, D3D_MAX(f->block_bytes, 16),
+                               c->rendering, &slice))
         return FALSE;
     if (row_pitch == row && (depth == 1 || depth_pitch == row * rows)) {
         memcpy(slice.mapped, data, (SIZE_T)row * rows * depth);

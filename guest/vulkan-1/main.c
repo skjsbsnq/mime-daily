@@ -236,14 +236,14 @@ MvkEncoder *mvk_call_begin(uint32_t op)
 static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
 {
     mvk_align(e, 8);
+    if (e->overflow)
+        return 0;
     uint32_t size = (uint32_t)(e->p - e->start);
     MvkCallHeader *h = (MvkCallHeader *)e->start;
     h->size = size;
     h->reply = reply;
     h->reply_size = reply_size;
     AcquireSRWLockExclusive(&g_ring_lock);
-    uint64_t serial = ++g_serial;
-    h->serial = serial;
     uint64_t put = g_header->put;
     uint32_t at = (uint32_t)(put % MVK_RING_SIZE);
     uint64_t needed = size;
@@ -252,12 +252,18 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
     while (put + needed - __atomic_load_n(&g_header->get, __ATOMIC_ACQUIRE) > MVK_RING_SIZE) {
         if (mvk_lost()) {
             ReleaseSRWLockExclusive(&g_ring_lock);
-            return serial;
+            return 0;
         }
         if (__atomic_load_n(&g_header->host_idle, __ATOMIC_SEQ_CST))
             NtGdiMimeVkKick();
         YieldProcessor();
     }
+    if (mvk_lost()) {
+        ReleaseSRWLockExclusive(&g_ring_lock);
+        return 0;
+    }
+    uint64_t serial = __atomic_load_n(&g_serial, __ATOMIC_RELAXED) + 1;
+    h->serial = serial;
     if (MVK_RING_SIZE - at < size) {
         /* pad the end of the ring with a nop when one fits. */
         if (MVK_RING_SIZE - at >= sizeof(MvkCallHeader)) {
@@ -269,23 +275,26 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
     }
     memcpy(g_ring + at, e->start, size);
     __atomic_store_n(&g_header->put, put + size, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_serial, serial, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&g_ring_lock);
     if (__atomic_load_n(&g_header->host_idle, __ATOMIC_SEQ_CST))
         NtGdiMimeVkKick();
     return serial;
 }
 
-void mvk_call_end(MvkEncoder *e)
+BOOL mvk_call_end(MvkEncoder *e)
 {
     if (!e)
-        return;
+        return FALSE;
     if (e->overflow) {
         mvk_log("vulkan: call too large for the ring");
-        return;
+        return FALSE;
     }
-    submit(e, MVK_NO_REPLY, 0);
+    if (!submit(e, MVK_NO_REPLY, 0))
+        return FALSE;
     if (g_deferred)
         release_deferred();
+    return TRUE;
 }
 
 uint64_t mvk_last_serial(void)
@@ -455,7 +464,7 @@ MvkDecoder *mvk_call_wait(MvkEncoder *e)
     mvk_wait_serial(serial);
     uint32_t status = 1;
     memcpy(&status, g_reply, 4);
-    if (g_header->lost || status != 0) {
+    if (!serial || g_header->lost || status != 0) {
         ReleaseSRWLockExclusive(&g_reply_lock);
         return nullptr;
     }

@@ -61,31 +61,34 @@ HRESULT D3dCheckResult(D3dDevice *device, VkResult result)
 
 UINT64 D3dCompleted(D3dDevice *device)
 {
-    UINT64 value = device->completed;
-    if (value + 1 >= device->next_serial)
+    UINT64 value = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+    if (value + 1 >= __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE))
         return value;
     if (device->vk.vkGetSemaphoreCounterValue(device->vk.device, device->timeline, &value) == VK_SUCCESS &&
-        value > device->completed) {
-        device->completed = value;
+        value > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&device->completed, value, __ATOMIC_RELEASE);
         D3dCollectGarbage(device);
+        D3dPipelinesCollect(device);
     }
-    return device->completed;
+    return __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
 }
 
 static void wait_serial(D3dDevice *device, UINT64 serial, PFN_vkWaitSemaphores wait_semaphores)
 {
-    if (serial >= device->next_serial)
-        serial = device->next_serial - 1;
-    if (serial <= device->completed)
+    UINT64 next = __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE);
+    if (serial >= next)
+        serial = next - 1;
+    if (serial <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE))
         return;
     VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &device->timeline;
     wait.pValues = &serial;
     VkResult r = wait_semaphores(device->vk.device, &wait, UINT64_MAX);
-    if (r == VK_SUCCESS && serial > device->completed) {
-        device->completed = serial;
+    if (r == VK_SUCCESS && serial > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&device->completed, serial, __ATOMIC_RELEASE);
         D3dCollectGarbage(device);
+        D3dPipelinesCollect(device);
     } else if (r != VK_SUCCESS) {
         D3dCheckResult(device, r);
     }
@@ -113,7 +116,7 @@ UINT64 D3dSubmitBatch(D3dDevice *device, const VkCommandBuffer *commands, UINT c
     if (!D3dTakeInitCommands(device, &init))
         return 0;
     AcquireSRWLockExclusive(device->queue_lock);
-    UINT64 serial = device->next_serial;
+    UINT64 serial = __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE);
     UINT count = 0;
     if (init)
         buffers[count++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
@@ -161,7 +164,7 @@ UINT64 D3dSubmitBatch(D3dDevice *device, const VkCommandBuffer *commands, UINT c
             D3dInitDone(device);
         return 0;
     }
-    device->next_serial = serial + 1;
+    __atomic_store_n(&device->next_serial, serial + 1, __ATOMIC_RELEASE);
     device->renames = 0;
     ReleaseSRWLockExclusive(device->queue_lock);
     if (init)
@@ -232,7 +235,7 @@ BOOL D3dTakeInitCommands(D3dDevice *device, VkCommandBuffer *out)
         D3dInitDone(device);
         return FALSE;
     }
-    c->serial = device->next_serial;
+    c->serial = __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE);
     if (++device->init_index == device->init_count)
         device->init_index = 0;
     *out = c->buffer;
@@ -292,7 +295,11 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
         (PFN_vkMxShareExportSemaphore)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportSemaphore");
     vk->vkMxShareImportSemaphore =
         (PFN_vkMxShareImportSemaphore)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareImportSemaphore");
+    vk->vkMxBuildSerial = (PFN_vkMxBuildSerial)vk->vkGetDeviceProcAddr(vk->device, "vkMxBuildSerial");
+    vk->vkMxBuildStatus = (PFN_vkMxBuildStatus)vk->vkGetDeviceProcAddr(vk->device, "vkMxBuildStatus");
     vk->wait_present_serial = (PFN_vkWaitSemaphores)vk->vkGetDeviceProcAddr(vk->device, MVK_D3D11_WAIT_PRESENT_SERIAL);
+    device->has_pipelines = vk->vkMxBuildSerial && vk->vkMxBuildStatus && vk->vkCreateGraphicsPipelines &&
+                            vk->vkCmdBindPipeline && vk->vkDestroyPipeline && D3dPipelineSupported(v, p);
     /* direct3d 11 submits on the first queue, whose lock the process's other devices also take. */
     device->queue = (VkQueue)shared.vk->Queues[0];
     device->queue_lock = &shared.vk->QueueLocks[0];
@@ -376,7 +383,7 @@ static HRESULT init_device(D3dDevice *device, IDXGIAdapter *adapter, BOOL window
     VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
     if (vk->vkCreateSemaphore(vk->device, &sem, nullptr, &device->timeline) != VK_SUCCESS)
         return E_FAIL;
-    device->next_serial = 1;
+    __atomic_store_n(&device->next_serial, 1, __ATOMIC_RELEASE);
 
     VkCommandPoolCreateInfo pool = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -419,10 +426,13 @@ static void destroy_device(D3dDevice *device)
 {
     D3dVk *vk = &device->vk;
     if (vk->device) {
+        D3dPipelinesDrain(device);
         vk->vkDeviceWaitIdle(vk->device);
-        device->completed = device->next_serial;
+        UINT64 next = __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&device->completed, next, __ATOMIC_RELEASE);
         if (device->immediate)
             D3dContextDestroy(device->immediate);
+        D3dPipelinesDestroy(device);
         D3dCollectGarbage(device);
         D3dVideoDeviceDestroy(device);
         D3dQueryPoolsDestroy(device);
@@ -1825,7 +1835,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_enqueue_set_event(IDXGIDevice4 *iface, HAN
 {
     D3dDevice *device = dxgi_impl(iface);
     D3dContextFlush(device->immediate);
-    D3dWaitSerial(device, device->next_serial - 1);
+    D3dWaitSerial(device, __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE) - 1);
     return SetEvent(event) ? S_OK : E_INVALIDARG;
 }
 

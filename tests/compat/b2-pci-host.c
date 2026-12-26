@@ -107,8 +107,15 @@ static MimePciHostFunction *add_fn(MimePciCapture *c, uint32_t index, uint16_t d
 
 static void firmware_ecam(MimeVm *vm, MimeBootInfo *boot, uint8_t *ram, uint64_t base0, uint64_t base1)
 {
+    vm->ram = ram;
+    vm->ram_size = 0x200000;
+    vm->boot = boot;
     memset(ram, 0, vm->ram_size);
     memset(boot, 0, sizeof(*boot));
+    boot->ram_base = MIME_RAM_BASE;
+    boot->ram_size = vm->ram_size;
+    boot->rom_phys = MIME_ROM_BASE;
+    boot->rom_size = 0x1000000;
     size_t fw_off = 0x110000;
     boot->firmware_phys = MIME_RAM_BASE + fw_off;
     boot->firmware_size = 0x1000;
@@ -116,7 +123,7 @@ static void firmware_ecam(MimeVm *vm, MimeBootInfo *boot, uint8_t *ram, uint64_t
     fw->magic = MIME_FIRMWARE_MAGIC;
     fw->count = 1;
     uint32_t tables_off = (uint32_t)(sizeof(MimeFirmware) + sizeof(MimeFirmwareTable));
-    fw->tables[0].signature = MCFG;
+    fw->tables[0].signature = MIME_MCFG_SIGNATURE;
     fw->tables[0].offset = tables_off;
     fw->tables[0].length = 44 + 16 * 2;
     uint8_t *t = (uint8_t *)fw + tables_off;
@@ -134,9 +141,11 @@ static void firmware_ecam(MimeVm *vm, MimeBootInfo *boot, uint8_t *ram, uint64_t
     w16(t + 60 + 8, 1);
     t[60 + 10] = 0;
     t[60 + 11] = 255;
-    vm->ram = ram;
-    vm->ram_size = 0x200000;
-    vm->boot = boot;
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < fw->tables[0].length; i++)
+        sum += t[i];
+    t[9] = (uint8_t)-sum;
+    assert(t[9] == 0xe8);
 }
 
 static void test_modern_multisegment(const char *state)
@@ -186,8 +195,20 @@ static void test_modern_multisegment(const char *state)
     assert(mime_pci_io(&vm, PCI_DATA, 4, false, data));
     assert(r32(data) == 0x12348086u);
     mime_pci_destroy(&vm);
-    free(ram);
     puts("PASS modern multi-domain snapshot and multi-segment ECAM");
+
+    MimeFirmware *fw = (MimeFirmware *)(ram + (boot.firmware_phys - boot.ram_base));
+    ((uint8_t *)fw)[fw->tables[0].offset + 9] ^= 1;
+    assert(mime_pci_init(&vm));
+    assert(vm.pci && vm.pci->count == 2 && vm.pci->ecam_count == 0);
+    assert(boot.pci_bus_count == 2);
+    assert(!mime_pci_mmio(&vm, 0xE0000000ull, 4, false, data));
+    assert(mime_pci_io(&vm, PCI_ADDRESS, 4, true, (uint8_t *)&address));
+    assert(mime_pci_io(&vm, PCI_DATA, 4, false, data));
+    assert(r32(data) == 0x12348086u);
+    mime_pci_destroy(&vm);
+    free(ram);
+    puts("PASS corrupt MCFG rejected, CF8 still active");
 }
 
 static void test_legacy_snapshot(const char *state)
@@ -339,15 +360,18 @@ static void test_no_cap_clears_pointer(const char *state)
 
 int main(void)
 {
-    char tmpl[] = "/tmp/mime-b2-pci-XXXXXX";
+    char tmpl[PATH_MAX];
+    const char *tmp = getenv("TMPDIR");
+    int n = snprintf(tmpl, sizeof(tmpl), "%s/mime-b2-pci-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    assert(n > 0 && (size_t)n < sizeof(tmpl));
     assert(mkdtemp(tmpl));
     test_modern_multisegment(tmpl);
     test_legacy_snapshot(tmpl);
     test_standard_caps(tmpl);
     test_no_cap_clears_pointer(tmpl);
-    char command[PATH_MAX + 32];
-    snprintf(command, sizeof(command), "rm -rf '%s'", tmpl);
-    if (system(command) != 0)
+    char snapshot[PATH_MAX + 8];
+    snprintf(snapshot, sizeof(snapshot), "%s/pci.bin", tmpl);
+    if (unlink(snapshot) || rmdir(tmpl))
         fprintf(stderr, "cleanup failed\n");
     puts("b2-pci-host: PASS");
     return 0;

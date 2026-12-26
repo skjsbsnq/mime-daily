@@ -311,8 +311,12 @@ static int by_kind(const void *a, const void *b)
 }
 
 /* with the device idle, destroys objects the process left alive before destroying the device. */
-static void destroy_leftovers(MvkConnection *c)
+static bool destroy_leftovers(MvkConnection *c)
 {
+#ifdef __linux__
+    if (c->vram_types && !mvk_vram_disable(c))
+        return false;
+#endif
     pthread_mutex_lock(&c->live_lock);
     size_t n = 0;
     for (size_t i = 0; i < c->live_size; i++)
@@ -325,6 +329,7 @@ static void destroy_leftovers(MvkConnection *c)
     c->live = nullptr;
     c->live_size = c->live_used = 0;
     pthread_mutex_unlock(&c->live_lock);
+    return true;
 }
 
 /* command pool ownership prevents concurrent recording through the same pool. */
@@ -1171,7 +1176,108 @@ static uint32_t importable_types(MvkConnection *c, VkPhysicalDevice physical)
     return bits;
 }
 
-/* binds the guest's ids to the physical devices; replies with their count and importable memory types. */
+#ifdef __linux__
+static const char *const placed_extensions[] = {
+    VK_KHR_MAP_MEMORY_2_EXTENSION_NAME, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME,
+};
+
+static bool placed_supported(const VkExtensionProperties *list, uint32_t count)
+{
+    for (size_t i = 0; i < sizeof(placed_extensions) / sizeof(*placed_extensions); i++)
+        if (!host_has(list, count, placed_extensions[i]))
+            return false;
+    return true;
+}
+
+/* Probing the instance dispatch alone can give a loader trampoline even for
+ * an unsupported device. Enable both extensions on a temporary device and
+ * check the actual map and unmap, independently of the guest-RAM import cache. */
+static uint32_t probe_vram_types(MvkConnection *c, VkPhysicalDevice physical, uint32_t importable)
+{
+    if (!c->vm)
+        return 0;
+    pthread_mutex_lock(&c->vm->window_lock);
+    bool split = mime_window_file_size(c->vm) == MIME_WINDOW_VRAM - MIME_WINDOW_BASE;
+    pthread_mutex_unlock(&c->vm->window_lock);
+    if (!split || !c->gipa || !c->fn.vkGetPhysicalDeviceFeatures2 ||
+        !c->fn.vkGetPhysicalDeviceProperties2 || !c->fn.vkGetPhysicalDeviceMemoryProperties ||
+        !c->fn.vkEnumerateDeviceExtensionProperties || !c->fn.vkCreateDevice || !c->fn.vkDestroyDevice)
+        return 0;
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)c->gipa(c->instance, "vkGetDeviceProcAddr");
+    uint32_t count = 0;
+    if (!gdpa || c->fn.vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr) != VK_SUCCESS || !count)
+        return 0;
+    VkExtensionProperties *list = calloc(count, sizeof(*list));
+    bool supported = list && c->fn.vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, list) == VK_SUCCESS &&
+                     placed_supported(list, count);
+    free(list);
+    if (!supported)
+        return 0;
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &placed};
+    c->fn.vkGetPhysicalDeviceFeatures2(physical, &features);
+    VkPhysicalDeviceMapMemoryPlacedPropertiesEXT limits = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+    c->fn.vkGetPhysicalDeviceProperties2(physical, &props);
+    if (!placed.memoryMapPlaced || !placed.memoryUnmapReserve || !limits.minPlacedMemoryMapAlignment ||
+        MIME_WINDOW_ALIGN % limits.minPlacedMemoryMapAlignment != 0 ||
+        props.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        return 0;
+
+    /* Exclude the small host-visible aperture of a non-ReBAR device. */
+    VkPhysicalDeviceMemoryProperties memory;
+    c->fn.vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+    VkDeviceSize largest = 0;
+    for (uint32_t i = 0; i < memory.memoryHeapCount; i++)
+        if ((memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && memory.memoryHeaps[i].size > largest)
+            largest = memory.memoryHeaps[i].size;
+    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t types = 0;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
+        const VkMemoryHeap *heap = &memory.memoryHeaps[memory.memoryTypes[i].heapIndex];
+        if (!(importable & (1u << i)) && memory.memoryTypes[i].propertyFlags == wanted &&
+            (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && largest && heap->size == largest)
+            types |= 1u << i;
+    }
+    if (!types)
+        return 0;
+
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &priority};
+    placed.memoryMapRangePlaced = VK_FALSE;
+    VkDeviceCreateInfo info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &placed, 0, 1, &queue, 0, nullptr,
+                               2, placed_extensions, nullptr};
+    VkDevice device;
+    if (c->fn.vkCreateDevice(physical, &info, nullptr, &device) != VK_SUCCESS)
+        return 0;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
+        if ((types & (1u << i)) && !mvk_vram_probe(device, gdpa, i)) {
+            types = 0;
+            break;
+        }
+    }
+    PFN_vkDestroyDevice destroy = (PFN_vkDestroyDevice)gdpa(device, "vkDestroyDevice");
+    if (!destroy) {
+        destroy = c->fn.vkDestroyDevice;
+        types = 0;
+    }
+    destroy(device, nullptr);
+    return types;
+}
+
+static uint32_t device_vram_types(MvkConnection *c, VkPhysicalDevice physical)
+{
+    for (uint32_t i = 0; i < MAX_PHYSICAL_DEVICES; i++)
+        if (c->vram_caps[i].physical == physical)
+            return c->vram_caps[i].types;
+    return 0;
+}
+#endif
+
+/* The original import masks and boot indices precede the placed-memory masks. */
 static uint32_t gpu_list(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, MimeBootGpu *gpus,
                          VkPhysicalDevice *physical, uint32_t max);
 static bool boot_gpu_matches(MvkConnection *c, uint32_t index, const MimeBootGpu *live);
@@ -1197,8 +1303,11 @@ static void physical_devices(MvkCall *call)
         bind(c, ids[i], (uint64_t)(uintptr_t)devices[i]);
     mvk_put_u32(e, (uint32_t)(result < 0 ? result : VK_SUCCESS));
     mvk_put_u32(e, count);
-    for (uint32_t i = 0; i < count; i++)
-        mvk_put_u32(e, importable_types(c, devices[i]));
+    uint32_t importable[MAX_PHYSICAL_DEVICES];
+    for (uint32_t i = 0; i < count; i++) {
+        importable[i] = importable_types(c, devices[i]);
+        mvk_put_u32(e, importable[i]);
+    }
     if (count) {
         MimeBootGpu gpus[MIME_BOOT_GPUS];
         VkPhysicalDevice physical[MIME_BOOT_GPUS];
@@ -1209,6 +1318,18 @@ static void physical_devices(MvkCall *call)
                 index++;
             mvk_put_u32(e, index < boot ? index : UINT32_MAX);
         }
+    }
+#ifdef __linux__
+    memset(c->vram_caps, 0, sizeof(c->vram_caps));
+#endif
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t types = 0;
+#ifdef __linux__
+        types = probe_vram_types(c, devices[i], importable[i]);
+        c->vram_caps[i].physical = devices[i];
+        c->vram_caps[i].types = types;
+#endif
+        mvk_put_u32(e, types);
     }
     mvk_reply_end(call);
 }
@@ -1391,6 +1512,32 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
                 info.pNext = &pageable;
             }
         }
+#ifdef __linux__
+        uint32_t vram_types = device_vram_types(c, physical);
+        VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+        if (vram_types && !placed_supported(list, count))
+            vram_types = 0;
+        if (vram_types) {
+            for (size_t i = 0; i < sizeof(placed_extensions) / sizeof(*placed_extensions); i++) {
+                bool found = false;
+                for (uint32_t j = 0; j < n; j++)
+                    found |= !strcmp(names[j], placed_extensions[i]);
+                if (!found)
+                    names[n++] = placed_extensions[i];
+            }
+            VkBaseOutStructure *s = (VkBaseOutStructure *)info.pNext;
+            while (s && s->sType != placed.sType)
+                s = s->pNext;
+            VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *p = (VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *)s;
+            if (!p) {
+                placed.pNext = (void *)info.pNext;
+                info.pNext = p = &placed;
+            }
+            p->memoryMapPlaced = VK_TRUE;
+            p->memoryUnmapReserve = VK_TRUE;
+        }
+#endif
         bool timeline_extension = host_has(list, count, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
         bool gpl_supported = host_has(list, count, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                              host_has(list, count, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
@@ -1510,6 +1657,10 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
                 }
                 c->fn.vkCreateBuffer = mime_import_buffer_create;
             }
+#ifdef __linux__
+            if (vram_types)
+                mvk_vram_enable(c, vram_types);
+#endif
             mvk_share_device_created(c);
             if (video)
                 mvk_video_device_created(c, gdpa, unified, independent, video_codecs);
@@ -2121,7 +2272,13 @@ static void create_device(MvkCall *call)
         uint64_t hint = presentation_device_hint(c, d, &info, queues);
         /* The expanded request never reuses a single-queue spare and is not
          * learned or persisted by the spare-device cache. */
-        bool known = !hint && !g_no_spare && device_request(&key, d, queues);
+        bool allow_spare = !hint && !g_no_spare;
+#ifdef __linux__
+        /* A prewarmed device was created without the connection's placed-memory probe. */
+        if (device_vram_types(c, physical))
+            allow_spare = false;
+#endif
+        bool known = allow_spare && device_request(&key, d, queues);
         uint64_t began = mime_now_ns();
         MvkConnection *spare = known && hi ? spare_take(hi, &key, physical, queues) : nullptr;
         if (spare) {
@@ -2139,6 +2296,10 @@ static void create_device(MvkCall *call)
         request_free(&key);
     }
     mvk_put_u32(e, (uint32_t)result);
+#ifdef __linux__
+    if (result == VK_SUCCESS && device_vram_types(c, physical))
+        mvk_put_u32(e, c->vram_types);
+#endif
     mvk_reply_end(call);
 }
 
@@ -2156,7 +2317,10 @@ static void destroy_device(MvkCall *call)
     MvkDeviceLeave(&idle);
     mvk_d12pipe_close(c);
     mvk_video_close(c);
-    destroy_leftovers(c);
+    if (!destroy_leftovers(c)) {
+        __atomic_store_n(&c->header->lost, 1, __ATOMIC_RELEASE);
+        return;
+    }
     shader_cache_close(c);
     mvk_budget_forget(c->device);
     mime_import_buffer_forget(c->device);
@@ -2232,7 +2396,7 @@ static void prefault(void *host, uint64_t span)
 
 void mvk_prefault(void *host, uint64_t span) { prefault(host, span); }
 
-/* mapped guest memory is contiguous guest RAM imported by the host; other allocations belong to the driver. */
+/* A placed range must never pass through the guest RAM import path. */
 static void allocate_memory(MvkCall *call)
 {
     MvkConnection *c = call->conn;
@@ -2247,6 +2411,22 @@ static void allocate_memory(MvkCall *call)
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImportMemoryHostPointerInfoEXT import = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     if (!d->error && c->device) {
+#ifdef __linux__
+        if (pa >= MIME_WINDOW_VRAM) {
+            if (info.memoryTypeIndex < 32 && (c->vram_types & (1u << info.memoryTypeIndex)) &&
+                info.allocationSize && info.allocationSize <= span && span <= MIME_WINDOW_VRAM_SIZE &&
+                span == MIME_ALIGN_UP(info.allocationSize, MIME_WINDOW_ALIGN) &&
+                pa <= MIME_WINDOW_VRAM + MIME_WINDOW_VRAM_SIZE - span) {
+                uint64_t requested = info.allocationSize;
+                info.allocationSize = span;
+                result = c->fn.vkAllocateMemory(c->device, &info, nullptr, &memory);
+                if (result == VK_SUCCESS && !mvk_vram_place(c, pa, requested, memory)) {
+                    c->fn.vkFreeMemory(c->device, memory, nullptr);
+                    result = VK_ERROR_MEMORY_MAP_FAILED;
+                }
+            }
+        } else
+#endif
         if (pa) {
             void *host = mime_vm_phys(c->vm, pa, span);
             if (host && c->host_import && span % c->import_alignment == 0 && span >= info.allocationSize) {
@@ -2280,6 +2460,12 @@ static void free_memory(MvkCall *call)
     uint64_t id = mvk_get_u64(&call->in);
     VkDeviceMemory memory = (VkDeviceMemory)lookup(c, id);
     if (memory && c->device) {
+#ifdef __linux__
+        if (c->vram_types && !mvk_vram_unplace(c, memory)) {
+            __atomic_store_n(&c->header->lost, 1, __ATOMIC_RELEASE);
+            return;
+        }
+#endif
         c->fn.vkFreeMemory(c->device, memory, nullptr);
         mvk_forget(c, (uint64_t)memory);
     }
@@ -3266,8 +3452,7 @@ static void write_descriptors(MvkCall *call)
     uint64_t pa = mvk_get_u64(d);
     bool sampler = mvk_get_u32(d) != 0;
     uint32_t n = mvk_get_u32(d);
-    (void)pa;
-    if (n > MVK_DESCRIPTOR_BATCH) {
+    if (n > MVK_DESCRIPTOR_BATCH || (pa && !n)) {
         mvk_malformed(call, "descriptor writes");
         return;
     }
@@ -3277,7 +3462,7 @@ static void write_descriptors(MvkCall *call)
     uint8_t *bytes = mvk_alloc(d, (size_t)n * MVK_DESCRIPTOR_BYTES);
     for (uint32_t i = 0; i < n && !d->error; i++) {
         uint64_t size = mvk_get_u64(d);
-        if (size > MVK_DESCRIPTOR_BYTES) {
+        if (size > MVK_DESCRIPTOR_BYTES || (pa && !size)) {
             d->error = 1;
             break;
         }
@@ -3298,9 +3483,24 @@ static void write_descriptors(MvkCall *call)
         mvk_malformed(call, "descriptor writes");
         return;
     }
+    if (pa && result == VK_SUCCESS) {
+#ifdef __linux__
+        /* Compact the driver's aligned output slots, then validate and commit
+         * the entire contiguous batch under one window lock. */
+        size_t total = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            memmove(bytes + total, out[i].address, out[i].size);
+            total += out[i].size;
+        }
+        if (!call->conn->vram_types || !mvk_vram_write(call->conn, pa, bytes, total))
+            result = VK_ERROR_MEMORY_MAP_FAILED;
+#else
+        result = VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
+    }
     MvkEncoder *e = mvk_reply_begin(call);
     mvk_put_u32(e, (uint32_t)result);
-    if (result == VK_SUCCESS)
+    if (!pa && result == VK_SUCCESS)
         for (uint32_t i = 0; i < n; i++)
             mvk_put_bytes(e, out[i].address, out[i].size);
     mvk_reply_end(call);
@@ -4090,9 +4290,8 @@ static void create_pipelines_aside(MvkCall *call)
     MvkJob *job = calloc(1, sizeof(*job));
     uint8_t *memory = job ? malloc(size + arena) : nullptr;
     if (!memory) {
-        free(job);
         mvk_check(call, VK_ERROR_OUT_OF_HOST_MEMORY, mvk_generated_names[op]);
-        return;
+        goto reject;
     }
     memcpy(memory, call->in.start, size);
     MvkDecoder d = {memory, memory, memory + size, 0, c, memory + size, 0, arena};
@@ -4123,17 +4322,13 @@ static void create_pipelines_aside(MvkCall *call)
     job->pipelines = mvk_alloc(&d, sizeof(VkPipeline) * job->count);
     for (uint32_t i = 0; job->ids && i < job->count; i++)
         job->ids[i] = mvk_get_u64(&d);
-    if (d.error || !job->infos || !job->ids || !job->pipelines) {
+    if (d.error || !job->device || !job->count || !job->infos || !job->ids || !job->pipelines) {
         mvk_malformed(call, mvk_generated_names[op]);
-        free(memory);
-        free(job);
-        return;
+        goto reject;
     }
     if (shaders ? !c->fn.vkCreateShadersEXT : graphics ? !c->fn.vkCreateGraphicsPipelines : !c->fn.vkCreateComputePipelines) {
         mvk_unsupported(call, mvk_generated_names[op]);
-        free(memory);
-        free(job);
-        return;
+        goto reject;
     }
     if (c->shader_cache && shaders && job->count == 1)
         job->cached_shader = shader_cache_key(c->shader_cache, job->infos, job->shader_key);
@@ -4142,6 +4337,18 @@ static void create_pipelines_aside(MvkCall *call)
         table_set(c, job->ids[i], 0);
     add_job(c, job, call->header.serial);
     pool_push(job);
+    return;
+
+reject:
+    /* No worker will publish this failure. Do it before connection_main
+     * can advance done past the rejected graphics creation. */
+    if (graphics) {
+        pthread_mutex_lock(&c->job_lock);
+        record_build_failure(c->header, call->header.serial);
+        pthread_mutex_unlock(&c->job_lock);
+    }
+    free(memory);
+    free(job);
 }
 
 static void get_d12_stage(MvkDecoder *d, MvkD12HostStage *s)
@@ -6430,30 +6637,37 @@ static void run_stream_part(MvkCall *outer, VkCommandBuffer buffer, const uint8_
         }
         case MVK_OP_vkCmdBindShadersEXT: {
             uint32_t scount = mvk_get_u32(&call.in);
-            if (__builtin_expect(scount <= 8u, 1)) {
-                VkShaderStageFlagBits stages[8];
-                VkShaderEXT shaders[8];
-                const VkShaderStageFlagBits *pstages = nullptr;
-                const VkShaderEXT *pshaders = nullptr;
-                if (mvk_get_u32(&call.in)) {
-                    mvk_get_bytes(&call.in, stages, (size_t)scount * sizeof(VkShaderStageFlagBits));
-                    pstages = stages;
-                }
-                if (mvk_get_u32(&call.in)) {
-                    for (uint32_t i = 0; i < scount; i++)
-                        shaders[i] = (VkShaderEXT)mvk_get_handle(&call.in, 0);
-                    pshaders = shaders;
-                }
-                if (__builtin_expect(!call.in.error, 1)) {
-                    if (__builtin_expect(fn->vkCmdBindShadersEXT != nullptr, 1))
-                        fn->vkCmdBindShadersEXT(buffer, scount, pstages, pshaders);
-                    else
-                        mvk_unsupported(&call, "vkCmdBindShadersEXT");
-                }
+            VkShaderStageFlagBits local_stages[8], *stages = local_stages;
+            VkShaderEXT local_shaders[8], *shaders = local_shaders;
+            if (__builtin_expect(scount > 8u, 0)) {
+                stages = mvk_alloc(&call.in, (size_t)scount * sizeof(*stages));
+                shaders = mvk_alloc(&call.in, (size_t)scount * sizeof(*shaders));
+                if (call.in.error)
+                    break;
+            }
+            if (mvk_get_u32(&call.in))
+                mvk_get_bytes(&call.in, stages, (size_t)scount * sizeof(*stages));
+            else
+                stages = nullptr;
+            if (mvk_get_u32(&call.in)) {
+                for (uint32_t i = 0; i < scount; i++)
+                    shaders[i] = (VkShaderEXT)mvk_get_handle(&call.in, 0);
             } else {
-                call.in.p = cmd_start;
-                call.in.error = 0;
-                mvk_generated_commands[h.op](&call);
+                shaders = nullptr;
+            }
+            if (__builtin_expect(!call.in.error && stages, 1)) {
+                if (__builtin_expect(fn->vkCmdBindShadersEXT != nullptr, 1)) {
+                    fn->vkCmdBindShadersEXT(buffer, scount, stages, shaders);
+                    /* An unbind or a compute-only bind cannot recover graphics draws. */
+                    if (bad_gfx && shaders) {
+                        for (uint32_t i = 0; i < scount; i++)
+                            if (shaders[i] && (stages[i] & (VK_SHADER_STAGE_ALL_GRAPHICS |
+                                                           VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)))
+                                bad_gfx = false;
+                    }
+                } else {
+                    mvk_unsupported(&call, "vkCmdBindShadersEXT");
+                }
             }
             break;
         }
@@ -6761,6 +6975,8 @@ static void *connection_main(void *arg)
             call.in = (MvkDecoder){c->call + sizeof(header), c->call + sizeof(header), c->call + header.size, 0, c,
                                    c->arena, 0, ARENA_SIZE};
             run_call(&call);
+            if (__atomic_load_n(&h->lost, __ATOMIC_ACQUIRE))
+                break;
             trim_arena_tail(c->arena, call.in.arena_used);
             burst_calls++;
             last_serial = header.serial;
@@ -7025,7 +7241,10 @@ void mime_vk_close(uint64_t index)
         MvkDeviceLeave(&idle);
         mvk_d12pipe_close(c);
         mvk_video_close(c);
-        destroy_leftovers(c);
+        /* Quarantine keeps this closing connection, its driver and the
+         * backing alive. The VM has already been asked to stop. */
+        if (!destroy_leftovers(c))
+            return;
         mime_gpu_teardown_enter();
         mvk_budget_forget(c->device);
         mime_import_buffer_forget(c->device);
@@ -7034,6 +7253,9 @@ void mime_vk_close(uint64_t index)
         MvkDeviceLeave(&destroy);
         mime_gpu_teardown_leave();
     }
+#ifdef __linux__
+    mvk_vram_close(c);
+#endif
     free(c->live);
     if (c->host_instance)
         instance_release(c->host_instance);

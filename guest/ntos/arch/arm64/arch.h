@@ -161,6 +161,8 @@ typedef struct _KJUMP_BUFFER {
 #define MM_SWPTE_PROT_SHIFT 4
 #define MM_SWPTE_PROT_MASK (0x7FFull << MM_SWPTE_PROT_SHIFT)
 
+#define MI_PTE_SET_WRITE_COMBINE(p) (((p) & ~MM_PTE_ATTR(7)) | MM_PTE_UNCACHED)
+#define MI_PTE_CLEAR_WRITE_COMBINE(p) ((p) & ~MM_PTE_ATTR(7))
 #define MI_PTE_SET_RO(p) ((p) | MM_PTE_AP_RO)
 #define MI_PTE_SET_RW(p) ((p) & ~MM_PTE_AP_RO)
 #define MI_PTE_IS_RO(p) (((p) & MM_PTE_AP_RO) != 0)

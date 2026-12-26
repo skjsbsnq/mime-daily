@@ -93,6 +93,8 @@
     X(vkUpdateDescriptorSets)                                                                                          \
     X(vkCreateShadersEXT)                                                                                              \
     X(vkDestroyShaderEXT)                                                                                              \
+    X(vkCreateGraphicsPipelines)                                                                                       \
+    X(vkDestroyPipeline)                                                                                               \
     X(vkCreateQueryPool)                                                                                               \
     X(vkDestroyQueryPool)                                                                                              \
     X(vkGetQueryPoolResults)                                                                                           \
@@ -118,6 +120,7 @@
     X(vkCmdUpdateBuffer)                                                                                               \
     X(vkCmdFillBuffer)                                                                                                 \
     X(vkCmdBindShadersEXT)                                                                                             \
+    X(vkCmdBindPipeline)                                                                                               \
     X(vkCmdBindDescriptorSets)                                                                                         \
     X(vkCmdPushDescriptorSetKHR)                                                                                       \
     X(vkCmdBindVertexBuffers2)                                                                                         \
@@ -206,6 +209,8 @@ typedef struct D3dVk {
     PFN_vkMxShareImportMemory vkMxShareImportMemory;
     PFN_vkMxShareExportSemaphore vkMxShareExportSemaphore;
     PFN_vkMxShareImportSemaphore vkMxShareImportSemaphore;
+    PFN_vkMxBuildSerial vkMxBuildSerial;
+    PFN_vkMxBuildStatus vkMxBuildStatus;
     PFN_vkWaitSemaphores wait_present_serial;
 } D3dVk;
 
@@ -236,6 +241,7 @@ typedef enum D3dMemoryKind {
     D3D_MEMORY_DEVICE,   /* gpu memory, not mapped. */
     D3D_MEMORY_UPLOAD,   /* guest ram the cpu writes and the gpu reads. */
     D3D_MEMORY_READBACK, /* guest ram the gpu writes and the cpu reads, cached. */
+    D3D_MEMORY_LOCAL,    /* device-local host-visible memory when explicitly enabled. */
     D3D_MEMORY_KINDS
 } D3dMemoryKind;
 
@@ -261,6 +267,19 @@ typedef struct D3dView D3dView;
 typedef struct D3dSwapChain D3dSwapChain;
 typedef struct D3dSwapchainView D3dSwapchainView;
 #define D3D_SWAPCHAIN_IMAGES 8
+
+typedef struct D3dShaderCode {
+    LONG refs;
+    SIZE_T length;
+    BYTE bytes[];
+} D3dShaderCode;
+
+typedef struct D3dPipeline D3dPipeline;
+typedef struct D3dPassFormats {
+    VkFormat colors[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    VkFormat depth, stencil;
+    UINT color_count, pad;
+} D3dPassFormats;
 
 /* the direct3d 10 interface an object also answers to, see d3d10_objects.c. */
 typedef struct D3d10Iface {
@@ -338,6 +357,9 @@ struct D3dResource {
         VkBuffer buffer;
         VkDeviceSize offset;
         BYTE *mapped;
+        /* CPU-owned bytes used to preserve untouched ranges across local-memory renames. */
+        BYTE *shadow;
+        BOOL gpu_written;
         /* changes with each rename, so contexts rebind. */
         UINT version;
         /* ranges left behind by renames, for reuse. */
@@ -577,12 +599,27 @@ typedef struct D3dShader {
     void *dual_source;
     SIZE_T dual_source_length;
     VkShaderEXT dual;
+    /* Retained bytecode and pipeline membership for optional background linking. */
+    D3dShaderCode *code;
+    UINT64 id;
+    D3dPipeline **pipelines;
+    UINT pipeline_count, pipeline_capacity;
+    BOOL second_output;
     D3d10Iface d3d10;
 } D3dShader;
 
 VkShaderEXT D3dShaderVariant(D3dShader *shader, UINT primitive);
 VkShaderEXT D3dShaderFeeding(D3dShader *shader, VkShaderStageFlagBits next);
 VkShaderEXT D3dShaderDual(D3dShader *shader);
+extern const VkShaderStageFlagBits D3dStageBits[D3D_STAGES];
+void D3dShaderCodeRelease(D3dShaderCode *code);
+int D3dShaderCompile(D3dDevice *device, const D3dShaderCode *code, BOOL dual, DxbcShaderInfo *info);
+VkPipeline D3dPipelineFor(D3dContext *context, BOOL dual, BOOL *waiting);
+void D3dPipelinesForget(D3dShader *shader);
+void D3dPipelinesCollect(D3dDevice *device);
+void D3dPipelinesDrain(D3dDevice *device);
+void D3dPipelinesDestroy(D3dDevice *device);
+BOOL D3dPipelineSupported(const MIME_DXGI_VULKAN *v, const MimeVkProfile *profile);
 
 /* per stage table of the heap indices the shader reads, laid out as dxbc.h says. */
 typedef struct D3dBindingTable {
@@ -695,6 +732,7 @@ struct D3dDevice {
     BOOL vsync_low_latency;
     BOOL victoria3;
     BOOL map_streaming;
+    BOOL vram_upload;
     BOOL recheck_present_serial;
     MimePrivateData data;
 
@@ -716,6 +754,14 @@ struct D3dDevice {
     /* features the shared device enables for direct3d 12, whose state shader objects need before every draw. */
     BOOL has_vrs, has_conservative, has_mesh;
 
+    BOOL has_pipelines;
+    LONG64 shader_ids;
+    SRWLOCK pipeline_lock;
+    CONDITION_VARIABLE pipeline_idle;
+    D3dPipeline **pipelines;
+    D3dPipeline *pipeline_first, *pipeline_last, *pipeline_retired;
+    BOOL pipeline_worker;
+
     /* all of the process's devices on the adapter share the queue, for context and swap chain submissions alike. */
     SRWLOCK *queue_lock;
     MimeVkShared shared;
@@ -727,8 +773,9 @@ struct D3dDevice {
         UINT64 value;
     } fence_waits[D3D_MAX_FENCE_WAITS];
     UINT fence_wait_count;
-    UINT64 next_serial;
-    volatile UINT64 completed;
+    /* The pipeline worker samples the timeline outside the queue lock, including on i686. */
+    alignas(8) UINT64 next_serial;
+    alignas(8) volatile UINT64 completed;
     /* dynamic buffer renames since the last submission. */
     UINT renames;
 
@@ -762,12 +809,15 @@ struct D3dDevice {
     ULONGLONG blocks_swept;
     BOOL trace_streaming;
     UINT buffer_types[D3D_MEMORY_KINDS];
+    ULONGLONG local_retry;
     UINT buffer_bits; /* the memory types buffers may take. */
     UINT image_type_device;
 
     SRWLOCK ring_lock;
     D3dRingChunk *ring_chunks;
     D3dRingChunk *ring_current;
+    D3dRingChunk *ring_far;
+    UINT ring_local_count;
 
     /* where dynamic constant buffers go when discarded. */
     SRWLOCK cb_lock;
@@ -900,6 +950,9 @@ HRESULT D3dAllocImageShared(D3dDevice *device, VkImage image, UINT64 import_id, 
                             D3dAllocation *out, UINT *type_index);
 void D3dFree(D3dDevice *device, D3dAllocation *alloc);
 BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
+/* Uploads at or above this size may use a dedicated guest-memory ring. */
+#define D3D_FAR_UPLOAD 65536
+BOOL D3dRingAllocFar(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
 BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
                           D3dRingSlice *out);
 /* chunks owned by command lists, made like the ring's and returned to it when the list is done. */
@@ -1053,6 +1106,9 @@ struct D3dContext {
     BOOL compute_bound;
     /* the bound shaders, to avoid redundant binds. */
     VkShaderEXT bound_gs, bound_ps, bound_cs;
+    BOOL pipeline_waiting;
+    BOOL bound_dual;
+    D3dPassFormats pass_formats;
     BOOL xfb_active;
     UINT render_samples;
     UINT render_color_count;
@@ -1224,6 +1280,8 @@ static inline void D3dContextUse(D3dContext *context, D3dResource *resource)
         D3dContextUseList(context, resource);
 }
 BOOL D3dContextRingAlloc(D3dContext *context, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
+BOOL D3dContextUploadAlloc(D3dContext *context, VkDeviceSize size, VkDeviceSize align, BOOL drawing,
+                           D3dRingSlice *out);
 const D3dRingSlice *D3dContextListRange(const D3dContext *context, const D3dResource *resource);
 const D3dRingSlice *D3dContextListDiscard(D3dContext *context, D3dResource *resource);
 /* resource.c always allocates these buffers from coherent upload memory. Test the

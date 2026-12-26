@@ -32,6 +32,7 @@
  */
 #define MIME_WINDOW_BASE 0x4000000000ull
 #define MIME_WINDOW_SIZE 0x4000000000ull
+#define MIME_WINDOW_VRAM_SIZE 0x1000000000ull
 #else
 #define MIME_GIC_BASE 0x08000000ull /* the GIC registers, below RAM. */
 #define MIME_ROM_BASE 0x10000000ull /* the system files, read only, below RAM. */
@@ -42,7 +43,9 @@
  */
 #define MIME_WINDOW_BASE 0x800000000ull
 #define MIME_WINDOW_SIZE 0x800000000ull
+#define MIME_WINDOW_VRAM_SIZE 0x200000000ull
 #endif
+#define MIME_WINDOW_VRAM (MIME_WINDOW_BASE + MIME_WINDOW_SIZE - MIME_WINDOW_VRAM_SIZE)
 #define MIME_WINDOW_ALIGN 0x10000ull
 /* the host's own firmware tables, in the ram the loader keeps free, see MimeFirmware. */
 #define MIME_FIRMWARE_MAX 0xF0000ull
@@ -743,6 +746,8 @@ enum {
     MIME_HC_VK_OPEN = 0x2D,     /* (pa, size) -> connection, see mime/mvk_wire.h */
     MIME_HC_VK_KICK = 0x2E,     /* (connection) new calls while the host is idle */
     MIME_HC_VK_CLOSE = 0x2F,    /* (connection) returns once the host and the GPU no longer use its memory */
+    MIME_HC_VK_RESERVE = 0xA7,  /* (size, connection) -> physical address for placed video memory */
+    MIME_HC_VK_RELEASE = 0xA8,  /* (pa, connection) the guest has dropped its view */
     MIME_HC_GFX_SHARE_FREE = 0x70, /* (id) the last handle of a shared Direct3D resource or fence went: the host drops what it kept of it for other processes */
 
     /* host sockets, failing with MIME_HC_STATUS_NET_ERROR and a winsock error as the value. */

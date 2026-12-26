@@ -23,18 +23,34 @@ static int pick_type(D12Device *device, D12MemoryKind kind, UINT allowed)
                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0},
     };
+    /* Ordinary mapped heaps prefer system memory, including uncached system
+     * readback over cached local memory. Keep a compatible UMA fallback. */
+    int local = -1;
     for (UINT w = 0; w < 3 && wanted[kind][w]; w++)
         for (UINT i = 0; i < device->memory.memoryTypeCount; i++) {
             VkMemoryPropertyFlags flags = device->memory.memoryTypes[i].propertyFlags;
-            /* upload memory is better kept out of video memory the cpu cannot see. */
-            if ((allowed & (1u << i)) && (flags & wanted[kind][w]) == wanted[kind][w])
+            if (!(allowed & (1u << i)) || (flags & wanted[kind][w]) != wanted[kind][w])
+                continue;
+            if (kind == D12_MEMORY_DEVICE || !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
                 return (int)i;
+            if (local < 0)
+                local = (int)i;
         }
     if (kind == D12_MEMORY_DEVICE)
         for (UINT i = 0; i < device->memory.memoryTypeCount; i++)
             if (allowed & (1u << i))
                 return (int)i;
-    return -1;
+    return local;
+}
+
+/* A previous probe may have allowed only local memory. Reconsider that
+ * fallback when choosing an ordinary mapped type for a new allocation. */
+static BOOL use_cached_type(D12Device *device, D12MemoryKind kind, UINT allowed)
+{
+    UINT type = device->buffer_types[kind];
+    return type < device->memory.memoryTypeCount && (allowed & (1u << type)) &&
+           (kind == D12_MEMORY_DEVICE ||
+            !(device->memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
 }
 
 /* a type of the allowed ones in system memory the gpu reaches, one the cpu does not map when there is one. */
@@ -52,6 +68,66 @@ static int system_type(D12Device *device, UINT allowed)
             break;
     }
     return found;
+}
+
+/* Only a separate coherent system type can back the fallback. Keep mandatory choices intact. */
+static int local_upload_type(D12Device *device, UINT allowed, UINT64 size, int *fallback)
+{
+    const VkMemoryPropertyFlags mapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    int system = -1;
+    UINT local = 0;
+    for (UINT i = 0; i < device->memory.memoryTypeCount; i++) {
+        const VkMemoryType *t = &device->memory.memoryTypes[i];
+        const VkMemoryHeap *h = &device->memory.memoryHeaps[t->heapIndex];
+        if (!(allowed & (1u << i)) || (t->propertyFlags & mapped) != mapped)
+            continue;
+        if (h->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            if (t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                local |= 1u << i;
+        } else if (system < 0 && !(t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            system = (int)i;
+    }
+    if (!local || system < 0)
+        return -1;
+
+    /* A cached local type must not bypass an exhausted cap. The host budget can still refuse the allocation. */
+    *fallback = system;
+    for (UINT i = 0; i < device->memory.memoryTypeCount; i++) {
+        if (!(local & (1u << i)))
+            continue;
+        UINT index = device->memory.memoryTypes[i].heapIndex;
+        UINT64 cap = device->memory.memoryHeaps[index].size / 16;
+        volatile UINT64 *used = &device->upload_budget->used[index];
+        UINT64 current = __atomic_load_n(used, __ATOMIC_ACQUIRE);
+        while (current <= cap && size <= cap - current) {
+            if (__atomic_compare_exchange_n(used, &current, current + size, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Mandatory types and fallbacks may also be local, without an upload reservation. */
+static BOOL mapped_system_memory(D12Device *device, D12Heap *heap)
+{
+    const VkMemoryType *t = &device->memory.memoryTypes[heap->type];
+    return heap->mapped && !(t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+           !(device->memory.memoryHeaps[t->heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+}
+
+static BOOL ordinary_upload(D12Device *device, const D3D12_HEAP_PROPERTIES *props, D3D12_HEAP_FLAGS flags)
+{
+    return device->upload_budget && props->Type == D3D12_HEAP_TYPE_UPLOAD &&
+           !(flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER |
+                      D3D12_HEAP_FLAG_HARDWARE_PROTECTED | D3D12_HEAP_FLAG_DENY_BUFFERS));
+}
+
+static BOOL align_u64(UINT64 value, UINT64 alignment, UINT64 *out)
+{
+    if (!alignment || value > UINT64_MAX - (alignment - 1))
+        return FALSE;
+    *out = (value + alignment - 1) & ~(alignment - 1);
+    return TRUE;
 }
 
 /* custom heaps go by their cpu page property. */
@@ -96,7 +172,7 @@ static VkBufferUsageFlags buffer_usage(D12Device *device)
 /* ------------------------------------------------------------------ gpu virtual addresses */
 
 /* heaps with buffers, sorted so an address finds its buffer by bisection. */
-void D12AddressAdd(D12Device *device, D12Heap *heap)
+BOOL D12AddressAdd(D12Device *device, D12Heap *heap)
 {
     AcquireSRWLockExclusive(&device->address_lock);
     if (device->address_count == device->address_capacity) {
@@ -106,7 +182,7 @@ void D12AddressAdd(D12Device *device, D12Heap *heap)
                              : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*list));
         if (!list) {
             ReleaseSRWLockExclusive(&device->address_lock);
-            return;
+            return FALSE;
         }
         device->address_heaps = list;
         device->address_capacity = capacity;
@@ -119,6 +195,7 @@ void D12AddressAdd(D12Device *device, D12Heap *heap)
     device->address_heaps[at] = heap;
     device->address_count++;
     ReleaseSRWLockExclusive(&device->address_lock);
+    return TRUE;
 }
 
 void D12AddressRemove(D12Device *device, D12Heap *heap)
@@ -185,10 +262,15 @@ static void heap_destroy(D12Heap *heap)
         D12AccelerationStructuresForget(device, heap->va, heap->desc.SizeInBytes);
         D12TexelsForget(device, heap->va, heap->desc.SizeInBytes);
         D12AddressRemove(device, heap);
-        D12Defer(device, VK_OBJECT_TYPE_BUFFER, (UINT64)heap->buffer);
     }
-    D12Defer(device, VK_OBJECT_TYPE_BUFFER, (UINT64)heap->zero_buffer);
-    D12Defer(device, VK_OBJECT_TYPE_DEVICE_MEMORY, (UINT64)heap->memory);
+    if (heap->upload) {
+        /* Charged heaps always have a mapped buffer and never need a zero buffer. */
+        D12DeferCharged(device, heap->upload);
+    } else {
+        D12Defer(device, VK_OBJECT_TYPE_BUFFER, (UINT64)heap->buffer);
+        D12Defer(device, VK_OBJECT_TYPE_BUFFER, (UINT64)heap->zero_buffer);
+        D12Defer(device, VK_OBJECT_TYPE_DEVICE_MEMORY, (UINT64)heap->memory);
+    }
     HeapFree(GetProcessHeap(), 0, heap->free);
 }
 
@@ -273,60 +355,142 @@ static const struct ID3D12Heap1Vtbl g_heap_vtbl = {
  * system memory, where the gpu still reaches it: when demote is set, a device heap the budget refuses goes there, so
  * the program gets its memory and the driver keeps the room it needs.
  */
-static HRESULT heap_init(D12Device *device, D12Heap *heap, D12MemoryKind kind, int type, UINT allowed, BOOL demote)
+/* vulkan-1 rounds host-visible spans to 64 KiB before narrowing to SIZE_T. */
+static BOOL fits_mapping(UINT64 size)
+{
+    return size <= ((UINT64)(SIZE_T)-1 & ~0xffffull);
+}
+
+/* Use fresh allocation arguments on each attempt. Failed Vulkan outputs never become owned handles. */
+static HRESULT try_heap_memory(D12Device *device, D12Heap *heap, UINT type, BOOL demote, UINT allowed)
 {
     D12Vk *vk = &device->vk;
-    heap->kind = kind;
-    if (type < 0) {
-        VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        info.size = heap->desc.SizeInBytes;
-        info.usage = buffer_usage(device);
-        VkBuffer probe;
-        if (vk->vkCreateBuffer(vk->device, &info, nullptr, &probe) != VK_SUCCESS)
-            return E_OUTOFMEMORY;
-        VkMemoryRequirements req;
-        vk->vkGetBufferMemoryRequirements(vk->device, probe, &req);
-        vk->vkDestroyBuffer(vk->device, probe, nullptr);
-        allowed &= req.memoryTypeBits;
-        type = device->buffer_types[kind] != ~0u ? (int)device->buffer_types[kind] : pick_type(device, kind, req.memoryTypeBits);
-        if (type < 0)
-            return E_OUTOFMEMORY;
-        device->buffer_types[kind] = type;
-    }
-    heap->type = type;
     VkMemoryAllocateFlagsInfo flags = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
-    alloc.allocationSize = heap->desc.SizeInBytes;
+    alloc.allocationSize = heap->upload ? heap->upload->bytes : heap->desc.SizeInBytes;
     alloc.memoryTypeIndex = type;
-    if (vk->vkAllocateMemory(vk->device, &alloc, nullptr, &heap->memory) != VK_SUCCESS) {
-        int system = demote && kind == D12_MEMORY_DEVICE ? system_type(device, allowed) : -1;
-        alloc.memoryTypeIndex = (UINT)system;
-        if (system < 0 || vk->vkAllocateMemory(vk->device, &alloc, nullptr, &heap->memory) != VK_SUCCESS)
-            return E_OUTOFMEMORY;
-        heap->type = (UINT)system;
-        heap->demoted = TRUE;
+    VkDeviceMemory memory;
+    VkResult result;
+    if ((device->memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+        !fits_mapping(alloc.allocationSize))
+        result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    else
+        result = vk->vkAllocateMemory(vk->device, &alloc, nullptr, &memory);
+    if (result != VK_SUCCESS) {
+        int system = demote && heap->kind == D12_MEMORY_DEVICE ? system_type(device, allowed) : -1;
+        if (system < 0)
+            return D12VkError(result);
+        HRESULT hr = try_heap_memory(device, heap, (UINT)system, FALSE, allowed);
+        heap->demoted = SUCCEEDED(hr);
+        return hr;
     }
-    if (kind != D12_MEMORY_DEVICE &&
-        vk->vkMapMemory(vk->device, heap->memory, 0, VK_WHOLE_SIZE, 0, (void **)&heap->mapped) != VK_SUCCESS)
-        return E_OUTOFMEMORY;
+
+    void *mapped = nullptr;
+    if (heap->kind != D12_MEMORY_DEVICE) {
+        result = vk->vkMapMemory(vk->device, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+        if (result != VK_SUCCESS || !mapped) {
+            vk->vkFreeMemory(vk->device, memory, nullptr);
+            return result == VK_ERROR_DEVICE_LOST ? DXGI_ERROR_DEVICE_REMOVED : E_OUTOFMEMORY;
+        }
+    }
+
+    VkBuffer buffer = VK_NULL_HANDLE;
     if (!(heap->desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS)) {
         VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = heap->desc.SizeInBytes;
         info.usage = buffer_usage(device);
-        if (vk->vkCreateBuffer(vk->device, &info, nullptr, &heap->buffer) != VK_SUCCESS)
-            return E_OUTOFMEMORY;
-        vk->vkBindBufferMemory(vk->device, heap->buffer, heap->memory, 0);
+        result = vk->vkCreateBuffer(vk->device, &info, nullptr, &buffer);
+        if (result != VK_SUCCESS) {
+            vk->vkFreeMemory(vk->device, memory, nullptr);
+            return D12VkError(result);
+        }
+        result = vk->vkBindBufferMemory(vk->device, buffer, memory, 0);
+        if (result != VK_SUCCESS) {
+            vk->vkDestroyBuffer(vk->device, buffer, nullptr);
+            vk->vkFreeMemory(vk->device, memory, nullptr);
+            return D12VkError(result);
+        }
         VkBufferDeviceAddressInfo address = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-        address.buffer = heap->buffer;
+        address.buffer = buffer;
         heap->va = vk->vkGetBufferDeviceAddress(vk->device, &address);
-        D12AddressAdd(device, heap);
+    }
+    heap->type = type;
+    heap->memory = memory;
+    heap->mapped = mapped;
+    heap->buffer = buffer;
+    /* Registration is the last fallible operation. No init commands can reference a failed attempt. */
+    if (buffer && (!heap->va || !D12AddressAdd(device, heap))) {
+        vk->vkDestroyBuffer(vk->device, buffer, nullptr);
+        vk->vkFreeMemory(vk->device, memory, nullptr); /* implicitly unmaps */
+        heap->memory = VK_NULL_HANDLE;
+        heap->buffer = VK_NULL_HANDLE;
+        heap->mapped = nullptr;
+        heap->va = 0;
+        return E_OUTOFMEMORY;
     }
     return S_OK;
 }
 
+static HRESULT heap_init(D12Device *device, D12Heap *heap, D12MemoryKind kind, int type, UINT allowed, BOOL demote,
+                         BOOL allow_local_upload)
+{
+    D12Vk *vk = &device->vk;
+    heap->kind = kind;
+    heap->upload_policy = allow_local_upload && kind == D12_MEMORY_UPLOAD &&
+                          !(heap->desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS);
+    UINT64 span = 0;
+    if (kind != D12_MEMORY_DEVICE &&
+        (!align_u64(heap->desc.SizeInBytes, 65536, &span) || span > (SIZE_T)-1))
+        return E_OUTOFMEMORY;
+
+    if (type < 0 || heap->upload_policy) {
+        VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = heap->desc.SizeInBytes;
+        info.usage = buffer_usage(device);
+        VkBuffer probe;
+        VkResult result = vk->vkCreateBuffer(vk->device, &info, nullptr, &probe);
+        if (result != VK_SUCCESS)
+            return D12VkError(result);
+        VkMemoryRequirements req;
+        vk->vkGetBufferMemoryRequirements(vk->device, probe, &req);
+        vk->vkDestroyBuffer(vk->device, probe, nullptr);
+        allowed &= req.memoryTypeBits;
+        if (heap->upload_policy && req.size > heap->desc.SizeInBytes)
+            return E_INVALIDARG;
+        type = use_cached_type(device, kind, allowed) ? (int)device->buffer_types[kind] : pick_type(device, kind, allowed);
+        if (type < 0)
+            return E_OUTOFMEMORY;
+        /* An image-only type or an optional preference must not replace the ordinary buffer choice. */
+        device->buffer_types[kind] = (UINT)type;
+    }
+
+    int fallback = type;
+    int local = heap->upload_policy ? local_upload_type(device, allowed, span, &fallback) : -1;
+    HRESULT first = S_OK;
+    if (local >= 0) {
+        UINT index = device->memory.memoryTypes[local].heapIndex;
+        heap->upload = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*heap->upload));
+        if (heap->upload) {
+            heap->upload->heap_index = index;
+            heap->upload->bytes = span;
+            first = try_heap_memory(device, heap, (UINT)local, FALSE, allowed);
+            if (SUCCEEDED(first)) {
+                heap->upload->memory = heap->memory;
+                heap->upload->buffer = heap->buffer;
+                return first;
+            }
+            HeapFree(GetProcessHeap(), 0, heap->upload);
+            heap->upload = nullptr;
+        }
+        __atomic_sub_fetch(&device->upload_budget->used[index], span, __ATOMIC_ACQ_REL);
+    }
+    HRESULT hr = try_heap_memory(device, heap, (UINT)fallback, demote, allowed);
+    return FAILED(hr) && first == DXGI_ERROR_DEVICE_REMOVED ? first : hr;
+}
+
 static HRESULT heap_create(D12Device *device, const D3D12_HEAP_DESC *desc, BOOL internal, int type, UINT allowed,
-                           BOOL demote, D12Heap **out)
+                           BOOL demote, BOOL allow_local_upload, D12Heap **out)
 {
     D12Heap *heap = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*heap));
     if (!heap)
@@ -342,7 +506,8 @@ static HRESULT heap_create(D12Device *device, const D3D12_HEAP_DESC *desc, BOOL 
         heap->desc.Properties.CreationNodeMask = 1;
     if (!heap->desc.Properties.VisibleNodeMask)
         heap->desc.Properties.VisibleNodeMask = 1;
-    HRESULT hr = heap_init(device, heap, D12HeapKind(device, &desc->Properties), type, allowed, demote);
+    HRESULT hr = heap_init(device, heap, D12HeapKind(device, &desc->Properties), type, allowed, demote,
+                           allow_local_upload);
     if (FAILED(hr)) {
         heap_destroy(heap);
         HeapFree(GetProcessHeap(), 0, heap);
@@ -356,14 +521,17 @@ static HRESULT heap_create(D12Device *device, const D3D12_HEAP_DESC *desc, BOOL 
 
 /*
  * a new heap starts zeroed, and windows' drivers clear it even when the program says it need not be: programs read
- * what they never wrote there, and memory the driver hands out again holds what was there before. memory the cpu
- * maps is new pages already, the rest is cleared by the device's own commands before any queue uses the heap.
+ * what they never wrote there, and memory the driver hands out again holds what was there before. only mapped
+ * system pages start zeroed. the device clears unmapped memory before any queue uses the heap.
  */
 static void zero_heap(D12Device *device, D12Heap *heap)
 {
     D12Vk *vk = &device->vk;
-    if (heap->mapped)
+    if (heap->mapped) {
+        if (!mapped_system_memory(device, heap))
+            memset(heap->mapped, 0, (SIZE_T)heap->desc.SizeInBytes);
         return;
+    }
     VkBuffer buffer = heap->buffer;
     if (!buffer) {
         VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -393,7 +561,10 @@ HRESULT D12CreateHeap(D12Device *device, const D3D12_HEAP_DESC *desc, D12Heap **
     if (desc->Properties.Type == D3D12_HEAP_TYPE_CUSTOM &&
         desc->Properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN)
         return E_INVALIDARG;
-    HRESULT hr = heap_create(device, desc, FALSE, -1, ~0u, TRUE, out);
+    BOOL allow_local_upload = ordinary_upload(device, &desc->Properties, desc->Flags);
+    AcquireSRWLockExclusive(&device->memory_lock);
+    HRESULT hr = heap_create(device, desc, FALSE, -1, ~0u, TRUE, allow_local_upload, out);
+    ReleaseSRWLockExclusive(&device->memory_lock);
     if (SUCCEEDED(hr))
         zero_heap(device, *out);
     return hr;
@@ -438,12 +609,17 @@ static BOOL add_free(D12Heap *heap, UINT64 offset, UINT64 size)
 
 static BOOL take_range(D12Heap *heap, UINT64 size, UINT64 align, UINT64 *out)
 {
+    if (!align || (align & (align - 1)))
+        return FALSE;
     for (UINT i = 0; i < heap->free_count; i++) {
         D12Range r = heap->free[i];
-        UINT64 start = D12_ALIGN(r.offset, align);
-        if (start + size > r.offset + r.size)
+        UINT64 start, end;
+        if (!align_u64(r.offset, align, &start) || r.offset > UINT64_MAX - r.size)
             continue;
-        UINT64 tail = r.offset + r.size - (start + size);
+        end = r.offset + r.size;
+        if (start > end || size > end - start)
+            continue;
+        UINT64 tail = end - start - size;
         if (start == r.offset) {
             heap->free[i].offset += size;
             heap->free[i].size -= size;
@@ -464,15 +640,16 @@ static BOOL take_range(D12Heap *heap, UINT64 size, UINT64 align, UINT64 *out)
 
 /* takes a range of an internal heap with room, of video memory or of system memory a refused heap went to. */
 static BOOL take_internal(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 size, UINT64 align, BOOL image,
-                          BOOL demoted, D12Allocation *out)
+                          BOOL demoted, BOOL allow_local_upload, D12Allocation *out)
 {
     for (D12Heap *heap = device->internal_heaps; heap; heap = heap->next) {
         if (heap->kind != kind || heap->demoted != demoted || !(type_bits & (1u << heap->type)) ||
-            (!image && !heap->buffer))
+            (!image && !heap->buffer) ||
+            (kind == D12_MEMORY_UPLOAD && heap->upload_policy != allow_local_upload))
             continue;
         UINT64 offset;
         if (take_range(heap, size, align, &offset)) {
-            *out = (D12Allocation){heap, offset, size, offset >= heap->handed_out};
+            *out = (D12Allocation){heap, offset, size, mapped_system_memory(device, heap) && offset >= heap->handed_out};
             heap->handed_out = D12_MAX(heap->handed_out, offset + size);
             return TRUE;
         }
@@ -481,37 +658,47 @@ static BOOL take_internal(D12Device *device, D12MemoryKind kind, UINT type_bits,
 }
 
 /* a range of an internal heap of a kind, in a memory type the resource allows. */
-HRESULT D12Alloc(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 size, UINT64 align, BOOL image,
-                 D12Allocation *out)
+static HRESULT d12_alloc(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 size, UINT64 align, BOOL image,
+                         BOOL allow_local_upload, D12Allocation *out)
 {
     memset(out, 0, sizeof(*out));
-    size = D12_ALIGN(size, 256);
+    if (!align || (align & (align - 1)) || !align_u64(size, 256, &size))
+        return E_OUTOFMEMORY;
     AcquireSRWLockExclusive(&device->memory_lock);
-    if (take_internal(device, kind, type_bits, size, align, image, FALSE, out)) {
+    if (take_internal(device, kind, type_bits, size, align, image, FALSE, allow_local_upload, out)) {
         ReleaseSRWLockExclusive(&device->memory_lock);
         return S_OK;
     }
     D3D12_HEAP_DESC desc = {};
-    desc.SizeInBytes = D12_MAX(INTERNAL_HEAP_SIZE, D12_ALIGN(size, 1 << 20));
+    UINT64 heap_size;
+    if (!align_u64(size, 1 << 20, &heap_size)) {
+        ReleaseSRWLockExclusive(&device->memory_lock);
+        return E_OUTOFMEMORY;
+    }
+    desc.SizeInBytes = D12_MAX(INTERNAL_HEAP_SIZE, heap_size);
     desc.Properties.Type = kind == D12_MEMORY_UPLOAD     ? D3D12_HEAP_TYPE_UPLOAD
                            : kind == D12_MEMORY_READBACK ? D3D12_HEAP_TYPE_READBACK
                                                          : D3D12_HEAP_TYPE_DEFAULT;
     /* the buffer memory type, unless the resource needs another. */
     UINT buffer_type = device->buffer_types[kind];
-    int type = buffer_type != ~0u && (type_bits & (1u << buffer_type)) ? (int)buffer_type
-               : type_bits == ~0u                                       ? -1
-                                                                        : pick_type(device, kind, type_bits);
+    int type = use_cached_type(device, kind, type_bits) ? (int)buffer_type
+               : type_bits == ~0u                      ? -1
+                                                       : pick_type(device, kind, type_bits);
     if (type >= 0 && (UINT)type != buffer_type)
         desc.Flags = D3D12_HEAP_FLAG_DENY_BUFFERS;
     /* a heap of video memory, else room left in system memory, else a new heap there. */
     D12Heap *heap;
-    HRESULT hr = heap_create(device, &desc, TRUE, type, type_bits, FALSE, &heap);
-    if (FAILED(hr) && take_internal(device, kind, type_bits, size, align, image, TRUE, out)) {
+    HRESULT hr = heap_create(device, &desc, TRUE, type, type_bits, FALSE, allow_local_upload, &heap);
+    if (FAILED(hr) && allow_local_upload) {
+        ReleaseSRWLockExclusive(&device->memory_lock);
+        return hr;
+    }
+    if (FAILED(hr) && take_internal(device, kind, type_bits, size, align, image, TRUE, allow_local_upload, out)) {
         ReleaseSRWLockExclusive(&device->memory_lock);
         return S_OK;
     }
     if (FAILED(hr))
-        hr = heap_create(device, &desc, TRUE, type, type_bits, TRUE, &heap);
+        hr = heap_create(device, &desc, TRUE, type, type_bits, TRUE, allow_local_upload, &heap);
     if (FAILED(hr)) {
         ReleaseSRWLockExclusive(&device->memory_lock);
         return hr;
@@ -521,10 +708,16 @@ HRESULT D12Alloc(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 s
     device->internal_heaps = heap;
     UINT64 offset = 0;
     take_range(heap, size, align, &offset);
-    *out = (D12Allocation){heap, offset, size, offset >= heap->handed_out};
+    *out = (D12Allocation){heap, offset, size, mapped_system_memory(device, heap) && offset >= heap->handed_out};
     heap->handed_out = D12_MAX(heap->handed_out, offset + size);
     ReleaseSRWLockExclusive(&device->memory_lock);
     return S_OK;
+}
+
+HRESULT D12Alloc(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 size, UINT64 align, BOOL image,
+                 D12Allocation *out)
+{
+    return d12_alloc(device, kind, type_bits, size, align, image, FALSE, out);
 }
 
 void D12Free(D12Device *device, D12Allocation *alloc)
@@ -539,6 +732,7 @@ void D12Free(D12Device *device, D12Allocation *alloc)
         BOOL has_warm = FALSE;
         for (D12Heap *o = device->internal_heaps; o; o = o->next) {
             if (o != heap && o->kind == heap->kind && o->type == heap->type && o->demoted == heap->demoted &&
+                o->upload_policy == heap->upload_policy &&
                 (o->buffer != VK_NULL_HANDLE) == (heap->buffer != VK_NULL_HANDLE)) {
                 has_warm = TRUE;
                 break;
@@ -1418,7 +1612,8 @@ static HRESULT create_buffer(D12Device *device, D12Resource *resource, D12Heap *
 {
     UINT64 size = resource->desc.Width;
     if (heap) {
-        if (!heap->buffer || offset + size > heap->desc.SizeInBytes)
+        if (!heap->buffer || offset > heap->desc.SizeInBytes || size > heap->desc.SizeInBytes - offset ||
+            (heap->mapped && !fits_mapping(heap->desc.SizeInBytes)))
             return E_INVALIDARG;
         resource->buffer = heap->buffer;
         resource->offset = offset;
@@ -1430,7 +1625,9 @@ static HRESULT create_buffer(D12Device *device, D12Resource *resource, D12Heap *
     UINT64 align = size <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT ? D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
                                                                       : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     D12MemoryKind kind = D12HeapKind(device, &resource->heap_props);
-    HRESULT hr = D12Alloc(device, kind, ~0u, size, align, FALSE, &resource->alloc);
+    BOOL allow_local = ordinary_upload(device, &resource->heap_props, resource->heap_flags) &&
+                       !resource->import_blob && !resource->import_share.id;
+    HRESULT hr = d12_alloc(device, kind, ~0u, size, align, FALSE, allow_local, &resource->alloc);
     if (FAILED(hr))
         return hr;
     resource->committed = TRUE;
@@ -1766,8 +1963,7 @@ static HRESULT create_reserved_buffer(D12Device *device, D12Resource *r)
     r->sparse = h;
     r->va = h->va;
     r->tile_count = (UINT)(info.size / TILE_SIZE);
-    D12AddressAdd(device, h);
-    return S_OK;
+    return D12AddressAdd(device, h) ? S_OK : E_OUTOFMEMORY;
 }
 
 /* a sparse image in Direct3D's tile shapes, which are Vulkan's standard block shapes. */

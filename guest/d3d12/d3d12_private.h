@@ -260,6 +260,16 @@ typedef enum D12MemoryKind {
     D12_MEMORY_KINDS
 } D12MemoryKind;
 
+/* Reserved before placing an upload. The bound buffer and its charge retire together,
+ * even if the device cannot grow either of its ordinary garbage stores. */
+typedef struct D12UploadCleanup {
+    struct D12UploadCleanup *next;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    UINT heap_index;
+    UINT64 bytes;
+} D12UploadCleanup;
+
 /*
  * one Vulkan allocation, plus a buffer over all of it when buffers may be placed in it. the buffer's device
  * address is the heap's gpu virtual address. committed resources are ranges of the device's internal heaps.
@@ -276,8 +286,12 @@ struct D12Heap {
     BYTE *mapped;
     /* internal heaps that committed resources come from, with their free ranges. */
     BOOL internal;
+    /* internal upload heaps are never shared between ordinary and custom policies. */
+    BOOL upload_policy;
     /* in system memory, since video memory had no room for it. */
     BOOL demoted;
+    /* A reservation belongs to the entire allocation, independent of its mapped provenance. */
+    D12UploadCleanup *upload;
     /* over memory that denies buffers, to clear it when the heap is made. */
     VkBuffer zero_buffer;
     struct D12Heap *next;
@@ -311,7 +325,7 @@ D12Heap *D12HeapFrom(ID3D12Heap *iface);
 typedef struct D12Allocation {
     D12Heap *heap;
     UINT64 offset, size;
-    BOOL fresh; /* never used before, so mapped memory is still zero from the driver. */
+    BOOL fresh; /* never used before, so proven-fresh system mapped memory is still zero. */
 } D12Allocation;
 
 HRESULT D12Alloc(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 size, UINT64 align, BOOL image,
@@ -325,7 +339,7 @@ BOOL D12AddressLookup(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer 
                       UINT64 *available);
 BOOL D12AddressLookupRange(D12Device *device, D3D12_GPU_VIRTUAL_ADDRESS va, VkBuffer *buffer,
                            D3D12_GPU_VIRTUAL_ADDRESS *va_base, UINT64 *heap_size);
-void D12AddressAdd(D12Device *device, D12Heap *heap);
+BOOL D12AddressAdd(D12Device *device, D12Heap *heap);
 void D12AddressRemove(D12Device *device, D12Heap *heap);
 
 /* ------------------------------------------------------------------ resources */
@@ -983,9 +997,18 @@ void D12FlushBarriers(D12CommandList *list);
 /* ------------------------------------------------------------------ the device */
 
 /* vulkan objects released while the device's own commands that may name them record. */
+/* A replacement D12Device may acquire the shared VkDevice while the old one drains. */
+typedef struct D12UploadBudget {
+    struct D12UploadBudget *next;
+    VkDevice device;
+    UINT refs;
+    alignas(8) volatile UINT64 used[VK_MAX_MEMORY_HEAPS];
+} D12UploadBudget;
+
 typedef struct D12Garbage {
     UINT64 handle;
     VkObjectType type;
+    D12UploadCleanup *upload;
 } D12Garbage;
 
 #define D12_INIT_SLOTS 16
@@ -1134,6 +1157,7 @@ struct D12Device {
     SRWLOCK memory_lock;
     D12Heap *internal_heaps;
     UINT buffer_types[D12_MEMORY_KINDS];
+    D12UploadBudget *upload_budget;
     SRWLOCK address_lock;
     D12Heap **address_heaps;
     UINT address_count, address_capacity;
@@ -1196,6 +1220,7 @@ struct D12Device {
     UINT init_swept_n;
     D12Garbage init_orphans[D12_INIT_ORPHANS];
     UINT init_orphan_count;
+    D12UploadCleanup *init_upload_overflow;
     UINT init_batch_count;
     INT init_active;
     INT init_last;
@@ -1257,6 +1282,7 @@ HRESULT D12DeviceStatus(D12Device *device, BOOL drain);
 HRESULT D12WaitTimeline(D12Device *device, VkSemaphore semaphore, UINT64 value);
 void D12DeviceLost(D12Device *device, VkResult r);
 void D12Defer(D12Device *device, VkObjectType type, UINT64 handle);
+void D12DeferCharged(D12Device *device, D12UploadCleanup *upload);
 /* runs the device's own commands before the next submission of any queue. */
 VkCommandBuffer D12InitCommands(D12Device *device);
 void D12InitDone(D12Device *device);

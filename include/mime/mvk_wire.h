@@ -90,6 +90,9 @@ _Static_assert(sizeof(MvkHeader) <= MVK_HEADER_SIZE, "the header fits its page")
 #define MVK_WAIT_EVENTS (1ull << 63)
 /* Both bits set pass a user pointer to MvkEventWait, with the same timeout argument. */
 #define MVK_WAIT_WITH_EVENT (MVK_WAIT_EVENTS | (1ull << 62))
+
+/* Low bit of a page-aligned NtGdiMimeVkAlloc size. */
+#define MVK_BLOCK_VRAM 1u
 typedef struct MvkEventWait {
     uint64_t seen;
     uint64_t interrupt;

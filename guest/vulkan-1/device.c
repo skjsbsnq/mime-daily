@@ -183,6 +183,8 @@ static VkResult create_device(VkPhysicalDevice physical, const VkDeviceCreateInf
         mvk_put_wsi_hint(e, wsi_hint);
     MvkDecoder *d = mvk_call_wait(e);
     r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_INITIALIZATION_FAILED;
+    if (r == VK_SUCCESS && physical->vram_types)
+        device->vram_types = mvk_get_u32(d) & physical->vram_types;
     mvk_call_done(d);
     if (r != VK_SUCCESS) {
         while (device->queues) {
@@ -258,8 +260,11 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(VkDevice device, const VkDeviceQueu
 /* ------------------------------------------------------------------ memory */
 
 typedef struct Memory {
-    void *base;      /* guest ram the host imported, NULL when the guest cannot map it. */
+    void *base; /* imported RAM or placed memory, NULL for an unmappable type */
     VkDeviceSize size;
+    BOOL vram;
+    uint64_t pa;
+    VkDevice device;
 } Memory;
 
 static Map g_memory;
@@ -270,6 +275,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
     VkPhysicalDevice physical = device->physical;
     if (info->memoryTypeIndex >= physical->memory.memoryTypeCount)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    uint32_t type = 1u << info->memoryTypeIndex;
+    BOOL placed = (physical->vram_types & type) != 0;
+    if (placed && (!(device->vram_types & type) || __atomic_load_n(&device->vram_failed, __ATOMIC_ACQUIRE)))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkMemoryPropertyFlags flags = physical->memory.memoryTypes[info->memoryTypeIndex].propertyFlags;
     Memory *m = zalloc(sizeof(*m));
     if (!m)
@@ -277,25 +286,42 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
     m->size = info->allocationSize;
     ULONG64 pa = 0;
     VkDeviceSize span = 0;
-    if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-        /* fresh kernel pages come zeroed, and d3d12 relies on that for its buffers. */
+    m->vram = placed;
+    if (m->vram || (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
         span = (info->allocationSize + 0xFFFF) & ~(VkDeviceSize)0xFFFF;
-        m->base = mvk_block_alloc((SIZE_T)span, &pa);
-        if (!m->base) {
+        if (span && span >= info->allocationSize && (SIZE_T)span == span)
+            m->base = mvk_block_alloc((SIZE_T)span | (m->vram ? MVK_BLOCK_VRAM : 0), &pa);
+        if (!m->base || (placed && !pa)) {
+            if (m->base)
+                mvk_block_free(m->base);
+            VkResult failed = m->vram ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY;
             zfree(m);
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return failed;
         }
+        m->pa = pa;
+        m->device = device;
     }
     uint64_t id = mvk_new_id();
     MvkEncoder *e = mvk_call_begin(MVK_OP_ALLOCATE_MEMORY);
-    mvk_put_u64(e, id);
-    mvk_put_VkMemoryAllocateInfo(e, info);
-    mvk_put_u64(e, pa);
-    mvk_put_u64(e, span);
-    MvkDecoder *d = mvk_call_wait(e);
-    VkResult r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
-    mvk_call_done(d);
+    VkResult r = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (e) {
+        mvk_put_u64(e, id);
+        mvk_put_VkMemoryAllocateInfo(e, info);
+        mvk_put_u64(e, pa);
+        mvk_put_u64(e, span);
+        MvkDecoder *d = mvk_call_wait(e);
+        if (d)
+            r = (VkResult)mvk_get_u32(d);
+        else if (!e->overflow)
+            r = VK_ERROR_DEVICE_LOST;
+        mvk_call_done(d);
+    }
     if (r != VK_SUCCESS) {
+        if (m->vram && r == VK_ERROR_MEMORY_MAP_FAILED) {
+            /* Do not affect another device or descriptor writes to live placements. */
+            __atomic_store_n(&device->vram_failed, TRUE, __ATOMIC_RELEASE);
+            r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
         if (m->base)
             mvk_block_free(m->base);
         zfree(m);
@@ -325,12 +351,15 @@ VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory, 
     if (!memory)
         return;
     Memory *m = map_take(&g_memory, (uint64_t)memory);
+    /* Drop the guest view before the driver can take the mapping away. */
+    if (m && m->vram)
+        mvk_block_free(m->base);
     MvkEncoder *e = mvk_call_begin(MVK_OP_FREE_MEMORY);
     mvk_put_u64(e, (uint64_t)memory);
     mvk_call_end(e);
     mvk_memory_changed();
     /* the ram is released once the host freed its import. */
-    if (m && m->base)
+    if (m && m->base && !m->vram)
         mvk_block_free_after(m->base, mvk_last_serial());
     zfree(m);
     mvk_free_id((uint64_t)memory);
@@ -2030,6 +2059,52 @@ VKAPI_ATTR void VKAPI_CALL vkGetDescriptorEXT(VkDevice device, const VkDescripto
     mvk_call_done(d);
 }
 
+/* Include alignment padding in the lookup so an invalid destination in it
+ * cannot fall through to a guest copy. Caller holds g_memory.lock. */
+static Memory *placed_at(uintptr_t address)
+{
+    for (size_t i = 0; i < g_memory.size; i++) {
+        Memory *m = g_memory.entries[i].value;
+        if (!m || !m->vram || address < (uintptr_t)m->base)
+            continue;
+        if (address - (uintptr_t)m->base < ((m->size + 0xffff) & ~(VkDeviceSize)0xffff))
+            return m;
+    }
+    return nullptr;
+}
+
+/* The API takes address ranges. A direct batch must be contiguous within
+ * one placed allocation. Ordinary scatter output still uses the reply. */
+static BOOL descriptor_batch(VkDevice device, const VkHostAddressRangeEXT *out, uint32_t *count, uint64_t *pa)
+{
+    BOOL valid = TRUE;
+    AcquireSRWLockShared(&g_memory.lock);
+    Memory *m = placed_at((uintptr_t)out[0].address);
+    if (!m) {
+        for (uint32_t i = 1; i < *count; i++)
+            if (placed_at((uintptr_t)out[i].address)) {
+                *count = i;
+                break;
+            }
+    } else {
+        uint64_t offset = (uintptr_t)out[0].address - (uintptr_t)m->base;
+        *pa = m->pa + offset;
+        for (uint32_t i = 0; i < *count; i++) {
+            if (i && ((uintptr_t)out[i].address != (uintptr_t)m->base + offset || offset == m->size)) {
+                *count = i;
+                break;
+            }
+            if (m->device != device || !out[i].size || offset >= m->size || out[i].size > m->size - offset) {
+                valid = FALSE;
+                break;
+            }
+            offset += out[i].size;
+        }
+    }
+    ReleaseSRWLockShared(&g_memory.lock);
+    return valid;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(VkDevice device, uint32_t count,
                                                      const VkSamplerCreateInfo *samplers,
                                                      const VkResourceDescriptorInfoEXT *resources,
@@ -2044,10 +2119,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(VkDevice device, uint32_t co
         for (uint32_t i = 0; i < n; i++)
             if (out[at + i].size && !out[at + i].address)
                 return VK_ERROR_INITIALIZATION_FAILED;
+        uint64_t pa = 0;
+        if (device && device->vram_types && !descriptor_batch(device, out + at, &n, &pa))
+            return VK_ERROR_MEMORY_MAP_FAILED;
         MvkEncoder *e = mvk_call_begin(MVK_OP_WRITE_DESCRIPTORS);
         if (!e)
             return VK_ERROR_DEVICE_LOST;
-        mvk_put_u64(e, 0);
+        mvk_put_u64(e, pa);
         mvk_put_u32(e, samplers != nullptr);
         mvk_put_u32(e, n);
         for (uint32_t i = 0; i < n; i++) {
@@ -2060,7 +2138,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(VkDevice device, uint32_t co
         }
         MvkDecoder *d = mvk_call_wait(e);
         VkResult result = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
-        if (result == VK_SUCCESS) {
+        if (!pa && result == VK_SUCCESS) {
             for (uint32_t i = 0; i < n; i++)
                 mvk_get_bytes(d, out[at + i].address, out[at + i].size);
         }
@@ -2069,7 +2147,6 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(VkDevice device, uint32_t co
             return result;
         at += n;
     }
-    (void)device;
     return VK_SUCCESS;
 }
 

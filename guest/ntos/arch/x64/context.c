@@ -397,8 +397,12 @@ void KiInitializeProcessorArch(void)
     KiWriteMsr(MSR_LSTAR, (ULONG64)KiSystemCall64);
     KiWriteMsr(MSR_CSTAR, (ULONG64)KiSystemCall32);
     KiWriteMsr(MSR_FMASK, 0x47700);
-    /* the default PAT, with write combining at index 4. */
-    KiWriteMsr(MSR_PAT, 0x0007040100070406ull);
+    /* Both halves select WB, WC, UC-, UC. A 4 KiB device leaf sets only PWT. */
+    MIME_STATIC_ASSERT(MI_PTE_SET_WRITE_COMBINE(0) == (1ull << 3), "WC must select PAT entry 1");
+    KiWriteMsr(MSR_PAT, 0x0007010600070106ull);
+    ULONG64 pat = KiReadMsr(MSR_PAT);
+    if (((pat >> 8) & 0xff) != 1)
+        KeBugCheckEx(0x0000005D, MSR_PAT, pat, 1, 0); /* UNSUPPORTED_PROCESSOR */
 }
 
 /*

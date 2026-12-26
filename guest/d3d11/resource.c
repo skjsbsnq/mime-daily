@@ -69,6 +69,7 @@ static void destroy(D3dResource *r)
         free_cbv(device, serial, r->buf.cbv);
         D3dCbUnpin(device, r, serial);
         free_spares(r);
+        HeapFree(GetProcessHeap(), 0, r->buf.shadow);
     } else {
         D3dDefer(device, serial, D3D_GARBAGE_IMAGE, (UINT64)r->tex.image);
         D3dDeferFree(device, serial, &r->tex.alloc);
@@ -134,7 +135,8 @@ BOOL D3dBufferRename(D3dDevice *device, D3dResource *r)
         cbv = spares->list[spares->head].cbv;
         spares->head = (spares->head + 1) % spares->capacity;
         spares->count--;
-    } else if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, r->buf.size, 256, &next))) {
+    } else if (FAILED(D3dAllocBuffer(device, device->vram_upload ? D3D_MEMORY_LOCAL : D3D_MEMORY_UPLOAD,
+                                     r->buf.size, 256, &next))) {
         return FALSE;
     } else {
         device->renames++;
@@ -682,7 +684,7 @@ HRESULT D3dCreateBuffer(D3dDevice *device, const D3D11_BUFFER_DESC *desc, const 
      */
     if (desc->Usage == D3D11_USAGE_DYNAMIC ||
         (desc->Usage == D3D11_USAGE_DEFAULT && desc->BindFlags == D3D11_BIND_CONSTANT_BUFFER))
-        kind = D3D_MEMORY_UPLOAD;
+        kind = device->vram_upload ? D3D_MEMORY_LOCAL : D3D_MEMORY_UPLOAD;
     else if (desc->Usage == D3D11_USAGE_STAGING)
         kind = desc->CPUAccessFlags & D3D11_CPU_ACCESS_READ ? D3D_MEMORY_READBACK : D3D_MEMORY_UPLOAD;
     /* a uav counter or raw views may read the whole buffer as 4 byte texels. */

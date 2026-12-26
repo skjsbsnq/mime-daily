@@ -353,8 +353,11 @@ ULONG64 MiSectionSwPte(ULONG protect)
 ULONG64 MiSectionPteAttrs(PSECTION s, ULONG protect, ULONG64 pa, BOOLEAN shared)
 {
     ULONG64 attrs = MiProtectToPte(protect, TRUE) | (shared ? MM_PTE_SW_SHARED : 0);
-    /* writes to a file's writable window go straight to the file. */
-    if (!MiGetPfn(pa) && (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) && !(s->Flags & MI_SECTION_WRITABLE_WINDOW))
+    if (s->Flags & MI_SECTION_WRITE_COMBINE)
+        attrs = MI_PTE_SET_WRITE_COMBINE(attrs);
+    /* Device memory and writable file windows take writes directly. */
+    if ((protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) &&
+        !(s->Flags & (MI_SECTION_WRITABLE_WINDOW | MI_SECTION_WRITE_COMBINE)) && !MiGetPfn(pa))
         attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_COW;
     return attrs;
 }
@@ -2256,23 +2259,31 @@ NTSTATUS NTAPI MmCreateSharedSection(SIZE_T size, PVOID *kernel_base, PVOID *sec
 
 NTSTATUS NTAPI MmCreatePhysicalSection(ULONG64 pa, SIZE_T size, PVOID *section)
 {
+    /* A zero page address means absent. Keep the last byte and the extra page slot representable. */
+    if (!pa || (pa & ~MM_PTE_ADDR_MASK) || !size || size - 1 > (MM_PTE_ADDR_MASK | (PAGE_SIZE - 1)) - pa ||
+        BYTES_TO_PAGES(size) >= 0xffffffffu)
+        return STATUS_INVALID_PARAMETER;
+
     PSECTION s;
-    NTSTATUS status = ObCreateObject(MmSectionType, nullptr, KernelMode, sizeof(SECTION), (PVOID *)&s);
+    NTSTATUS status = alloc_section(size, &s);
     if (!NT_SUCCESS(status))
         return status;
-    memset(s, 0, sizeof(*s));
     s->Flags = SEC_COMMIT | MI_SECTION_PHYSICAL;
     s->Protect = PAGE_READWRITE;
-    s->Size = size;
-    s->PageCount = (ULONG)BYTES_TO_PAGES(size);
-    s->InitialPageCount = s->PageCount;
-    s->Pages = ExAllocatePool2(POOL_FLAG_NON_PAGED, (s->PageCount + 1) * sizeof(ULONG64), KI_TAG('M', 'm', 'S', 'p'));
-    if (!s->Pages) {
-        ObDereferenceObject(s);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    /* The cache type belongs to the whole section, including a partial last page. */
+    BOOLEAN ram = MiGetPfn(pa) != nullptr;
+    for (ULONG i = 0; i < s->PageCount; i++) {
+        ULONG64 page = pa + ((ULONG64)i << PAGE_SHIFT);
+        if (i && (MiGetPfn(page) != nullptr) != ram) {
+            ObDereferenceObject(s);
+            return STATUS_INVALID_PARAMETER;
+        }
+        s->Pages[i] = page;
     }
-    for (ULONG i = 0; i < s->PageCount; i++)
-        s->Pages[i] = pa + ((ULONG64)i << PAGE_SHIFT);
+    /* ROM also lacks PFNs, but its writable views must still copy on write. */
+    BOOLEAN rom = pa < MIME_RAM_BASE && pa + size > MIME_ROM_BASE && pa < MIME_ROM_BASE + HalBootInfo->rom_size;
+    if (!ram && !rom)
+        s->Flags |= MI_SECTION_WRITE_COMBINE;
     *section = s;
     return STATUS_SUCCESS;
 }
@@ -2338,6 +2349,8 @@ static ACCESS_MASK protection_rights(ULONG protect, ACCESS_MASK read, ACCESS_MAS
 NTSTATUS NTAPI NtCreateSection(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes,
                                PLARGE_INTEGER maximum_size, ULONG protect, ULONG allocation, HANDLE file_handle)
 {
+    if (allocation & MI_SECTION_INTERNAL_FLAGS)
+        return STATUS_INVALID_PARAMETER;
     LARGE_INTEGER size = {};
     if (maximum_size && !NT_SUCCESS(KiCopyFromUser(&size, maximum_size, sizeof(size))))
         return STATUS_ACCESS_VIOLATION;
@@ -2742,8 +2755,7 @@ NTSTATUS NTAPI NtQuerySection(HANDLE handle, ULONG klass, PVOID info, SIZE_T len
     SIZE_T size;
     memset(&out, 0, sizeof(out));
     if (klass == 0) {
-        out.basic.AllocationAttributes = s->Flags & ~(MI_SECTION_PHYSICAL | MI_SECTION_SHARE_SOURCE | MI_SECTION_WRITABLE_WINDOW |
-                                                     MI_SECTION_WRITE_BACK);
+        out.basic.AllocationAttributes = s->Flags & ~MI_SECTION_INTERNAL_FLAGS;
         PSECTION backing = (s->Flags & MI_SECTION_WRITABLE_WINDOW) ? section_backing(s) : s;
         out.basic.MaximumSize.QuadPart = (LONGLONG)__atomic_load_n(&backing->Size, __ATOMIC_ACQUIRE);
         size = sizeof(out.basic);

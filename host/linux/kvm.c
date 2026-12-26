@@ -358,6 +358,10 @@ static bool load_cpuid(MimeVm *vm, bool filter_pv_msrs)
         if (e->function == 7) {
             /* kvm emulates features of its own, umip on this processor: the guest has none the host lacks. */
             host_cpuid(7, e->index, host);
+            if (e->index == 0)
+                e->eax = e->eax < host[0] ? e->eax : host[0];
+            else
+                e->eax &= host[0];
             e->ebx &= host[1];
             e->ecx &= host[2];
             e->edx &= host[3];

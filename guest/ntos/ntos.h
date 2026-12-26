@@ -870,6 +870,9 @@ typedef struct _MI_IMAGE_INFO {
 #define MI_SECTION_SHARE_SOURCE 0x00000002 /* Flags: read-only data section whose pages are the file's own. */
 #define MI_SECTION_WRITABLE_WINDOW 0x00000004 /* Flags: the pages are the file's own and views write them, see IoGetFileWindowEx. */
 #define MI_SECTION_WRITE_BACK 0x00000008 /* Flags: the pages are a copy of a file that views write, see MiSectionWriteBack. */
+#define MI_SECTION_WRITE_COMBINE 0x00000010 /* Flags: physical device pages mapped write combining. */
+#define MI_SECTION_INTERNAL_FLAGS (MI_SECTION_PHYSICAL | MI_SECTION_SHARE_SOURCE | MI_SECTION_WRITABLE_WINDOW | \
+                                   MI_SECTION_WRITE_BACK | MI_SECTION_WRITE_COMBINE)
 
 typedef struct _SECTION {
     ULONG Flags;   /* SEC_IMAGE, SEC_COMMIT, ... */

@@ -202,6 +202,7 @@ struct MimeVm {
 #ifdef __linux__
     uint8_t *window_host;        /* the host addresses behind the window range, files are mapped over them. */
     uint64_t window_registered;  /* bytes of the range from its start that have memory slots. */
+    struct MimeVram *vram;       /* Linux placed memory, protected by window_lock. */
 #endif
     uint32_t window_count;
     uint64_t window_bytes; /* filled bytes of every window. */
@@ -399,6 +400,13 @@ uint64_t mime_window_unmap(MimeVm *vm, uint64_t ipa);
 void mime_window_unmap_all(MimeVm *vm);
 #ifdef __linux__
 void mime_window_warm(MimeVm *vm, uint64_t ipa);
+void mime_window_prefault(MimeVm *vm, uint64_t ipa, uint64_t size);
+/* Called with window_lock held. */
+bool mime_window_reserve(MimeVm *vm);
+void mime_vram_destroy(MimeVm *vm);
+uint32_t mime_kvm_alloc_slot(MimeVm *vm);
+void mime_kvm_free_slot(MimeVm *vm, uint32_t slot);
+bool mime_kvm_set_slot(MimeVm *vm, uint32_t slot, uint64_t ipa, uint64_t size, void *host, bool readonly);
 uint64_t mime_window_prefault_read(MimeVcpu *vcpu, uint64_t ipa, uint64_t size);
 /* reports pages lost to host file changes before releasing them. */
 uint64_t mime_window_lost(MimeVm *vm, uint64_t pa);

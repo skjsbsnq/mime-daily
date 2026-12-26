@@ -37,6 +37,8 @@ struct VkPhysicalDevice_T {
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     uint32_t memory_known;
+    uint32_t importable_types; /* ordinary guest RAM imports, independent of placement */
+    uint32_t vram_types; /* non-importable memory types supporting placed mappings */
     MvkPhysicalCache *cache;
 };
 
@@ -59,6 +61,8 @@ typedef struct MvkDeviceCache MvkDeviceCache;
 struct VkDevice_T {
     MvkObject obj;
     VkPhysicalDevice physical;
+    uint32_t vram_types; /* keep routing writes to existing mappings after a later map failure */
+    BOOL vram_failed;    /* only affects admission of new placements */
     struct VkQueue_T *queues;
     MvkStreamPool *streams;
     MvkDeviceCache *cache;
@@ -94,7 +98,7 @@ BOOL mvk_connect(void);
 uint64_t mvk_new_id(void);
 void mvk_free_id(uint64_t id);
 MvkEncoder *mvk_call_begin(uint32_t op);
-void mvk_call_end(MvkEncoder *e);
+BOOL mvk_call_end(MvkEncoder *e);
 MvkDecoder *mvk_call_wait(MvkEncoder *e);
 VkResult mvk_call_result(MvkEncoder *e);
 VkResult mvk_build_status(uint64_t before, uint64_t last);

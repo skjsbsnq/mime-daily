@@ -22,13 +22,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+uint64_t mime_window_file_size(MimeVm *vm); /* linux/vram.c */
 bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size);
 bool mime_kvm_prefault_vcpu(MimeVcpu *vcpu, uint64_t gpa, uint64_t size);
-uint32_t mime_kvm_alloc_slot(MimeVm *vm);
-bool mime_kvm_set_slot(MimeVm *vm, uint32_t slot, uint64_t ipa, uint64_t size, void *host, bool readonly);
 
 /* the range gets its memory slots in steps of this size, as windows are placed that far. */
 #define WINDOW_CHUNK (2ull << 30)
+_Static_assert((MIME_WINDOW_VRAM - MIME_WINDOW_BASE) % WINDOW_CHUNK == 0, "disjoint file and VRAM slots");
 
 /* ------------------------------------------------------------------ files the host shortens. */
 
@@ -49,6 +49,7 @@ static struct {
     int inotify, wake;
     bool started;
     uint8_t *base; /* the window range in this process, for the signal handler. */
+    uint64_t file_bytes;
     uint32_t bus_tail;
     uint64_t bus_page[BUS_RING]; /* offsets of replaced pages in the range, plus one. */
     uint32_t bus_head;
@@ -267,8 +268,8 @@ static void start_watching(MimeVm *vm)
  */
 bool mime_window_bus_fault(void *address)
 {
-    uint8_t *base = g_lost.base;
-    if (!base || (uint8_t *)address < base || (uint8_t *)address >= base + MIME_WINDOW_SIZE)
+    uint8_t *base = __atomic_load_n(&g_lost.base, __ATOMIC_ACQUIRE);
+    if (!base || (uintptr_t)address - (uintptr_t)base >= __atomic_load_n(&g_lost.file_bytes, __ATOMIC_RELAXED))
         return false;
     uint8_t *page = (uint8_t *)((uintptr_t)address & ~(uintptr_t)(WINDOW_PAGE - 1));
     if (mmap(page, WINDOW_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
@@ -284,15 +285,22 @@ bool mime_window_bus_fault(void *address)
     return true;
 }
 
-static bool reserve(MimeVm *vm)
+bool mime_window_reserve(MimeVm *vm)
 {
     if (vm->window_host)
         return true;
-    void *host = mmap(nullptr, MIME_WINDOW_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (!mime_window_file_size(vm))
+        return false;
+    /* mmap guarantees only page alignment. Placed mappings need the window alignment too. */
+    uint8_t *host = mmap(nullptr, MIME_WINDOW_SIZE + MIME_WINDOW_ALIGN, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (host == MAP_FAILED)
         return false;
-    vm->window_host = host;
-    __atomic_store_n(&g_lost.base, host, __ATOMIC_RELEASE);
+    size_t prefix = MIME_ALIGN_UP((uintptr_t)host, MIME_WINDOW_ALIGN) - (uintptr_t)host;
+    if (prefix)
+        munmap(host, prefix);
+    vm->window_host = host + prefix;
+    munmap(vm->window_host + MIME_WINDOW_SIZE, MIME_WINDOW_ALIGN - prefix);
     return true;
 }
 
@@ -321,8 +329,11 @@ uint64_t mime_window_map(MimeVm *vm, int file, bool writable, uint64_t *ipa_out)
     struct stat st;
     if (fstat(file, &st) != 0 || st.st_size <= 0)
         return MIME_HC_STATUS_INVALID;
-    if (vm->window_count == MIME_VMM_MAX_WINDOWS || !reserve(vm))
+    if (vm->window_count == MIME_VMM_MAX_WINDOWS || !mime_window_reserve(vm))
         return MIME_HC_STATUS_NO_MEMORY;
+    uint64_t file_bytes = mime_window_file_size(vm);
+    __atomic_store_n(&g_lost.file_bytes, file_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lost.base, vm->window_host, __ATOMIC_RELEASE);
     /* whole pages: the bytes of the last one past the end of the file read as zeros. */
     uint64_t size = MIME_ALIGN_UP((uint64_t)st.st_size, (uint64_t)MIME_PAGE_SIZE);
     uint64_t ipa = MIME_WINDOW_BASE;
@@ -332,7 +343,7 @@ uint64_t mime_window_map(MimeVm *vm, int file, bool writable, uint64_t *ipa_out)
             break;
         ipa = vm->windows[at].ipa + MIME_ALIGN_UP(vm->windows[at].size, (uint64_t)MIME_WINDOW_ALIGN);
     }
-    if (ipa + size > MIME_WINDOW_BASE + MIME_WINDOW_SIZE)
+    if (ipa + size > MIME_WINDOW_BASE + file_bytes)
         return MIME_HC_STATUS_NO_MEMORY;
     uint64_t end = MIME_ALIGN_UP(ipa + size - MIME_WINDOW_BASE, WINDOW_CHUNK);
     if (!register_to(vm, end))
@@ -395,6 +406,8 @@ void mime_window_unmap_all(MimeVm *vm)
 {
     while (vm->window_count)
         unmap_at(vm, vm->window_count - 1);
+    __atomic_store_n(&g_lost.base, nullptr, __ATOMIC_RELEASE);
+    mime_vram_destroy(vm);
 }
 
 /*
@@ -433,8 +446,17 @@ void mime_window_warm(MimeVm *vm, uint64_t ipa)
 {
     MimeFileWindow *w = find_window_containing(vm, ipa, nullptr);
     uint64_t size = (w && w->ipa == ipa) ? w->size : 0;
-    if (!size || size > (64ull << 20))
+    if (size && size <= (64ull << 20))
+        mime_window_prefault(vm, ipa, size);
+}
+
+void mime_window_prefault(MimeVm *vm, uint64_t ipa, uint64_t size)
+{
+    /* Complete VRAM work on the placing thread, before the device or VM can be torn down. */
+    if (ipa >= MIME_WINDOW_BASE + mime_window_file_size(vm)) {
+        mime_kvm_prefault(vm, ipa, size);
         return;
+    }
     pthread_mutex_lock(&g_warm_lock);
     if (g_warm_tail - g_warm_head < WARM_QUEUE) {
         g_warm[g_warm_tail++ % WARM_QUEUE] = (typeof(g_warm[0])){vm, ipa, size};
