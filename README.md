@@ -1,162 +1,175 @@
 # mime-daily
 
-`mime-daily` 基于上游 [`vexcited/mime`](https://github.com/vexcited/mime) 构建，面向 Linux/KVM 桌面提供高性能、高稳定、零回退的 Windows 应用与游戏运行环境。仓库当前 `daily` 分支位于 `7325a449`，远端为 `https://github.com/skjsbsnq/mime-daily.git`。
+`mime-daily` 是 [`vexcited/mime`](https://github.com/vexcited/mime) 的 Linux/KVM Windows 兼容层分支。它在 Linux 宿主机上运行 Windows 程序和游戏，重点放在日常可用性、图形性能、渲染稳定性与应用兼容性。
 
-Mime 在 KVM 虚拟机内运行 Windows 兼容内核与 DLL，宿主侧通过 Vulkan、Wayland、PipeWire 与 Linux 图形栈协作。`mime-daily` 以真实桌面应用、游戏兼容性、ABI 稳定性和可审计性能为发布主线，保留上游的 Windows API 兼容面，同时对高风险路径实施独立门控与原子回滚。
+项目保留 Mime 轻量、原生的运行方式。Windows 客体在 KVM 中运行，宿主侧通过 Vulkan、Wayland 和 PipeWire 接入桌面、图形与音频。本分支持续吸收上游改进，同时把高风险路径放进清晰的能力探测、回退和开关边界里，让桌面应用可以长时间稳定运行。
 
-## 核心特色
+## 你会得到什么
 
-### 真实桌面与应用适配
-
-- 覆盖 Steam、豆包工作、ANGLE，以及 EU4、EU5、HOI4、Victoria 3 等 Paradox 策略游戏。
-- 针对 Mewgenics、AutoCAD、UU 远程 4.52 等应用保留专用渲染、窗口与输入护栏。
-- Cutefish 桌面支持 100%–200% 分数缩放。缩放结果按物理像素 1:1 舍入，实色窗口使用不透明黑底，避免穿透和首帧闪烁。
-- Steam、豆包工作和 ANGLE 的清屏、屏障、常量缓冲与窗口呈现路径均纳入图形回归矩阵。
-
-### 严格的零回退工程门禁
-
-- 阶段 1–4 采用 620/620 独立隔离 PE 兼容性矩阵，覆盖 x64、WOW64、Labwc、Sway 与 PipeWire 音频路径。
-- 性能门禁采用双盲配对 ABBA，并以反向 BAAB 复核顺序和温度影响。每个阶段保留原始样本、分位数、块符号和校验日志。
-- 变更经过两路独立交叉审查。构建与回归同时覆盖 ASan、UBSan、TSan，以及宿主和客体的 ABI 探针。
-- 任何失败、HOLD 或不确定的尾延迟都隔离到对应波次，发布按 generation 原子回滚。
-
-### 安全边界、持久化与最小 ABI
-
-- C 盘用户数据保持强隔离，不污染宿主 XDG 用户目录。
-- `MIME_HC_FS_FLUSH` 走真实 `fsync()`，不会以弱化刷盘语义换取表面吞吐。
-- `data/genuine-x64.manifest` 保持 32 行精简清单。自建 DLL 导出面固定为 `icu.dll` 8 项、`wlanapi.dll` 18 项、`msi.dll` 296 项。
-- x64 `kernel-crt` 禁止 XMM/SSE 向量污染。原生 x64 `opengl32.dll` 保持零导入描述符。
-- `MimeBootInfo` 严守 4096 字节。需要更大的 EDID 或固件数据时使用变长尾块，不改变既有 ABI 前缀。
-
-### 渐进式能力门控与可观测性
-
-- 高风险实验特性默认关闭，只有明确的环境变量、硬件扩展和编译条件同时满足才会启用。
-- 运行时探针记录 Vulkan 设备、UUID、驱动版本、内存类型、队列状态与设备丢失闭环。
-- 性能、缓存、VRAM 和图形格式路径都能通过环境变量一键切换，并可在单独的私有运行目录中回滚。
+- **更适合日常桌面使用**。Steam、豆包工作、ANGLE、AutoCAD、Mewgenics、UU 远程，以及 Paradox 系列的 HOI4、EU4、EU5、Victoria 3 都有针对性的窗口、输入或渲染适配。
+- **兼顾 x64 与 WOW64**。常见的 64 位程序和依赖 32 位组件的程序可以在同一套 C: 盘环境中运行。
+- **更平稳的图形体验**。着色器缓存、D3D 上传、Vulkan 资源放置和宿主等待路径都围绕减少卡顿、缩短首次预热和稳定帧间隔设计。
+- **边界清楚的实验能力**。可能影响兼容性的路径默认关闭，只有显式开关、硬件能力和运行时检查同时满足时才会启用。
 
 ## 相对上游 `vexcited/mime` 的改进
 
-| 模块 | 上游基线风险 | `mime-daily` 的实现与边界 |
+`mime-daily` 以保持上游兼容面为前提，集中强化日常桌面最容易遇到的路径。下面的表格概括了两者的定位差异。
+
+| 方向 | 上游 `vexcited/mime` | `mime-daily` 的侧重点 |
 | --- | --- | --- |
-| D3D11 | 延迟上下文、CBV 和清屏路径容易受到跨页缺页、异步链接失败与本地动态缓冲竞态影响 | `D3dContextListDiscard` 放入 `.text$deferred`，守护 `clear_render_target_view` 的单 4 KiB 页对齐；DEFAULT CBV 使用延迟工作切片和 4 槽提交；异步管线链接以 `vkMxBuildSerial`/`vkMxBuildStatus` 协调，无私有扩展时自动回退同步，并覆盖失败环与设备丢失闭环；本地动态缓冲和快速上传由 `MIME_D3D11_VRAM_UPLOAD=1` 门控，同时保护 `map_streaming`、Victoria 3 分级、`ring_lock`、CBV 节流和 rgb1 清除读回。 |
-| D3D12 | 直接替换上传和回收策略会破坏 R4 的 grave 生命周期、队列顺序和 R64 原子兼容 | 保留 R4 延迟回收 grave 与队列扫描，保留不超过 32 KiB 的内联 `vkCmdUpdateBuffer`，继续使用类型化 R64 原子兼容后端；物理 64 KiB 对齐的 CAS 预算上传放置仅在 `MIME_D12_VRAM_UPLOAD=1` 且设备满足条件时开启，孤儿队列溢出有兜底路径。 |
-| OpenGL | 管线变体压缩、缓存校验不完整或锁内回收会引发 FFP 状态残留、长尾编译与大传输抖动 | 保持 48 个管线变体和 512 MiB 块上限，锁外回收 64 MiB 块；GLSL 磁盘缓存纳入 `SPIRV_PATCH_ABI`，Vulkan 管线缓存同时校验 UUID 与驱动，并使用 `fsync` 后原子重命名；提供 384 变体 FFP 固定管线缓存，清理纹理切换后的 F8 状态残留，并通过主机能力位透传开关；链接反射裁剪无用 `VertexIndex`/`InstanceIndex`，同时保留目标精度 Alpha 测试、深度分块和大尺寸锁分块。 |
-| Vulkan 与 KVM VRAM | 上游全局 VRAM 数组在多 VM 下会冲突，失败回滚可能泄漏，跨位宽 union 也会破坏线协议 | 每个 `MimeVm` 事务化管理 2 GiB KVM VRAM 槽位。`MIME_VK_VRAM=1` 与硬件放置映射扩展组成双重门控，失败时回到现有 RAM 路径；物理段使用 Write-Combining 和双路径 COW 护栏，拒绝混合 RAM/设备段并保证保护属性往返；Vulkan 6 个联合体和 `pDstSize` 使用定宽协议修复 x64/i686 跨位宽问题。 |
-| 内核与宿主 | 内存、固件和探针改动容易扩大 ABI、污染 swap 记账或误探 PCI 配置空间 | cgroup v2 swap 精细记账保留 250ms 原始采样缓存，GPU 固定内存严格零 swap；EDID 通过 128–512B 固件信封和 WMI 扩展传输，`MimeBootInfo` 仍为 4096B；宿主与客体共享 ECAM 校验并过滤空白配置，CPUID Leaf 7 EAX 精确窄化。 |
+| 图形后端 | 提供 Vulkan、D3D、OpenGL 兼容基础 | 在 D3D11、D3D12、OpenGL 和 Vulkan 之间补齐缓存、同步、上传与回退护栏 |
+| 着色器与管线 | 具备基本翻译和运行能力 | 使用带构建与驱动身份校验的磁盘缓存，减少重复编译并避免旧缓存污染 |
+| VRAM 处理 | 提供 KVM 与 Vulkan 资源通路 | 按 VM 管理事务化 VRAM 窗口，失败时回到普通 RAM 路径，避免跨 VM 共享状态 |
+| Windows 应用 | 面向通用 Windows 程序 | 针对 Steam、豆包工作、ANGLE、Paradox 游戏、AutoCAD、Mewgenics 和 UU 远程补强窗口与渲染细节 |
+| 桌面整合 | 提供 Wayland 基础支持 | 处理 Cutefish 分数缩放、首帧、应用身份、窗口居中和输入坐标的一致性 |
+| 宿主与内核 | 提供 KVM 宿主和 Windows 兼容内核 | 进一步收紧内存、固件、二进制接口（ABI）与等待路径，降低常驻开销并提高异常时的可恢复性 |
+| 安全边界 | 提供 Mime 自己的运行目录 | 保持 C: 盘隔离，不把宿主 XDG 用户目录自动映射进客体，并让持久化写入真正落盘 |
+| 实验开关 | 由具体能力决定 | 对缓存、VRAM 和 D3D 上传提供明确的环境变量，默认选择保守路径 |
 
-## 应用与视觉护栏
+## 性能优化做了什么
 
-图形优化以兼容性优先。D3D11 的 `!scissors_dirty`、`!pending_clear_count` 护栏，D3D12 的 `D12QueueLock`、`D12WaitTimeline`、`init_queue`、R4 grave sweep，以及 D3D9 的 EU4 SRV 重绑和失败重试都会在上游同步时保留。Cutefish 的 100%–200% 缩放、实色黑底、Steam 和豆包工作清屏、ANGLE 呈现、EU4/EU5/HOI4/Victoria 3 的窗口与输入路径均要求确定性像素和无闪烁。
+以下内容按功能说明实现方式和使用收益，实际效果会随 GPU、驱动、桌面和工作负载变化。
 
-## 实测性能与质量基准
+### D3D11
 
-### R4 → Stage 4 v2 累计对比
+- 延迟上下文、清屏和常量缓冲使用更明确的工作切片，清除操作按页边界处理，减少跨页访问和临时分配。
+- 异步管线链接有状态协调。驱动或扩展不满足条件时会回到同步路径，避免把编译竞态变成黑屏或设备丢失。
+- 本地动态缓冲和快速上传由 `MIME_D3D11_VRAM_UPLOAD=1` 控制。默认路径保持原有的 RAM 上传语义，验证通过后再让离散 GPU 使用本地显存。
 
-下表来自独立运行目录中的 8 次隔离配对启动，每侧 4 次，指标为 Stage 4 v2 相对 R4 的 pooled 分位数变化。`p50`、`p95`、`p99` 的顺序与报告保持一致。该汇总检查独立于 Stage 4 的 G4 门禁，用于展示累计变化，不能把某个分位数的收益外推到所有工作负载。
+这些处理的目标是减少映射和提交时的停顿，让策略游戏的大量常量更新和窗口切换更平滑。
 
-| 指标 | 已核验变化 |
-| --- | ---: |
-| `host:vmm-cpu-ticks` | p50 **-7.05%** |
-| `host:vmm-rss-end-kb` | p50 **-0.63%** |
-| `b7:gl-draw-batch` | p50 **-11.11%**，p95 **-30.33%** |
-| `b7:gl-state-toggle` | p50 **-10.71%**，p99 **-77.96%** |
-| `b7:d3d11-clear-copy` | p50 **-13.30%** |
-| `b7:d3d11-draw-batch` | p50 **-10.55%** |
-| `b7:d3d12-copy-queue` | p50 **-12.23%**，p95 **-46.35%** |
-| `b1:win32k-setpos` | p50 **-7.21%** |
-| `gen-perf:vm-protect-32m` | p50 **-9.43%** |
-| `b7:gl-vbo-draw` | p50 **-7.12%** |
+### D3D12
 
-同一份报告也记录了需要持续观察的尾部变化，例如 `b7:gl-vbo-draw` p99 为 **+45.45%**，`gen-perf:vm-protect-32m` p99 为 **+37.09%**。这正是 ABBA、反向 BAAB 和温控复核必须同时存在的原因。
+- 延迟回收和队列顺序保持一致，资源在 GPU 真正完成后才回收。
+- 小块更新可以走有界的内联命令，大块上传使用经过对齐检查的预算，并在容量不足时回到原有上传路径。
+- `MIME_D12_VRAM_UPLOAD=1` 只在显式启用且设备满足离散 GPU 条件时生效。
 
-### Stage 4 v2 G4 复核
+这样可以降低上传路径的同步开销，同时把队列生命周期和兼容性风险留在可控范围内。
 
-Stage 4 v2 的直接复核采用 `ABBA · BAAB · BAAB · ABBA`，每个构建 8 次启动。16 次启动均通过二进制身份、31/31 系统文件、工作负载退出和 VM 日志检查，每次启动返回 57 个指标和 5,819 条记录。报告在非复现规则下给出 `GATE_G4_PASS`，其中 D3D12 copy queue p95 为 **-25.85%**，WSAPoll ready p95 为 **-10.55%**，GDI stretch-down p95 为 **+3.34%**。G4 结论不替代长期性能等价性证明，后续发布仍沿用同样的温控和反向顺序。
+### OpenGL 与着色器
 
-## 上游同步路线与取舍
+- GLSL 磁盘缓存把构建身份和着色器转换 ABI 纳入键值。写入先完成 `fsync()`，再用原子重命名替换旧文件。
+- Vulkan 管线缓存同时校验设备 UUID、驱动 UUID 和管线 UUID。换驱动或换设备后会自然失效，避免读取不兼容的二进制。
+- 固定功能管线提供常用变体缓存。链接反射会裁掉没有使用的内建输入，减少无意义的接口和编译工作。
+- 大型纹理传输分块，缓存回收在锁外执行，减少长时间持锁造成的抖动。
 
-同步窗口为 `167f1230..e0808e9d`，共 124 个非合并提交。`daily` 分支按四个阶段选择性同步，阶段提交里程碑如下。
+首次启动时可以更快完成着色器预热，后续启动也更少遇到突然的编译尖峰。需要诊断时可通过环境变量关闭缓存，复现过程更容易。
 
-| 阶段 | 合入与自研重点 | 里程碑 |
-| --- | --- | --- |
-| Stage 1 | 上游 W0–W2 兼容性修复，先冻结 R4 保护边界，再补齐低风险图形、D3D9、内核、Win32k、WOW64 和服务路径 | `a03310d8` |
-| Stage 2 | W3–W4 的 Vulkan 回放、DXBC/DXIL、D3D11 延迟 DEFAULT CBV，以及 GL 格式、深度、immediate、Alpha 路径。冲突处按本地 ABI 自研 | `d5825dbf` |
-| Stage 3 | W5 GL 持久化缓存、FFP 与链接反射，W6A Vulkan 线协议、描述符写回和状态通知。缓存加入 UUID、驱动和 `SPIRV_PATCH_ABI` 校验 | `06c66533` |
-| Stage 4 | W6B Write-Combining/VRAM 基础设施、W7 D3D11/D3D12 放置与上传、W8 宿主固件、ECAM、CPUID、cgroup 与内核护栏 | `7325a449` |
+### Vulkan 与 VRAM
 
-### 明确排除的上游变更
+- VRAM 窗口属于单个虚拟机，资源注册、释放和失败回滚在同一事务边界内完成，不使用跨 VM 的全局槽位。
+- 只有 `MIME_VK_VRAM=1` 且设备通过放置能力探测时才启用本地显存窗口。探测失败、分配失败或设备丢失都会回到普通 RAM 映射。
+- 物理段使用写合并映射和写时复制（COW）保护，拒绝把 RAM 段与设备段混在同一事务里，确保保护属性可以完整恢复。
 
-下列变更触及本项目的稳定边界，保持排除或只保留经审计的局部语义。
+用户看到的结果是更少的额外复制、更稳定的显存回收和更清晰的失败行为。默认关闭的路径不会改变普通硬件上的既有工作方式。
 
-| 变更 | 排除原因 |
-| --- | --- |
-| `005d8323` | OpenGL 宿主常驻轮询会抬高 `host:vmm-cpu-ticks`，与本项目的空闲 CPU 门禁冲突 |
-| `db642d14` | Vulkan 自适应轮询把等待间隔推向约 1 ms，可能增加空闲 CPU 和尾延迟 |
-| `7e4f3e44` | 修改 daemon 全局 NVIDIA 环境变量 `__GL_4718a5=0`，影响范围超出 Mime，且其驱动停顿解释仍是待验证假设 |
-| `4aeeb6eb` | 页表发布修复可择机适配，但上游池队列和可扩展 256 项栈缓存会改变本地 RSS、回收和 ABI 护栏 |
-| `0c7851b2` | WFP/BFE/UMPO 大包会扩大安全服务与导出面，只保留经测试的 SCM 依赖缓冲边界 |
-| `MimeBootInfo` 扩大到 4096B 以上 | 会侵入紧邻的异常跟踪页，EDID 改走变长固件尾块 |
-| 全局 NV 环境与忙等轮询路径 | 会引入跨 VM 状态、宿主 CPU 常驻或不可控尾延迟，保留本地 100ms 兜底唤醒与有界 burst |
+### Linux 宿主与 NT 内核
 
-## 快速构建
+- PipeWire 等宿主服务使用事件等待，避免空闲时反复轮询。
+- cgroup v2 的 swap 记账保持细粒度更新，固定 GPU 内存不参与 swap，减少压力下的抖动。
+- 固件和 EDID 通过有界的数据封装传给客体，启动 ABI 保持固定大小，需要扩展时使用尾部数据。
+- 宿主与客体共享必要的硬件能力检查，PCI、CPUID 和内存属性只暴露经过验证的部分。
 
-### 依赖
+这些改动降低了宿主常驻开销，也让内存紧张、驱动异常和设备重置时的行为更可预测。
 
-Linux 运行时需要 Wayland、libxkbcommon、libpipewire、curl 和 Vulkan ICD loader。构建工具使用 CMake 与 Ninja。`/dev/kvm` 需要可读写权限，通常通过加入 `kvm` 组完成。
+## 桌面与应用适配
 
-### 离线 Release 构建
+- **Steam**。处理应用身份、首帧、清屏、手柄转发和游戏启动链路，Steam 启动的子进程可以使用同一套 Mime 环境。
+- **豆包工作与 ANGLE**。保留应用身份和窗口呈现顺序，兼容 ANGLE 的清屏、屏障和常量缓冲使用方式。
+- **Paradox 游戏**。HOI4、EU4、EU5 和 Victoria 3 的 D3D9、D3D11、D3D12 资源更新、窗口切换与输入路径都有专门适配和验证。
+- **AutoCAD**。窗口面板、动态输入提示和字体继承路径按桌面行为处理。
+- **Mewgenics**。全屏宽高比、画面居中和鼠标坐标保持一致，避免黑边场景下指针漂移。
+- **UU 远程**。安装器依赖的 ACL 与系统服务调用保持可用。
+- **Cutefish**。支持分数缩放和窗口居中，缓冲区尺寸按物理像素计算，减少首帧闪烁和点击偏移。
+- **x64 与 WOW64**。同一台虚拟机同时维护 x64、x86 和 WOW64 所需的系统组件，应用可以按自身位宽启动。
 
-资产目录应使用已审核、可复现的离线副本。`MIME_ICONS_DIR` 和 `MIME_AUDIO_DIR` 接受相邻源码检出路径，未设置时 CMake 按固定提交获取资产。
+## 安全、隔离与同步原则
+
+- **C: 盘严格隔离**。Windows 看到的是 Mime 自己的数据树。项目不会把宿主的 XDG 文档、下载或配置目录自动变成客体可见的文件夹。
+- **真实持久化**。需要确保数据落盘的写入会调用 `fsync()`，完成后再原子替换目标文件。缓存损坏时只丢失缓存，不会把半写文件当成有效结果。
+- **精简系统清单与自建 DLL**。系统组件由仓库自己的构建规则生成，清单和导出面保持最小化，减少意外依赖和升级时的二进制接口变化。
+- **按虚拟机管理 VRAM**。每个虚拟机独立拥有 VRAM 事务状态，设备失败只影响当前实例，不污染其他实例。
+- **实验路径显式开启**。缓存、VRAM 和本地显存上传都可以逐项关闭或开启。遇到回归时清除变量并重新启动即可回到保守路径。
+- **谨慎同步上游**。优先跟进通用兼容性和安全修复，涉及全局宿主状态、忙等轮询、ABI 扩张或不可逆回收语义的改动会先保留本地边界，再逐项验证。
+
+## 快速开始
+
+### 环境准备
+
+运行需要 x86_64 Linux、启用 KVM，且当前用户可以读写 `/dev/kvm`。构建工具使用 Clang/LLVM、LLD、CMake 和 Ninja。宿主图形与音频依赖 Wayland、libxkbcommon、PipeWire 和 Vulkan ICD loader。Arch Linux 可以安装相应的 `base-devel`、`clang`、`llvm`、`lld`、`cmake`、`ninja`、`wayland`、`libxkbcommon` 和 `libpipewire` 软件包。NixOS 用户可以直接使用仓库提供的开发环境。
+
+### 构建
+
+默认会使用 CMake 记录的资产版本。需要使用本地检出的图标或音频资产时，分别传入 `MIME_ICONS_DIR` 和 `MIME_AUDIO_DIR`。
 
 ```sh
-cmake -S . -B build-release -G Ninja \
+cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DMIME_ICONS_DIR=/absolute/path/to/mime-icons \
   -DMIME_AUDIO_DIR=/absolute/path/to/mime-audio
-cmake --build build-release --target mime -j"$(nproc)"
+cmake --build build --target mime -j"$(nproc)"
 ```
 
-常用目标包括 `mime`、`rom`、`guest` 和 `regc`。提供 `MIME_KERNEL_LAYOUT_MANIFEST` 时还可使用 `check-kernel-layout`。发布前应在独立构建目录重新执行目标构建、32 行 manifest 校验、导出计数校验和 620 PE 隔离矩阵。
+只构建宿主程序时，`mime` 是最常用目标。仓库也提供 `rom`、`guest` 和 `regc` 等构建目标，具体目标会随平台和配置启用情况变化。
 
-## 日常使用
+### 日常使用
 
 ```sh
+# 第一次准备 C: 盘和 Windows 系统文件
+mime setup
+
+# 启动和查看状态
 mime up
 mime status
+
+# 运行 Windows 程序、文档或 URL
 mime run ~/program.exe
 mime run notepad
+
+# 结束当前 VM
 mime down
 ```
 
-首次运行前确认 `/dev/kvm` 权限、Vulkan 驱动和 PipeWire 会话。桌面快捷方式、协议关联和应用清单遵循当前配置文件与运行时 generation。
+首次启动需要读取主机硬件信息时，可以用 `sudo mime up`。之后普通用户启动会复用已缓存的硬件快照。也可以单独执行 `sudo mime hw-capture`，再用 `mime up` 启动。需要强制结束时使用 `mime down --force`。
+
+常用的其他命令如下。
+
+| 命令 | 用途 |
+| --- | --- |
+| `mime run --admin <target>` | 以管理员权限打开目标 |
+| `mime run --protocols <schemes> <target>` | 为 URL 或协议关联指定允许的 scheme |
+| `mime apps` | 列出可由 `mime run` 按名称打开的应用 |
+| `mime apps --installed` | 列出客体中已安装的程序 |
+| `mime apps --scheme` | 列出已注册的 URL 协议 |
+| `mime config` | 查看当前设置 |
+| `mime config get <name>` | 查看单项设置 |
+| `mime config set <name> <value>` | 修改设置 |
+| `mime version` | 查看 Mime 版本 |
 
 ## 运行时开关
 
-下表列出本项目稳定特性与高风险门控直接使用的环境变量。没有设置时采用“默认值”列，任何实验开关都应在私有运行目录中验证，并在出现回归时清除变量后执行 `mime down` 再重新启动。
+下面的开关都是用户可见的环境变量。未设置时使用默认行为。建议一次只改变一个变量，验证结束后清除变量并执行 `mime down` 再启动。
 
-| 环境变量 | 默认值 | 作用 | 适用场景 |
+| 环境变量 | 默认行为 | 设置方式 | 作用 |
 | --- | --- | --- | --- |
-| `MIME_GL_GLSL_CACHE` | 开启 | 设为 `0` 禁用强化 GLSL 磁盘缓存 | 调试着色器编译或清理缓存 |
-| `MIME_GL_PIPELINE_CACHE` | 开启 | 设为 `0` 禁用带 UUID/驱动校验的 Vulkan 管线缓存 | 排查驱动缓存兼容性 |
-| `MIME_GL_FFP_VARIANTS` | 开启 | 设为 `0` 禁用 384 变体 FFP 固定管线缓存 | 复现旧版固定管线状态问题 |
-| `MIME_GL_WAVE4_FORMATS` | 开启 | 设为 `0` 关闭 Wave 4 深度/格式路径并回到保守路径 | 驱动不支持 D24 或分平面 blit 时 |
-| `MIME_VK_VRAM` | 关闭 | 设为 `1`，并且硬件放置映射扩展可用时启用每 VM 2 GiB VRAM 窗口 | 离散 GPU、已完成放置能力探针 |
-| `MIME_D3D11_VRAM_UPLOAD` | 关闭 | 设为 `1` 时允许 D3D11 本地动态缓冲和快速上传 | 已通过 map_streaming、Victoria 3、ring_lock 回归后 |
-| `MIME_D12_VRAM_UPLOAD` | 关闭 | 设为 `1` 且设备为离散 GPU 时启用物理 64 KiB 对齐预算上传 | D3D12 上传放置实验，默认保持关闭 |
-| `MIME_VK_SYNC_SHADERS` | 未设置 | 设置任意值强制着色器同步构建 | 诊断异步管线链接时序 |
-| `MIME_VK_STATS` | 未设置 | 设置任意值开启 Vulkan 统计；`MIME_DEBUG` 也会开启 | 性能采样和问题定位 |
-| `MIME_VK_NO_SPARE` | 未设置 | 设置后禁用 spare 资源路径 | 驱动资源回收与容量测试 |
-| `MIME_VK_DUMP` | 未设置 | 设置后开启 Vulkan 调试输出 | 协议和提交链路诊断 |
-| `MIME_VK_DUMP_SPIRV` | 未设置 | 设置后导出 SPIR-V 调试数据 | 着色器翻译审查 |
-| `MIME_REQUIRE_HW_CAPTURE` | 未设置 | 设置后要求硬件捕获能力 | 视觉回归环境的能力门禁 |
+| `MIME_GL_GLSL_CACHE` | 开启 | `0` 关闭 | 关闭 GLSL 磁盘缓存，用于诊断着色器编译问题 |
+| `MIME_GL_PIPELINE_CACHE` | 开启 | `0` 关闭 | 关闭带设备和驱动身份校验的 Vulkan 管线缓存 |
+| `MIME_GL_FFP_VARIANTS` | 开启 | `0` 关闭 | 关闭固定功能管线变体缓存 |
+| `MIME_GL_WAVE4_FORMATS` | 开启 | `0` 关闭 | 关闭较新的深度与格式路径，回到保守实现 |
+| `MIME_VK_VRAM` | 关闭 | `1` 开启 | 在硬件放置能力可用时启用每个虚拟机的 Vulkan VRAM 窗口 |
+| `MIME_D3D11_VRAM_UPLOAD` | 关闭 | `1` 开启 | 允许 D3D11 使用本地动态缓冲和快速上传 |
+| `MIME_D12_VRAM_UPLOAD` | 关闭 | `1` 开启 | 在支持的离散 GPU 上启用 D3D12 本地显存上传 |
 
-### 安全回滚
+例如，临时测试 GLSL 缓存可以这样运行。
 
-1. 记录当前 generation 和开关值。
-2. 执行 `mime down`，清除新增实验变量。
-3. 恢复上一个已验收的 generation，删除对应私有缓存后重新执行 `mime up`。
-4. 保留失败日志、温度、ABBA/BAAB 顺序和二进制哈希，避免只凭一次启动结果判断回归。
+```sh
+MIME_GL_GLSL_CACHE=0 mime run ~/program.exe
+```
 
-## 许可证与致谢
+D3D11、D3D12 和 Vulkan 的显存路径都建议先在单独的运行环境中验证。硬件不支持时，开关会保持原有路径或自动回退。
 
-本项目感谢上游 [`vexcited/mime`](https://github.com/vexcited/mime) 及所有贡献者。仓库实际许可证为 **GNU Lesser General Public License 2.1 or later（LGPL-2.1-or-later）**，详见 [`LICENSE`](LICENSE)。
+## 上游与许可证
+
+本项目感谢 [`vexcited/mime`](https://github.com/vexcited/mime) 及其贡献者。`mime-daily` 会持续同步有价值的上游改动，并保留本分支对稳定性、隔离和可回退性的取舍。
+
+本项目采用 **GNU Lesser General Public License 2.1 or later（LGPL-2.1-or-later）**，详见 [`LICENSE`](LICENSE)。
