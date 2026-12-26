@@ -253,6 +253,63 @@ ULONG64 ese_next_stamp(INSTANCE *inst)
     return ++inst->clock;
 }
 
+/* Keep the previous files until the last replacement succeeds. Never overwrite
+ * an existing backup, including one left by a failed restore. */
+static JET_ERR save_commit(DB **dbs, ULONG count)
+{
+    if (!count)
+        return JET_errSuccess;
+    WCHAR backup[MAX_PATH + 4];
+    JET_ERR err = JET_errSuccess;
+    ULONG saved = 0;
+    for (; saved + 1 < count; saved++) {
+        DB *db = dbs[saved];
+        lstrcpyW(backup, db->path);
+        lstrcatW(backup, L".jtx");
+        if (!CopyFileW(db->path, backup, TRUE)) {
+            err = JET_errDiskIO;
+            break;
+        }
+        err = ese_save_db(db, FALSE);
+        if (err < 0) {
+            DeleteFileW(backup);
+            break;
+        }
+    }
+    if (!err)
+        err = ese_save_db(dbs[saved], FALSE);
+    while (saved) {
+        DB *db = dbs[--saved];
+        lstrcpyW(backup, db->path);
+        lstrcatW(backup, L".jtx");
+        if (err < 0) {
+            db->dirty = TRUE;
+            if (!MoveFileExW(backup, db->path, MOVEFILE_REPLACE_EXISTING))
+                err = JET_errDiskIO;
+        } else {
+            DeleteFileW(backup);
+        }
+    }
+    return err;
+}
+
+static void prepare_escrow_delete(UNDO *u, ULONG64 stamp)
+{
+    COLUMN *col = ese_column_by_id(u->table, u->col);
+    if (!col || !(col->grbit & JET_bitColumnDeleteOnZero))
+        return;
+    VERSION *v = u->rec->head;
+    const CELL *cell = v ? ese_cell(v, ese_slot(u->table, u->col)) : nullptr;
+    if (v && !v->deleted && cell->count && cell->vals[0].cb == 4 && *(LONG *)cell->vals[0].data == 0) {
+        VERSION *dead = ese_new_version(u->table);
+        dead->deleted = TRUE;
+        dead->commit = stamp;
+        dead->older = v;
+        u->rec->head = dead;
+        u->ver = dead;
+    }
+}
+
 JET_ERR ese_commit(SESSION *sess, JET_GRBIT grbit)
 {
     /* This engine persists snapshots synchronously: flush pending lazy commits before reporting completion. */
@@ -287,63 +344,67 @@ JET_ERR ese_commit(SESSION *sess, JET_GRBIT grbit)
         sess->level--;
         return JET_errSuccess;
     }
-    INSTANCE *inst = sess->inst;
-    ULONG64 stamp = ese_next_stamp(inst);
-    DB *touched[8] = {};
+    DB **touched = nullptr;
+    if (sess->nundo && !(grbit & JET_bitCommitLazyFlush)) {
+        touched = ese_alloc(sess->nundo * sizeof(*touched));
+        if (!touched)
+            return JET_errOutOfMemory;
+    }
+    /* The serializer needs commit stamps, but ownership, locks and undo
+     * entries must survive until every snapshot has been saved. */
+    ULONG64 stamp = ese_next_stamp(sess->inst);
     ULONG ntouched = 0;
     for (ULONG i = 0; i < sess->nundo; i++) {
         UNDO *u = &sess->undo[i];
-        if (u->table && u->table->db && ntouched < 8) {
+        DB *db = u->table ? u->table->db : nullptr;
+        if (db)
+            db->dirty = TRUE;
+        if (touched && db && !db->readonly && db->path[0]) {
             BOOL seen = FALSE;
             for (ULONG t = 0; t < ntouched; t++)
-                seen |= touched[t] == u->table->db;
+                seen |= touched[t] == db;
             if (!seen)
-                touched[ntouched++] = u->table->db;
-            u->table->db->dirty = TRUE;
+                touched[ntouched++] = db;
         }
-        switch (u->kind) {
-        case U_VERSION:
+        if (u->kind == U_VERSION)
             u->ver->commit = stamp;
+        else if (u->kind == U_ESCROW)
+            prepare_escrow_delete(u, stamp);
+    }
+    JET_ERR err = save_commit(touched, ntouched);
+    ese_free(touched);
+    if (err < 0) {
+        for (ULONG i = 0; i < sess->nundo; i++) {
+            UNDO *u = &sess->undo[i];
+            if (u->kind == U_VERSION)
+                u->ver->commit = 0;
+            else if (u->kind == U_ESCROW && u->ver) {
+                u->rec->head = u->ver->older;
+                free_version(u->table, u->ver);
+                u->ver = nullptr;
+            }
+        }
+        return err;
+    }
+    for (ULONG i = 0; i < sess->nundo; i++) {
+        UNDO *u = &sess->undo[i];
+        if (u->kind == U_VERSION) {
             u->ver->owner = nullptr;
             u->ver->level = 0;
-            break;
-        case U_LOCK:
+        } else if (u->kind == U_LOCK) {
             release_lock(u->rec, sess);
-            break;
-        case U_DELETE_TABLE:
-            u->table->deleted = TRUE;
-            break;
-        default:
-            break;
         }
+        /* Several undo entries can refer to a record freed by GC. Only
+         * collect it once, for the version that became its new head. */
+        if ((u->kind == U_VERSION || u->kind == U_ESCROW) && u->ver != u->rec->head)
+            u->rec = nullptr;
     }
     /* records that are only a deletion now, and versions that nobody reads any more, are cleaned up. */
     sess->level = 0;
     for (ULONG i = 0; i < sess->nundo; i++) {
         UNDO *u = &sess->undo[i];
-        if (u->kind == U_VERSION || u->kind == U_ESCROW) {
-            BOOL gone = FALSE;
-            if (u->kind == U_ESCROW) {
-                COLUMN *col = ese_column_by_id(u->table, u->col);
-                if (col && (col->grbit & JET_bitColumnDeleteOnZero)) {
-                    VERSION *v = u->rec->head;
-                    ULONG slot = 0;
-                    for (; slot < u->table->ncols; slot++)
-                        if (u->table->cols[slot]->id == u->col)
-                            break;
-                    const CELL *cell = v ? ese_cell(v, slot) : nullptr;
-                    if (v && !v->deleted && cell->count && cell->vals[0].cb == 4 && *(LONG *)cell->vals[0].data == 0) {
-                        VERSION *dead = ese_new_version(u->table);
-                        dead->deleted = TRUE;
-                        dead->commit = stamp;
-                        dead->older = u->rec->head;
-                        u->rec->head = dead;
-                    }
-                }
-                (void)gone;
-            }
+        if ((u->kind == U_VERSION || u->kind == U_ESCROW) && u->rec)
             ese_gc_record(u->table, u->rec, sess);
-        }
     }
     for (ULONG i = 0; i < sess->nundo; i++)
         if (sess->undo[i].kind == U_DELETE_TABLE) {
@@ -357,9 +418,6 @@ JET_ERR ese_commit(SESSION *sess, JET_GRBIT grbit)
             ese_free_table(t);
         }
     sess->nundo = 0;
-    for (ULONG t = 0; t < ntouched; t++)
-        if (!(grbit & JET_bitCommitLazyFlush))
-            ese_save_db(touched[t], FALSE);
     return JET_errSuccess;
 }
 

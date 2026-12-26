@@ -198,11 +198,17 @@ JET_ERR ese_detach_db(SESSION *sess, LPCWSTR path, JET_GRBIT grbit)
     DB *db = find_db(inst, path);
     if (!db)
         return JET_errDatabaseNotFound;
-    for (SESSION *s = inst->sessions; s; s = s->next)
+    for (SESSION *s = inst->sessions; s; s = s->next) {
         for (DBH *h = s->dbs; h; h = h->next)
             if (h->db == db)
                 return JET_errDatabaseInUse;
-    ese_save_db(db, TRUE);
+        for (ULONG i = 0; i < s->nundo; i++)
+            if (s->undo[i].table && s->undo[i].table->db == db)
+                return JET_errDatabaseInUse;
+    }
+    JET_ERR err = ese_save_db(db, TRUE);
+    if (err < 0)
+        return err;
     for (DB **link = &inst->dbs; *link; link = &(*link)->next)
         if (*link == db) {
             *link = db->next;

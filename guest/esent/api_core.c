@@ -223,7 +223,6 @@ static void free_instance(INSTANCE *inst)
         ese_free_session(inst->sessions);
     while (inst->dbs) {
         DB *db = inst->dbs;
-        ese_save_db(db, TRUE);
         inst->dbs = db->next;
         ese_free_db(db);
     }
@@ -257,6 +256,15 @@ static JET_ERR term(JET_INSTANCE handle, JET_GRBIT grbit)
                 err = JET_errInvalidParameter;
     } else if (!inst->initialized && inst->legacy)
         err = JET_errNotInitialized;
+    if (!err) {
+        /* Exclude pending changes from the final snapshots. Keep the instance
+         * and its handles alive if the caller needs to retry termination. */
+        for (SESSION *s = inst->sessions; s; s = s->next)
+            if (s->level)
+                ese_rollback(s, TRUE);
+        for (DB *db = inst->dbs; db && !err; db = db->next)
+            err = ese_save_db(db, TRUE);
+    }
     if (!err)
         free_instance(inst);
     UNLOCK();
@@ -996,12 +1004,15 @@ static JET_ERR create_table(JET_SESID handle, JET_DBID dbid, LPCWSTR name, ULONG
                 *out = (JET_TABLEID)cur;
             }
         }
-        if (implicit) {
-            if (err)
-                ese_rollback(sess, TRUE);
-            else
-                ese_commit(sess, 0);
+        if (implicit && !err) {
+            err = ese_commit(sess, 0);
+            if (err < 0) {
+                ese_close_cursor((CURSOR *)*out);
+                *out = JET_tableidNil;
+            }
         }
+        if (implicit && err < 0)
+            ese_rollback(sess, TRUE);
     }
     UNLOCK();
     return err;
@@ -1030,12 +1041,7 @@ static JET_ERR delete_table(JET_SESID handle, JET_DBID dbid, LPCWSTR name)
         if (implicit)
             ese_begin(sess, FALSE);
         err = ese_delete_table(sess, dbh, name);
-        if (implicit) {
-            if (err)
-                ese_rollback(sess, TRUE);
-            else
-                ese_commit(sess, 0);
-        }
+        err = api_ddl_end(sess, implicit, err);
     }
     UNLOCK();
     return err;
@@ -1079,12 +1085,7 @@ static JET_ERR rename_table(JET_SESID handle, JET_DBID dbid, LPCWSTR from, LPCWS
         if (implicit)
             ese_begin(sess, FALSE);
         err = ese_rename_table(sess, dbh, from, to);
-        if (implicit) {
-            if (err)
-                ese_rollback(sess, TRUE);
-            else
-                ese_commit(sess, 0);
-        }
+        err = api_ddl_end(sess, implicit, err);
     }
     UNLOCK();
     return err;
@@ -1120,10 +1121,13 @@ JET_ERR api_ddl_begin(SESSION *sess, BOOL *implicit)
 JET_ERR api_ddl_end(SESSION *sess, BOOL implicit, JET_ERR err)
 {
     if (implicit) {
+        if (err >= 0) {
+            JET_ERR commit = ese_commit(sess, 0);
+            if (commit < 0)
+                err = commit;
+        }
         if (err < 0)
             ese_rollback(sess, TRUE);
-        else
-            ese_commit(sess, 0);
     }
     return err;
 }
@@ -1155,7 +1159,7 @@ static JET_ERR add_column(JET_SESID handle, JET_TABLEID table, LPCWSTR name, con
             BOOL implicit;
             api_ddl_begin(cur->sess, &implicit);
             err = ese_add_column(cur->sess, cur->table, name, def, dv, dvcb, id);
-            api_ddl_end(cur->sess, implicit, err);
+            err = api_ddl_end(cur->sess, implicit, err);
         }
     }
     UNLOCK();
@@ -1192,7 +1196,7 @@ static JET_ERR delete_column(JET_SESID handle, JET_TABLEID table, LPCWSTR name, 
             BOOL implicit;
             api_ddl_begin(cur->sess, &implicit);
             err = ese_delete_column(cur->sess, cur->table, name, grbit);
-            api_ddl_end(cur->sess, implicit, err);
+            err = api_ddl_end(cur->sess, implicit, err);
         }
     }
     UNLOCK();
@@ -1243,7 +1247,7 @@ static JET_ERR rename_column(JET_SESID handle, JET_TABLEID table, LPCWSTR from, 
             BOOL implicit;
             api_ddl_begin(cur->sess, &implicit);
             err = ese_rename_column(cur->sess, cur->table, from, to);
-            api_ddl_end(cur->sess, implicit, err);
+            err = api_ddl_end(cur->sess, implicit, err);
         }
     }
     UNLOCK();
@@ -1341,7 +1345,7 @@ JET_ERR api_create_index(JET_SESID handle, JET_TABLEID table, LPCWSTR name, JET_
             api_ddl_begin(cur->sess, &implicit);
             err = ese_create_index(cur->sess, cur->table, name, grbit, key, cbkey, density, lcid, map_flags, varsegmac,
                                    tuples, cond, ncond, cond_wide, keymost);
-            api_ddl_end(cur->sess, implicit, err);
+            err = api_ddl_end(cur->sess, implicit, err);
         }
     }
     UNLOCK();
@@ -1387,7 +1391,7 @@ JET_ERR WINAPI JetDeleteIndexW(JET_SESID handle, JET_TABLEID table, LPCWSTR name
             BOOL implicit;
             api_ddl_begin(cur->sess, &implicit);
             err = ese_delete_index(cur->sess, cur->table, name);
-            api_ddl_end(cur->sess, implicit, err);
+            err = api_ddl_end(cur->sess, implicit, err);
         }
     }
     UNLOCK();

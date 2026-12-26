@@ -55,6 +55,9 @@ assert 'w->vk_pending = true;' in attach_fn and 'w->vk_pending = false;' in atta
 vk_frame_fn = extract_fn(ui, 'bool mime_ui_vk_frame(')
 assert 'mime_wl_window_configured(w->window)' in vk_frame_fn, \
     'mime_ui_vk_frame must gate frame->shown on mime_wl_window_configured'
+ready_fn = extract_fn(ui, 'bool mime_ui_vk_window_ready(uint32_t id)\n{')
+assert 'mime_wl_window_configured(w->window)' in ready_fn, \
+    'reshow readiness must use the current Wayland configure state'
 
 settle_fn = extract_fn(ui, 'static int settle_layers(UiWindow *w, MimeRect *holes, bool *again, bool *reshow_vk)\n{')
 assert '*reshow_vk = true;' in settle_fn, 'settle_layers must request reshow on under-mode transition'
@@ -72,6 +75,13 @@ assert 'p->last_target = *t;\n            kept = keep_hidden(' in present_one_fn
     'present_one must save last_target on hidden/unconfigured present'
 assert 'p->needs_reshow = true;' in present_one_fn, \
     'present_one must arm needs_reshow when a frame could not be shown yet'
+assert 'pthread_mutex_unlock(&p->lock);\n            /* A configure can complete' in present_one_fn and \
+    'if (kept)\n                mime_ui_vk_reshow_if_ready(t->window);' in present_one_fn, \
+    'present_one must recheck readiness after retaining a hidden frame'
+assert 'bool ok, done, cancelled;' in ui and 'unsigned refs;' in ui, \
+    'attach requests must own synchronized cancellation state'
+assert 'if (done && ok)\n        *native = a->native;' in ui, \
+    'attach must copy native handles only after a completed wait'
 
 harness = f'''
 #include <assert.h>
@@ -298,6 +308,156 @@ int main(void) {{
 }}
 '''
 
+reshow_attach_harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
+#include <time.h>
+
+typedef struct PresenterState {
+    pthread_mutex_t lock;
+    bool configured, retained, hidden, needs_reshow;
+    int reshow_count;
+} PresenterState;
+
+static void configure(PresenterState *s)
+{
+    pthread_mutex_lock(&s->lock);
+    s->configured = true;
+    if (s->needs_reshow && s->retained && !s->hidden) {
+        s->needs_reshow = false;
+        ++s->reshow_count;
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void retain(PresenterState *s)
+{
+    pthread_mutex_lock(&s->lock);
+    s->retained = true;
+    s->needs_reshow = true;
+    pthread_mutex_unlock(&s->lock);
+    /* This is the post-publish readiness recheck in present_one. */
+    pthread_mutex_lock(&s->lock);
+    bool ready = s->configured;
+    pthread_mutex_unlock(&s->lock);
+    if (ready)
+        configure(s);
+}
+
+typedef struct AttachRequest {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    bool done, cancelled;
+    int native_result;
+    unsigned refs;
+    int *users;
+    int *frees;
+    bool *attached_result;
+} AttachRequest;
+
+static void put_request(AttachRequest *a)
+{
+    bool free_request = false;
+    pthread_mutex_lock(&a->lock);
+    if (--a->refs == 0)
+        free_request = true;
+    pthread_mutex_unlock(&a->lock);
+    if (free_request) {
+        pthread_mutex_destroy(&a->lock);
+        pthread_cond_destroy(&a->cond);
+        ++*a->frees;
+        free(a);
+    }
+}
+
+static void *delayed_attach(void *arg)
+{
+    AttachRequest *a = arg;
+    struct timespec delay = {.tv_nsec = 30000000};
+    nanosleep(&delay, NULL);
+    pthread_mutex_lock(&a->lock);
+    if (!a->cancelled) {
+        ++*a->users;
+        *a->attached_result = true;
+        a->native_result = 7;
+    }
+    a->done = true;
+    pthread_cond_signal(&a->cond);
+    pthread_mutex_unlock(&a->lock);
+    put_request(a);
+    return NULL;
+}
+
+static bool wait_attach(AttachRequest *a, int *native)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 10000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_nsec -= 1000000000;
+        ++deadline.tv_sec;
+    }
+    pthread_mutex_lock(&a->lock);
+    while (!a->done && pthread_cond_timedwait(&a->cond, &a->lock, &deadline) == 0)
+        ;
+    bool done = a->done;
+    if (done)
+        *native = a->native_result;
+    else
+        a->cancelled = true;
+    pthread_mutex_unlock(&a->lock);
+    put_request(a);
+    return done;
+}
+
+static int failures;
+static void check(bool ok, const char *name)
+{
+    printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+    failures += !ok;
+}
+
+int main(void)
+{
+    PresenterState before = {.lock = PTHREAD_MUTEX_INITIALIZER};
+    configure(&before);
+    retain(&before);
+    check(before.reshow_count == 1, "configure-before-retain reshow is recovered");
+
+    PresenterState after = {.lock = PTHREAD_MUTEX_INITIALIZER};
+    retain(&after);
+    check(after.reshow_count == 0 && after.needs_reshow, "configure-after-retain waits for configure");
+    configure(&after);
+    check(after.reshow_count == 1, "configure-after-retain reshow is delivered");
+
+    PresenterState idle = {.lock = PTHREAD_MUTEX_INITIALIZER};
+    retain(&idle);
+    check(idle.retained && idle.needs_reshow && idle.reshow_count == 0,
+          "single unconfigured frame remains retained while idle");
+
+    int users = 0, frees = 0, native = -1;
+    bool attached = false;
+    AttachRequest *request = calloc(1, sizeof(*request));
+    assert(request);
+    pthread_mutex_init(&request->lock, NULL);
+    pthread_cond_init(&request->cond, NULL);
+    request->refs = 2;
+    request->users = &users;
+    request->frees = &frees;
+    request->attached_result = &attached;
+    pthread_t callback;
+    pthread_create(&callback, NULL, delayed_attach, request);
+    check(!wait_attach(request, &native) && native == -1, "attach timeout leaves caller native storage untouched");
+    pthread_join(callback, NULL);
+    check(users == 0 && !attached && frees == 1,
+          "delayed cancelled attach skips layer users and frees once");
+    return failures != 0;
+}
+'''
+
 with tempfile.TemporaryDirectory(prefix='mime-appid-first-frame-') as tmp:
     src = Path(tmp) / 'test.c'
     exe = Path(tmp) / 'test'
@@ -315,4 +475,11 @@ with tempfile.TemporaryDirectory(prefix='mime-appid-first-frame-') as tmp:
                     f'-I{root}', f'-I{root}/host', f'-I{root}/include',
                     str(lsrc), str(root / 'host/linux/launcher.c'), '-o', str(lexe)], check=True)
     r2 = subprocess.run([lexe], timeout=10).returncode
-    sys.exit(1 if (r1 or r2) else 0)
+    rsrc = Path(tmp) / 'reshow_attach_test.c'
+    rexe = Path(tmp) / 'reshow_attach_test'
+    rsrc.write_text(reshow_attach_harness)
+    subprocess.run(['clang', '-std=gnu23', '-g', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-pthread',
+                    str(rsrc), '-o', str(rexe)], check=True)
+    r3 = subprocess.run([rexe], timeout=10).returncode
+    sys.exit(1 if (r1 or r2 or r3) else 0)

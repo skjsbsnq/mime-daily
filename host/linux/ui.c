@@ -3042,8 +3042,9 @@ uint64_t mime_ui_window_movesize(uint32_t window, uint32_t edge)
 typedef struct VkAttach {
     uint32_t id, source, order;
     MimeRect area;
-    MimeUiNative *native;
-    bool ok, done;
+    MimeUiNative native;
+    bool ok, done, cancelled;
+    unsigned refs;
     pthread_mutex_t lock;
     pthread_cond_t cond;
 } VkAttach;
@@ -3054,13 +3055,63 @@ bool mime_ui_vk_layers(void)
     return g_video;
 }
 
+bool mime_ui_vk_window_ready(uint32_t id)
+{
+    pthread_mutex_lock(&g_windows_lock);
+    UiWindow *w = find_window(id);
+    if (!w) {
+        pthread_mutex_unlock(&g_windows_lock);
+        return false;
+    }
+    pthread_mutex_lock(&w->lock);
+    pthread_mutex_unlock(&g_windows_lock);
+    bool ready = w->shown && !(w->config.flags & MIME_WIN_MINIMIZED) && w->window &&
+                 mime_wl_window_configured(w->window);
+    pthread_mutex_unlock(&w->lock);
+    return ready;
+}
+
+static void reshow_ready_main(void *arg)
+{
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+    if (mime_ui_vk_window_ready(id))
+        mime_vk_window_shown(id);
+}
+
+void mime_ui_vk_reshow_if_ready(uint32_t id)
+{
+    on_main(reshow_ready_main, (void *)(uintptr_t)id);
+}
+
+static void attach_put(VkAttach *a)
+{
+    bool free_request = false;
+    pthread_mutex_lock(&a->lock);
+    if (--a->refs == 0)
+        free_request = true;
+    pthread_mutex_unlock(&a->lock);
+    if (free_request) {
+        pthread_mutex_destroy(&a->lock);
+        pthread_cond_destroy(&a->cond);
+        free(a);
+    }
+}
+
 static void attach_main(void *arg)
 {
     VkAttach *a = arg;
+    pthread_mutex_lock(&a->lock);
+    if (a->cancelled) {
+        a->done = true;
+        pthread_cond_signal(&a->cond);
+        pthread_mutex_unlock(&a->lock);
+        attach_put(a);
+        return;
+    }
     pthread_mutex_lock(&g_windows_lock);
     UiWindow *w = find_window(a->id);
     if (w && w->window) {
-        *a->native = (MimeUiNative){0};
+        a->native = (MimeUiNative){0};
         struct wl_surface *parent = mime_wl_window_surface(w->window);
         VkLayer *layer = nullptr;
         if (parent && mime_wl_subcompositor() &&
@@ -3075,9 +3126,9 @@ static void attach_main(void *arg)
             }
             pthread_mutex_unlock(&w->lock);
             layer->users++;
-            a->native->display = mime_wl_display();
-            a->native->surface = layer->surface;
-            a->native->subsurface = true;
+            a->native.display = mime_wl_display();
+            a->native.surface = layer->surface;
+            a->native.subsurface = true;
             a->ok = true;
         }
         if (a->ok) {
@@ -3089,10 +3140,10 @@ static void attach_main(void *arg)
         w->vk_pending = true;
     }
     pthread_mutex_unlock(&g_windows_lock);
-    pthread_mutex_lock(&a->lock);
     a->done = true;
     pthread_cond_signal(&a->cond);
     pthread_mutex_unlock(&a->lock);
+    attach_put(a);
 }
 
 bool mime_ui_vk_attach(uint32_t id, uint32_t source, MimeRect area, uint32_t order, MimeUiNative *native)
@@ -3102,11 +3153,11 @@ bool mime_ui_vk_attach(uint32_t id, uint32_t source, MimeRect area, uint32_t ord
     VkAttach *a = calloc(1, sizeof(*a));
     if (!a)
         return false;
-    *a = (VkAttach){.id = id, .source = source, .order = order, .area = area, .native = native};
+    *a = (VkAttach){.id = id, .source = source, .order = order, .area = area, .refs = 2};
     pthread_mutex_init(&a->lock, nullptr);
     pthread_cond_init(&a->cond, nullptr);
     on_main(attach_main, a);
-    /* a main loop that stopped leaves the call queued: the request then fails and leaks. */
+    /* The callback keeps its own reference so a timed-out caller can return safely. */
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += 5;
@@ -3114,12 +3165,12 @@ bool mime_ui_vk_attach(uint32_t id, uint32_t source, MimeRect area, uint32_t ord
     while (!a->done && pthread_cond_timedwait(&a->cond, &a->lock, &ts) == 0)
         ;
     bool done = a->done, ok = a->ok;
+    if (done && ok)
+        *native = a->native;
+    else if (!done)
+        a->cancelled = true;
     pthread_mutex_unlock(&a->lock);
-    if (done) {
-        pthread_mutex_destroy(&a->lock);
-        pthread_cond_destroy(&a->cond);
-        free(a);
-    }
+    attach_put(a);
     return done && ok;
 }
 

@@ -7,8 +7,76 @@ DECL(JET_ERR,JetPrepareUpdate,(JET_SESID,JET_TABLEID,ULONG));DECL(JET_ERR,JetUpd
 DECL(JET_ERR,JetRetrieveColumn,(JET_SESID,JET_TABLEID,JET_COLUMNID,void*,ULONG,ULONG*,JET_GRBIT,void*));DECL(JET_ERR,JetBeginTransaction,(JET_SESID));DECL(JET_ERR,JetCommitTransaction,(JET_SESID,JET_GRBIT));
 DECL(JET_ERR,JetMove,(JET_SESID,JET_TABLEID,LONG,JET_GRBIT));DECL(JET_ERR,JetCloseTable,(JET_SESID,JET_TABLEID));DECL(JET_ERR,JetCloseDatabase,(JET_SESID,JET_DBID,JET_GRBIT));DECL(JET_ERR,JetEndSession,(JET_SESID,JET_GRBIT));DECL(JET_ERR,JetTerm,(JET_INSTANCE));
 DECL(JET_ERR,JetOpenDatabaseW,(JET_SESID,LPCWSTR,LPCWSTR,JET_DBID*,JET_GRBIT));DECL(JET_ERR,JetAttachDatabaseW,(JET_SESID,LPCWSTR,JET_GRBIT));DECL(JET_ERR,JetOpenTableW,(JET_SESID,JET_DBID,LPCWSTR,const void*,ULONG,JET_GRBIT,JET_TABLEID*));
+DECL(JET_ERR,JetRollback,(JET_SESID,JET_GRBIT));
+DECL(JET_ERR,JetDelete,(JET_SESID,JET_TABLEID));
+DECL(JET_ERR,JetDetachDatabaseW,(JET_SESID,LPCWSTR));
 static unsigned failures;
 static void check(BOOL ok,const char *s){DWORD w;WriteFile(GetStdHandle((DWORD)-11),ok?"PASS ":"FAIL ",5,&w,0);WriteFile(GetStdHandle((DWORD)-11),s,lstrlenA(s),&w,0);WriteFile(GetStdHandle((DWORD)-11),"\r\n",2,&w,0);failures+=!ok;}
+
+static BOOL last_id(JET_SESID ses, JET_TABLEID table, JET_COLUMNID col, ULONGLONG expected)
+{
+    ULONGLONG id = 0;
+    ULONG got = 0;
+    return JetMove(ses, table, JET_MoveLast, 0) == 0 &&
+           JetRetrieveColumn(ses, table, col, &id, sizeof(id), &got, 0, 0) == 0 && got == sizeof(id) && id == expected;
+}
+
+static void persistence_errors(JET_INSTANCE inst, JET_SESID ses, LPCWSTR path, JET_DBID original,
+                               JET_TABLEID table, JET_COLUMNID col)
+{
+    WCHAR second[MAX_PATH], temp[MAX_PATH], copy[MAX_PATH];
+    lstrcatW(lstrcpyW(second, path), L".second");
+    lstrcatW(lstrcpyW(temp, second), L".tmp");
+    lstrcatW(lstrcpyW(copy, path), L".copy");
+    JET_DBID other = 0, db = 0;
+    JET_TABLEID created = 0, reopened = 0;
+    if (GetFileAttributesW(second) != INVALID_FILE_ATTRIBUTES || GetFileAttributesW(copy) != INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(temp) != INVALID_FILE_ATTRIBUTES) {
+        check(FALSE, "persistence test paths available");
+        return;
+    }
+    check(JetCreateDatabaseW(ses, second, 0, &other, 0) == 0 && CreateDirectoryW(temp, 0),
+          "block the second database temporary file");
+    check(JetBeginTransaction(ses) == 0 && last_id(ses, table, col, 3) && JetDelete(ses, table) == 0 &&
+          JetCreateTableW(ses, other, L"pending", 1, 100, &created) == 0 && JetCloseTable(ses, created) == 0,
+          "modify two databases");
+    check(JetCommitTransaction(ses, 0) == JET_errFileAccessDenied, "commit reports temporary file failure");
+    check(CopyFileW(path, copy, TRUE), "capture first database before rollback");
+    check(JetRollback(ses, 0) == 0 && last_id(ses, table, col, 3), "failed commit retains undo");
+    check(JetCreateTableW(ses, other, L"pending", 1, 100, &created) == JET_errFileAccessDenied &&
+          JetCommitTransaction(ses, 0) == JET_errNotInTransaction, "implicit create reports failure and rolls back");
+    check(JetAttachDatabaseW(ses, copy, 0) == 0 && JetOpenDatabaseW(ses, copy, 0, &db, 0) == 0 &&
+          JetOpenTableW(ses, db, L"values", 0, 0, 0, &reopened) == 0 && last_id(ses, reopened, col, 3),
+          "failed commit restored first database on disk");
+    JetCloseDatabase(ses, db, 0);
+    JetDetachDatabaseW(ses, copy);
+    DeleteFileW(copy);
+    RemoveDirectoryW(temp);
+    JetCloseDatabase(ses, other, 0);
+    JetDetachDatabaseW(ses, second);
+    DeleteFileW(second);
+
+    check(JetBeginTransaction(ses) == 0 && JetDelete(ses, table) == 0, "delete for commit retry");
+    check(MoveFileW(path, copy) && CreateDirectoryW(path, 0), "block replacement of database file");
+    check(JetCommitTransaction(ses, 0) == JET_errDiskIO, "commit reports replacement failure");
+    check(RemoveDirectoryW(path) && MoveFileW(copy, path) && JetCommitTransaction(ses, 0) == 0,
+          "retry the same transaction");
+    check(JetBeginTransaction(ses) == 0 && last_id(ses, table, col, 2) && JetDelete(ses, table) == 0 &&
+          JetCommitTransaction(ses, JET_bitCommitLazyFlush) == 0, "lazy delete before detach");
+    lstrcatW(lstrcpyW(temp, path), L".tmp");
+    check(CreateDirectoryW(temp, 0), "block detach temporary file");
+    check(JetTerm(inst) == JET_errFileAccessDenied && last_id(ses, table, col, 1),
+          "failed termination keeps the instance and dirty data");
+    JetCloseTable(ses, table);
+    JetCloseDatabase(ses, original, 0);
+    check(JetDetachDatabaseW(ses, path) == JET_errFileAccessDenied, "detach reports save failure");
+    check(JetOpenDatabaseW(ses, path, 0, &db, 0) == 0 &&
+          JetOpenTableW(ses, db, L"values", 0, 0, 0, &table) == 0 && last_id(ses, table, col, 1),
+          "failed detach keeps dirty database attached");
+    JetCloseDatabase(ses, db, 0);
+    check(RemoveDirectoryW(temp) && JetDetachDatabaseW(ses, path) == 0, "retry detach");
+}
+
 void mainCRTStartup(void){
  WCHAR path[MAX_PATH];GetTempPathW(MAX_PATH,path);lstrcatW(path,L"batch8-autoinc.edb");DeleteFileW(path);
  JET_INSTANCE inst=0;JET_SESID ses=0;JET_DBID db=0;JET_TABLEID table=0;JET_COLUMNID col=0;
@@ -27,11 +95,13 @@ void mainCRTStartup(void){
   check(JetCommitTransaction(ses,JET_bitWaitAllLevel0Commit)==0,"wait all commits");
  }
  check(JetCommitTransaction(ses,0)==JET_errNotInTransaction,"ordinary zero-level commit rejected");
- JetCloseTable(ses,table);JetCloseDatabase(ses,db,0);JetEndSession(ses,0);JetTerm(inst);
+ if(err==0) persistence_errors(inst,ses,path,db,table,col);
+ JetEndSession(ses,0);check(JetTerm(inst)==0,"retry termination");
  if(err==0){
   inst=0;check(JetCreateInstanceW(&inst,L"batch8-reopen")==0&&JetInit(&inst)==0&&JetBeginSessionW(inst,&ses,0,0)==0,"new instance");
   check(JetAttachDatabaseW(ses,path,0)==0&&JetOpenDatabaseW(ses,path,0,&db,0)==0&&JetOpenTableW(ses,db,L"values",0,0,0,&table)==0,"reopen persisted database");
   check(JetMove(ses,table,(LONG)JET_MoveFirst,0)==0,"first persisted row");ULONGLONG v=~0ull;ULONG got=0;check(JetRetrieveColumn(ses,table,col,&v,sizeof(v),&got,0,0)==0&&got==8&&v==1,"64-bit value survives reopen");
+  check(last_id(ses,table,col,1),"retried saves survive reopen");
   JetCloseTable(ses,table);JetCloseDatabase(ses,db,0);JetEndSession(ses,0);JetTerm(inst);
  }
  DeleteFileW(path);check(!failures,"REGRESSION PASS");ExitProcess(!!failures);

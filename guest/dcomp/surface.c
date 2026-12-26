@@ -1221,8 +1221,9 @@ HRESULT DcContentFrame(DcContent *c, ID3D11Device *d3d, UINT64 serial, DcFrame *
             break;
         }
         MIME_COMPOSITION_FRAME frame;
-        if (c->source->lpVtbl->GetFrame(c->source, &frame) != S_OK)
-            return S_FALSE;
+        HRESULT hr = c->source->lpVtbl->GetFrame(c->source, &frame);
+        if (hr != S_OK)
+            return hr;
         texture = (ID3D11Texture2D *)frame.Texture;
         format = frame.ViewFormat;
         f->width = frame.Width;

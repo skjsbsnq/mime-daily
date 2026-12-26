@@ -143,13 +143,21 @@ BOOLEAN LayerHitTest(WND *w, POINT pt)
     return TRUE;
 }
 
+static BOOLEAN zero_alpha(const WND *w)
+{
+    return !(w->LayerFlags & MIME_LAYER_UPDATE) && (w->LayerFlags & LWA_ALPHA) && w->LayerAlpha == 0;
+}
+
 void LayerStyleChanged(WND *w)
 {
     if (w->ExStyle & WS_EX_LAYERED)
         return;
     if (!w->LayerFlags)
         return;
+    BOOLEAN was_zero = zero_alpha(w);
     w->LayerFlags = 0;
+    if (was_zero && !WndIsTopLevel(w))
+        ScreenLayersChanged(w);
     if (w->Present) {
         PaintRetireSurface(w->Present);
         w->Present = nullptr;
@@ -169,13 +177,14 @@ BOOL NTAPI NtUserSetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha,
     else if (!(w->ExStyle & WS_EX_LAYERED) || (flags & ~(LWA_ALPHA | LWA_COLORKEY)))
         error = ERROR_INVALID_PARAMETER;
     if (!error) {
-        BOOLEAN was_update = (w->LayerFlags & MIME_LAYER_UPDATE) != 0;
-        BOOLEAN first = !w->LayerFlags;
-        BOOLEAN was_zero = !was_update && (w->LayerFlags & LWA_ALPHA) && w->LayerAlpha == 0;
+        ULONG old_flags = w->LayerFlags;
+        BOOLEAN was_update = (old_flags & MIME_LAYER_UPDATE) != 0;
+        BOOLEAN first = !old_flags;
+        BOOLEAN was_zero = zero_alpha(w);
         w->LayerFlags = flags ? flags : LWA_ALPHA;
         w->LayerAlpha = flags & LWA_ALPHA ? alpha : 255;
         w->LayerKey = key & 0xFFFFFF;
-        BOOLEAN now_zero = (w->LayerFlags & LWA_ALPHA) && w->LayerAlpha == 0;
+        BOOLEAN now_zero = zero_alpha(w);
         ScreenSerial++;
         if (was_update || first || was_zero != now_zero) {
             /* the window paints itself again, and becomes visible once it has nonzero attributes. */
@@ -186,6 +195,8 @@ BOOL NTAPI NtUserSetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha,
         }
         if (WndIsTopLevel(w))
             redraw_all(w);
+        else if (was_zero != now_zero || ((old_flags ^ w->LayerFlags) & LWA_ALPHA))
+            ScreenLayersChanged(w);
     }
     UserLeave();
     if (error)

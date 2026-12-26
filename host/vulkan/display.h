@@ -49,6 +49,10 @@ typedef struct MimeUiFrame {
  * the window's place in the paint order of its tree. without layers a window has one presenter and source is 0.
  */
 bool mime_ui_vk_layers(void);
+/* whether a presenting window is currently mapped and has completed its Wayland configure. */
+bool mime_ui_vk_window_ready(uint32_t id);
+/* recheck readiness on the UI thread and wake a retained presenter if it is ready. */
+void mime_ui_vk_reshow_if_ready(uint32_t id);
 bool mime_ui_vk_attach(uint32_t id, uint32_t source, MimeRect area, uint32_t order, MimeUiNative *native);
 void mime_ui_vk_detach(uint32_t id, uint32_t source);
 bool mime_ui_vk_frame(uint32_t id, uint32_t source, const MimeUiPlace *place, MimeRect image, MimeUiFrame *frame);

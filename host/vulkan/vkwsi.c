@@ -3864,6 +3864,10 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
             kept = keep_hidden(c, p, queue, family, waits, s, index, t->client);
             p->needs_reshow = true;
             pthread_mutex_unlock(&p->lock);
+            /* A configure can complete while keep_hidden publishes the retained frame. Recheck on
+             * the UI thread after releasing the presenter lock so that the one wakeup is not lost. */
+            if (kept)
+                mime_ui_vk_reshow_if_ready(t->window);
         }
         if (!kept && !release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
             if (strict)

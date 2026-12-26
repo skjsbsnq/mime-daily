@@ -313,6 +313,11 @@ static void window_region(const WND *w, REGION *out)
 
 static void cut_window(REGION *out, const WND *w)
 {
+    if (!(w->Style & WS_VISIBLE) || (w->ExStyle & WS_EX_TRANSPARENT))
+        return;
+    if ((w->ExStyle & WS_EX_LAYERED) && (w->LayerFlags & LWA_ALPHA) && !(w->LayerFlags & MIME_LAYER_UPDATE) &&
+        w->LayerAlpha == 0)
+        return;
     if (!w->Shape) {
         RgnCombineRect(out, out, &w->WindowRect, RGN_DIFF);
         return;
@@ -347,14 +352,12 @@ static void layer_area(const WND *top, const WND *window, BOOLEAN children, REGI
     keep_window(out, window);
     for (const WND *n = window; n != top && n->Parent; n = n->Parent) {
         for (const WND *s = n->Parent->FirstChild; s && s != n; s = s->Next)
-            if ((s->Style & WS_VISIBLE) && !(s->ExStyle & WS_EX_TRANSPARENT))
-                cut_window(out, s);
+            cut_window(out, s);
         RgnCombineRect(out, out, &n->Parent->ClientRect, RGN_AND);
         keep_window(out, n->Parent);
     }
     for (const WND *c = children ? window->FirstChild : nullptr; c; c = c->Next)
-        if ((c->Style & WS_VISIBLE) && !(c->ExStyle & WS_EX_TRANSPARENT))
-            cut_window(out, c);
+        cut_window(out, c);
 }
 
 /*
