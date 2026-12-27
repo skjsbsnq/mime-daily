@@ -93,6 +93,7 @@ EXPORTS
     CopyLZFile=_CopyLZFile@8
     CreateActCtxA=_CreateActCtxA@4
     CreateActCtxW=_CreateActCtxW@4
+    CreateAppContainerToken=_CreateAppContainerToken@12
     CreateBoundaryDescriptorA=_CreateBoundaryDescriptorA@8
     CreateBoundaryDescriptorW=_CreateBoundaryDescriptorW@8
     CreateConsoleScreenBuffer=_CreateConsoleScreenBuffer@20

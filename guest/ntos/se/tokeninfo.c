@@ -446,7 +446,11 @@ NTSTATUS NTAPI NtCreateLowBoxToken(PHANDLE new_token, HANDLE token_handle, ACCES
                 t->Capabilities = caps;
                 t->CapabilityCount = capability_count;
                 caps = nullptr;
-                t->ParentTokenId = source->TokenId;
+                /* A LowBox made from a restricted or another LowBox token remains a child of the
+                 * original caller token for CreateProcessAsUser's privilege-free assignment rule. */
+                t->ParentTokenId = (source->Flags & (TOKEN_IS_RESTRICTED | TOKEN_IS_FILTERED | TOKEN_LOWBOX))
+                                       ? source->ParentTokenId
+                                       : source->TokenId;
             }
         }
         SepUnlockTokens();

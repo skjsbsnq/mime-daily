@@ -930,6 +930,12 @@ BOOLEAN SepCanImpersonate(PTOKEN pt, PTOKEN target, ULONG level)
             return TRUE;
         return (target->Flags & TOKEN_LOWBOX) && SepSidEqual(pt->AppContainerSid, target->AppContainerSid);
     }
+    /* A LowBox process may impersonate another token from its own package without SeImpersonatePrivilege. */
+    if ((pt->Flags & TOKEN_LOWBOX) && (target->Flags & TOKEN_LOWBOX) &&
+        pt->AuthenticationId == target->AuthenticationId && SepSidEqual(pt->AppContainerSid, target->AppContainerSid) &&
+        SepIntegrityRid(pt) >= SepIntegrityRid(target) &&
+        (pt->SessionId == target->SessionId || target->SessionId != 0))
+        return TRUE;
     if (pt->Present & pt->Enabled & privilege_bit(SE_IMPERSONATE_PRIVILEGE))
         return TRUE;
     if (SepIntegrityRid(pt) < SepIntegrityRid(target))

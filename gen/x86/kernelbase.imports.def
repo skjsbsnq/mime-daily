@@ -93,6 +93,7 @@ EXPORTS
     CopyLZFile@8
     CreateActCtxA@4
     CreateActCtxW@4
+    CreateAppContainerToken@12
     CreateBoundaryDescriptorA@8
     CreateBoundaryDescriptorW@8
     CreateConsoleScreenBuffer@20

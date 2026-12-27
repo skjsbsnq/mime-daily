@@ -228,6 +228,7 @@ CASES = {
     "memory-reset": ["kernel32"],
     "acl-paths": ["kernel32", "advapi32"],
     "acl-inherit-preserve": ["kernel32", "advapi32"],
+    "create-appcontainer-token": ["kernel32", "advapi32"],
     "rsa-decode": ["kernel32", "crypt32"],
     "crypt-key-wrap": ["kernel32", "advapi32"],
     "copyfile-sharing": ["kernel32"],

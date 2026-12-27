@@ -3,6 +3,7 @@
 #include <mime/mitigation.h>
 
 #ifndef TOKEN_DUPLICATE
+#define TOKEN_ASSIGN_PRIMARY 0x0001
 #define TOKEN_DUPLICATE 0x0002
 #define TOKEN_QUERY 0x0008
 #define TOKEN_ALL_ACCESS 0xF01FF
@@ -854,11 +855,12 @@ static DWORD convert_attributes(LPPROC_THREAD_ATTRIBUTE_LIST list, BOOL inherit,
 }
 
 /* an app container token, made from the process token or the CreateProcessAsUser one. */
-static NTSTATUS create_container_token(HANDLE base, const KB_SECURITY_CAPABILITIES *c, PHANDLE out)
+static NTSTATUS create_container_token(HANDLE base, ACCESS_MASK source_access, const KB_SECURITY_CAPABILITIES *c,
+                                       PHANDLE out)
 {
     HANDLE own = nullptr, source = base;
     if (!source) {
-        NTSTATUS status = NtOpenProcessToken(NtCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &own);
+        NTSTATUS status = NtOpenProcessToken(NtCurrentProcess(), source_access, &own);
         if (!NT_SUCCESS(status))
             return status;
         source = own;
@@ -868,6 +870,25 @@ static NTSTATUS create_container_token(HANDLE base, const KB_SECURITY_CAPABILITI
     if (own)
         NtClose(own);
     return status;
+}
+
+DECLSPEC_EXPORT BOOL WINAPI CreateAppContainerToken(HANDLE token, KB_SECURITY_CAPABILITIES *caps, PHANDLE out)
+{
+    if (!out || !caps || caps->Reserved || !caps->AppContainerSid || (caps->CapabilityCount && !caps->Capabilities))
+        return KbSetStatus(STATUS_INVALID_PARAMETER);
+
+    /* NtCreateLowBoxToken requires a null array for a zero count. */
+    KB_SECURITY_CAPABILITIES security = *caps;
+    if (!security.CapabilityCount)
+        security.Capabilities = nullptr;
+
+    HANDLE container;
+    NTSTATUS status = create_container_token(token, TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY, &security,
+                                             &container);
+    if (!NT_SUCCESS(status))
+        return KbSetStatus(status);
+    *out = container;
+    return TRUE;
 }
 
 /*
@@ -1157,7 +1178,8 @@ static BOOL create_process(HANDLE token, LPCWSTR application, LPWSTR command_lin
             return FALSE;
         }
         if (attributes.Capabilities) {
-            NTSTATUS made = create_container_token(token, attributes.Capabilities, &container);
+            NTSTATUS made = create_container_token(token, TOKEN_DUPLICATE | TOKEN_QUERY, attributes.Capabilities,
+                                                   &container);
             if (!NT_SUCCESS(made)) {
                 KbFree(converted);
                 return KbSetStatus(made);
