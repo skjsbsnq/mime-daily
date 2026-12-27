@@ -66,6 +66,9 @@ typedef struct VkLayer {
     int32_t dest[2];        /* the size last given to the viewport, in surface coordinates. */
 } VkLayer;
 
+/* Real opaque regions have odd keys, and an empty region has key zero. */
+#define OPAQUE_INVALID UINT64_C(2)
+
 typedef struct UiWindow {
     uint32_t id;
     bool used;
@@ -76,6 +79,7 @@ typedef struct UiWindow {
     MimeWinConfig config;
     bool configured;
     bool shown;
+    bool off_monitor; /* the guest still requests this transient, but no monitor intersects it. */
     bool tray_anchored, tray_menu;
     bool popup;          /* created as a popup of its owner. */
     bool layer;          /* placed on an output via wlr-layer-shell. */
@@ -1314,6 +1318,7 @@ static void reset_placeholder(UiWindow *w)
     w->vk_frame_clear = false;
     pthread_mutex_unlock(&w->lock);
     w->placeholder_solid = false;
+    w->opaque_key = OPAQUE_INVALID;
 }
 
 /* shows the host window, which is a new one to the compositor each time. */
@@ -1362,20 +1367,30 @@ static void popup_place(const UiWindow *owner, const MimeWinConfig *cfg, int *x,
     *y = (int)lround(fit.y + (cfg->rect.top + host.top - owner->config.rect.top - oh.top) * fit.scale);
 }
 
-static bool on_any_monitor(const MimeRect *r)
+static bool on_any_monitor(const MimeWinConfig *cfg)
 {
+    /* The host part includes the resize border. Translate in guest physical pixels before scaling. */
+    MimeRect h = host_part(cfg);
+    int64_t left = (int64_t)cfg->rect.left + h.left, right = (int64_t)cfg->rect.left + h.right;
+    int64_t top = (int64_t)cfg->rect.top + h.top, bottom = (int64_t)cfg->rect.top + h.bottom;
     bool hit = false;
     pthread_mutex_lock(&g_monitor_lock);
     uint32_t count = g_monitor_count;
     for (uint32_t i = 0; i < count; i++) {
         const MimeRect *m = &g_monitors[i].info.rect;
-        if (r->left < m->right && r->right > m->left && r->top < m->bottom && r->bottom > m->top) {
+        if (left < m->right && right > m->left && top < m->bottom && bottom > m->top) {
             hit = true;
             break;
         }
     }
     pthread_mutex_unlock(&g_monitor_lock);
     return count == 0 || hit;
+}
+
+static bool transient_off_monitor(const MimeWinConfig *cfg)
+{
+    return !(cfg->flags & MIME_WIN_MINIMIZED) && (cfg->flags & (MIME_WIN_VISIBLE | MIME_WIN_PREPARE)) &&
+           !on_any_monitor(cfg);
 }
 
 static _Atomic uint64_t g_tray_click_ms;
@@ -1582,6 +1597,7 @@ static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *
     w->layer = layer;
     w->says_maximized = g_says_maximized && !popup && !layer;
     w->owner = popup ? owner->id : layer ? 0 : cfg->owner_id;
+    w->opaque_key = OPAQUE_INVALID;
     w->draw_key = 0;
     w->set_app_id[0] = 0;
     apply_app_id(w);
@@ -1771,7 +1787,7 @@ static void draw(UiWindow *w)
             }
             if (ok) {
                 w->placeholder_solid = true;
-                w->opaque_key = 0;
+                w->opaque_key = OPAQUE_INVALID;
             }
         } else {
             bool ok = mime_wl_window_commit_clear(w->window);
@@ -1850,7 +1866,7 @@ static void draw(UiWindow *w)
     key = mix(key, &whole, sizeof(whole));
     key = mix(key, holes, (size_t)hole_count * sizeof(MimeRect));
     MimeRect part = frame.stale;
-    bool all = key != w->draw_key || !mime_wl_window_attached(w->window);
+    bool all = w->opaque_key == OPAQUE_INVALID || key != w->draw_key || !mime_wl_window_attached(w->window);
     if (all) {
         mime_wl_window_stale(w->window);
         part = whole;
@@ -1975,9 +1991,24 @@ static void set_maximized(UiWindow *w, bool maximized)
     mime_wl_window_maximize(w->window, maximized);
 }
 
-static void apply_config(UiWindow *w, const MimeWinConfig *given)
+static void hide_host(UiWindow *w)
 {
-    if (w->state_pending) {
+    bool was_shown = w->shown;
+    w->shown = false;
+    if (was_shown) {
+        /* the window that shows again is a new one to the compositor. */
+        if (w->says_maximized)
+            w->maximized = false;
+        if (w->vk)
+            mime_vk_window_hidden(w->id);
+    }
+    reset_placeholder(w);
+    mime_wl_window_hide(w->window);
+}
+
+static void apply_config(UiWindow *w, const MimeWinConfig *given, bool display_change)
+{
+    if (!display_change && w->state_pending) {
         if (given->state_request != w->state_request)
             return;
         w->state_pending = false;
@@ -1989,13 +2020,14 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
      */
     MimeWinConfig sized = *given;
     const MimeWinConfig *cfg = &sized;
-    if (!(sized.flags & MIME_WIN_MINIMIZED) &&
+    bool minimized = (cfg->flags & MIME_WIN_MINIMIZED) != 0;
+    if (!minimized &&
         (sized.rect.right <= sized.rect.left || sized.rect.bottom <= sized.rect.top))
         sized.flags &= ~(uint32_t)(MIME_WIN_VISIBLE | MIME_WIN_PREPARE);
     /* a popup sits on its owner from its creation: another owner or kind makes a new window. */
     int anchor_x = 0, anchor_y = 0;
     bool defer = false;
-    bool anchor = !w->shown && take_tray_click(w->tray_menu, cfg, &anchor_x, &anchor_y, &defer);
+    bool anchor = !display_change && !w->shown && take_tray_click(w->tray_menu, cfg, &anchor_x, &anchor_y, &defer);
     if (defer)
         sized.flags &= ~(uint32_t)(MIME_WIN_VISIBLE | MIME_WIN_PREPARE);
     if (!(cfg->flags & (MIME_WIN_VISIBLE | MIME_WIN_PREPARE)) && w->tray_anchored) {
@@ -2011,16 +2043,12 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         owner = owner->owner ? find_window(owner->owner) : nullptr;
     bool want_popup = owner != nullptr;
     bool want_layer = !want_popup && !w->tray_anchored && !panel && is_layer(cfg);
-    if (want_layer && (sized.flags & MIME_WIN_VISIBLE)) {
-        MimeRect h = host_part(cfg);
-        MimeRect screen = {cfg->rect.left + h.left, cfg->rect.top + h.top, cfg->rect.left + h.right,
-                           cfg->rect.top + h.bottom};
-        if (!on_any_monitor(&screen))
-            sized.flags &= ~(uint32_t)MIME_WIN_VISIBLE;
-    }
-    if (want_layer && (sized.flags & MIME_WIN_VISIBLE) && (!w->window || !w->shown))
-        w->layer_dismiss = (now_ms() - atomic_load_explicit(&g_tray_click_ms, memory_order_relaxed)) < 2000;
-    bool prepare_popup = (cfg->flags & MIME_WIN_PREPARE) && want_popup && !panel;
+    /* An output change alone must not turn a popup whose owner disappeared into a toplevel. */
+    if (display_change && !want_popup && !want_layer)
+        return;
+    /* Panels also have an owner. Keep all three kinds off the desktop when outside every monitor. */
+    bool was_off_monitor = w->off_monitor;
+    w->off_monitor = (want_popup || want_layer) && transient_off_monitor(cfg);
     if (w->window && (want_popup != w->popup || want_layer != w->layer || (w->popup && w->owner != owner->id) ||
                       panel != (w->panel != nullptr))) {
         destroy_host_window(w);
@@ -2028,8 +2056,9 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         w->shown = false;
         w->fullscreen = false;
     }
-    bool size_changed = !w->configured || w->config.dpi != cfg->dpi || w->config.surface_dpi != cfg->surface_dpi || host_part(&w->config).right - host_part(&w->config).left !=
-                                                  host_part(cfg).right - host_part(cfg).left ||
+    bool size_changed = was_off_monitor || !w->configured || w->config.dpi != cfg->dpi ||
+                        w->config.surface_dpi != cfg->surface_dpi ||
+                        host_part(&w->config).right - host_part(&w->config).left != host_part(cfg).right - host_part(cfg).left ||
                         host_part(&w->config).bottom - host_part(&w->config).top !=
                             host_part(cfg).bottom - host_part(cfg).top;
     bool limits_changed = !w->configured || w->config.min_width != cfg->min_width ||
@@ -2044,8 +2073,21 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     w->config = *cfg;
     pthread_mutex_unlock(&w->lock);
     w->configured = true;
+    /* Preserve the guest request in w->config for the next display change. Filter only the host copy. */
+    if (w->off_monitor)
+        sized.flags &= ~(uint32_t)(MIME_WIN_VISIBLE | MIME_WIN_PREPARE);
+    if (display_change)
+        sized.flags &= ~(uint32_t)MIME_WIN_ACTIVATE;
+    bool prepare_popup = (cfg->flags & MIME_WIN_PREPARE) && want_popup && !panel;
     if (!w->window && !(cfg->flags & MIME_WIN_VISIBLE) && !prepare_popup)
         return;
+    if (w->off_monitor) {
+        /* Size and position requests can remap a popup on older compositors. Hide it first. */
+        hide_host(w);
+        return;
+    }
+    if (want_layer && (sized.flags & MIME_WIN_VISIBLE) && (!w->window || !w->shown))
+        w->layer_dismiss = (now_ms() - atomic_load_explicit(&g_tray_click_ms, memory_order_relaxed)) < 2000;
     bool fresh = !w->window;
     if (fresh && !create_host_window(w, cfg, owner, panel, want_layer))
         return;
@@ -2074,7 +2116,6 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
      * during interactive resizing, use the compositor's size rather than the last size reported to the guest. a
      * minimized window keeps its size: the guest's is that of its icon, and kwin would place it elsewhere on restore.
      */
-    bool minimized = (cfg->flags & MIME_WIN_MINIMIZED) != 0;
     double shown = 1.0 / scale;
     if (w->popup) {
         shown = window_fit(owner).scale;
@@ -2169,17 +2210,7 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     } else if (prepare_popup) {
         mime_wl_window_prepare(w->window);
     } else {
-        bool was_shown = w->shown;
-        w->shown = false;
-        if (was_shown) {
-            /* the window that shows again is a new one to the compositor. */
-            if (w->says_maximized)
-                w->maximized = false;
-            if (w->vk)
-                mime_vk_window_hidden(w->id);
-        }
-        reset_placeholder(w);
-        mime_wl_window_hide(w->window);
+        hide_host(w);
     }
     bool fullscreen = (cfg->flags & (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE)) == (MIME_WIN_FULLSCREEN | MIME_WIN_VISIBLE);
     /* matches the guest's maximized state on the window's monitor. */
@@ -2203,6 +2234,11 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
     if (w->shown) {
         set_geometry(w);
         draw(w);
+        /* A panel or a prepared popup can already be configured, with no resize callback to come. */
+        if (w->vk_pending && mime_wl_window_configured(w->window)) {
+            w->vk_pending = false;
+            mime_vk_window_shown(w->id);
+        }
         refresh_restored_pointer(w);
     }
 }
@@ -2358,7 +2394,7 @@ static void config_main(void *arg)
         char app_id[200];
         if (mime_launcher_window_app_id(w->id, app_id, sizeof(app_id)))
             mime_strlcpy(w->want_app_id, app_id, sizeof(w->want_app_id));
-        apply_config(w, &cfg);
+        apply_config(w, &cfg, false);
         apply_app_id(w);
     }
 }
@@ -3836,15 +3872,45 @@ static void displays_changed(void *arg)
         MimeInputEvent ev = {.type = MIME_INPUT_DISPLAY, .x = (int32_t)g_display.width,
                              .y = (int32_t)g_display.height};
         emit(&ev);
+        UiWindow *restore[MAX_WINDOWS];
+        int pending = 0;
         /* the indices of the windows' displays moved with the list. */
         for (int i = 0; i < MAX_WINDOWS; i++) {
             UiWindow *w = window_slot(i);
-            if (w && w->used && w->window && w->shown && w->layer) {
+            if (!w || !w->used || !w->configured)
+                continue;
+            if (w->off_monitor) {
+                /* The guest may never move it again. It may not even have a host window yet. */
+                if (on_any_monitor(&w->config))
+                    restore[pending++] = w;
+            } else if (w->window && (w->popup || w->layer) && transient_off_monitor(&w->config)) {
+                /* Include prepared popups, even if their owner was hidden earlier in this pass. */
+                w->off_monitor = true;
+                hide_host(w);
+            } else if (w->window && w->shown && w->layer) {
                 place_overlay(w, &w->config);
-            } else if (w && w->used && w->window && w->shown && !w->popup) {
+            } else if (w->window && w->shown && !w->popup) {
                 w->display = 0;
                 report_window_display(w, mime_wl_window_output(w->window));
             }
+        }
+
+        /* A panel or popup needs its owner shown before apply_config chooses its role.
+         * Replay owner chains in order, stopping if the remaining owners are hidden or cyclic. */
+        while (pending) {
+            int deferred = 0;
+            for (int i = 0; i < pending; i++) {
+                UiWindow *w = restore[i];
+                uint32_t owner_id = w->config.owner_id ? w->config.owner_id : w->owner;
+                UiWindow *owner = owner_id ? find_window(owner_id) : nullptr;
+                if (owner && owner->off_monitor)
+                    restore[deferred++] = w;
+                else
+                    apply_config(w, &w->config, true);
+            }
+            if (deferred == pending)
+                break;
+            pending = deferred;
         }
     }
 }

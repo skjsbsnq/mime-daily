@@ -11,9 +11,10 @@ from pathlib import Path
 
 root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 gpu = (root / 'host/linux/gpu.c').read_text()
-start = gpu.index('static void blit(Channel *c, const MimeGpuBlit *b)')
+images = gpu.index('static bool blit_images(')
+start = gpu.index('static bool blit(Channel *c, const MimeGpuBlit *b)')
 end = gpu.index('/* ---------------------------------------------------------------- execution */')
-blit = gpu[start:end]
+blit = gpu[images:gpu.index('\n}', images) + 2] + '\n' + gpu[start:end]
 
 prefix = r'''
 #include <stdbool.h>
@@ -29,7 +30,14 @@ static void check(bool pass, const char *name)
     printf("%s %s\n", pass ? "PASS" : "FAIL", name);
     failures += !pass;
 }
-enum { TEXTURE_2D = 2 };
+// This fixture exercises the original color resolve path.
+static const bool g_wave4_formats = false;
+#define can_blit(...) (abort(), false)
+#define valid_rectangle(...) (abort(), false)
+#define depth_blit(...) (abort(), false)
+#define MIME_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MIME_MAX(a, b) ((a) > (b) ? (a) : (b))
+enum { TEXTURE_2D = 2, TEXTURE_3D = 3 };
 enum { WRITE_TRANSFER = 1u << 2 };
 typedef struct ImageState {
     VkImage image;
@@ -40,7 +48,7 @@ typedef struct ImageState {
     VkImageAspectFlags aspect;
 } ImageState;
 typedef struct {
-    uint32_t width, height, levels, samples;
+    uint32_t width, height, levels, samples, type;
     uint32_t format, mtl_format, base_level, base_layer;
     VkImageAspectFlags aspect;
     VkImage image;

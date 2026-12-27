@@ -18,8 +18,9 @@ start = ui.index('    note_pointer_config(w, cfg->flags);', config_at)
 prior = re.search(r'    (?:const )?bool guest_was_minimized = [^;]+;\n$', ui[config_at:start])
 if prior:
     start = config_at + prior.start()
-stop = ui.index('    if (!w->window && !(cfg->flags & MIME_WIN_VISIBLE)', start)
-pre_update = ui[start:stop]
+stop = ui.index('    w->configured = true;', start) + len('    w->configured = true;')
+hide_host = ui[ui.index('static void hide_host(UiWindow *w)'):config_at]
+pre_update = ui[start:stop] + '\n'
 a = ui.index('    if (cfg->flags & MIME_WIN_MINIMIZED) {\n        if (cfg->flags & MIME_WIN_VISIBLE) {', stop)
 b = ui.index('    bool fullscreen = ', a)
 
@@ -66,6 +67,7 @@ static void unminimize(UiWindow *w, bool active) { ++native_unminimize_calls; w-
 static void mime_vk_window_hidden(uint32_t id) { assert(id == 17); presenter_hidden = true; presenter_keep_images = false; ++hidden_calls; }
 static void mime_vk_window_minimized(uint32_t id) { assert(id == 17); presenter_hidden = true; presenter_keep_images = true; ++minimized_calls; }
 static void mime_vk_window_shown(uint32_t id) { assert(id == 17); presenter_hidden = false; presenter_keep_images = false; ++shown_calls; }
+''' + hide_host + r'''
 static void configure(UiWindow *w, uint32_t flags)
 {
     const MimeWinConfig cfg_value = {.flags = flags}, *cfg = &cfg_value;

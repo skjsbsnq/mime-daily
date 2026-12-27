@@ -175,6 +175,9 @@ typedef int32_t GLint;
 typedef uint32_t GLbitfield, GLenum;
 #define TRUE true
 #define FALSE false
+// The default color path emits the surface transfer directly.
+#define gl_wave4_formats() false
+#define blit_planes(...) abort()
 #define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_DEPTH_BUFFER_BIT 0x0100
 #define GL_STENCIL_BUFFER_BIT 0x0400

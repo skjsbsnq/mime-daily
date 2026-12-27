@@ -71,13 +71,15 @@ assert '__atomic_add_fetch(&s->shown_refs[index], 1, __ATOMIC_RELEASE);' in keep
     'keep_hidden must retain guest_rendered shown_refs'
 
 present_one_fn = extract_fn(wsi, 'static void present_one(')
-assert 'p->last_target = *t;\n            kept = keep_hidden(' in present_one_fn, \
+assert 'p->last_target = *t;\n            submitted = keep_hidden(' in present_one_fn, \
     'present_one must save last_target on hidden/unconfigured present'
 assert 'p->needs_reshow = true;' in present_one_fn, \
     'present_one must arm needs_reshow when a frame could not be shown yet'
-assert 'pthread_mutex_unlock(&p->lock);\n            /* A configure can complete' in present_one_fn and \
-    'if (kept)\n                mime_ui_vk_reshow_if_ready(t->window);' in present_one_fn, \
-    'present_one must recheck readiness after retaining a hidden frame'
+publish = present_one_fn.index('submitted = keep_hidden(')
+unlock = present_one_fn.index('pthread_mutex_unlock(&p->lock);', publish)
+release = present_one_fn.index('if (!submitted && !release_only(', publish)
+wake = present_one_fn.index('if (retained)\n            mime_ui_vk_reshow_if_ready(t->window);', publish)
+assert unlock < release < wake, 'recheck retained frames after unlocking and submitting guest waits'
 assert 'bool ok, done, cancelled;' in ui and 'unsigned refs;' in ui, \
     'attach requests must own synchronized cancellation state'
 assert 'if (done && ok)\n        *native = a->native;' in ui, \

@@ -3675,8 +3675,9 @@ static bool mailbox_release_old(MvkConnection *c, Presenter *p, const PresentJob
 
 /* keeps the last presented image for captures when the host window is hidden or has no surface. */
 static bool keep_hidden(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family, const Waits *waits,
-                        Swapchain *s, uint32_t index, MimeRect client)
+                        Swapchain *s, uint32_t index, MimeRect client, bool *retained_out)
 {
+    *retained_out = false;
     if (!s->extent.width || !s->extent.height || !family_graphics(c, family) || !make_frames(c, p, family))
         return false;
     uint64_t now = mime_now_ns();
@@ -3772,6 +3773,8 @@ static bool keep_hidden(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t 
     p->info_client = client;
     p->info_serial = p->last_serial;
     pthread_mutex_unlock(&p->info_lock);
+    /* Publishing the source for reshow does not require a GPU copy for capture. */
+    *retained_out = true;
     return submitted;
 }
 
@@ -3856,24 +3859,26 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
         pthread_mutex_unlock(&g_presenters_lock);
     }
     if (!shown && !MvkReleaseFailed(w->early_acquire)) {
-        bool kept = false;
+        bool submitted = false, retained = false;
         if (p) {
             pthread_mutex_lock(&p->lock);
             p->last_source = t->source;
             p->last_target = *t;
-            kept = keep_hidden(c, p, queue, family, waits, s, index, t->client);
-            p->needs_reshow = true;
+            submitted = keep_hidden(c, p, queue, family, waits, s, index, t->client, &retained);
+            if (retained)
+                p->needs_reshow = true;
             pthread_mutex_unlock(&p->lock);
-            /* A configure can complete while keep_hidden publishes the retained frame. Recheck on
-             * the UI thread after releasing the presenter lock so that the one wakeup is not lost. */
-            if (kept)
-                mime_ui_vk_reshow_if_ready(t->window);
         }
-        if (!kept && !release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
+        if (!submitted && !release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
             if (strict)
                 *strict = VK_ERROR_DEVICE_LOST;
             report_direct_present_failure(c, VK_ERROR_DEVICE_LOST);
+            return;
         }
+        /* A configure can complete while keep_hidden publishes the frame. Recheck after unlocking
+         * and submitting the guest waits, even when no capture copy was needed. */
+        if (retained)
+            mime_ui_vk_reshow_if_ready(t->window);
     }
 }
 
