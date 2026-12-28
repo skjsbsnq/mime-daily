@@ -3931,6 +3931,7 @@ static BOOL netadapter_enum(WNs *ns, WObj *c, WEmit emit, void *context)
       put_uint(o, L"AdapterTypeID", 15);
     }
     BOOL physical = a->PhysicalAddressLength == 6;
+    BOOL enabled = a->OperStatus == IfOperStatusUp;
     if (get_if2) {
       MIB_IF_ROW2 row;
       memset(&row, 0, sizeof(row));
@@ -3938,10 +3939,11 @@ static BOOL netadapter_enum(WNs *ns, WObj *c, WEmit emit, void *context)
       row.InterfaceIndex = a->IfIndex;
       if (get_if2(&row) == NO_ERROR) {
         physical = row.InterfaceAndOperStatusFlags.HardwareInterface != 0;
+        enabled = row.AdminStatus == NET_IF_ADMIN_STATUS_UP;
       }
     }
     put_bool(o, L"PhysicalAdapter", physical);
-    put_bool(o, L"NetEnabled", a->OperStatus == IfOperStatusUp);
+    put_bool(o, L"NetEnabled", enabled);
     put_uint(
       o, L"NetConnectionStatus", a->OperStatus == IfOperStatusUp ? 2 : 7);
     put_uint(o, L"Speed", a->TransmitLinkSpeed);

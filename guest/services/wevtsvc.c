@@ -93,10 +93,19 @@ _Static_assert(
   "WEVT_RPC_VARIANT_LIST size"
 );
 
+typedef struct WEVT_WAIT {
+  struct WEVT_WAIT *Next;
+  struct WEVT_OBJECT *Owner;
+  PRPC_ASYNC_STATE Call;
+} WEVT_WAIT;
+
 typedef struct WEVT_OBJECT {
   DWORD Magic;
   struct WEVT_OBJECT *Peer;
-  PRPC_ASYNC_STATE PendingWait;
+  BOOL Waiting;
+  BOOL Subscription;
+  BOOL LogQuery;
+  DWORD NextRecord;
   BOOL Cancelled;
   int Channel;
   int Publisher;
@@ -109,6 +118,16 @@ extern void *WINAPI MIDL_user_allocate(size_t size);
 extern void WINAPI MIDL_user_free(void *p);
 
 static CRITICAL_SECTION g_wevt_lock;
+static WEVT_WAIT *g_wevt_waits;
+
+/* The current local result format is a fixed 16-byte BinXML record. */
+typedef struct {
+  int Channel;
+  BYTE Data[16];
+} WEVT_RECORD;
+
+static WEVT_RECORD *g_wevt_records;
+static DWORD g_wevt_count, g_wevt_capacity;
 
 static const BYTE g_wevt_sd[] = {
   0x01, 0x00, 0x04, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -334,19 +353,6 @@ static int find_publisher(const unsigned short *name)
   return -1;
 }
 
-static DWORD wevt_channel_event_count(int channel_idx)
-{
-  if (channel_idx < 0 || (SIZE_T)channel_idx >= RTL_NUMBER_OF(g_wevt_channels))
-    return 0;
-  LPCWSTR ch = g_wevt_channels[channel_idx];
-  DWORD n = 0;
-  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events); i++) {
-    if (_wcsicmp(g_wevt_boot_events[i].channel, ch) == 0)
-      n++;
-  }
-  return n;
-}
-
 static int find_channel(const unsigned short *name)
 {
   if (!name || !*name) {
@@ -381,42 +387,152 @@ static WEVT_OBJECT *wevt_new_object(void)
   return o;
 }
 
-static void wevt_cancel_wait(WEVT_OBJECT *o)
+/* A detached node belongs to the completing thread, even if the context
+ * runs down before the RPC returns. Never allocate during fan-out. */
+static WEVT_WAIT *wevt_detach_waits_locked(WEVT_OBJECT *cancel, int channel, WEVT_WAIT *ready)
 {
-  if (!o || o->Magic != WEVT_MAGIC) {
+  WEVT_WAIT **link = &g_wevt_waits;
+  while (*link) {
+    WEVT_WAIT *wait = *link;
+    WEVT_OBJECT *o = wait->Owner;
+    BOOL match = cancel ? (o == cancel || o == cancel->Peer)
+                        : (o->Channel < 0 || o->Channel == channel);
+    if (!match) {
+      link = &wait->Next;
+      continue;
+    }
+    *link = wait->Next;
+    o->Waiting = FALSE;
+    wait->Owner = nullptr;
+    wait->Next = ready;
+    ready = wait;
+  }
+  return ready;
+}
+
+static void wevt_complete_waits(WEVT_WAIT *ready, DWORD status)
+{
+  while (ready) {
+    WEVT_WAIT *wait = ready;
+    ready = wait->Next;
+    unsigned long reply = status;
+    RpcAsyncCompleteCall(wait->Call, &reply);
+    SvcFree(wait);
+  }
+}
+
+static void wevt_cancel_wait(WEVT_OBJECT *o, BOOL destroy)
+{
+  if (!o)
+    return;
+  EnterCriticalSection(&g_wevt_lock);
+  if (o->Magic != WEVT_MAGIC) {
+    LeaveCriticalSection(&g_wevt_lock);
     return;
   }
-  PRPC_ASYNC_STATE pending = nullptr;
-  EnterCriticalSection(&g_wevt_lock);
+  WEVT_OBJECT *peer = o->Peer;
   o->Cancelled = TRUE;
-  pending = o->PendingWait;
-  o->PendingWait = nullptr;
-  if (!pending && o->Peer && o->Peer->Magic == WEVT_MAGIC) {
-    o->Peer->Cancelled = TRUE;
-    pending = o->Peer->PendingWait;
-    o->Peer->PendingWait = nullptr;
+  if (peer)
+    peer->Cancelled = TRUE;
+  WEVT_WAIT *ready = nullptr;
+  if (o->Waiting || (peer && peer->Waiting))
+    ready = wevt_detach_waits_locked(o, -1, nullptr);
+  if (destroy) {
+    if (peer)
+      peer->Peer = nullptr;
+    o->Peer = nullptr;
+    o->Magic = 0;
   }
   LeaveCriticalSection(&g_wevt_lock);
-  if (pending) {
-    unsigned long reply = WEVT_ERROR_CANCELLED;
-    RpcAsyncCompleteCall(pending, &reply);
-  }
+  wevt_complete_waits(ready, WEVT_ERROR_CANCELLED);
+  if (destroy)
+    SvcFree(o);
 }
 
 static void wevt_destroy_object(WEVT_OBJECT *o)
 {
-  if (!o || o->Magic != WEVT_MAGIC) {
-    return;
+  wevt_cancel_wait(o, TRUE);
+}
+
+/* The caller owns the completion list and drains it after unlocking. */
+static DWORD wevt_append_locked(int channel, const BYTE *data, DWORD size, WEVT_WAIT **ready)
+{
+  WEVT_RECORD record;
+  if (channel < 0 || (SIZE_T)channel >= RTL_NUMBER_OF(g_wevt_channels) ||
+      !ready || !data || size != sizeof(record.Data))
+    return ERROR_INVALID_PARAMETER;
+  record.Channel = channel;
+  memcpy(record.Data, data, size);
+  if (g_wevt_count == g_wevt_capacity) {
+    DWORD capacity = g_wevt_capacity ? g_wevt_capacity * 2 : 16;
+    if (capacity <= g_wevt_capacity || capacity > 0xffffffffu / sizeof(WEVT_RECORD))
+      return ERROR_NOT_ENOUGH_MEMORY;
+    WEVT_RECORD *records = SvcAlloc(capacity * sizeof(*records));
+    if (!records)
+      return ERROR_NOT_ENOUGH_MEMORY;
+    if (g_wevt_records) {
+      memcpy(records, g_wevt_records, g_wevt_count * sizeof(*records));
+      SvcFree(g_wevt_records);
+    }
+    g_wevt_records = records;
+    g_wevt_capacity = capacity;
   }
-  wevt_cancel_wait(o);
+  g_wevt_records[g_wevt_count++] = record;
+  *ready = wevt_detach_waits_locked(nullptr, channel, *ready);
+  return ERROR_SUCCESS;
+}
+
+/* Boot records are the only local producer. No subscription is published
+ * before the entire initial snapshot is available. */
+static DWORD wevt_ensure_records(void)
+{
+  static const BYTE binxml_stub[] = {
+    0x0F, 0x01, 0x01, 0x00, 0x01, 0xFF, 0xFF, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+  };
+  DWORD status = ERROR_SUCCESS;
+  WEVT_WAIT *ready = nullptr;
   EnterCriticalSection(&g_wevt_lock);
-  if (o->Peer && o->Peer->Magic == WEVT_MAGIC && o->Peer->Peer == o) {
-    o->Peer->Peer = nullptr;
+  if (!g_wevt_count) {
+    for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events); i++) {
+      int channel = find_channel((const unsigned short *)g_wevt_boot_events[i].channel);
+      status = wevt_append_locked(channel, binxml_stub, sizeof(binxml_stub), &ready);
+      if (status) {
+        if (g_wevt_records)
+          SvcFree(g_wevt_records);
+        g_wevt_records = nullptr;
+        g_wevt_count = g_wevt_capacity = 0;
+        break;
+      }
+    }
   }
-  o->Peer = nullptr;
-  o->Magic = 0;
   LeaveCriticalSection(&g_wevt_lock);
-  SvcFree(o);
+  wevt_complete_waits(ready, status);
+  return status;
+}
+
+static DWORD wevt_channel_event_count(int channel)
+{
+  DWORD count = 0;
+  EnterCriticalSection(&g_wevt_lock);
+  for (DWORD i = 0; i < g_wevt_count; i++)
+    if (g_wevt_records[i].Channel == channel)
+      count++;
+  LeaveCriticalSection(&g_wevt_lock);
+  return count;
+}
+
+/* Keep a full page available across allocation failures in query_next. */
+static void wevt_refresh_subscription_locked(WEVT_OBJECT *o)
+{
+  if (o->Pos < o->Count)
+    return;
+  o->Pos = o->Count = 0;
+  while (o->NextRecord < g_wevt_count && o->Count < RTL_NUMBER_OF(o->Indices)) {
+    DWORD i = o->NextRecord++;
+    if (o->Channel < 0 || o->Channel == g_wevt_records[i].Channel)
+      o->Indices[o->Count++] = i;
+  }
 }
 
 static void WINAPI wevt_rundown(void *context)
@@ -457,11 +573,17 @@ static unsigned long WINAPI wevt_register_subscription(
   *info_size = 0;
   *info = nullptr;
 
-  if (channel_path && *channel_path && find_channel(channel_path) < 0) {
+  int channel = find_channel(channel_path);
+  if (channel_path && *channel_path && channel < 0) {
     error->Error = WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
     return WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
   }
 
+  DWORD status = wevt_ensure_records();
+  if (status) {
+    error->Error = status;
+    return status;
+  }
   WEVT_OBJECT *sub = wevt_new_object();
   WEVT_OBJECT *ctrl = wevt_new_object();
   if (!sub || !ctrl) {
@@ -469,12 +591,29 @@ static unsigned long WINAPI wevt_register_subscription(
     wevt_destroy_object(ctrl);
     return ERROR_NOT_ENOUGH_MEMORY;
   }
+  sub->Subscription = TRUE;
+  sub->Channel = channel;
+  EnterCriticalSection(&g_wevt_lock);
+  sub->NextRecord = g_wevt_count;
+  LeaveCriticalSection(&g_wevt_lock);
   sub->Peer = ctrl;
   ctrl->Peer = sub;
   *handle_out = sub;
   *control_out = ctrl;
   return ERROR_SUCCESS;
 }
+
+static unsigned long WINAPI wevt_query_next(
+  void *log_query,
+  unsigned long num_requested,
+  unsigned long timeout_end,
+  unsigned long flags,
+  unsigned long *num_actual,
+  unsigned long **indices,
+  unsigned long **sizes,
+  unsigned long *buf_size,
+  unsigned char **buf
+);
 
 static void WINAPI wevt_subscription_next_async(
   PRPC_ASYNC_STATE async_state,
@@ -488,15 +627,9 @@ static void WINAPI wevt_subscription_next_async(
   unsigned char **buf
 )
 {
-  (void)handle;
-  (void)num_requested;
-  (void)flags;
-  *num_actual = 0;
-  *indices = nullptr;
-  *sizes = nullptr;
-  *buf_size = 0;
-  *buf = nullptr;
-  unsigned long reply = WEVT_ERROR_NO_MORE_ITEMS;
+  unsigned long reply = wevt_query_next(
+    handle, num_requested, 0, flags, num_actual, indices, sizes, buf_size, buf
+  );
   RpcAsyncCompleteCall(async_state, &reply);
 }
 
@@ -512,39 +645,41 @@ static unsigned long WINAPI wevt_subscription_next(
   unsigned char **buf
 )
 {
-  (void)handle;
-  (void)num_requested;
-  (void)timeout;
-  (void)flags;
-  *num_actual = 0;
-  *indices = nullptr;
-  *sizes = nullptr;
-  *buf_size = 0;
-  *buf = nullptr;
-  return WEVT_ERROR_NO_MORE_ITEMS;
+  return wevt_query_next(
+    handle, num_requested, timeout, flags, num_actual, indices, sizes, buf_size, buf
+  );
 }
 
-/* Hold the async wait open until cancel or close so wevtapi does not spin. */
 static void WINAPI wevt_subscription_wait_async(
   PRPC_ASYNC_STATE async_state,
   void *handle
 )
 {
   WEVT_OBJECT *o = (WEVT_OBJECT *)handle;
-  if (!o || o->Magic != WEVT_MAGIC) {
-    unsigned long reply = ERROR_INVALID_HANDLE;
-    RpcAsyncCompleteCall(async_state, &reply);
-    return;
-  }
+  unsigned long reply = ERROR_SUCCESS;
   EnterCriticalSection(&g_wevt_lock);
-  if (o->Cancelled || o->PendingWait) {
-    LeaveCriticalSection(&g_wevt_lock);
-    unsigned long reply = WEVT_ERROR_CANCELLED;
-    RpcAsyncCompleteCall(async_state, &reply);
-    return;
+  if (!o || o->Magic != WEVT_MAGIC || !o->Subscription) {
+    reply = ERROR_INVALID_HANDLE;
+  } else if (o->Cancelled || o->Waiting) {
+    reply = WEVT_ERROR_CANCELLED;
+  } else {
+    wevt_refresh_subscription_locked(o);
+    if (!o->Count) {
+      WEVT_WAIT *wait = SvcAlloc(sizeof(*wait));
+      if (wait) {
+        wait->Call = async_state;
+        wait->Owner = o;
+        wait->Next = g_wevt_waits;
+        g_wevt_waits = wait;
+        o->Waiting = TRUE;
+        LeaveCriticalSection(&g_wevt_lock);
+        return;
+      }
+      reply = ERROR_NOT_ENOUGH_MEMORY;
+    }
   }
-  o->PendingWait = async_state;
   LeaveCriticalSection(&g_wevt_lock);
+  RpcAsyncCompleteCall(async_state, &reply);
 }
 
 static unsigned long WINAPI wevt_register_control(
@@ -605,14 +740,22 @@ static unsigned long WINAPI wevt_register_log_query(
     wevt_destroy_object(ctrl);
     return ERROR_NOT_ENOUGH_MEMORY;
   }
+  q->LogQuery = TRUE;
   q->Channel = ch_idx;
   if (ch_idx >= 0) {
-    LPCWSTR ch_name = g_wevt_channels[ch_idx];
-    for (UINT i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events); i++) {
-      if (_wcsicmp(g_wevt_boot_events[i].channel, ch_name) == 0 &&
-          q->Count < RTL_NUMBER_OF(q->Indices))
+    DWORD status = wevt_ensure_records();
+    if (status) {
+      wevt_destroy_object(q);
+      wevt_destroy_object(ctrl);
+      error->Error = status;
+      return status;
+    }
+    EnterCriticalSection(&g_wevt_lock);
+    for (DWORD i = 0; i < g_wevt_count && q->Count < RTL_NUMBER_OF(q->Indices); i++) {
+      if (g_wevt_records[i].Channel == ch_idx)
         q->Indices[q->Count++] = i;
     }
+    LeaveCriticalSection(&g_wevt_lock);
     if ((flags & 0x200u) && q->Count > 1) {
       for (DWORD i = 0; i < q->Count / 2; i++) {
         UINT tmp = q->Indices[i];
@@ -759,24 +902,32 @@ static unsigned long WINAPI wevt_query_next(
   *buf = nullptr;
 
   WEVT_OBJECT *q = (WEVT_OBJECT *)log_query;
-  if (!q || q->Magic != WEVT_MAGIC)
+  EnterCriticalSection(&g_wevt_lock);
+  if (!q || q->Magic != WEVT_MAGIC || (!q->LogQuery && !q->Subscription)) {
+    LeaveCriticalSection(&g_wevt_lock);
     return ERROR_INVALID_HANDLE;
-  if (q->Pos >= q->Count || !num_requested)
+  }
+  if (q->Subscription) {
+    if (q->Cancelled) {
+      LeaveCriticalSection(&g_wevt_lock);
+      return WEVT_ERROR_CANCELLED;
+    }
+    wevt_refresh_subscription_locked(q);
+  }
+  if (q->Pos >= q->Count || !num_requested) {
+    LeaveCriticalSection(&g_wevt_lock);
     return WEVT_ERROR_NO_MORE_ITEMS;
-
+  }
   unsigned long avail = q->Count - q->Pos;
   unsigned long take = num_requested < avail ? num_requested : avail;
-  static const unsigned char binxml_stub[] = {
-    0x0F, 0x01, 0x01, 0x00, 0x01, 0xFF, 0xFF, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
-  };
-  unsigned long rec_sz = (unsigned long)sizeof(binxml_stub);
+  unsigned long rec_sz = sizeof(g_wevt_records->Data);
   unsigned long total = take * rec_sz;
 
   unsigned long *idx_arr = MIDL_user_allocate(take * sizeof(unsigned long));
   unsigned long *sz_arr = MIDL_user_allocate(take * sizeof(unsigned long));
   unsigned char *data = MIDL_user_allocate(total);
   if (!idx_arr || !sz_arr || !data) {
+    LeaveCriticalSection(&g_wevt_lock);
     if (idx_arr)
       MIDL_user_free(idx_arr);
     if (sz_arr)
@@ -788,9 +939,10 @@ static unsigned long WINAPI wevt_query_next(
   for (unsigned long i = 0; i < take; i++) {
     idx_arr[i] = i * rec_sz;
     sz_arr[i] = rec_sz;
-    memcpy(data + i * rec_sz, binxml_stub, rec_sz);
+    memcpy(data + i * rec_sz, g_wevt_records[q->Indices[q->Pos + i]].Data, rec_sz);
   }
   q->Pos += take;
+  LeaveCriticalSection(&g_wevt_lock);
   *num_actual = take;
   *indices = idx_arr;
   *sizes = sz_arr;
@@ -812,7 +964,8 @@ static unsigned long WINAPI wevt_query_seek(
   (void)timeout;
   memset(error, 0, sizeof(*error));
   WEVT_OBJECT *q = (WEVT_OBJECT *)log_query;
-  if (q && q->Magic == WEVT_MAGIC) {
+  EnterCriticalSection(&g_wevt_lock);
+  if (q && q->Magic == WEVT_MAGIC && q->LogQuery) {
     long long base = 0;
     unsigned long origin = flags & 7u;
     if (origin == 1)
@@ -828,6 +981,7 @@ static unsigned long WINAPI wevt_query_seek(
       target = (long long)q->Count;
     q->Pos = (DWORD)target;
   }
+  LeaveCriticalSection(&g_wevt_lock);
   return ERROR_SUCCESS;
 }
 
@@ -843,7 +997,7 @@ static unsigned long WINAPI wevt_close(void **handle)
 
 static unsigned long WINAPI wevt_cancel(void *handle)
 {
-  wevt_cancel_wait((WEVT_OBJECT *)handle);
+  wevt_cancel_wait((WEVT_OBJECT *)handle, FALSE);
   return ERROR_SUCCESS;
 }
 
@@ -893,6 +1047,14 @@ static unsigned long WINAPI wevt_open_log_handle(
   WEVT_OBJECT *o = wevt_new_object();
   if (!o) {
     return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (ch_idx >= 0) {
+    DWORD status = wevt_ensure_records();
+    if (status) {
+      wevt_destroy_object(o);
+      error->Error = status;
+      return status;
+    }
   }
   o->Channel = ch_idx;
   *handle_out = o;

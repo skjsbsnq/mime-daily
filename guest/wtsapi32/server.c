@@ -95,6 +95,7 @@ DECLSPEC_EXPORT void WINAPI WTSCloseServer(HANDLE server)
 }
 
 #define WTS_EVENT_NONE 0x00000000u
+#define WTS_EVENT_ALL 0x7FFFFFFFu
 #define WTS_EVENT_FLUSH 0x80000000u
 
 DECLSPEC_EXPORT BOOL WINAPI WTSWaitSystemEvent(HANDLE server, DWORD event_mask, DWORD *event_flags)
@@ -122,7 +123,7 @@ DECLSPEC_EXPORT BOOL WINAPI WTSWaitSystemEvent(HANDLE server, DWORD event_mask, 
         ReleaseSRWLockExclusive(&server_lock);
         return TRUE;
     }
-    if (event_mask == WTS_EVENT_NONE) {
+    if (event_mask != WTS_EVENT_ALL && (event_mask & 0xFBu) == 0) {
         ReleaseSRWLockExclusive(&server_lock);
         return TRUE;
     }

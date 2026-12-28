@@ -6,6 +6,13 @@
 #include <mime/ntapi.h>
 #include <mime/ntrtl.h>
 
+/* Only the pipe registration owns this storage. A SCHANDLE can be freed
+ * before its completion reaches the writer, so retain only its stable ID. */
+typedef struct {
+    NOTIFY Notify;
+    UINT64 HandleId;
+} PIPE_WATCH;
+
 static NOTIFY *g_manager_notifies;
 static NOTIFY *g_queue_head, *g_queue_tail;
 static HANDLE g_queue_event;
@@ -177,6 +184,16 @@ DWORD NotifyGetWnfName(SERVICE *s, DWORD level, WNF_STATE_NAME *out)
     return ERROR_SUCCESS;
 }
 
+/* Called under g_lock while the watch is still on the client's list. */
+static BOOL watch_handle_open(const NOTIFY *n)
+{
+    const PIPE_WATCH *watch = (const PIPE_WATCH *)n;
+    for (const SCHANDLE *h = n->Client->Handles; h; h = h->Next)
+        if (h->Id == watch->HandleId)
+            return TRUE;
+    return FALSE;
+}
+
 /* completes at once when the service is already in a wanted state. */
 DWORD NotifyRegister(CLIENT *client, SCHANDLE *handle, UINT64 block, DWORD mask, DWORD version, DWORD *status_out)
 {
@@ -190,9 +207,21 @@ DWORD NotifyRegister(CLIENT *client, SCHANDLE *handle, UINT64 block, DWORD mask,
     }
     if (!client->NotifyPipe)
         return ERROR_NOT_FOUND;
-    NOTIFY *n = SvcAllocZero(sizeof(*n));
-    if (!n)
+    for (NOTIFY *old = client->Notifies; old; old = old->NextOfClient) {
+        if (old->Block != block)
+            continue;
+        if (old->Queued || watch_handle_open(old))
+            return ERROR_ALREADY_EXISTS;
+        unlink_service(old);
+        unlink_client(old);
+        SvcFree(old);
+        break;
+    }
+    PIPE_WATCH *watch = SvcAllocZero(sizeof(*watch));
+    if (!watch)
         return ERROR_NOT_ENOUGH_MEMORY;
+    watch->HandleId = handle->Id;
+    NOTIFY *n = &watch->Notify;
     n->Client = client;
     n->Block = block;
     n->Service = s;
@@ -225,7 +254,7 @@ void NotifyClientGone(CLIENT *client)
         if (!n->Queued)
             unlink_service(n);
         else {
-            /* already queued: the writer drops it. */
+            /* The queue or its writer owns the allocation, even during I/O. */
             n->Client = nullptr;
             continue;
         }
@@ -236,7 +265,7 @@ void NotifyClientGone(CLIENT *client)
 }
 
 /* the lock is not held. */
-static void write_one(NOTIFY *n, CLIENT *client, HANDLE pipe, HANDLE event)
+static BOOL write_one(const NOTIFY *n, HANDLE pipe, HANDLE event)
 {
     SCM_WRITER w;
     ScmWriterInit(&w, 0);
@@ -249,6 +278,7 @@ static void write_one(NOTIFY *n, CLIENT *client, HANDLE pipe, HANDLE event)
     ScmPutChars(&w, n->Names, n->NamesChars);
     UINT32 size;
     UCHAR *message = ScmWriterFinish(&w, &size);
+    BOOL sent = FALSE;
     if (message) {
         OVERLAPPED ov = {};
         ov.hEvent = event;
@@ -256,7 +286,7 @@ static void write_one(NOTIFY *n, CLIENT *client, HANDLE pipe, HANDLE event)
         DWORD done = 0;
         BOOL ok = WriteFile(pipe, message, size, &done, &ov);
         if (!ok && GetLastError() == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(event, 5000) == WAIT_TIMEOUT) {
+            if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) {
                 CancelIoEx(pipe, &ov);
                 GetOverlappedResult(pipe, &ov, &done, TRUE);
                 ok = FALSE;
@@ -264,41 +294,48 @@ static void write_one(NOTIFY *n, CLIENT *client, HANDLE pipe, HANDLE event)
                 ok = GetOverlappedResult(pipe, &ov, &done, FALSE);
             }
         }
-        if (!ok) {
-            EnterCriticalSection(&g_lock);
-            if (client->NotifyPipe == pipe) {
-                client->NotifyPipe = nullptr;
-                CloseHandle(pipe);
-            }
-            LeaveCriticalSection(&g_lock);
-        }
+        sent = ok && done == size;
     }
     ScmWriterFree(&w);
+    return sent;
 }
 
-static DWORD WINAPI notifier(LPVOID unused)
+static DWORD WINAPI notifier(LPVOID io_event)
 {
-    (void)unused;
-    HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     for (;;) {
         WaitForSingleObject(g_queue_event, INFINITE);
         for (;;) {
             EnterCriticalSection(&g_lock);
             NOTIFY *n = g_queue_head;
-            if (n) {
-                g_queue_head = n->NextQueued;
-                if (!g_queue_head)
-                    g_queue_tail = nullptr;
+            if (!n) {
+                LeaveCriticalSection(&g_lock);
+                break;
             }
-            CLIENT *client = n ? n->Client : nullptr;
-            HANDLE pipe = client ? client->NotifyPipe : nullptr;
-            if (n && client)
+            g_queue_head = n->NextQueued;
+            if (!g_queue_head)
+                g_queue_tail = nullptr;
+            /* Claim the watch once. Keep the block reserved until the write
+             * finishes so rundown can detach the client under this lock. */
+            if (n->Client && watch_handle_open(n)) {
+                HANDLE pipe = nullptr;
+                BOOL sent = FALSE;
+                if (DuplicateHandle(GetCurrentProcess(), n->Client->NotifyPipe, GetCurrentProcess(),
+                                    &pipe, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                    LeaveCriticalSection(&g_lock);
+                    sent = write_one(n, pipe, io_event);
+                    CloseHandle(pipe);
+                    EnterCriticalSection(&g_lock);
+                }
+                if (!sent && n->Client) {
+                    CLIENT *client = n->Client;
+                    CloseHandle(client->NotifyPipe);
+                    client->NotifyPipe = nullptr;
+                    NotifyClientGone(client);
+                }
+            }
+            if (n->Client)
                 unlink_client(n);
             LeaveCriticalSection(&g_lock);
-            if (!n)
-                break;
-            if (client && pipe)
-                write_one(n, client, pipe, io_event);
             SvcFree(n->Names);
             SvcFree(n);
         }
@@ -311,11 +348,21 @@ DWORD NotifyAttach(CLIENT *client, HANDLE pipe)
     if (client->NotifyPipe)
         return ERROR_ALREADY_EXISTS;
     if (!g_notifier_started) {
-        g_notifier_started = TRUE;
         g_queue_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        HANDLE t = CreateThread(nullptr, 0, notifier, nullptr, 0, nullptr);
-        if (t)
-            CloseHandle(t);
+        if (!g_queue_event)
+            return GetLastError();
+        HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE t = io_event ? CreateThread(nullptr, 0, notifier, io_event, 0, nullptr) : nullptr;
+        if (!t) {
+            DWORD error = GetLastError();
+            if (io_event)
+                CloseHandle(io_event);
+            CloseHandle(g_queue_event);
+            g_queue_event = nullptr;
+            return error;
+        }
+        CloseHandle(t);
+        g_notifier_started = TRUE;
     }
     client->NotifyPipe = pipe;
     return ERROR_SUCCESS;
