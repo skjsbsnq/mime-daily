@@ -190,15 +190,21 @@ static void section_delete(PVOID object)
 
 static NTSTATUS alloc_section(ULONG64 size, PSECTION *out)
 {
+    ULONG64 pages = (size >> PAGE_SHIFT) + ((size & (PAGE_SIZE - 1)) != 0);
+    /* Keep the extra slot and the entire array within a 32-bit byte count. */
+    if (pages >= 0xffffffffu / sizeof(ULONG64))
+        return STATUS_INSUFFICIENT_RESOURCES;
+    SIZE_T page_bytes = (SIZE_T)(pages + 1) * sizeof(ULONG64);
+
     PSECTION s;
     NTSTATUS status = ObCreateObject(MmSectionType, nullptr, KernelMode, sizeof(SECTION), (PVOID *)&s);
     if (!NT_SUCCESS(status))
         return status;
     memset(s, 0, sizeof(*s));
     s->Size = size;
-    s->PageCount = (ULONG)BYTES_TO_PAGES(size);
+    s->PageCount = (ULONG)pages;
     s->InitialPageCount = s->PageCount;
-    s->Pages = ExAllocatePool2(POOL_FLAG_NON_PAGED, (s->PageCount + 1) * sizeof(ULONG64), KI_TAG('M', 'm', 'S', 'p'));
+    s->Pages = ExAllocatePool2(POOL_FLAG_NON_PAGED, page_bytes, KI_TAG('M', 'm', 'S', 'p'));
     if (!s->Pages) {
         ObDereferenceObject(s);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2370,6 +2376,8 @@ NTSTATUS NTAPI NtCreateSection(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRI
     LARGE_INTEGER size = {};
     if (maximum_size && !NT_SUCCESS(KiCopyFromUser(&size, maximum_size, sizeof(size))))
         return STATUS_ACCESS_VIOLATION;
+    if (size.QuadPart < 0)
+        return STATUS_INVALID_PARAMETER_4;
     PFILE_OBJECT file = nullptr;
     NTSTATUS status;
     if (file_handle) {

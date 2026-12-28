@@ -820,7 +820,7 @@ typedef struct Block {
     VkDeviceSize size;
     uint32_t type;
     Range *free;
-    uint32_t free_count, free_cap;
+    uint32_t free_count, free_cap, live;
 } Block;
 
 typedef struct Alloc {
@@ -832,18 +832,31 @@ typedef struct Alloc {
 static pthread_mutex_t g_blocks_lock = PTHREAD_MUTEX_INITIALIZER;
 static Block *g_blocks;
 
-static void range_insert(Block *b, uint32_t at, Range r)
+static bool range_grow(Block *b)
 {
-    if (b->free_count == b->free_cap) {
-        b->free_cap = b->free_cap ? b->free_cap * 2 : 16;
-        b->free = realloc(b->free, b->free_cap * sizeof(Range));
-    }
+    uint64_t cap = b->free_cap ? 2ull * b->free_cap : 16;
+    if (cap > UINT32_MAX || cap > SIZE_MAX / sizeof(Range))
+        return false;
+    Range *grown = realloc(b->free, (size_t)cap * sizeof(Range));
+    if (!grown)
+        return false;
+    b->free = grown;
+    b->free_cap = (uint32_t)cap;
+    return true;
+}
+
+static bool range_insert(Block *b, uint32_t at, Range r)
+{
+    if (b->free_count == b->free_cap && !range_grow(b))
+        return false;
     memmove(&b->free[at + 1], &b->free[at], (b->free_count - at) * sizeof(Range));
     b->free[at] = r;
     b->free_count++;
+    return true;
 }
 
-static bool block_take(Block *b, VkDeviceSize size, VkDeviceSize align, VkDeviceSize *offset)
+/* 1 allocated, 0 no fit, -1 unable to grow the free list. */
+static int block_take(Block *b, VkDeviceSize size, VkDeviceSize align, VkDeviceSize *offset)
 {
     for (uint32_t i = 0; i < b->free_count; i++) {
         Range *r = &b->free[i];
@@ -852,24 +865,33 @@ static bool block_take(Block *b, VkDeviceSize size, VkDeviceSize align, VkDevice
             continue;
         VkDeviceSize end = r->offset + r->size;
         Range before = {r->offset, start - r->offset}, after = {start + size, end - start - size};
-        memmove(&b->free[i], &b->free[i + 1], (b->free_count - i - 1) * sizeof(Range));
-        b->free_count--;
-        if (after.size)
-            range_insert(b, i, after);
-        if (before.size)
-            range_insert(b, i, before);
+        /* N live allocations leave at most N + 1 gaps. Reserve one more
+         * slot for insertion before coalescing so release never allocates. */
+        if (b->live + 2 >= b->free_cap && !range_grow(b))
+            return -1;
+        if (before.size && after.size && !range_insert(b, i + 1, after))
+            return -1;
+        if (before.size || after.size) {
+            b->free[i] = before.size ? before : after;
+        } else {
+            memmove(&b->free[i], &b->free[i + 1], (b->free_count - i - 1) * sizeof(Range));
+            b->free_count--;
+        }
+        b->live++;
         *offset = start;
-        return true;
+        return 1;
     }
-    return false;
+    return 0;
 }
 
-static void block_give(Block *b, VkDeviceSize offset, VkDeviceSize size)
+static bool block_give(Block *b, VkDeviceSize offset, VkDeviceSize size)
 {
     uint32_t i = 0;
     while (i < b->free_count && b->free[i].offset < offset)
         i++;
-    range_insert(b, i, (Range){offset, size});
+    if (!range_insert(b, i, (Range){offset, size}))
+        return false;
+    b->live--;
     if (i + 1 < b->free_count && b->free[i].offset + b->free[i].size == b->free[i + 1].offset) {
         b->free[i].size += b->free[i + 1].size;
         memmove(&b->free[i + 1], &b->free[i + 2], (b->free_count - i - 2) * sizeof(Range));
@@ -880,6 +902,7 @@ static void block_give(Block *b, VkDeviceSize offset, VkDeviceSize size)
         memmove(&b->free[i], &b->free[i + 1], (b->free_count - i - 1) * sizeof(Range));
         b->free_count--;
     }
+    return true;
 }
 
 static bool allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags want, Alloc *out)
@@ -900,9 +923,17 @@ static bool allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
     pthread_mutex_lock(&g_blocks_lock);
     VkDeviceSize offset = 0;
     Block *b;
-    for (b = g_blocks; b; b = b->next)
-        if (b->type == (uint32_t)type && block_take(b, req->size, req->alignment, &offset))
+    for (b = g_blocks; b; b = b->next) {
+        if (b->type != (uint32_t)type)
+            continue;
+        int taken = block_take(b, req->size, req->alignment, &offset);
+        if (taken < 0) {
+            pthread_mutex_unlock(&g_blocks_lock);
+            return false;
+        }
+        if (taken)
             break;
+    }
     if (!b) {
         b = calloc(1, sizeof(*b));
         VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, BLOCK_BYTES, (uint32_t)type};
@@ -913,10 +944,15 @@ static bool allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
         }
         b->size = BLOCK_BYTES;
         b->type = (uint32_t)type;
-        range_insert(b, 0, (Range){0, BLOCK_BYTES});
+        if (!range_insert(b, 0, (Range){0, BLOCK_BYTES}) || block_take(b, req->size, req->alignment, &offset) != 1) {
+            pthread_mutex_unlock(&g_blocks_lock);
+            g_vk.fn.vkFreeMemory(g_vk.device, b->memory, nullptr);
+            free(b->free);
+            free(b);
+            return false;
+        }
         b->next = g_blocks;
         g_blocks = b;
-        block_take(b, req->size, req->alignment, &offset);
     }
     pthread_mutex_unlock(&g_blocks_lock);
     out->block = b;
@@ -980,7 +1016,11 @@ static void release_alloc(Alloc *a)
     if (a->block) {
         Block *to_free = nullptr;
         pthread_mutex_lock(&g_blocks_lock);
-        block_give(a->block, a->offset, a->size);
+        if (!block_give(a->block, a->offset, a->size)) {
+            pthread_mutex_unlock(&g_blocks_lock);
+            mime_error("gpu: cannot return memory to block");
+            return;
+        }
         if (block_is_empty(a->block))
             to_free = sweep_empty_blocks_locked(true);
         pthread_mutex_unlock(&g_blocks_lock);
@@ -1301,7 +1341,7 @@ typedef struct Channel {
 
     /* the other stages sent for the program the next PROGRAM_CREATE makes. */
     struct {
-        bool valid;
+        bool valid, failed;
         uint32_t id;
         char *extra[MIME_SHADER_EXTRAS];
         char *feedback, *fragment;
@@ -1365,6 +1405,8 @@ static void *slot(void **table, uint32_t *cap, uint32_t id_, size_t size)
         uint32_t n = *cap ? *cap : 64;
         while (n <= id_)
             n *= 2;
+        if (size > SIZE_MAX / n)
+            return nullptr;
         void *grown = realloc(*table, (size_t)n * size);
         if (!grown)
             return nullptr;
@@ -2906,9 +2948,10 @@ static void append_program_error(MimeShaderResult *result, const char *message)
 {
     MimeGpuProgramInfo *info = (MimeGpuProgramInfo *)result->info;
     size_t length = strlen(message), old_length = info->log_bytes;
-    size_t size = (result->info_size + old_length + length + 2 + 7) & ~(size_t)7;
-    if (size > UINT32_MAX)
+    uint64_t bytes = ((uint64_t)result->info_size + old_length + length + 2 + 7) & ~7ull;
+    if (bytes > UINT32_MAX)
         return;
+    size_t size = (size_t)bytes;
     uint8_t *data = realloc(result->info, size);
     if (!data)
         return;
@@ -3003,6 +3046,8 @@ static bool program_objects(Program *p, MimeShaderResult *r)
       limit--;
     p->dynamic_blocks = MIME_MIN(info->block_count, limit);
     VkDescriptorSetLayoutBinding *b = calloc(r->binding_count ? r->binding_count : 1, sizeof(*b));
+    if (!b)
+        return false;
     for (uint32_t i = 0; i < r->binding_count; i++) {
         const MimeShaderBinding *m = &r->bindings[i];
         b[i].binding = m->binding;
@@ -3095,16 +3140,19 @@ static bool program_objects(Program *p, MimeShaderResult *r)
 }
 
 /* appends the stage fields the host found to the info the guest reads, after the data it has. */
-static void append_stage_info(MimeShaderResult *r, const MimeGpuStageInfo *stage, const SpirvFeedback *fb)
+static bool append_stage_info(MimeShaderResult *r, const MimeGpuStageInfo *stage, const SpirvFeedback *fb)
 {
     MimeGpuProgramInfo *info = (MimeGpuProgramInfo *)r->info;
     size_t base = r->info_size, names = 0;
     for (uint32_t i = 0; i < fb->count; i++)
         names += strlen(fb->names[i]) + 1;
-    size_t size = (base + fb->count * sizeof(MimeGpuFeedbackInfo) + names + 7) & ~(size_t)7;
+    uint64_t bytes = ((uint64_t)base + fb->count * sizeof(MimeGpuFeedbackInfo) + names + 7) & ~7ull;
+    if (bytes > UINT32_MAX)
+        return false;
+    size_t size = (size_t)bytes;
     uint8_t *data = realloc(r->info, size);
     if (!data)
-        return;
+        return false;
     memset(data + base, 0, size - base);
     info = (MimeGpuProgramInfo *)data;
     info->stage = *stage;
@@ -3124,6 +3172,7 @@ static void append_stage_info(MimeShaderResult *r, const MimeGpuStageInfo *stage
     info->size = (uint32_t)size;
     r->info = data;
     r->info_size = (uint32_t)size;
+    return true;
 }
 
 /* what the extra stages of a compiled program add to the host's view of it. */
@@ -3172,9 +3221,36 @@ static bool stage_details(Program *p, MimeShaderResult *r, CompileJob *j, MimeGp
     return true;
 }
 
+static void program_failed(Channel *c, const MimeGpuMem *result, uint32_t capacity)
+{
+    MimeGpuProgramInfo *info = heap_ptr(c, result, capacity);
+    if (!info || capacity < sizeof(*info)) {
+        lose(c, "bad program result buffer");
+        return;
+    }
+    info->status = 1;
+    size_t offset = offsetof(MimeGpuProgramInfo, log_offset);
+    memset((uint8_t *)info + offset, 0, sizeof(*info) - offset);
+    __atomic_store_n(&info->size, sizeof(*info), __ATOMIC_RELEASE);
+}
+
+static void compile_job_free(CompileJob *j)
+{
+    if (!j)
+        return;
+    free(j->vs);
+    free(j->fs);
+    free(j->bindings);
+    for (int x = 0; x < MIME_SHADER_EXTRAS; x++)
+        free(j->extra[x]);
+    free(j->feedback);
+    free(j->fragment);
+    free(j);
+}
+
 static void compile_job(CompileJob *j)
 {
-    MimeShaderResult r;
+    MimeShaderResult r = {};
     MimeShaderStages extra = {j->extra[MIME_SHADER_CONTROL],    j->extra[MIME_SHADER_EVALUATION],
                               j->extra[MIME_SHADER_GEOMETRY],
                               j->extra[MIME_SHADER_CONTROL] ? strlen(j->extra[MIME_SHADER_CONTROL]) : 0,
@@ -3215,6 +3291,12 @@ static void compile_job(CompileJob *j)
     MimeGpuStageInfo stage = {};
     SpirvFeedback fb = {};
     bool ok = r.ok;
+    if (!r.info || r.info_size < sizeof(MimeGpuProgramInfo) ||
+        ((MimeGpuProgramInfo *)r.info)->size != r.info_size || (r.binding_count && !r.bindings)) {
+        ok = false;
+        program_failed(j->c, &j->result, j->capacity);
+        goto done;
+    }
     if (ok && !j->compute && j->fragment_len) {
         uint32_t *patched;
         size_t patched_words;
@@ -3226,7 +3308,8 @@ static void compile_job(CompileJob *j)
     }
     if (ok && !j->compute && (has_extra || j->feedback_len)) {
         ok = stage_details(j->p, &r, j, &stage, &fb);
-        append_stage_info(&r, &stage, &fb);
+        if (!append_stage_info(&r, &stage, &fb))
+            ok = false;
     }
     if (ok && !j->compute) {
         ok = spirv_vertex_fetch(&r.spirv[0], &r.spirv_words[0], g_native_doubles,
@@ -3297,21 +3380,18 @@ static void compile_job(CompileJob *j)
             ((MimeGpuProgramInfo *)dst)->status = info->status;
         }
         __atomic_store_n(&((MimeGpuProgramInfo *)dst)->size, size, __ATOMIC_RELEASE);
+    } else {
+        ok = false;
+        lose(j->c, "bad program result buffer");
     }
+done:
     mime_shader_free(&r);
     pthread_mutex_lock(&j->p->lock);
     j->p->compiled = ok;
     j->p->done = true;
     pthread_cond_broadcast(&j->p->cond);
     pthread_mutex_unlock(&j->p->lock);
-    free(j->vs);
-    free(j->fs);
-    free(j->bindings);
-    for (int x = 0; x < MIME_SHADER_EXTRAS; x++)
-        free(j->extra[x]);
-    free(j->feedback);
-    free(j->fragment);
-    free(j);
+    compile_job_free(j);
 }
 
 static void *compiler_main(void *arg)
@@ -3345,6 +3425,11 @@ static void compile_async(CompileJob *j)
             pthread_detach(t);
             g_compilers++;
         }
+    }
+    if (!g_compilers) {
+        pthread_mutex_unlock(&g_compile_lock);
+        compile_job(j);
+        return;
     }
     if (g_compile_last)
         g_compile_last->next = j;
@@ -3390,6 +3475,15 @@ static void program_free(Program *p)
 
 static void program_destroy(Channel *c, uint32_t id_);
 
+static void program_stages_clear(Channel *c)
+{
+    for (int x = 0; x < MIME_SHADER_EXTRAS; x++)
+        free(c->stages.extra[x]);
+    free(c->stages.feedback);
+    free(c->stages.fragment);
+    memset(&c->stages, 0, sizeof(c->stages));
+}
+
 static void program_create(Channel *c, const MimeGpuProgramCreate *pc, bool compute)
 {
     uint64_t body = pc->cmd.size - sizeof(*pc);
@@ -3397,28 +3491,41 @@ static void program_create(Channel *c, const MimeGpuProgramCreate *pc, bool comp
         lose(c, "bad program record");
         return;
     }
+    Program *p = nullptr;
+    CompileJob *j = nullptr;
     Program **slotp = SLOT(c, programs, pc->id);
+    if (!slotp)
+        goto failed;
     if (*slotp)
         program_destroy(c, pc->id);
-    Program *p = calloc(1, sizeof(Program));
-    pthread_mutex_init(&p->lock, nullptr);
-    pthread_cond_init(&p->cond, nullptr);
+    if (c->stages.failed && c->stages.id == pc->id)
+        goto failed;
+    p = calloc(1, sizeof(*p));
+    j = calloc(1, sizeof(*j));
+    if (!p || !j)
+        goto failed;
     p->compute = compute;
-    *slotp = p;
     const char *data = (const char *)(pc + 1);
-    CompileJob *j = calloc(1, sizeof(CompileJob));
     j->c = c;
     j->p = p;
     j->compute = compute;
     j->vs = strndup(data, pc->vertex_bytes);
-    j->vs_len = strlen(j->vs);
     j->fs = strndup(data + pc->vertex_bytes, pc->fragment_bytes);
+    j->bindings = malloc((size_t)pc->bindings_bytes + 1);
+    if (!j->vs || !j->fs || !j->bindings)
+        goto failed;
+    j->vs_len = strlen(j->vs);
     j->fs_len = strlen(j->fs);
-    j->bindings = malloc(pc->bindings_bytes + 1);
     memcpy(j->bindings, data + pc->vertex_bytes + pc->fragment_bytes, pc->bindings_bytes);
     j->bindings_len = pc->bindings_bytes;
     j->result = pc->result;
     j->capacity = pc->result_capacity;
+    if (pthread_mutex_init(&p->lock, nullptr))
+        goto failed;
+    if (pthread_cond_init(&p->cond, nullptr)) {
+        pthread_mutex_destroy(&p->lock);
+        goto failed;
+    }
     if (c->stages.valid && c->stages.id == pc->id) {
         memcpy(j->extra, c->stages.extra, sizeof(j->extra));
         j->feedback = c->stages.feedback;
@@ -3426,14 +3533,19 @@ static void program_create(Channel *c, const MimeGpuProgramCreate *pc, bool comp
         j->fragment = c->stages.fragment;
         j->fragment_len = c->stages.fragment_len;
         j->feedback_separate = c->stages.separate;
+        memset(&c->stages, 0, sizeof(c->stages));
     } else {
-        for (int x = 0; x < MIME_SHADER_EXTRAS; x++)
-            free(c->stages.extra[x]);
-        free(c->stages.feedback);
-        free(c->stages.fragment);
+        program_stages_clear(c);
     }
-    memset(&c->stages, 0, sizeof(c->stages));
+    *slotp = p;
     compile_async(j);
+    return;
+
+failed:
+    compile_job_free(j);
+    free(p);
+    program_stages_clear(c);
+    program_failed(c, &pc->result, pc->result_capacity);
 }
 
 static void program_stages(Channel *c, const MimeGpuProgramStages *ps)
@@ -3445,31 +3557,41 @@ static void program_stages(Channel *c, const MimeGpuProgramStages *ps)
         lose(c, "bad program stages record");
         return;
     }
-    for (int x = 0; x < MIME_SHADER_EXTRAS; x++)
-        free(c->stages.extra[x]);
-    free(c->stages.feedback);
-    free(c->stages.fragment);
-    memset(&c->stages, 0, sizeof(c->stages));
+    program_stages_clear(c);
     const char *data = (const char *)(ps + 1);
     const uint32_t sizes[MIME_SHADER_EXTRAS] = {ps->control_bytes, ps->evaluation_bytes, ps->geometry_bytes};
     for (int x = 0; x < MIME_SHADER_EXTRAS; x++) {
-        if (sizes[x])
+        if (sizes[x]) {
             c->stages.extra[x] = strndup(data, sizes[x]);
+            if (!c->stages.extra[x])
+                goto failed;
+        }
         data += sizes[x];
     }
     if (ps->feedback_bytes) {
         c->stages.feedback = malloc(ps->feedback_bytes);
+        if (!c->stages.feedback)
+            goto failed;
         memcpy(c->stages.feedback, data, ps->feedback_bytes);
         c->stages.feedback_len = ps->feedback_bytes;
     }
     if (ps->fragment_bytes) {
         c->stages.fragment = malloc(ps->fragment_bytes);
+        if (!c->stages.fragment)
+            goto failed;
         memcpy(c->stages.fragment, data + ps->feedback_bytes, ps->fragment_bytes);
         c->stages.fragment_len = ps->fragment_bytes;
     }
     c->stages.separate = ps->feedback_separate != 0;
     c->stages.id = ps->id;
     c->stages.valid = true;
+    return;
+
+failed:
+    /* Only the following create record carries the guest result buffer. */
+    program_stages_clear(c);
+    c->stages.id = ps->id;
+    c->stages.failed = true;
 }
 
 static Program *program_ready(Channel *c, uint32_t id_)
@@ -8221,6 +8343,7 @@ void mime_gpu_close(uint64_t channel)
     for (uint32_t i = 0; i < c->programs_cap; i++)
         if (c->programs[i])
             program_free(c->programs[i]);
+    program_stages_clear(c);
     for (uint32_t i = 0; i < c->samplers_cap; i++)
         if (c->samplers[i])
             g_vk.fn.vkDestroySampler(g_vk.device, c->samplers[i], nullptr);

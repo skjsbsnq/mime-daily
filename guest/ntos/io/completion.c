@@ -199,7 +199,8 @@ static IO_COMPLETION_PACKET *new_packet(PVOID key, PVOID apc_context, NTSTATUS s
     p->Links.Blink = nullptr;
     p->KeyContext = key;
     p->ApcContext = apc_context;
-    p->IoStatus.Status = status;
+    /* removal copies the full union, including the upper half on x64. */
+    p->IoStatus.Pointer = (PVOID)(ULONG_PTR)(ULONG)status;
     p->IoStatus.Information = information;
     p->MiniCallback = nullptr;
     p->MiniContext = nullptr;

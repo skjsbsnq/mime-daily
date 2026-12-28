@@ -1082,6 +1082,9 @@ BOOLEAN MsgReply(W32THREAD *t, LRESULT result)
     if (!sm || t->ReceivingKind != 1 || t->Replied)
         return FALSE;
     if (sm->LparamKind == MIME_LPARAM_VALUE && !sm->Hook) {
+        /* Completion can immediately release the record. Keep only unanswered
+         * outer sends reachable by nested dispatch and thread teardown. */
+        t->Receiving = sm->Outer;
         t->Replied = TRUE;
         complete_sent(sm, result);
     }
@@ -1588,9 +1591,10 @@ static LRESULT deliver(WND *w, UINT msg, WPARAM wparam, LPARAM lparam, ULONG kin
     if (type == MIME_MSGCALL_SENDCALLBACK) {
         if (remote)
             return send_to_thread(target, w, msg, wparam, lparam, kind, size, TRUE, opts);
+        HWND hwnd = WndHandle(w);
         LRESULT r = send_to_window(w, msg, wparam, lparam, kind, size, nullptr);
         if (self && opts->AsyncProc)
-            call_async(self, opts->AsyncProc, WndHandle(w), msg, opts->AsyncData, r);
+            call_async(self, opts->AsyncProc, hwnd, msg, opts->AsyncData, r);
         return 1;
     }
     return send_to_window(w, msg, wparam, lparam, kind, size, opts);

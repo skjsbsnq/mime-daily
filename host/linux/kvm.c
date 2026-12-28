@@ -306,6 +306,10 @@ static bool load_cpuid(MimeVm *vm, bool filter_pv_msrs)
     int n = 256;
     for (;;) {
         g_cpuid = calloc(1, sizeof(*g_cpuid) + (size_t)n * sizeof(struct kvm_cpuid_entry2));
+        if (!g_cpuid) {
+            mime_error("cannot allocate KVM CPUID table");
+            return false;
+        }
         g_cpuid->nent = (uint32_t)n;
         if (ioctl(vm->kvm_fd, KVM_GET_SUPPORTED_CPUID, g_cpuid) == 0)
             break;
@@ -424,6 +428,10 @@ static void on_kick(int sig)
 static bool create_irq(MimeVm *vm)
 {
     struct kvm_irq_routing *r = calloc(1, sizeof(*r) + sizeof(struct kvm_irq_routing_entry));
+    if (!r) {
+        mime_error("cannot allocate KVM IRQ routing table");
+        return false;
+    }
     r->nr = 1;
     r->entries[0].gsi = IRQ_GSI;
     r->entries[0].type = KVM_IRQ_ROUTING_MSI;

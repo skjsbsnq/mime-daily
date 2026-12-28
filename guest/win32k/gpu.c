@@ -16,13 +16,18 @@ typedef struct GPU_BLOCK {
     SIZE_T Size;
     PVOID Section;
     PVOID User;
+    struct GPU_BLOCK *Next;
+    W32PROCESS *Owner;
 } GPU_BLOCK;
+
+/* Protected by USER. A failed unmap must keep its backing until address-space teardown. */
+static GPU_BLOCK *g_deferred_blocks;
 
 typedef struct W32GPU {
     ULONG Channel;
     ULONG BlockCount;
     MimeGpuHeader *Header;
-    GPU_BLOCK Blocks[MIME_GPU_MAX_BLOCKS];
+    GPU_BLOCK *Blocks[MIME_GPU_MAX_BLOCKS];
 } W32GPU;
 
 static void free_block(GPU_BLOCK *b)
@@ -31,16 +36,31 @@ static void free_block(GPU_BLOCK *b)
         ObDereferenceObject(b->Section);
     if (b->Kernel)
         MmFreeContiguousPages(b->Kernel, b->Size);
-    memset(b, 0, sizeof(*b));
+    W32Free(b);
+}
+
+static void rollback_block(W32PROCESS *p, GPU_BLOCK *b)
+{
+    if (!b)
+        return;
+    if (b->User && !NT_SUCCESS(ZwUnmapViewOfSection(NtCurrentProcess(), b->User))) {
+        b->Owner = p;
+        b->Next = g_deferred_blocks;
+        g_deferred_blocks = b;
+        return;
+    }
+    free_block(b);
 }
 
 /*
  * aligned to its power of two size, so to the host's 16K pages too. made before the user lock is taken, and cleared
  * without the kernel lock, as the blocks of vulkan.c.
  */
-static NTSTATUS alloc_block(GPU_BLOCK *b, SIZE_T size)
+static NTSTATUS alloc_block(GPU_BLOCK **out, SIZE_T size)
 {
-    memset(b, 0, sizeof(*b));
+    GPU_BLOCK *b = *out = W32Alloc(sizeof(*b));
+    if (!b)
+        return STATUS_NO_MEMORY;
     b->Size = size;
     b->Kernel = MmAllocateContiguousPagesUnlocked(size);
     if (!b->Kernel)
@@ -49,8 +69,6 @@ static NTSTATUS alloc_block(GPU_BLOCK *b, SIZE_T size)
     NTSTATUS status = MmCreatePhysicalSection(b->Pa, size, &b->Section);
     if (NT_SUCCESS(status))
         status = MmMapSharedSectionUser(b->Section, PsGetCurrentProcess(), &b->User, TRUE);
-    if (!NT_SUCCESS(status))
-        free_block(b);
     return status;
 }
 
@@ -83,10 +101,10 @@ NTSTATUS NTAPI NtGdiMimeGpuOpen(PVOID *base, PULONG size)
         g = p->Gpu;
         /* another thread of the process opened the channel meanwhile. */
         if (g || !NT_SUCCESS(allocated)) {
-            if (made && NT_SUCCESS(allocated))
-                free_block(&made->Blocks[0]);
-            if (made)
+            if (made) {
+                rollback_block(p, made->Blocks[0]);
                 W32Free(made);
+            }
             made = nullptr;
             if (!g)
                 status = allocated;
@@ -98,24 +116,24 @@ NTSTATUS NTAPI NtGdiMimeGpuOpen(PVOID *base, PULONG size)
     }
     if (made) {
         ULONG64 channel = 0;
-        if (HalMimeHypercall(MIME_HC_GPU_OPEN, g->Blocks[0].Pa, MIME_GPU_CHANNEL_SIZE, 0, 0, 0, 0, &channel) !=
+        if (HalMimeHypercall(MIME_HC_GPU_OPEN, g->Blocks[0]->Pa, MIME_GPU_CHANNEL_SIZE, 0, 0, 0, 0, &channel) !=
             MIME_HC_STATUS_OK)
             status = STATUS_DEVICE_NOT_READY;
         if (NT_SUCCESS(status)) {
             g->Channel = (ULONG)channel;
             g->BlockCount = 1;
-            g->Header = g->Blocks[0].Kernel;
+            g->Header = g->Blocks[0]->Kernel;
             /* the kick reads it without any lock, see GpuFastKick. */
             __atomic_store_n(&p->Gpu, g, __ATOMIC_RELEASE);
             /* what an OpenGL program presents reaches the host as an image too, which captures read back. */
             __atomic_add_fetch(&VkProcessCount, 1, __ATOMIC_RELAXED);
         } else {
-            free_block(&g->Blocks[0]);
+            rollback_block(p, g->Blocks[0]);
             W32Free(g);
             g = nullptr;
         }
     }
-    PVOID user = g ? g->Blocks[0].User : nullptr;
+    PVOID user = g ? g->Blocks[0]->User : nullptr;
     UserLeave();
     if (!NT_SUCCESS(status))
         return status;
@@ -130,28 +148,25 @@ NTSTATUS NTAPI NtGdiMimeGpuAddBlock(ULONG size, PVOID *base, PULONG index)
 {
     if (size < 0x10000 || size > MIME_GPU_MAX_BLOCK_SIZE || (size & (size - 1)))
         return STATUS_INVALID_PARAMETER;
-    if (!process_gpu())
+    W32PROCESS *p = PsGetProcessWin32Process(PsGetCurrentProcess());
+    if (!p || !__atomic_load_n(&p->Gpu, __ATOMIC_ACQUIRE))
         return STATUS_INVALID_DEVICE_STATE;
-    GPU_BLOCK block;
+    GPU_BLOCK *block;
     NTSTATUS status = alloc_block(&block, size);
     UserEnter();
-    W32GPU *g = process_gpu();
+    W32GPU *g = p->Gpu;
     ULONG i = g ? g->BlockCount : 0;
-    if (NT_SUCCESS(status) && (!g || i >= MIME_GPU_MAX_BLOCKS)) {
-        free_block(&block);
+    if (NT_SUCCESS(status) && (!g || i >= MIME_GPU_MAX_BLOCKS))
         status = g ? STATUS_INSUFFICIENT_RESOURCES : STATUS_INVALID_DEVICE_STATE;
-    }
-    if (NT_SUCCESS(status))
-        g->Blocks[i] = block;
     if (NT_SUCCESS(status) &&
-        HalMimeHypercall(MIME_HC_GPU_BLOCK, g->Channel, i, g->Blocks[i].Pa, size, 0, 0, nullptr) != MIME_HC_STATUS_OK) {
-        free_block(&g->Blocks[i]);
+        HalMimeHypercall(MIME_HC_GPU_BLOCK, g->Channel, i, block->Pa, size, 0, 0, nullptr) != MIME_HC_STATUS_OK)
         status = STATUS_INSUFFICIENT_RESOURCES;
-    }
     PVOID user = nullptr;
     if (NT_SUCCESS(status)) {
-        user = g->Blocks[i].User;
-        g->BlockCount++;
+        user = block->User;
+        g->Blocks[g->BlockCount++] = block;
+    } else {
+        rollback_block(p, block);
     }
     UserLeave();
     if (!NT_SUCCESS(status))
@@ -284,12 +299,23 @@ BOOL NTAPI NtGdiMimeGpuGetSurface(HDC hdc, MIME_GPU_SURFACE *user_surface)
 /* the host is done with the memory once the close returns. */
 void GpuFreeProcess(W32PROCESS *p)
 {
+    /* The process views are gone, including those from unsuccessful opens. */
+    GPU_BLOCK **link = &g_deferred_blocks;
+    while (*link) {
+        GPU_BLOCK *b = *link;
+        if (b->Owner != p) {
+            link = &b->Next;
+            continue;
+        }
+        *link = b->Next;
+        free_block(b);
+    }
     W32GPU *g = p->Gpu;
     if (!g)
         return;
     HalMimeHypercallUnlocked(MIME_HC_GPU_CLOSE, g->Channel, 0, 0, 0, 0, 0, nullptr);
     for (ULONG i = 0; i < g->BlockCount; i++)
-        free_block(&g->Blocks[i]);
+        free_block(g->Blocks[i]);
     p->Gpu = nullptr;
     __atomic_sub_fetch(&VkProcessCount, 1, __ATOMIC_RELAXED);
     W32Free(g);

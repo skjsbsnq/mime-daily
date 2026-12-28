@@ -162,19 +162,30 @@ static void lock_file(PFILE_OBJECT file)
 {
     if (!(file->Flags & FO_SYNCHRONOUS_IO))
         return;
+    if (!__atomic_exchange_n(&file->Busy, 1, __ATOMIC_ACQUIRE))
+        return;
+
+    /* register and retry under the same lock that guards the owner's check for waiters. */
+    ULONG64 state = KiAcquireDispatcherLock();
+    file->Waiters++;
     while (__atomic_exchange_n(&file->Busy, 1, __ATOMIC_ACQUIRE)) {
-        __atomic_add_fetch(&file->Waiters, 1, __ATOMIC_RELAXED);
+        KiReleaseDispatcherLock(state);
         KeWaitForSingleObject(&file->Lock, Executive, KernelMode, FALSE, nullptr);
-        __atomic_sub_fetch(&file->Waiters, 1, __ATOMIC_RELAXED);
+        state = KiAcquireDispatcherLock();
     }
+    file->Waiters--;
+    KiReleaseDispatcherLock(state);
 }
 
 static void unlock_file(PFILE_OBJECT file)
 {
     if (!(file->Flags & FO_SYNCHRONOUS_IO))
         return;
+    ULONG64 state = KiAcquireDispatcherLock();
     __atomic_store_n(&file->Busy, 0, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&file->Waiters, __ATOMIC_RELAXED))
+    BOOLEAN wake = file->Waiters != 0;
+    KiReleaseDispatcherLock(state);
+    if (wake)
         KeSetEvent(&file->Lock, IO_NO_INCREMENT, FALSE);
 }
 

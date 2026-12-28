@@ -620,20 +620,48 @@ static inline BOOLEAN separate_bits(const SURFACE *src, const SURFACE *dst)
     return s - d >= (SIZE_T)dst_last + (SIZE_T)dst->Width * sizeof(ULONG);
 }
 
+/* Bound row offsets and the column map size before using the 32bpp paths. */
+static inline BOOLEAN stretch_layout32(const SURFACE *s)
+{
+    LONG64 stride = s->Stride;
+    if (stride < 0)
+        stride = -stride;
+    LONG64 bytes = (LONG64)s->Width * (LONG64)sizeof(ULONG);
+    return s->Width > 0 && s->Height > 0 && bytes <= stride &&
+           (ULONG64)((s->Height - 1) * stride + bytes) <= ((SIZE_T)-1 >> 1);
+}
+
+/* The pixel is clipped to the destination interval and both extents fit in LONG.
+ * Even for a reversed interval the doubled center times the span fits in LONG64. */
+static inline LONG stretch_sample(LONG pixel, LONG dst, LONG extent, LONG src, LONG span, LONG limit)
+{
+    LONG64 center = 2 * ((LONG64)pixel - dst) + 1;
+    LONG64 sample = src + center * span / (2 * (LONG64)extent);
+    return sample >= 0 && sample < limit ? (LONG)sample : -1;
+}
+
 BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, SURFACE *src, const RECT *src_rect,
                        DWORD rop, int mode)
 {
     (void)mode;
-    LONG dw = dst_rect->right - dst_rect->left, dh = dst_rect->bottom - dst_rect->top;
-    LONG sw = src_rect->right - src_rect->left, sh = src_rect->bottom - src_rect->top;
+    LONG dw, dh, sw, sh;
+    if (__builtin_sub_overflow(dst_rect->right, dst_rect->left, &dw) ||
+        __builtin_sub_overflow(dst_rect->bottom, dst_rect->top, &dh) ||
+        __builtin_sub_overflow(src_rect->right, src_rect->left, &sw) ||
+        __builtin_sub_overflow(src_rect->bottom, src_rect->top, &sh))
+        return FALSE;
     if (!dw || !dh || !sw || !sh)
         return TRUE;
     UCHAR code = (UCHAR)(rop >> 16);
-    RECT target = {W32Min(dst_rect->left, dst_rect->right), W32Min(dst_rect->top, dst_rect->bottom),
-                   W32Max(dst_rect->left, dst_rect->right), W32Max(dst_rect->top, dst_rect->bottom)};
+    RECT target = {W32Max(0, W32Min(dst_rect->left, dst_rect->right)),
+                   W32Max(0, W32Min(dst_rect->top, dst_rect->bottom)),
+                   W32Min(dst->Width, W32Max(dst_rect->left, dst_rect->right)),
+                   W32Min(dst->Height, W32Max(dst_rect->top, dst_rect->bottom))};
     BOOLEAN fast32 = dst->Bpp == 32 && src->Bpp == 32 && code == 0xCC && dw > 0 && dh > 0 && sw > 0 && sh > 0 &&
                      src_rect->left >= 0 && src_rect->top >= 0 && src_rect->right <= src->Width &&
                      src_rect->bottom <= src->Height && SurfaceEnsureBits(dst) && SurfaceEnsureBits(src);
+    if (fast32 && (!stretch_layout32(src) || !stretch_layout32(dst)))
+        return FALSE;
     ULONG force_alpha = (dst->Flags & SURF_DEVICE) ? 0xFF000000u : 0;
     for (ULONG i = 0; i < clip->Count; i++) {
         RECT r;
@@ -641,8 +669,8 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
             continue;
         if (fast32) {
             if (dw == sw && dh == sh) {
-                LONG dx_off = src_rect->left - dst_rect->left;
-                LONG dy_off = src_rect->top - dst_rect->top;
+                LONG64 dx_off = (LONG64)src_rect->left - dst_rect->left;
+                LONG64 dy_off = (LONG64)src_rect->top - dst_rect->top;
                 SIZE_T bytes = (SIZE_T)(r.right - r.left) * 4;
                 BOOLEAN reverse_y = src == dst && dy_off < 0;
                 LONG y_start = reverse_y ? r.bottom - 1 : r.top;
@@ -694,8 +722,8 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
             if ((expand || (LONG64)dw * 2 == sw) && separate_bits(src, dst)) {
                 if (expand && (LONG64)sh * 2 == dh) {
                     for (LONG y = r.top; y < r.bottom;) {
-                        LONG offset = y - dst_rect->top;
-                        LONG sy = src_rect->top + offset / 2;
+                        LONG64 offset = (LONG64)y - dst_rect->top;
+                        LONG sy = src_rect->top + (LONG)(offset / 2);
                         const ULONG *s = (const ULONG *)(src->Bits + (LONG_PTR)sy * src->Stride) + src_rect->left;
                         PULONG d = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                         /* An odd top or a final unpaired row belongs to this clip alone. */
@@ -709,8 +737,9 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
                 const ULONG *prev_d = nullptr;
                 LONG prev_sy = -1;
                 for (LONG y = r.top; y < r.bottom; y++) {
-                    LONG64 fy = ((2 * ((LONG64)y - dst_rect->top) + 1) * sh) / (2 * (LONG64)dh);
-                    LONG sy = src_rect->top + (LONG)fy;
+                    LONG sy = stretch_sample(y, dst_rect->top, dh, src_rect->top, sh, src->Height);
+                    if (sy < 0)
+                        continue;
                     PULONG d = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                     if (sy == prev_sy && prev_d) {
                         memcpy(d, prev_d, (SIZE_T)width * 4);
@@ -741,8 +770,9 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
                 const ULONG *prev_d = nullptr;
                 SIZE_T row_bytes = (SIZE_T)width * 4;
                 for (LONG y = r.top; y < r.bottom; y++) {
-                    LONG64 fy = ((LONG64)(2 * (y - dst_rect->top) + 1) * sh) / (2 * (LONG64)dh);
-                    LONG syy = src_rect->top + (LONG)fy;
+                    LONG syy = stretch_sample(y, dst_rect->top, dh, src_rect->top, sh, src->Height);
+                    if (syy < 0)
+                        continue;
                     PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) + r.left;
                     if (can_repeat_row && syy == prev_syy && prev_d) {
                         memcpy(d_row, prev_d, row_bytes);
@@ -763,8 +793,9 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
                     W32Free(sx_map);
             } else {
                 for (LONG y = r.top; y < r.bottom; y++) {
-                    LONG64 fy = ((LONG64)(2 * (y - dst_rect->top) + 1) * sh) / (2 * (LONG64)dh);
-                    LONG syy = src_rect->top + (LONG)fy;
+                    LONG syy = stretch_sample(y, dst_rect->top, dh, src_rect->top, sh, src->Height);
+                    if (syy < 0)
+                        continue;
                     PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
                     const ULONG *s_row = (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride) + src_rect->left;
                     ULONG64 col_q = q, col_rem = rem;
@@ -783,14 +814,12 @@ BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, S
         }
         for (LONG y = r.top; y < r.bottom; y++) {
             /* nearest sample at the destination pixel center; negative extents mirror. */
-            LONG64 fy = ((LONG64)(2 * (y - dst_rect->top) + 1) * sh) / (2 * (LONG64)dh);
-            LONG syy = src_rect->top + (LONG)fy;
-            if (syy < 0 || syy >= src->Height)
+            LONG syy = stretch_sample(y, dst_rect->top, dh, src_rect->top, sh, src->Height);
+            if (syy < 0)
                 continue;
             for (LONG x = r.left; x < r.right; x++) {
-                LONG64 fx = ((LONG64)(2 * (x - dst_rect->left) + 1) * sw) / (2 * (LONG64)dw);
-                LONG sxx = src_rect->left + (LONG)fx;
-                if (sxx < 0 || sxx >= src->Width)
+                LONG sxx = stretch_sample(x, dst_rect->left, dw, src_rect->left, sw, src->Width);
+                if (sxx < 0)
                     continue;
                 ULONG s = SurfaceGetPixel(src, sxx, syy);
                 ULONG d = code == 0xCC ? 0 : SurfaceGetPixel(dst, x, y);
@@ -1545,14 +1574,38 @@ static inline BOOLEAN blt_dcs_scaled(DC *d, DC *s)
     return (d && (DcIsScaled(d) || DcMirrorWidth(d))) || (s && DcIsScaled(s));
 }
 
+/* Keep the DC coordinate conversion but check the integer translations before
+ * using either endpoint of a blit. Page transforms already clamp to LONG. */
+static BOOLEAN blt_point(DC *dc, LONG *x, LONG *y)
+{
+    if (dc->State.HasPage) {
+        DcLogicalToDevice(dc, x, y);
+    } else {
+        DcTransformPoint(dc, x, y);
+        if (__builtin_sub_overflow(*x, dc->State.WindowOrg.x, x) ||
+            __builtin_sub_overflow(*y, dc->State.WindowOrg.y, y) ||
+            __builtin_add_overflow(*x, dc->State.ViewportOrg.x, x) ||
+            __builtin_add_overflow(*y, dc->State.ViewportOrg.y, y))
+            return FALSE;
+    }
+    LONG mirror = DcMirrorWidth(dc);
+    if (mirror && __builtin_sub_overflow((LONG64)mirror - 1, *x, x))
+        return FALSE;
+    return !__builtin_add_overflow(*x, dc->Origin.x, x) && !__builtin_add_overflow(*y, dc->Origin.y, y);
+}
+
 static BOOL stretch_blt_locked(DRAW_CONTEXT *ctx, int x, int y, int width, int height, DC *src, int src_x, int src_y,
                                int src_width, int src_height, DWORD rop, RECT *dirty)
 {
     if (!src || !src->Surface)
         return FALSE;
-    LONG x0 = x, y0 = y, x1 = x + width, y1 = y + height;
-    DcLogicalToSurface(ctx->Dc, &x0, &y0);
-    DcLogicalToSurface(ctx->Dc, &x1, &y1);
+    LONG x0 = x, y0 = y, x1, y1;
+    LONG sx0 = src_x, sy0 = src_y, sx1, sy1;
+    if (__builtin_add_overflow(x, width, &x1) || __builtin_add_overflow(y, height, &y1) ||
+        __builtin_add_overflow(src_x, src_width, &sx1) || __builtin_add_overflow(src_y, src_height, &sy1) ||
+        !blt_point(ctx->Dc, &x0, &y0) || !blt_point(ctx->Dc, &x1, &y1) ||
+        !blt_point(src, &sx0, &sy0) || !blt_point(src, &sx1, &sy1))
+        return FALSE;
     /*
      * measured on windows 11: a mirrored dc shows the bits mirrored over the mirror of the rectangle, and with
      * LAYOUT_BITMAPORIENTATIONPRESERVED or NOMIRRORBITMAP as they are, one pixel to the left of it.
@@ -1564,16 +1617,17 @@ static BOOL stretch_blt_locked(DRAW_CONTEXT *ctx, int x, int y, int width, int h
     }
     /* measured on windows 11: a destination the other way round covers its start and not its end. */
     if (x0 > x1) {
+        if (x0 == 0x7FFFFFFF)
+            return FALSE;
         x0++;
         x1++;
     }
     if (y0 > y1) {
+        if (y0 == 0x7FFFFFFF)
+            return FALSE;
         y0++;
         y1++;
     }
-    LONG sx0 = src_x, sy0 = src_y, sx1 = src_x + src_width, sy1 = src_y + src_height;
-    DcLogicalToSurface(src, &sx0, &sy0);
-    DcLogicalToSurface(src, &sx1, &sy1);
     RECT dr = {x0, y0, x1, y1}, sr = {sx0, sy0, sx1, sy1};
     if (ScreenIsSurface(src->Surface))
         ScreenComposeFor(src->Surface, &(RECT){W32Min(sx0, sx1), W32Min(sy0, sy1), W32Max(sx0, sx1), W32Max(sy0, sy1)});
@@ -1586,7 +1640,10 @@ static BOOL bitblt_locked(DRAW_CONTEXT *ctx, int x, int y, int width, int height
                           DWORD rop, BOOLEAN uses_src, RECT *r)
 {
     if (!uses_src) {
-        *r = logical_rect_to_surface(ctx->Dc, x, y, x + width, y + height);
+        LONG right, bottom;
+        if (__builtin_add_overflow(x, width, &right) || __builtin_add_overflow(y, height, &bottom))
+            return FALSE;
+        *r = logical_rect_to_surface(ctx->Dc, x, y, right, bottom);
         DrawBrushRect(ctx->Dc, &ctx->Clip, r, ctx->Dc->State.Brush, rop);
         return TRUE;
     }
@@ -1595,18 +1652,21 @@ static BOOL bitblt_locked(DRAW_CONTEXT *ctx, int x, int y, int width, int height
     if (!src || !src->Surface)
         return FALSE;
     LONG dx = x, dy = y, sx = src_x, sy = src_y;
-    DcLogicalToSurface(ctx->Dc, &dx, &dy);
-    DcLogicalToSurface(src, &sx, &sy);
+    LONG right, bottom, src_right, src_bottom, ox, oy;
+    if (!blt_point(ctx->Dc, &dx, &dy) || !blt_point(src, &sx, &sy) ||
+        __builtin_add_overflow(dx, width, &right) || __builtin_add_overflow(dy, height, &bottom) ||
+        __builtin_add_overflow(sx, width, &src_right) || __builtin_add_overflow(sy, height, &src_bottom) ||
+        __builtin_sub_overflow(dx, sx, &ox) || __builtin_sub_overflow(dy, sy, &oy))
+        return FALSE;
     if (ScreenIsSurface(src->Surface))
-        ScreenComposeFor(src->Surface, &(RECT){sx, sy, sx + width, sy + height});
-    /* restrict the source to what the source dc may read. */
+        ScreenComposeFor(src->Surface, &(RECT){sx, sy, src_right, src_bottom});
+    /* Clip before translating so every offset lies within the checked endpoints. */
+    RECT requested = {sx, sy, src_right, src_bottom};
     if (src->VisRgn.Count == 1 && ctx->Clip.Count == 1) {
-        RECT sv = src->VisRgn.Rects[0];
-        LONG ox = dx - sx, oy = dy - sy;
-        sv.left += ox;
-        sv.top += oy;
-        sv.right += ox;
-        sv.bottom += oy;
+        RECT sv;
+        if (!RectIntersect(&sv, &src->VisRgn.Rects[0], &requested))
+            return TRUE;
+        RectOffset(&sv, ox, oy);
         RECT inter;
         if (!RectIntersect(&inter, &ctx->Clip.Rects[0], &sv)) {
             RgnClear(&ctx->Clip);
@@ -1616,13 +1676,17 @@ static BOOL bitblt_locked(DRAW_CONTEXT *ctx, int x, int y, int width, int height
     } else {
         REGION src_vis;
         RgnInit(&src_vis);
-        RgnCopy(&src_vis, &src->VisRgn);
-        RgnOffset(&src_vis, dx - sx, dy - sy);
-        RgnCombine(&ctx->Clip, &ctx->Clip, &src_vis, RGN_AND);
+        BOOLEAN ok = RgnCombineRect(&src_vis, &src->VisRgn, &requested, RGN_AND);
+        if (ok) {
+            RgnOffset(&src_vis, ox, oy);
+            ok = RgnCombine(&ctx->Clip, &ctx->Clip, &src_vis, RGN_AND);
+        }
         RgnFree(&src_vis);
+        if (!ok)
+            return FALSE;
     }
     BOOL ok = BltSurface(ctx->Dc->Surface, &ctx->Clip, dx, dy, width, height, src->Surface, sx, sy, rop, ctx->Dc);
-    *r = (RECT){dx, dy, dx + width, dy + height};
+    *r = (RECT){dx, dy, right, bottom};
     return ok;
 }
 

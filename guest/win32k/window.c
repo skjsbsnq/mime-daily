@@ -7,6 +7,17 @@
 static WND *g_desktop;
 static ULONG g_cascade;
 
+/* A published non-desktop window can be outside the sibling tree during creation.
+ * Keep its creation references findable even if the thread exits in user32. */
+typedef struct WINDOW_ENTRY {
+    WND Window;
+    LIST_ENTRY Links;
+    WND *CreateParent;
+} WINDOW_ENTRY;
+
+static LIST_ENTRY g_creating = {&g_creating, &g_creating};
+static LIST_ENTRY g_windows = {&g_windows, &g_windows};
+
 WND *WndLookup(HWND hwnd)
 {
     if (!hwnd)
@@ -1572,6 +1583,10 @@ static void maximized_rect(WND *w, RECT *r)
 {
     MINMAXINFO mmi;
     WndGetMinMaxInfo(w, &mmi);
+    if (!alive(w)) {
+        *r = (RECT){0};
+        return;
+    }
     RECT mrect = monitor_rect(w);
     RECT work = work_of(w, &mrect);
     r->left = (WndIsTopLevel(w) ? work.left : 0) + mmi.ptMaxPosition.x;
@@ -1612,29 +1627,46 @@ void WndDisplayChanged(void)
     g_desktop->WindowRect = (RECT){0, 0, W32Display.Width, W32Display.Height};
     g_desktop->ClientRect = g_desktop->WindowRect;
     WndBumpVisSerial();
-    for (WND *c = g_desktop->FirstChild; c; c = c->Next) {
-        if (c->Flags & WNDF_DESTROYING)
+
+    /* Both the min/max query and positioning can destroy or reorder windows. */
+    HWND local[64];
+    ULONG count = 0;
+    for (WND *c = g_desktop->FirstChild; c; c = c->Next)
+        count++;
+    HWND *top = count <= RTL_NUMBER_OF(local) ? local : W32Alloc(count * sizeof(HWND));
+    if (!top)
+        top = local;
+    ULONG capacity = top == local ? RTL_NUMBER_OF(local) : count;
+    count = 0;
+    for (WND *c = g_desktop->FirstChild; c && count < capacity; c = c->Next)
+        if (!(c->Flags & WNDF_DESTROYING))
+            top[count++] = WndHandle(c);
+
+    for (ULONG i = 0; i < count; i++) {
+        WND *c = (WND *)UserLookup(top[i], USER_TYPE_WINDOW);
+        if (!WndIsTopLevel(c) || (c->Flags & WNDF_DESTROYING))
             continue;
         if ((c->Style & WS_MAXIMIZE) && !(c->Flags & WNDF_FULLSCREEN)) {
             RECT r;
+            UserReference(&c->Header);
             maximized_rect(c, &r);
-            WndSetPos(c, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (alive(c) && WndIsTopLevel(c) && (c->Style & WS_MAXIMIZE) &&
+                !(c->Flags & (WNDF_DESTROYING | WNDF_FULLSCREEN)))
+                WndSetPos(c, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            UserDereference(&c->Header);
+            c = (WND *)UserLookup(top[i], USER_TYPE_WINDOW);
         }
-        if (c->Thread)
-            QueuePost(c->Thread, WndHandle(c), WM_DISPLAYCHANGE, W32Display.Bits,
+        if (WndIsTopLevel(c) && !(c->Flags & WNDF_DESTROYING) && c->Thread)
+            QueuePost(c->Thread, top[i], WM_DISPLAYCHANGE, W32Display.Bits,
                       MAKELPARAM((WORD)W32Display.Width, (WORD)W32Display.Height));
     }
-    /* look up windows again after each DPI notification; application callbacks may destroy them. */
-    HWND top[64];
-    ULONG count = 0;
-    for (WND *c = g_desktop->FirstChild; c && count < RTL_NUMBER_OF(top); c = c->Next)
-        if (!(c->Flags & WNDF_DESTROYING))
-            top[count++] = WndHandle(c);
     for (ULONG i = 0; i < count; i++) {
         WND *c = WndLookup(top[i]);
-        if (c)
+        if (WndIsTopLevel(c))
             WndCheckMonitorDpi(c);
     }
+    if (top != local)
+        W32Free(top);
 }
 
 void WndMinimizeCapabilityChanged(void)
@@ -1891,7 +1923,7 @@ BOOLEAN WndRestoreDpiChanges(WND *w)
     UINT known = w->DeferredDpi;
     if (!known)
         return FALSE;
-    if (!WndIsTopLevel(w) && w->Parent->DeferredDpi) {
+    if (w->Parent && !WndIsTopLevel(w) && w->Parent->DeferredDpi) {
         w->Flags &= ~WNDF_DPI_DEFERRED;
         return TRUE;
     }
@@ -2672,6 +2704,25 @@ static void free_window(WND *w)
     for (WND *c = g_desktop ? g_desktop->FirstChild : nullptr; c; c = c->Next)
         if (c->HostOwner == w)
             c->HostOwner = nullptr;
+    /* A child already in its own destruction callback was skipped by first_live_child. */
+    while (w->FirstChild) {
+        WND *c = w->FirstChild;
+        unlink_window(c);
+        c->Parent = nullptr;
+    }
+    /* Pending creations may still be invisible to the desktop and child walks. */
+    for (LIST_ENTRY *link = g_creating.Flink; link != &g_creating; link = link->Flink) {
+        WND *c = &CONTAINING_RECORD(link, WINDOW_ENTRY, Links)->Window;
+        if (c->Owner == w)
+            c->Owner = nullptr;
+        if (c->HostOwner == w)
+            c->HostOwner = nullptr;
+        if (alive(c) && c->Parent == w)
+            c->Parent = nullptr;
+    }
+    WINDOW_ENTRY *entry = CONTAINING_RECORD(w, WINDOW_ENTRY, Window);
+    if (!entry->CreateParent)
+        RemoveEntryList(&entry->Links);
     if (w->Class)
         w->Class->Windows--;
     W32Free(w->Text);
@@ -2704,10 +2755,12 @@ static void destroy_tree(WND *w)
     ClipboardDisown(w);
     MsgSend(w, WM_DESTROY, 0, 0);
     WND *c;
-    while ((c = first_live_child(w)))
+    while (alive(w) && (c = first_live_child(w)))
         destroy_tree(c);
-    MsgSend(w, WM_NCDESTROY, 0, 0);
-    free_window(w);
+    if (alive(w))
+        MsgSend(w, WM_NCDESTROY, 0, 0);
+    if (alive(w))
+        free_window(w);
     UserDereference(&w->Header);
 }
 
@@ -2729,6 +2782,8 @@ void WndDestroy(WND *w)
             if (!owned)
                 break;
             WndDestroy(owned);
+            if (!alive(w) || (w->Flags & WNDF_DESTROYING))
+                goto done;
         }
     }
     w->InDestroy = TRUE;
@@ -2772,49 +2827,61 @@ BOOL WndThreadHasWindows(W32THREAD *t)
     return FALSE;
 }
 
-/*
- * find every window owned by the thread, including children of other threads' windows and partially destroyed
- * windows. the thread may have exited during a destruction callback, leaving cleanup unfinished.
- */
-static WND *find_thread_window(WND *parent, W32THREAD *t)
+static void finish_creation(WINDOW_ENTRY *entry)
 {
-    for (WND *c = parent->FirstChild; c; c = c->Next) {
-        if (c->Thread == t)
-            return c;
-        WND *inner = find_thread_window(c, t);
-        if (inner)
-            return inner;
+    WND *parent = entry->CreateParent;
+    RemoveEntryList(&entry->Links);
+    entry->CreateParent = nullptr;
+    if (alive(&entry->Window))
+        InsertTailList(&g_windows, &entry->Links);
+    if (parent != g_desktop)
+        UserDereference(&parent->Header);
+    UserDereference(&entry->Window.Header);
+}
+
+static WINDOW_ENTRY *find_thread_window(LIST_ENTRY *head, W32THREAD *t)
+{
+    for (LIST_ENTRY *link = head->Flink; link != head; link = link->Flink) {
+        WINDOW_ENTRY *entry = CONTAINING_RECORD(link, WINDOW_ENTRY, Links);
+        if (entry->Window.Thread == t)
+            return entry;
     }
     return nullptr;
 }
 
+/* Without callbacks, the parent links provide an unbounded postorder walk.
+ * free_window unlinks each leaf, exposing its next sibling. */
+static void free_exit_tree(WND *root)
+{
+    WND *w = root;
+    while (alive(w)) {
+        w->Flags |= WNDF_DESTROYING;
+        if (w->FirstChild) {
+            w = w->FirstChild;
+            continue;
+        }
+        WND *parent = w == root ? nullptr : w->Parent;
+        free_window(w);
+        w = parent;
+    }
+}
+
 void WndDestroyThreadWindows(W32THREAD *t)
 {
-    if (!g_desktop)
-        return;
-    for (;;) {
-        WND *found = find_thread_window(g_desktop, t);
-        if (!found)
-            break;
-        /* the thread is exiting; tear down its windows without callbacks. */
-        found->Flags |= WNDF_DESTROYING;
-        WND *stack[64];
-        int depth = 0;
-        stack[depth++] = found;
-        while (depth) {
-            WND *w = stack[depth - 1];
-            WND *c = w->FirstChild;
-            if (c && depth < 64) {
-                c->Flags |= WNDF_DESTROYING;
-                stack[depth++] = c;
-                continue;
-            }
-            depth--;
-            while (w->FirstChild)
-                free_window(w->FirstChild);
-            free_window(w);
-        }
+    WINDOW_ENTRY *entry;
+    while ((entry = find_thread_window(&g_creating, t))) {
+        free_exit_tree(&entry->Window);
+        finish_creation(entry);
     }
+    /* Sweep all remaining published handles, including partially destroyed windows. */
+    while ((entry = find_thread_window(&g_windows, t)))
+        free_exit_tree(&entry->Window);
+}
+
+static BOOLEAN creation_valid(WND *w, WND *parent)
+{
+    return alive(w) && !w->InDestroy && !(w->Flags & WNDF_DESTROYING) && w->Parent == parent &&
+           alive(parent) && !parent->InDestroy && !(parent->Flags & WNDF_DESTROYING);
 }
 
 /* creation. */
@@ -2967,14 +3034,17 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
         }
     }
 
-    WND *w = W32Alloc(sizeof(WND));
-    if (!w)
+    if (parent->InDestroy || (parent->Flags & WNDF_DESTROYING))
         goto out;
+    WINDOW_ENTRY *entry = W32Alloc(sizeof(*entry));
+    if (!entry)
+        goto out;
+    WND *w = &entry->Window;
     w->Extra = cls->WindowExtra > 0 ? W32Alloc((SIZE_T)cls->WindowExtra) : nullptr;
     w->ExtraSize = cls->WindowExtra > 0 ? (ULONG)cls->WindowExtra : 0;
-    if (!UserCreateHandle(&w->Header, USER_TYPE_WINDOW)) {
+    if ((w->ExtraSize && !w->Extra) || !UserCreateHandle(&w->Header, USER_TYPE_WINDOW)) {
         W32Free(w->Extra);
-        W32Free(w);
+        W32Free(entry);
         goto out;
     }
     InitializeListHead(&w->WindowDcs);
@@ -3077,11 +3147,15 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
     if (parent == desktop && w->Awareness >= DPI_AWARE_PER_MONITOR && !message_only)
         w->Dpi = w->MonitorDpi = MonitorDpiOfRect(&rect);
     UserReference(&w->Header);
+    if (parent != desktop)
+        UserReference(&parent->Header);
+    entry->CreateParent = parent;
+    InsertTailList(&g_creating, &entry->Links);
 
     if (HookActive(WH_CBT, t)) {
         PCWSTR hook_class = cls->Name ? cls->Name : L"";
         int placed[4] = {x, y, cx, cy};
-        if (!cbt_create(w, param, parent_h, placed, name, hook_class, &after) || !alive(w))
+        if (!cbt_create(w, param, parent_h, placed, name, hook_class, &after) || !creation_valid(w, parent))
             goto fail;
         x = placed[0], y = placed[1], cx = W32Max(placed[2], 0), cy = W32Max(placed[3], 0);
         rect = (RECT){x, y, x + cx, y + cy};
@@ -3093,7 +3167,7 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
     if ((style & WS_THICKFRAME) || !(style & (WS_POPUP | WS_CHILD))) {
         MINMAXINFO mmi;
         WndGetMinMaxInfo(w, &mmi);
-        if (!alive(w))
+        if (!creation_valid(w, parent))
             goto fail;
         if (cx > mmi.ptMaxTrackSize.x)
             cx = mmi.ptMaxTrackSize.x;
@@ -3120,20 +3194,20 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
         w->CreateName = nullptr;
         w->CreateNameChars = 0;
     }
-    if (!alive(w) || !r) {
+    if (!creation_valid(w, parent) || !r) {
         W32Free(cs);
         goto fail;
     }
     /* Link into the sibling/child tree only after WM_NCCREATE succeeds (matching Windows), so parent layout during
      * WM_NCCREATE (e.g. CSplitterWnd::OnNcCreate removing WS_EX_CLIENTEDGE) does not resize a half-created child. */
-    if (!w->Prev && !w->Next && (!w->Parent || w->Parent->FirstChild != w))
-        link_window(w->Parent ? w->Parent : parent, w, after);
+    if (!w->Prev && !w->Next && parent->FirstChild != w)
+        link_window(parent, w, after);
 
     /* the window may have been placed again while it handled WM_NCCREATE, the client area follows where it is now. */
     RECT window = w->WindowRect, client;
     screen_to_parent(w, &window);
     calc_client(w, &window, &window, &client, FALSE);
-    if (!alive(w)) {
+    if (!creation_valid(w, parent)) {
         W32Free(cs);
         goto fail;
     }
@@ -3143,7 +3217,7 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
 
     r = send_kernel(w, WM_CREATE, 0, cs, MIME_LPARAM_CREATESTRUCT, cs_size);
     W32Free(cs);
-    if (!alive(w) || r == -1)
+    if (!creation_valid(w, parent) || r == -1)
         goto fail;
     w->Flags |= WNDF_SENT_CREATE;
 
@@ -3152,16 +3226,20 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
     } else if (!(w->Flags & WNDF_DESTROYING)) {
         MsgSend(w, WM_SIZE, SIZE_RESTORED,
                 MAKELPARAM(w->ClientRect.right - w->ClientRect.left, w->ClientRect.bottom - w->ClientRect.top));
+        if (!creation_valid(w, parent))
+            goto fail;
         RECT c = w->ClientRect;
         screen_to_parent(w, &c);
         MsgSend(w, WM_MOVE, 0, MAKELPARAM(c.left, c.top));
     }
-    if (!alive(w))
+    if (!creation_valid(w, parent))
         goto fail;
     notify_parent(w, WM_CREATE);
-    if (!alive(w))
+    if (!creation_valid(w, parent))
         goto fail;
     ShellWindowMade(w);
+    if (!creation_valid(w, parent))
+        goto fail;
 
     if (style & WS_MINIMIZE) {
         WndShow(w, SW_SHOWMINIMIZED);
@@ -3173,15 +3251,21 @@ HWND NTAPI NtUserCreateWindowEx(DWORD ex_style, PUNICODE_STRING user_class, PUNI
         else
             WndShow(w, SW_SHOW);
     }
-    if (alive(w))
-        result = WndHandle(w);
-    UserDereference(&w->Header);
-    goto out;
+    if (!creation_valid(w, parent))
+        goto fail;
+    result = WndHandle(w);
+    goto release;
 
 fail:
-    if (alive(w) && !(w->Flags & WNDF_DESTROYING))
+    if (alive(w) && !(w->Flags & WNDF_DESTROYING)) {
+        if (w->Parent == parent && (parent->InDestroy || (parent->Flags & WNDF_DESTROYING))) {
+            unlink_window(w);
+            w->Parent = nullptr;
+        }
         WndDestroy(w);
-    UserDereference(&w->Header);
+    }
+release:
+    finish_creation(entry);
 out:
     UserLeave();
     W32Free(class_name);
@@ -3545,7 +3629,8 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         UserLeave();
         return nullptr;
     }
-    if (can_touch(w) && !w->InDestroy && p && !p->InDestroy && p != w && !WndIsChildOf(p, w)) {
+    if (can_touch(w) && !w->InDestroy && p && !p->InDestroy && !((w->Flags | p->Flags) & WNDF_DESTROYING) &&
+        p != w && !WndIsChildOf(p, w)) {
         BOOLEAN visible = (w->Style & WS_VISIBLE) != 0;
         /* Hiding, showing and DPI notifications can synchronously destroy or reparent either window. */
         BOOLEAN guarded = visible || w->Awareness >= DPI_AWARE_PER_MONITOR;
@@ -3559,8 +3644,8 @@ HWND NTAPI NtUserSetParent(HWND hwnd, HWND parent_h)
         old = WndHandle(w->Parent);
         if (visible)
             WndSetPos(w, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if (guarded && (!alive(w) || !alive(p) || w->InDestroy || p->InDestroy || WndHandle(w->Parent) != old ||
-                        WndIsChildOf(p, w))) {
+        if (guarded && (!alive(w) || !alive(p) || w->InDestroy || p->InDestroy ||
+                        ((w->Flags | p->Flags) & WNDF_DESTROYING) || WndHandle(w->Parent) != old || WndIsChildOf(p, w))) {
             old = nullptr;
             goto release;
         }

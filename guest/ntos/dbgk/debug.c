@@ -162,39 +162,34 @@ static NTSTATUS send_event(DEBUG_EVENT_ENTRY *e, BOOLEAN freeze)
     queue(debug, e);
     ExReleaseFastMutex(&debug->Lock);
     NTSTATUS status;
+    BOOLEAN free_by_sender = TRUE;
     for (;;) {
         LARGE_INTEGER poll = {.QuadPart = -100 * 10000};
         if (KeWaitForSingleObject(&e->Done, Executive, KernelMode, FALSE, &poll) == STATUS_SUCCESS) {
             status = e->Status;
-            ExFreePool(e);
             break;
         }
         if (ending || !e->Thread->Tcb.Terminating)
             continue;
         ExAcquireFastMutex(&debug->Lock);
         BOOLEAN done = KeReadStateEvent(&e->Done) != 0;
+        status = done ? e->Status : DBG_EXCEPTION_NOT_HANDLED_;
         if (!done) {
             if (e->Flags & EVENT_READ) {
+                /* The debugger will free this entry on continue or detach. */
                 e->Flags |= EVENT_ABANDONED;
+                free_by_sender = FALSE;
             } else {
                 RemoveEntryList(&e->Link);
-                e->Flags |= EVENT_ABANDONED;
             }
         }
         ExReleaseFastMutex(&debug->Lock);
-        if (done) {
-            status = e->Status;
-            ExFreePool(e);
-        } else {
-            status = DBG_EXCEPTION_NOT_HANDLED_;
-            /* a read event is the debugger's to continue, which then frees it. */
-            if (!(e->Flags & EVENT_READ))
-                free_entry(e);
-        }
         break;
     }
     if (freeze)
         PspFreezeOtherThreads(process, FALSE);
+    if (free_by_sender)
+        free_entry(e);
     ObDereferenceObject(debug);
     return status;
 }
@@ -653,7 +648,8 @@ void DbgkCloseObject(PEPROCESS owner, PVOID object, ULONG handle_count)
     for (PLIST_ENTRY l = PsActiveProcessHead.Flink; l != &PsActiveProcessHead && count < RTL_NUMBER_OF(processes);
          l = l->Flink) {
         PEPROCESS p = CONTAINING_RECORD(l, EPROCESS, ActiveProcessLinks);
-        if (p->DebugPort != debug)
+        /* A process already being deleted releases its own port in DbgkProcessDelete. */
+        if (__atomic_load_n(&p->DebugPort, __ATOMIC_ACQUIRE) != debug || !ObReferenceObjectSafe(p))
             continue;
         p->DebugPort = nullptr;
         processes[count++] = p;
@@ -665,6 +661,7 @@ void DbgkCloseObject(PEPROCESS owner, PVOID object, ULONG handle_count)
             PspTerminateProcess(processes[i], STATUS_DEBUGGER_INACTIVE);
         else
             set_being_debugged(processes[i], FALSE);
+        ObDereferenceObject(processes[i]);
         /* the reference the port held. */
         ObDereferenceObject(debug);
     }
