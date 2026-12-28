@@ -29,7 +29,11 @@ MvkEncoder *mvk_call_begin(uint32_t opcode)
     return &request;
 }
 
-void mvk_call_end(MvkEncoder *e) { assert(op == MVK_OP_DESTROY_DESCRIPTOR_POOL && !e->overflow); }
+BOOL mvk_call_end(MvkEncoder *e)
+{
+    assert(op == MVK_OP_DESTROY_DESCRIPTOR_POOL && !e->overflow);
+    return TRUE;
+}
 
 MvkDecoder *mvk_call_wait(MvkEncoder *e)
 {
