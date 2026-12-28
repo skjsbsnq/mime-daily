@@ -78,11 +78,59 @@ static SRWLOCK g_id_lock = SRWLOCK_INIT;
 static uint64_t g_next_id = 1;
 static uint64_t *g_free_ids;
 static size_t g_free_count, g_free_capacity;
+static uint64_t *g_quarantined_ids;
+static size_t g_quarantined_count, g_quarantined_capacity;
+/* If storage runs out, conservatively retain the range of unrecorded IDs. */
+static uint64_t g_quarantine_lo = UINT64_MAX, g_quarantine_hi;
+
+static BOOL id_is_quarantined_locked(uint64_t id)
+{
+    if (id >= g_quarantine_lo && id <= g_quarantine_hi)
+        return TRUE;
+    for (size_t i = 0; i < g_quarantined_count; i++)
+        if (g_quarantined_ids[i] == id)
+            return TRUE;
+    return FALSE;
+}
+
+void mvk_quarantine_id(uint64_t id)
+{
+    if (!id)
+        return;
+    AcquireSRWLockExclusive(&g_id_lock);
+    if (!id_is_quarantined_locked(id)) {
+        if (g_quarantined_count == g_quarantined_capacity) {
+            size_t n = g_quarantined_capacity ? g_quarantined_capacity * 2 : 64;
+            uint64_t *list = n > g_quarantined_capacity && n <= SIZE_MAX / sizeof(*list)
+                           ? HeapAlloc(GetProcessHeap(), 0, n * sizeof(*list)) : nullptr;
+            if (list) {
+                if (g_quarantined_ids) {
+                    memcpy(list, g_quarantined_ids, g_quarantined_count * sizeof(*list));
+                    HeapFree(GetProcessHeap(), 0, g_quarantined_ids);
+                }
+                g_quarantined_ids = list;
+                g_quarantined_capacity = n;
+            }
+        }
+        if (g_quarantined_count < g_quarantined_capacity) {
+            g_quarantined_ids[g_quarantined_count++] = id;
+        } else {
+            if (id < g_quarantine_lo)
+                g_quarantine_lo = id;
+            if (id > g_quarantine_hi)
+                g_quarantine_hi = id;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_id_lock);
+}
 
 uint64_t mvk_new_id(void)
 {
     AcquireSRWLockExclusive(&g_id_lock);
-    uint64_t id = g_free_count ? g_free_ids[--g_free_count] : g_next_id++;
+    uint64_t id;
+    do {
+        id = g_free_count ? g_free_ids[--g_free_count] : g_next_id++;
+    } while (id_is_quarantined_locked(id));
     ReleaseSRWLockExclusive(&g_id_lock);
     return id;
 }
@@ -92,6 +140,10 @@ void mvk_free_id(uint64_t id)
     if (!id)
         return;
     AcquireSRWLockExclusive(&g_id_lock);
+    if (id_is_quarantined_locked(id)) {
+        ReleaseSRWLockExclusive(&g_id_lock);
+        return;
+    }
     if (g_free_count == g_free_capacity) {
         size_t n = g_free_capacity ? g_free_capacity * 2 : 4096;
         uint64_t *list = HeapAlloc(GetProcessHeap(), 0, n * sizeof(uint64_t));
@@ -263,6 +315,10 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
         return 0;
     }
     uint64_t serial = __atomic_load_n(&g_serial, __ATOMIC_RELAXED) + 1;
+    if (!serial) {
+        ReleaseSRWLockExclusive(&g_ring_lock);
+        return 0;
+    }
     h->serial = serial;
     if (MVK_RING_SIZE - at < size) {
         /* pad the end of the ring with a nop when one fits. */
@@ -443,7 +499,12 @@ VkResult mvk_call_result(MvkEncoder *e)
         uint32_t offset = MAIN_REPLY_SIZE + i * RESULT_SIZE;
         uint32_t *reply = (uint32_t *)(g_reply + offset);
         reply[0] = 1;
-        mvk_wait_serial(submit(e, offset, RESULT_SIZE));
+        uint64_t serial = submit(e, offset, RESULT_SIZE);
+        if (!serial) {
+            InterlockedAnd(&g_results, ~bit);
+            return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        mvk_wait_serial(serial);
         VkResult result = g_header->lost || reply[0] ? VK_ERROR_DEVICE_LOST : (VkResult)reply[2];
         InterlockedAnd(&g_results, ~bit);
         return result;
@@ -460,6 +521,8 @@ MvkDecoder *mvk_call_wait(MvkEncoder *e)
     if (!e || e->overflow)
         return nullptr;
     AcquireSRWLockExclusive(&g_reply_lock);
+    uint32_t pending = 1;
+    memcpy(g_reply, &pending, sizeof(pending));
     uint64_t serial = submit(e, 0, MAIN_REPLY_SIZE);
     mvk_wait_serial(serial);
     uint32_t status = 1;

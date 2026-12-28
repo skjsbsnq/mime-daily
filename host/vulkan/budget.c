@@ -91,7 +91,9 @@ static bool imports(const VkMemoryAllocateInfo *info)
 {
     for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT ||
-            s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR)
+            s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR ||
+            s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
+            s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV)
             return true;
     return false;
 }
@@ -142,9 +144,8 @@ static void warn_refused(const BudgetDevice *d, uint32_t heap, VkDeviceSize size
 }
 
 /* A memory type substitution must be compatible with the actual resource. */
-static uint32_t movable_types(const BudgetDevice *d, const VkMemoryAllocateInfo *info, uint32_t bits, bool *generic)
+static uint32_t movable_types(const BudgetDevice *d, const VkMemoryAllocateInfo *info, uint32_t bits, bool have_bits, bool *generic)
 {
-    bool dedicated_seen = false;
     for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
         switch (s->sType) {
         case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: {
@@ -154,10 +155,13 @@ static uint32_t movable_types(const BudgetDevice *d, const VkMemoryAllocateInfo 
                 d->image_requirements(d->device, dedicated->image, &req);
             else if (dedicated->buffer && d->buffer_requirements)
                 d->buffer_requirements(d->device, dedicated->buffer, &req);
-            else
-                break;
-            bits = req.memoryTypeBits;
-            dedicated_seen = true;
+            else {
+                if (generic)
+                    *generic = false;
+                return 0;
+            }
+            bits = have_bits ? bits & req.memoryTypeBits : req.memoryTypeBits;
+            have_bits = true;
             break;
         }
         case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT:
@@ -170,7 +174,7 @@ static uint32_t movable_types(const BudgetDevice *d, const VkMemoryAllocateInfo 
         }
     }
     if (generic)
-        *generic = !dedicated_seen && bits == 0;
+        *generic = !have_bits;
     return bits;
 }
 
@@ -231,11 +235,11 @@ static uint32_t probe_universal_types(VkDevice device, bool addresses, PFN_vkCre
 }
 
 /* under g_lock; temporarily drops g_lock if probing the device for the first time. */
-static uint32_t resolve_movable_bits(BudgetDevice **dp, VkDevice device, const VkMemoryAllocateInfo *info, uint32_t bits)
+static uint32_t resolve_movable_bits(BudgetDevice **dp, VkDevice device, const VkMemoryAllocateInfo *info, uint32_t bits, bool have_bits)
 {
     BudgetDevice *d = *dp;
     bool generic = false;
-    uint32_t resolved = movable_types(d, info, bits, &generic);
+    uint32_t resolved = movable_types(d, info, bits, have_bits, &generic);
     if (!generic)
         return resolved;
     if (!d->universal_probed) {
@@ -272,7 +276,7 @@ static int32_t alternate_type(const BudgetDevice *d, uint32_t bits, bool local)
 }
 
 static VkResult allocate_with_types(VkDevice device, const VkMemoryAllocateInfo *info,
-                                    const VkAllocationCallbacks *a, VkDeviceMemory *memory, uint32_t bits)
+                                    const VkAllocationCallbacks *a, VkDeviceMemory *memory, uint32_t bits, bool have_bits)
 {
     pthread_mutex_lock(&g_lock);
     BudgetDevice *d = find_device(device);
@@ -287,7 +291,7 @@ static VkResult allocate_with_types(VkDevice device, const VkMemoryAllocateInfo 
         if (d->memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
             heap = (int32_t)h;
         else if (!d->memory.memoryTypes[info->memoryTypeIndex].propertyFlags) {
-            uint32_t compat = resolve_movable_bits(&d, device, info, bits);
+            uint32_t compat = resolve_movable_bits(&d, device, info, bits, have_bits);
             if (!d) {
                 pthread_mutex_unlock(&g_lock);
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -307,10 +311,30 @@ static VkResult allocate_with_types(VkDevice device, const VkMemoryAllocateInfo 
                     pthread_mutex_unlock(&g_lock);
                     return r;
                 }
+                if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                    pthread_mutex_unlock(&g_lock);
+                    return r;
+                }
             }
         }
     }
-    if (heap >= 0 && !reserve(d, (uint32_t)heap, info->allocationSize)) {
+    if (heap >= 0) {
+        bool reserved = reserve(d, (uint32_t)heap, info->allocationSize);
+        if (reserved) {
+            pthread_mutex_unlock(&g_lock);
+            VkResult first = allocate(device, info, a, memory);
+            pthread_mutex_lock(&g_lock);
+            g_pending[heap] -= info->allocationSize;
+            if (first != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                pthread_mutex_unlock(&g_lock);
+                return first;
+            }
+            d = find_device(device);
+            if (!d) {
+                pthread_mutex_unlock(&g_lock);
+                return first;
+            }
+        }
         /*
          * past the budget the allocation goes to system memory, as WDDM would page it out, and the program goes on
          * slower. only with room in system memory, else the program hears what windows tells when both are full.
@@ -318,7 +342,7 @@ static VkResult allocate_with_types(VkDevice device, const VkMemoryAllocateInfo 
         VkMemoryPropertyFlags flags = d->memory.memoryTypes[info->memoryTypeIndex].propertyFlags;
         int32_t spill = -1;
         if (flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
-            uint32_t compat = resolve_movable_bits(&d, device, info, bits);
+            uint32_t compat = resolve_movable_bits(&d, device, info, bits, have_bits);
             if (!d) {
                 pthread_mutex_unlock(&g_lock);
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -326,7 +350,7 @@ static VkResult allocate_with_types(VkDevice device, const VkMemoryAllocateInfo 
             spill = alternate_type(d, compat, false);
         }
         bool room = spill >= 0 && info->allocationSize <= mime_memory_room();
-        if (!room && d->pageable && flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && !info->pNext) {
+        if (!room && !reserved && d->pageable && flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && !info->pNext) {
             pthread_mutex_unlock(&g_lock);
             return allocate(device, info, a, memory);
         }
@@ -342,7 +366,7 @@ static VkResult allocate_with_types(VkDevice device, const VkMemoryAllocateInfo 
         if (r != VK_SUCCESS) {
             warn_refused(d, (uint32_t)heap, info->allocationSize);
             pthread_mutex_unlock(&g_lock);
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return r;
         }
         g_spilled += info->allocationSize;
         g_spilled_recent += info->allocationSize;
@@ -364,26 +388,20 @@ allocate_original:
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     pthread_mutex_unlock(&g_lock);
-    VkResult r = allocate(device, info, a, memory);
-    if (heap >= 0) {
-        pthread_mutex_lock(&g_lock);
-        g_pending[heap] -= info->allocationSize;
-        pthread_mutex_unlock(&g_lock);
-    }
-    return r;
+    return allocate(device, info, a, memory);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
                                                       const VkAllocationCallbacks *a, VkDeviceMemory *memory)
 {
-    return allocate_with_types(device, info, a, memory, 0);
+    return allocate_with_types(device, info, a, memory, 0, false);
 }
 
 VkResult mvk_budget_allocate(MvkConnection *c, const VkMemoryAllocateInfo *info, uint32_t bits, VkDeviceMemory *memory)
 {
     if (c->fn.vkAllocateMemory != allocate_memory)
         return c->fn.vkAllocateMemory(c->device, info, nullptr, memory);
-    return allocate_with_types(c->device, info, nullptr, memory, bits);
+    return allocate_with_types(c->device, info, nullptr, memory, bits, true);
 }
 
 bool mvk_budget_fits(MvkConnection *c, VkDeviceSize size)

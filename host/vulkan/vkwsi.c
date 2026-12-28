@@ -3869,7 +3869,12 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
                 p->needs_reshow = true;
             pthread_mutex_unlock(&p->lock);
         }
-        if (!submitted && !release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
+        if (submitted) {
+            /* The hidden copy owns the released image. Accept a matching ticket exactly once after
+             * the retained state is published, before the reshow notification. */
+            if (job && job->release_ticket)
+                accept_release(c, s, index, job->release_ticket);
+        } else if (!release_only(c, queue, waits, s, index, job ? job->release_ticket : 0)) {
             if (strict)
                 *strict = VK_ERROR_DEVICE_LOST;
             report_direct_present_failure(c, VK_ERROR_DEVICE_LOST);
