@@ -21,6 +21,10 @@ static MvkEncoder request;
 static MvkDecoder reply;
 static unsigned op, extensions, budgets, recycled;
 static SetPool *replacement;
+static bool sets_freed, pool_destroyed;
+
+BOOL mvk_connect(void) { return TRUE; }
+BOOL mvk_lost(void) { return FALSE; }
 
 MvkEncoder *mvk_call_begin(uint32_t opcode)
 {
@@ -33,6 +37,26 @@ BOOL mvk_call_end(MvkEncoder *e)
 {
     assert(op == MVK_OP_DESTROY_DESCRIPTOR_POOL && !e->overflow);
     return TRUE;
+}
+
+VkResult mvk_call_result(MvkEncoder *e)
+{
+    assert(!e->overflow);
+    // Free uses the shared encoder. Destroy supplies its own header and payload.
+    MvkDecoder d = {e->start, e->start, e->p};
+    if (e == &request) {
+        assert(op == MVK_OP_FREE_DESCRIPTOR_SETS && !sets_freed && !pool_destroyed);
+        assert(mvk_get_u64(&d) == 41 && mvk_get_u32(&d) == 1 && mvk_get_u64(&d) == 77);
+        sets_freed = true;
+    } else {
+        assert(((MvkCallHeader *)e->start)->op == MVK_OP_DESTROY_DESCRIPTOR_POOL);
+        assert(sets_freed && recycled == 1 && !pool_destroyed);
+        d.p += sizeof(MvkCallHeader);
+        assert(mvk_get_u64(&d) == 41);
+        pool_destroyed = true;
+    }
+    assert(!d.error && d.p == d.end);
+    return VK_SUCCESS;
 }
 
 MvkDecoder *mvk_call_wait(MvkEncoder *e)
@@ -59,10 +83,11 @@ void mvk_raw_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice p, VkPhysical
 void mvk_free_id(uint64_t id)
 {
     if (id == 41) {
+        assert(pool_destroyed);
         /* Simulate a different thread taking the freed id before the destroy call returns. */
         map_put(&g_set_pools, id, replacement);
     } else {
-        assert(id == 77);
+        assert(id == 77 && sets_freed);
         recycled++;
     }
 }

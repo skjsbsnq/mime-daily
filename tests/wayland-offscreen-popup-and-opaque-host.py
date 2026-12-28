@@ -46,7 +46,7 @@ def ui_harness(ui):
                           'on_any_monitor transient_off_monitor is_layer popup_owner is_panel '
                           'create_host_window mark_dirty') +
             ui[ui.index('typedef struct Blit {'):ui.index('static void present_main(void *arg)\n{')] +
-            functions(ui, 'can_size limit_of hide_host apply_config displays_changed') + UI_CASES)
+            functions(ui, 'can_size limit_of hide_host refresh_confinement apply_config displays_changed') + UI_CASES)
 
 
 UI_STUBS = r'''
@@ -71,6 +71,11 @@ static void update_display(void)
 #define mime_wl_has_layer_shell() true
 #define mime_wl_has_placement_anchor() false
 #define mime_wl_pointer_focus() nullptr
+void mime_wl_pointer_confine(MimeWlWindow *w, const MimeRect *rect)
+{
+    // None of these windows requested confinement.
+    assert(false);
+}
 #define mime_wl_keyboard_focus() nullptr
 #define popup_anchor(...) nullptr
 #define mime_wl_subcompositor() ((struct wl_subcompositor *)&native)

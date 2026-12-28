@@ -77,9 +77,11 @@ assert 'p->needs_reshow = true;' in present_one_fn, \
     'present_one must arm needs_reshow when a frame could not be shown yet'
 publish = present_one_fn.index('submitted = keep_hidden(')
 unlock = present_one_fn.index('pthread_mutex_unlock(&p->lock);', publish)
-release = present_one_fn.index('if (!submitted && !release_only(', publish)
+submitted = present_one_fn.index('if (submitted) {', publish)
+ticket = present_one_fn.index('accept_release(c, s, index, job->release_ticket);', publish)
+release = present_one_fn.index('} else if (!release_only(c, queue, waits, s, index, job ? job->release_ticket : 0))', publish)
 wake = present_one_fn.index('if (retained)\n            mime_ui_vk_reshow_if_ready(t->window);', publish)
-assert unlock < release < wake, 'recheck retained frames after unlocking and submitting guest waits'
+assert unlock < submitted < ticket < release < wake, 'recheck retained frames after unlocking and submitting guest waits'
 assert 'bool ok, done, cancelled;' in ui and 'unsigned refs;' in ui, \
     'attach requests must own synchronized cancellation state'
 assert 'if (done && ok)\n        *native = a->native;' in ui, \
@@ -99,6 +101,8 @@ typedef struct MimeWlWindow {{
     bool minimized;
 }} MimeWlWindow;
 
+typedef struct {{ int32_t left, top, right, bottom; }} MimeRect;
+
 typedef struct UiWindow {{
     uint32_t id;
     MimeWlWindow *window;
@@ -110,6 +114,7 @@ typedef struct UiWindow {{
     bool says_maximized;
     uint32_t display;
     uint64_t draw_key;
+    MimeRect confine_region;
     char want_app_id[200];
     char set_app_id[200];
 }} UiWindow;
@@ -147,6 +152,7 @@ static void commit_parent(UiWindow *w) {{ (void)w; }}
 static void before_event(bool a, bool b) {{ (void)a; (void)b; }}
 static UiWindow *ui_of(MimeWlWindow *w) {{ return g_active && g_active->window == w ? g_active : NULL; }}
 static void update_pixel_size(UiWindow *w) {{ (void)w; }}
+static void refresh_confinement(UiWindow *w) {{ assert(w == g_active); }}
 static void report_size(UiWindow *w) {{ (void)w; ++g_size_reports; }}
 static void draw(UiWindow *w) {{ (void)w; ++g_draw_calls; }}
 static void mime_vk_window_shown(uint32_t id) {{ assert(id == 42); ++g_vk_shown_calls; }}
@@ -184,7 +190,10 @@ int main(void) {{
     apply_app_id(&w);
     check(strcmp(wl1.app_id, "mime.exe.steamwebhelper") == 0 && g_app_id_calls == 1,
           "initial apply_app_id sets app_id on host window");
+    w.confine_region = (MimeRect){{1, 2, 3, 4}};
     destroy_host_window(&w);
+    check(!w.confine_region.left && !w.confine_region.top && !w.confine_region.right && !w.confine_region.bottom,
+          "destroy_host_window clears the cached confinement region");
     check(w.set_app_id[0] == 0 && !w.vk_pending,
           "destroy_host_window clears set_app_id and vk_pending");
     w.window = &wl2;

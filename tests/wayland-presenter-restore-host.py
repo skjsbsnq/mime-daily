@@ -19,7 +19,8 @@ prior = re.search(r'    (?:const )?bool guest_was_minimized = [^;]+;\n$', ui[con
 if prior:
     start = config_at + prior.start()
 stop = ui.index('    w->configured = true;', start) + len('    w->configured = true;')
-hide_host = ui[ui.index('static void hide_host(UiWindow *w)'):config_at]
+hide_start = ui.index('static void hide_host(UiWindow *w)\n{')
+hide_host = ui[hide_start:ui.index('\n}', hide_start) + 2] + '\n'
 pre_update = ui[start:stop] + '\n'
 a = ui.index('    if (cfg->flags & MIME_WIN_MINIMIZED) {\n        if (cfg->flags & MIME_WIN_VISIBLE) {', stop)
 b = ui.index('    bool fullscreen = ', a)

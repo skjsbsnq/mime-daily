@@ -11,7 +11,7 @@ from pathlib import Path
 root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 source = (root / 'guest/ntos/ps/shutdown.c').read_text()
 code = source[source.index('/* ------------------------------------------------------------------ the machine */'):
-              source.index('static void finish(NTSTATUS status)')]
+              source.index('static void finish(')]
 
 prefix = r'''
 #include <assert.h>
@@ -43,6 +43,7 @@ typedef struct EPROCESS {
 #define TRUE true
 #define FALSE false
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
+#define STATUS_CANCELLED ((NTSTATUS)0xC0000120u)
 #define STATUS_SUCCESS ((NTSTATUS)0)
 #define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011u)
 #define STATUS_TIMEOUT ((NTSTATUS)0x102u)
@@ -59,7 +60,20 @@ typedef struct EPROCESS {
 #define Executive 0
 #define KernelMode 0
 
-static struct { int Lock; bool Stopping; ULONG Control; char RequesterName[16]; } g;
+typedef struct {
+    BOOLEAN NotifyHost, Replaced;
+    ULONG Control;
+    char RequesterName[16];
+    bool Cancel, Expire;
+} SHUTDOWN_REQUEST;
+static SHUTDOWN_REQUEST request;
+static struct {
+    int Lock;
+    BOOLEAN Stopping, NotifyDrainHost;
+    SHUTDOWN_REQUEST *Current, *Replacing;
+    ULONG Control;
+    char RequesterName[16];
+} g;
 static LIST_ENTRY PsActiveProcessHead;
 static EPROCESS system, service;
 static ULONG64 clock_ms, service_exit, first_flush_at, second_flush_at;
@@ -82,6 +96,12 @@ static ULONG64 KiAcquireDispatcherLock(void) { return 0; }
 static void KiReleaseDispatcherLock(ULONG64 held) { (void)held; }
 static void ExAcquireFastMutex(int *m) { (void)m; }
 static void ExReleaseFastMutex(int *m) { (void)m; }
+static int32_t KeSetEvent(bool *event, int32_t increment, BOOLEAN wait)
+{
+    assert(!increment && !wait && !*event);
+    *event = true;
+    return 0;
+}
 static void ObReferenceObject(PEPROCESS p) { ++p->refs; }
 static void ObDereferenceObject(PEPROCESS p) { assert(p->refs); --p->refs; }
 static void KiLogPrintf(const char *format, ...)
@@ -135,6 +155,9 @@ static ULONG64 HalHypercallUnlocked(unsigned op, ULONG64 verb, ULONG64 status, .
 {
     if (op == MIME_HC_BOOT_DRIVER) {
         assert(verb == 4);
+#ifdef REQUEST_DRAIN
+        assert(g.Stopping && g.NotifyDrainHost && !request.NotifyHost);
+#endif
         record('F');
         failed = (NTSTATUS)status;
     } else {
@@ -156,6 +179,8 @@ cases = r'''
 static void reset(ULONG64 exit, bool terminating)
 {
     memset(&g, 0, sizeof(g));
+    request = (SHUTDOWN_REQUEST){.NotifyHost = true};
+    g.Current = &request;
     system = (EPROCESS){.SystemProcess = true};
     service = (EPROCESS){.UniqueProcessId = 324, .ImageFileName = "test-service", .Terminating = terminating};
     PsActiveProcessHead = (LIST_ENTRY){&system.ActiveProcessLinks, &service.ActiveProcessLinks};
@@ -172,6 +197,10 @@ static NTSTATUS shutdown_test(BOOLEAN short_drain)
 {
     if (setjmp(halt))
         return STATUS_SUCCESS;
+#ifdef REQUEST_DRAIN
+    if (request.Control & MX_SHUTDOWN_IMMEDIATE)
+        return stop_machine(ShutdownPowerOff, short_drain, &request);
+#endif
     return CALL_SHUTDOWN(short_drain);
 }
 static void expect(bool ok, const char *name, NTSTATUS r)
@@ -199,21 +228,31 @@ int main(void)
     reset(UINT64_MAX, true);
     r = shutdown_test(false);
     expect(r == STATUS_DEVICE_BUSY && failed == r && clock_ms == 20000 && !service.refs && !g.Stopping &&
-           !strcmp(trace, "MBFR") && strstr(diagnostic, "process 324"), "genuine stall is bounded and names the blocker", r);
+           !strcmp(trace, "MB" FAILURE_PHASES) && strstr(diagnostic, "process 324"), "genuine stall is bounded and names the blocker", r);
     reset(9973, true);
+    request.Control = MX_SHUTDOWN_IMMEDIATE;
     r = shutdown_test(true);
     expect(r == STATUS_DEVICE_BUSY && failed == r && clock_ms >= 5000 && clock_ms < 5100 && !service.refs &&
-           !strcmp(trace, "MBFR"), "explicit short drain does not inherit the normal wait limit", r);
+           !strcmp(trace, "MB" FAILURE_PHASES), "explicit short drain does not inherit the normal wait limit", r);
+#ifdef REQUEST_DRAIN
+    // A forced direct call takes over and returns the failure to its caller.
+    reset(9973, true);
+    r = shutdown_test(true);
+    expect(r == STATUS_DEVICE_BUSY && !failed && clock_ms == 5000 && !service.refs &&
+           !g.Stopping && !g.NotifyDrainHost && !request.NotifyHost && request.Replaced &&
+           request.Cancel && request.Expire && !strcmp(trace, "MBR"),
+           "direct short drain cancels the worker and returns its own failure", r);
+#endif
     reset(137, false);
     buffered_error = STATUS_IO_DEVICE_ERROR;
     r = shutdown_test(false);
-    expect(r == buffered_error && failed == r && !strcmp(trace, "MBFR") && !service.terminations && clock_ms == 0,
+    expect(r == buffered_error && failed == r && !strcmp(trace, "MB" FAILURE_PHASES) && !service.terminations && clock_ms == 0,
            "a pre-drain write failure is not hidden and does not halt", r);
     reset(137, true);
     buffered_error = STATUS_IO_DEVICE_ERROR;
     post_flush_failure = true;
     r = shutdown_test(false);
-    expect(r == buffered_error && failed == r && clock_ms == 137 && !strcmp(trace, "MBTMBFR") && !service.refs,
+    expect(r == buffered_error && failed == r && clock_ms == 137 && !strcmp(trace, "MBTMB" FAILURE_PHASES) && !service.refs,
            "a post-drain write failure is not hidden and does not halt", r);
     return failures != 0;
 }
@@ -222,10 +261,15 @@ int main(void)
 call = ('#define CALL_SHUTDOWN(short_drain) PsShutdownSystem(ShutdownPowerOff, (short_drain))\n'
         if 'BOOLEAN short_drain' in code else
         '#define CALL_SHUTDOWN(short_drain) PsShutdownSystem(ShutdownPowerOff)\n')
+# The request-aware drain resets process state before it notifies the host.
+if 'static NTSTATUS stop_machine(' in code:
+    call += '#define REQUEST_DRAIN 1\n#define FAILURE_PHASES "RF"\n'
+else:
+    call += '#define FAILURE_PHASES "FR"\n'
 with tempfile.TemporaryDirectory(prefix='mime-shutdown-drain-') as tmp:
     src = Path(tmp) / 'shutdown.c'
     exe = src.with_suffix('')
-    src.write_text(prefix + code + call + cases)
+    src.write_text(call + prefix + code + cases)
     subprocess.run(['clang', '-std=gnu23', '-O1', '-g', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', str(src), '-o', str(exe)], check=True)
     sys.exit(subprocess.run([exe], timeout=8).returncode)
