@@ -21,7 +21,10 @@ static MvkEncoder request;
 static MvkDecoder reply;
 static unsigned op, extensions, budgets, recycled;
 static SetPool *replacement;
-static bool sets_freed, pool_destroyed;
+enum { FIRST_SET_ID = 77, SET_BATCH = 256 };
+static uint64_t freed_ids[SET_BATCH + 1];
+static unsigned set_count, acknowledged;
+static bool pool_destroyed;
 
 BOOL mvk_connect(void) { return TRUE; }
 BOOL mvk_lost(void) { return FALSE; }
@@ -35,24 +38,29 @@ MvkEncoder *mvk_call_begin(uint32_t opcode)
 
 BOOL mvk_call_end(MvkEncoder *e)
 {
-    assert(op == MVK_OP_DESTROY_DESCRIPTOR_POOL && !e->overflow);
-    return TRUE;
+    assert(false && "Descriptor pool teardown requires a reply");
+    return FALSE;
 }
 
 VkResult mvk_call_result(MvkEncoder *e)
 {
-    assert(!e->overflow);
-    // Free uses the shared encoder. Destroy supplies its own header and payload.
-    MvkDecoder d = {e->start, e->start, e->p};
-    if (e == &request) {
-        assert(op == MVK_OP_FREE_DESCRIPTOR_SETS && !sets_freed && !pool_destroyed);
-        assert(mvk_get_u64(&d) == 41 && mvk_get_u32(&d) == 1 && mvk_get_u64(&d) == 77);
-        sets_freed = true;
+    assert(e != &request && !e->overflow && !pool_destroyed);
+    assert(e->p - e->start >= (ptrdiff_t)sizeof(MvkCallHeader));
+    const MvkCallHeader *header = (const MvkCallHeader *)e->start;
+    MvkDecoder d = {e->start, e->start + sizeof(*header), e->p};
+    assert(mvk_get_u64(&d) == 41 && recycled == acknowledged);
+    if (header->op == MVK_OP_FREE_DESCRIPTOR_SETS) {
+        /* Each call releases the remaining list's tail, in insertion order. */
+        unsigned remaining = set_count - acknowledged;
+        unsigned n = remaining < SET_BATCH ? remaining : SET_BATCH;
+        assert(n && mvk_get_u32(&d) == n);
+        for (unsigned i = 0; i < n; i++) {
+            uint64_t id = mvk_get_u64(&d);
+            assert(id == FIRST_SET_ID + remaining - n + i);
+            freed_ids[acknowledged++] = id;
+        }
     } else {
-        assert(((MvkCallHeader *)e->start)->op == MVK_OP_DESTROY_DESCRIPTOR_POOL);
-        assert(sets_freed && recycled == 1 && !pool_destroyed);
-        d.p += sizeof(MvkCallHeader);
-        assert(mvk_get_u64(&d) == 41);
+        assert(header->op == MVK_OP_DESTROY_DESCRIPTOR_POOL && acknowledged == set_count);
         pool_destroyed = true;
     }
     assert(!d.error && d.p == d.end);
@@ -83,25 +91,37 @@ void mvk_raw_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice p, VkPhysical
 void mvk_free_id(uint64_t id)
 {
     if (id == 41) {
-        assert(pool_destroyed);
+        assert(pool_destroyed && !map_get(&g_set_pools, id));
         /* Simulate a different thread taking the freed id before the destroy call returns. */
         map_put(&g_set_pools, id, replacement);
     } else {
-        assert(id == 77 && sets_freed);
+        assert(!pool_destroyed && recycled < acknowledged && id == freed_ids[recycled]);
         recycled++;
     }
 }
 
-int main(void)
+static void check_pool_destroy(unsigned count)
 {
+    assert(count <= SET_BATCH + 1);
+    set_count = count;
+    acknowledged = recycled = 0;
+    pool_destroyed = false;
     SetPool *old = zalloc(sizeof(*old));
     replacement = zalloc(sizeof(*replacement));
-    pool_track_add(old, 77);
-    map_put(&g_set_pools, 41, old);
+    assert(old && replacement);
+    for (unsigned i = 0; i < count; i++)
+        assert(pool_track_add(old, FIRST_SET_ID + i));
+    assert(map_put(&g_set_pools, 41, old));
     vkDestroyDescriptorPool(nullptr, (VkDescriptorPool)41, nullptr);
-    assert(map_take(&g_set_pools, 41) == replacement && recycled == 1);
+    assert(pool_destroyed && recycled == count && map_take(&g_set_pools, 41) == replacement);
     zfree(replacement);
     map_reset(&g_set_pools);
+}
+
+int main(void)
+{
+    check_pool_destroy(1);
+    check_pool_destroy(SET_BATCH + 1);
 
     struct VkPhysicalDevice_T p = {};
     for (unsigned i = 1; i <= 20; i++) {
