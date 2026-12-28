@@ -47,11 +47,8 @@ typedef struct SC_OBJECT {
 static SRWLOCK g_objects_lock = SRWLOCK_INIT;
 static SC_OBJECT *g_objects;
 
-static SC_OBJECT *object_new(DWORD kind, UINT64 id)
+static void object_publish(SC_OBJECT *o, DWORD kind, UINT64 id)
 {
-    SC_OBJECT *o = AdvAllocZero(sizeof(*o));
-    if (!o)
-        return nullptr;
     o->Magic = SC_MAGIC;
     o->Kind = kind;
     o->Id = id;
@@ -59,6 +56,13 @@ static SC_OBJECT *object_new(DWORD kind, UINT64 id)
     o->Next = g_objects;
     g_objects = o;
     ReleaseSRWLockExclusive(&g_objects_lock);
+}
+
+static SC_OBJECT *object_new(DWORD kind, UINT64 id)
+{
+    SC_OBJECT *o = AdvAllocZero(sizeof(*o));
+    if (o)
+        object_publish(o, kind, id);
     return o;
 }
 
@@ -107,16 +111,13 @@ static void object_free(SC_OBJECT *object)
     AdvFree(object);
 }
 
-static void object_set_name(SC_OBJECT *object, LPCWSTR name)
+static WCHAR *object_copy_name(LPCWSTR name)
 {
-    if (!object || !name || !name[0])
-        return;
-    SIZE_T chars = wcslen(name);
-    WCHAR *copy = AdvAlloc((chars + 1) * sizeof(WCHAR));
-    if (!copy)
-        return;
-    memcpy(copy, name, (chars + 1) * sizeof(WCHAR));
-    object->Name = copy;
+    SIZE_T bytes = (wcslen(name) + 1) * sizeof(WCHAR);
+    WCHAR *copy = AdvAlloc(bytes);
+    if (copy)
+        memcpy(copy, name, bytes);
+    return copy;
 }
 
 DWORD AdvScServiceHandleName(SC_HANDLE handle, WCHAR *name, DWORD name_chars)
@@ -261,6 +262,7 @@ static DWORD transact(SCM_WRITER *w, SC_REPLY *reply)
         if (!pipe)
             break;
         error = pipe_write(pipe, message, size);
+        BOOL create_sent = !error && ((const SCM_HEADER *)message)->Code == SCM_OP_CREATE_SERVICE;
         DWORD got = 0;
         while (!error && got < sizeof(SCM_HEADER)) {
             DWORD done = 0;
@@ -308,6 +310,9 @@ static DWORD transact(SCM_WRITER *w, SC_REPLY *reply)
             break;
         }
         CloseHandle(pipe);
+        /* A lost reply can follow a completed create. Replaying it could create a second request. */
+        if (create_sent)
+            break;
         /* a dropped connection is retried on a new one, other failures are final. */
         if (error != ERROR_BROKEN_PIPE && error != ERROR_PIPE_NOT_CONNECTED && error != ERROR_NO_DATA)
             break;
@@ -481,7 +486,8 @@ ADVAPI SC_HANDLE WINAPI OpenServiceW(SC_HANDLE manager, LPCWSTR name, DWORD acce
         UINT64 id = ScmGetU64(&reply.R);
         object = object_new(SCK_SERVICE, id);
         if (object) {
-            object_set_name(object, name);
+            if (name[0])
+                object->Name = object_copy_name(name);
         } else {
             SCM_WRITER close;
             ScmWriterInit(&close, SCM_OP_CLOSE_HANDLE);
@@ -517,10 +523,17 @@ ADVAPI SC_HANDLE WINAPI CreateServiceW(SC_HANDLE manager, LPCWSTR name, LPCWSTR 
         AdvSetError(ERROR_INVALID_ADDRESS);
         return nullptr;
     }
+    /* Reserve both allocations before the manager can change the service database. */
+    SC_OBJECT *object = AdvAllocZero(sizeof(*object));
+    if (!object || !(object->Name = object_copy_name(name))) {
+        AdvFree(object);
+        AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     SCM_WRITER w;
     ScmWriterInit(&w, SCM_OP_CREATE_SERVICE);
     ScmPutU64(&w, m->Id);
-    ScmPutString(&w, name);
+    ScmPutString(&w, object->Name);
     ScmPutString(&w, display);
     ScmPutU32(&w, access);
     ScmPutU32(&w, type);
@@ -541,22 +554,24 @@ ADVAPI SC_HANDLE WINAPI CreateServiceW(SC_HANDLE manager, LPCWSTR name, LPCWSTR 
     ScmPutString(&w, password);
     SC_REPLY reply;
     DWORD error = call(&w, &reply);
-    SC_OBJECT *object = nullptr;
+    UINT64 id = 0;
+    DWORD new_tag = 0;
     if (!error) {
-        UINT64 id = ScmGetU64(&reply.R);
-        DWORD new_tag = ScmGetU32(&reply.R);
-        object = object_new(SCK_SERVICE, id);
-        if (object) {
-            object_set_name(object, name);
-            if (tag)
-                *tag = new_tag;
-        } else {
-            error = ERROR_NOT_ENOUGH_MEMORY;
-        }
+        id = ScmGetU64(&reply.R);
+        new_tag = ScmGetU32(&reply.R);
+        if (reply.R.Failed || !id || reply.R.Position != reply.R.Size)
+            error = ERROR_INVALID_DATA;
     }
     reply_free(&reply);
-    if (error)
+    if (error) {
+        AdvFree(object->Name);
+        AdvFree(object);
         AdvSetError(error);
+        return nullptr;
+    }
+    object_publish(object, SCK_SERVICE, id);
+    if (tag)
+        *tag = new_tag;
     return object;
 }
 
@@ -586,6 +601,7 @@ ADVAPI SC_HANDLE WINAPI CreateServiceA(SC_HANDLE manager, LPCSTR name, LPCSTR di
         }
     }
     SC_HANDLE h = ok ? CreateServiceW(manager, n, d, access, type, start, error_control, p, g, tag, deps, a, pw) : nullptr;
+    DWORD error = ok ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
     AdvFree(n);
     AdvFree(d);
     AdvFree(p);
@@ -593,6 +609,8 @@ ADVAPI SC_HANDLE WINAPI CreateServiceA(SC_HANDLE manager, LPCSTR name, LPCSTR di
     AdvFree(a);
     AdvFree(pw);
     AdvFree(deps);
+    if (!h)
+        AdvSetError(error);
     return h;
 }
 

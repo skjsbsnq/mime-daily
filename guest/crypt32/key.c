@@ -8,6 +8,7 @@
 #define PUBLICKEYBLOB_ 6
 #define MS_KEY_STORAGE_PROVIDER_ L"Microsoft Software Key Storage Provider"
 #define NCRYPT_SILENT_FLAG_ 0x40
+#define BCRYPT_PAD_PKCS1_ 0x2
 
 typedef BOOL(WINAPI *ACQUIRE_CONTEXT)(HCRYPTPROV *, LPCWSTR, LPCWSTR, DWORD, DWORD);
 typedef BOOL(WINAPI *RELEASE_CONTEXT)(HCRYPTPROV, DWORD);
@@ -20,6 +21,7 @@ typedef LONG(WINAPI *OPEN_PROVIDER)(ULONG_PTR *, LPCWSTR, DWORD);
 typedef LONG(WINAPI *OPEN_KEY)(ULONG_PTR, ULONG_PTR *, LPCWSTR, DWORD, DWORD);
 typedef LONG(WINAPI *FREE_OBJECT)(ULONG_PTR);
 typedef LONG(WINAPI *NCRYPT_EXPORT)(ULONG_PTR, ULONG_PTR, LPCWSTR, void *, BYTE *, DWORD, DWORD *, DWORD);
+typedef LONG(WINAPI *NCRYPT_SIGN)(NCRYPT_KEY_HANDLE, void *, BYTE *, DWORD, BYTE *, DWORD, DWORD *, DWORD);
 typedef BOOL(WINAPI *CREATE_HASH)(HCRYPTPROV, ALG_ID, HCRYPTKEY, DWORD, HCRYPTHASH *);
 typedef BOOL(WINAPI *HASH_DATA)(HCRYPTHASH, const BYTE *, DWORD, DWORD);
 typedef BOOL(WINAPI *SIGN_HASH)(HCRYPTHASH, DWORD, LPCWSTR, DWORD, BYTE *, DWORD *);
@@ -37,6 +39,7 @@ static struct {
     OPEN_KEY open_key;
     FREE_OBJECT free_object;
     NCRYPT_EXPORT ncrypt_export;
+    NCRYPT_SIGN ncrypt_sign;
     CREATE_HASH create_hash;
     HASH_DATA hash_data;
     SIGN_HASH sign_hash;
@@ -67,6 +70,7 @@ static BOOL WINAPI load_api(INIT_ONCE *once, void *param, void **context)
         g_api.open_key = (OPEN_KEY)(void *)GetProcAddress(ncrypt, "NCryptOpenKey");
         g_api.free_object = (FREE_OBJECT)(void *)GetProcAddress(ncrypt, "NCryptFreeObject");
         g_api.ncrypt_export = (NCRYPT_EXPORT)(void *)GetProcAddress(ncrypt, "NCryptExportKey");
+        g_api.ncrypt_sign = (NCRYPT_SIGN)(void *)GetProcAddress(ncrypt, "NCryptSignHash");
     }
     return TRUE;
 }
@@ -89,7 +93,7 @@ static void release_key(CERT_KEY_CONTEXT *key)
 /* the legacy path: CryptAcquireContextW on the container, the base providers opened as their enhanced ones. */
 static BOOL acquire_capi(DWORD flags, const CRYPT_KEY_PROV_INFO *info, HWND window, CERT_KEY_CONTEXT *key)
 {
-    if (!g_api.acquire)
+    if (!g_api.acquire || !g_api.release)
         return CrFail(NTE_PROVIDER_DLL_FAIL);
     DWORD context_flags = info->dwFlags & ~1u;
     if (flags & CRYPT_ACQUIRE_SILENT_FLAG)
@@ -331,6 +335,8 @@ BOOL WINAPI CryptAcquireCertificatePrivateKey(PCCERT_CONTEXT pCert, DWORD dwFlag
         return CrFail(ERROR_INVALID_PARAMETER);
     if (!pCert || !phCryptProvOrNCryptKey)
         return CrFail(E_INVALIDARG);
+    if (pdwKeySpec)
+        *pdwKeySpec = 0;
     InitOnceExecuteOnce(&g_api_once, load_api, nullptr, nullptr);
     HWND window = (dwFlags & CRYPT_ACQUIRE_WINDOW_HANDLE_FLAG) && pvParameters ? *(HWND *)pvParameters : nullptr;
     DWORD flags = dwFlags & ~CRYPT_ACQUIRE_NO_HEALING;
@@ -455,10 +461,21 @@ BOOL CrSignData(HCRYPTPROV provider, DWORD key_spec, ALG_ID alg, const BYTE *dat
     return ok;
 }
 
-/* gives back what CryptAcquireCertificatePrivateKey handed out, when the caller owns it. */
-void CrReleaseProvider(HCRYPTPROV provider)
+/* NCrypt returns the RSA signature in the byte order used by the signed message. */
+BOOL CrSignDigestNcrypt(NCRYPT_KEY_HANDLE key, ALG_ID alg, BYTE *digest, DWORD digest_size, BYTE *signature,
+                        DWORD *size, BOOL silent)
 {
+    struct {
+        LPCWSTR Algorithm;
+    } padding = {alg == CALG_SHA1      ? L"SHA1"
+                 : alg == CALG_SHA_256 ? L"SHA256"
+                 : alg == CALG_SHA_384 ? L"SHA384"
+                 : alg == CALG_SHA_512 ? L"SHA512"
+                                       : nullptr};
     InitOnceExecuteOnce(&g_api_once, load_api, nullptr, nullptr);
-    if (g_api.release)
-        g_api.release(provider, 0);
+    if (!g_api.ncrypt_sign || !padding.Algorithm)
+        return CrFail(ERROR_NOT_SUPPORTED);
+    DWORD flags = BCRYPT_PAD_PKCS1_ | (silent ? NCRYPT_SILENT_FLAG_ : 0);
+    LONG status = g_api.ncrypt_sign(key, &padding, digest, digest_size, signature, signature ? *size : 0, size, flags);
+    return status ? CrFail((DWORD)status) : TRUE;
 }

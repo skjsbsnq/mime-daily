@@ -1,9 +1,10 @@
 /*
  * schannel's own exports. schannel.def forwards the sspi interface to secur32, which also holds the tls client. what is
- * left are the lsa package entry points, which only lsa calls, and the Ssl helpers. helpers that need certificates or
- * the session cache fail; the ClientHello parsers, random bits and constant answers are real.
+ * left are the lsa package entry points, which only lsa calls, and the Ssl helpers. certificate helpers resolve
+ * crypt32 on first use.
  */
 #include <mime/win32/sspi.h>
+#include <mime/win32/wincrypt.h>
 #include <mime/win32/winnls.h>
 
 #define SECPKG_INTERFACE_VERSION 0x00010000
@@ -19,11 +20,6 @@ typedef struct _X509Certificate {
     PSTR pszSubject;
     PVOID pPublicKey;
 } X509Certificate, *PX509Certificate;
-
-typedef struct _CRYPTOAPI_BLOB {
-    DWORD cbData;
-    BYTE *pbData;
-} CRYPT_DATA_BLOB;
 
 typedef struct _SCH_EXTENSION_DATA {
     WORD ExtensionType;
@@ -107,11 +103,130 @@ __declspec(dllexport) BOOL WINAPI SslEmptyCacheA(LPSTR target, DWORD flags)
 
 /* ------------------------------------------------------------------ certificates and keys */
 
-/* decoding needs crypt32's certificate parser, which schannel cannot use yet. */
+typedef PCCERT_CONTEXT(WINAPI *CERT_CREATE_CTX_FN)(DWORD, const BYTE *, DWORD);
+typedef BOOL(WINAPI *CERT_FREE_CTX_FN)(PCCERT_CONTEXT);
+typedef DWORD(WINAPI *CERT_NAME_TO_STR_A_FN)(DWORD, PCERT_NAME_BLOB, DWORD, LPSTR, DWORD);
+typedef HCERTSTORE(WINAPI *CERT_OPEN_STORE_FN)(LPCSTR, DWORD, HCRYPTPROV_LEGACY, DWORD, const void *);
+typedef PCCERT_CONTEXT(WINAPI *CERT_ENUM_CERTS_FN)(HCERTSTORE, PCCERT_CONTEXT);
+typedef BOOL(WINAPI *CERT_CLOSE_STORE_FN)(HCERTSTORE, DWORD);
+
+static struct {
+    CERT_CREATE_CTX_FN create;
+    CERT_FREE_CTX_FN free_context;
+    CERT_NAME_TO_STR_A_FN name_to_str;
+    CERT_OPEN_STORE_FN open_store;
+    CERT_ENUM_CERTS_FN enum_certs;
+    CERT_CLOSE_STORE_FN close_store;
+} g_cert;
+
+static INIT_ONCE g_cert_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL WINAPI load_crypt32(INIT_ONCE *once, void *param, void **context)
+{
+    HMODULE mod = LoadLibraryW(L"crypt32.dll");
+    if (!mod)
+        return FALSE;
+    g_cert.create = (CERT_CREATE_CTX_FN)(void *)GetProcAddress(mod, "CertCreateCertificateContext");
+    g_cert.free_context = (CERT_FREE_CTX_FN)(void *)GetProcAddress(mod, "CertFreeCertificateContext");
+    g_cert.name_to_str = (CERT_NAME_TO_STR_A_FN)(void *)GetProcAddress(mod, "CertNameToStrA");
+    g_cert.open_store = (CERT_OPEN_STORE_FN)(void *)GetProcAddress(mod, "CertOpenStore");
+    g_cert.enum_certs = (CERT_ENUM_CERTS_FN)(void *)GetProcAddress(mod, "CertEnumCertificatesInStore");
+    g_cert.close_store = (CERT_CLOSE_STORE_FN)(void *)GetProcAddress(mod, "CertCloseStore");
+    return TRUE;
+}
+
+static DWORD signature_algorithm(LPCSTR oid)
+{
+    static const struct {
+        LPCSTR oid;
+        ALG_ID alg;
+    } algorithms[] = {
+        {szOID_RSA_MD5RSA, CALG_MD5},         {szOID_RSA_SHA1RSA, CALG_SHA1},
+        {szOID_RSA_SHA256RSA, CALG_SHA_256}, {szOID_RSA_SHA384RSA, CALG_SHA_384},
+        {szOID_RSA_SHA512RSA, CALG_SHA_512}, {szOID_ECDSA_SHA256, CALG_ECDSA},
+        {szOID_ECDSA_SHA384, CALG_ECDSA},    {szOID_ECDSA_SHA512, CALG_ECDSA},
+    };
+    if (!oid)
+        return 0;
+    for (DWORD i = 0; i < RTL_NUMBER_OF(algorithms); i++)
+        if (!strcmp(oid, algorithms[i].oid))
+            return algorithms[i].alg;
+    return CALG_RSA_SIGN;
+}
+
 __declspec(dllexport) BOOL WINAPI SslCrackCertificate(PUCHAR certificate, DWORD size, DWORD flags,
                                                       PX509Certificate *result)
 {
-    SetLastError(ERROR_NOT_SUPPORTED);
+    if (result)
+        *result = nullptr;
+    if (!result || !certificate || !size) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!InitOnceExecuteOnce(&g_cert_once, load_crypt32, nullptr, nullptr) || !g_cert.create || !g_cert.free_context ||
+        !g_cert.name_to_str) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    PCCERT_CONTEXT ctx = g_cert.create(X509_ASN_ENCODING, certificate, size);
+    if (!ctx)
+        return FALSE;
+
+    DWORD error = ERROR_INVALID_DATA;
+    PX509Certificate out = nullptr;
+    PCERT_INFO info = ctx->pCertInfo;
+    if (!info || (info->SerialNumber.cbData && !info->SerialNumber.pbData))
+        goto fail;
+    const CRYPT_BIT_BLOB *key = &info->SubjectPublicKeyInfo.PublicKey;
+    if (key->cbData && !key->pbData)
+        goto fail;
+    DWORD issuer = g_cert.name_to_str(X509_ASN_ENCODING, &info->Issuer, CERT_X500_NAME_STR, nullptr, 0);
+    DWORD subject = g_cert.name_to_str(X509_ASN_ENCODING, &info->Subject, CERT_X500_NAME_STR, nullptr, 0);
+    if (!issuer || !subject)
+        goto fail;
+
+    SIZE_T names = (SIZE_T)issuer + subject;
+    if (names < issuer || names > (SIZE_T)-1 - sizeof(*out)) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        goto fail;
+    }
+    out = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(*out) + names);
+    if (!out) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        goto fail;
+    }
+    out->Version = info->dwVersion;
+    DWORD bytes = info->SerialNumber.cbData;
+    if (bytes > sizeof(out->SerialNumber))
+        bytes = sizeof(out->SerialNumber);
+    if (bytes)
+        memcpy(out->SerialNumber, info->SerialNumber.pbData, bytes);
+    out->SignatureAlgorithm = signature_algorithm(info->SignatureAlgorithm.pszObjId);
+    out->ValidFrom = info->NotBefore;
+    out->ValidUntil = info->NotAfter;
+    out->pszIssuer = (PSTR)(out + 1);
+    out->pszSubject = out->pszIssuer + issuer;
+    if (g_cert.name_to_str(X509_ASN_ENCODING, &info->Issuer, CERT_X500_NAME_STR, out->pszIssuer, issuer) != issuer ||
+        g_cert.name_to_str(X509_ASN_ENCODING, &info->Subject, CERT_X500_NAME_STR, out->pszSubject, subject) != subject)
+        goto fail;
+
+    if (key->cbData) {
+        out->pPublicKey = LocalAlloc(LMEM_FIXED, key->cbData);
+        if (!out->pPublicKey) {
+            error = ERROR_NOT_ENOUGH_MEMORY;
+            goto fail;
+        }
+        memcpy(out->pPublicKey, key->pbData, key->cbData);
+    }
+    g_cert.free_context(ctx);
+    *result = out;
+    return TRUE;
+
+fail:
+    if (out)
+        LocalFree(out);
+    g_cert.free_context(ctx);
+    SetLastError(error);
     return FALSE;
 }
 
@@ -165,15 +280,52 @@ __declspec(dllexport) BOOLEAN WINAPI SslFreeCustomBuffer(PVOID context, PVOID pa
     return FALSE;
 }
 
-/* a serialized crypt32 store, which schannel cannot open yet. */
+/* Transfer one Crypt32 context to the caller, who releases it with CertFreeCertificateContext. */
 __declspec(dllexport) SECURITY_STATUS WINAPI SslDeserializeCertificateStore(CRYPT_DATA_BLOB store,
                                                                             const void **certificate)
 {
     if (!certificate)
         return SEC_E_INVALID_PARAMETER;
-    if (!store.pbData)
+    *certificate = nullptr;
+    if (!store.pbData || !store.cbData)
         return SEC_E_NO_CREDENTIALS;
-    return SEC_E_UNSUPPORTED_FUNCTION;
+    if (!InitOnceExecuteOnce(&g_cert_once, load_crypt32, nullptr, nullptr) || !g_cert.open_store || !g_cert.enum_certs ||
+        !g_cert.close_store || !g_cert.free_context)
+        return SEC_E_UNSUPPORTED_FUNCTION;
+
+    DWORD encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    HCERTSTORE handle = g_cert.open_store(CERT_STORE_PROV_SERIALIZED, encoding, 0, 0, &store);
+    PCCERT_CONTEXT ctx;
+    if (handle) {
+        /* Enumeration returns an independent reference that survives closing the store. */
+        ctx = g_cert.enum_certs(handle, nullptr);
+        if (!g_cert.close_store(handle, 0)) {
+            if (ctx)
+                g_cert.free_context(ctx);
+            return SEC_E_INVALID_TOKEN;
+        }
+        if (!ctx)
+            return SEC_E_NO_CREDENTIALS;
+    } else {
+        DWORD error = GetLastError();
+        if (error == ERROR_OUTOFMEMORY || error == ERROR_NOT_ENOUGH_MEMORY)
+            return SEC_E_INSUFFICIENT_MEMORY;
+        /* A single encoded certificate is also accepted. */
+        if (!g_cert.create)
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        ctx = g_cert.create(encoding, store.pbData, store.cbData);
+        if (!ctx) {
+            error = GetLastError();
+            return error == ERROR_OUTOFMEMORY || error == ERROR_NOT_ENOUGH_MEMORY ? SEC_E_INSUFFICIENT_MEMORY
+                                                                                 : SEC_E_INVALID_TOKEN;
+        }
+    }
+    if (!ctx->pCertInfo) {
+        g_cert.free_context(ctx);
+        return SEC_E_INVALID_TOKEN;
+    }
+    *certificate = ctx;
+    return SEC_E_OK;
 }
 
 /* ------------------------------------------------------------------ ClientHello parsing */

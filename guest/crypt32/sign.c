@@ -7,6 +7,9 @@
 
 #define MESSAGE_LIMIT (16 * 1024 * 1024)
 
+/* Enable only after NCrypt retains named keys and handles silent requests before calling BCrypt (H18). */
+static const BOOL ncrypt_signing_ready = FALSE;
+
 static const char data_oid[] = "1.2.840.113549.1.7.1";
 static const char signed_data_oid[] = "1.2.840.113549.1.7.2";
 static const char content_type_oid[] = "1.2.840.113549.1.9.3";
@@ -47,14 +50,20 @@ static void write_signed_attributes(der_writer *w, const CRYPT_SIGN_MESSAGE_PARA
     DerWriteInit(&type);
     DerWriteOid(&type, data_oid);
     CRYPT_ATTR_BLOB value = {type.size, type.data};
-    write_attribute(w, content_type_oid, 1, &value);
+    if (type.error)
+        w->error = type.error;
+    else
+        write_attribute(w, content_type_oid, 1, &value);
     DerWriteFree(&type);
     der_writer hash;
     DerWriteInit(&hash);
     DerWriteTlv(&hash, ASN_OCTETSTRING, digest, digest_size);
     value.cbData = hash.size;
     value.pbData = hash.data;
-    write_attribute(w, message_digest_oid, 1, &value);
+    if (hash.error)
+        w->error = hash.error;
+    else
+        write_attribute(w, message_digest_oid, 1, &value);
     DerWriteFree(&hash);
 }
 
@@ -97,53 +106,70 @@ BOOL WINAPI CryptSignMessage(CRYPT_SIGN_MESSAGE_PARA *para, BOOL detached, DWORD
         if (sizes[i])
             memcpy(content + at, blobs[i], sizes[i]);
 
-    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE key = 0;
-    DWORD key_spec = 0;
+    CERT_KEY_CONTEXT key = {sizeof(CERT_KEY_CONTEXT)};
     BOOL release = FALSE;
-    DWORD acquire = (flags & CRYPT_MESSAGE_SILENT_KEYSET_FLAG) ? CRYPT_ACQUIRE_SILENT_FLAG : 0;
-    if (!CryptAcquireCertificatePrivateKey(para->pSigningCert, acquire, nullptr, &key, &key_spec, &release)) {
+    BOOL silent = (flags & CRYPT_MESSAGE_SILENT_KEYSET_FLAG) != 0;
+    DWORD acquire = silent ? CRYPT_ACQUIRE_SILENT_FLAG : 0;
+    if (ncrypt_signing_ready)
+        acquire |= CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG;
+    if (!CryptAcquireCertificatePrivateKey(para->pSigningCert, acquire, nullptr, &key.hCryptProv, &key.dwKeySpec,
+                                           &release)) {
+        DWORD error = GetLastError();
         CrFree(content);
-        return FALSE;
-    }
-    if (key_spec == CERT_NCRYPT_KEY_SPEC) {
-        /* the keys of key storage providers are not signed with. */
-        if (release)
-            CrReleaseProvider((HCRYPTPROV)key);
-        CrFree(content);
-        return CrFail(ERROR_NOT_SUPPORTED);
+        return CrFail(error);
     }
 
-    BYTE digest[CR_MAX_HASH];
-    CrHash(alg, content, total, digest);
-    DWORD digest_size = CrHashSize(alg);
-    der_writer attributes;
+    BOOL ncrypt = key.dwKeySpec == CERT_NCRYPT_KEY_SPEC;
+    DWORD error = ERROR_SUCCESS;
+    BYTE digest[CR_MAX_HASH], signature[1024];
+    DWORD digest_size = CrHashSize(alg), signature_size = sizeof(signature);
+    der_writer attributes, set;
     DerWriteInit(&attributes);
-    write_signed_attributes(&attributes, para, digest, digest_size);
-
-    /* the signature is over the attributes as a set. */
-    der_writer set;
     DerWriteInit(&set);
-    DWORD mark = DerBegin(&set, ASN_SET);
-    DerWriteBytes(&set, attributes.data, attributes.size);
-    DerEnd(&set, mark);
-
-    BYTE signature[1024];
-    DWORD signature_size = sizeof(signature);
-    BOOL ok = !set.error && !attributes.error &&
-              CrSignData((HCRYPTPROV)key, key_spec, alg, set.data, set.size, signature, &signature_size);
-    DWORD error = GetLastError();
+    if (!ncrypt_signing_ready && ncrypt) {
+        error = ERROR_NOT_SUPPORTED;
+    } else if (!digest_size || digest_size > sizeof(digest) || !CrHash(alg, content, total, digest)) {
+        error = CRYPT_E_MSG_ERROR;
+    } else {
+        write_signed_attributes(&attributes, para, digest, digest_size);
+        /* The signature covers the attributes encoded as a SET. */
+        DWORD mark = DerBegin(&set, ASN_SET);
+        if (!attributes.error)
+            DerWriteBytes(&set, attributes.data, attributes.size);
+        DerEnd(&set, mark);
+        if (attributes.error || set.error) {
+            error = attributes.error ? attributes.error : set.error;
+        } else if (ncrypt && !CrHash(alg, set.data, set.size, digest)) {
+            error = CRYPT_E_MSG_ERROR;
+        } else {
+            BOOL ok = ncrypt ? CrSignDigestNcrypt(key.hNCryptKey, alg, digest, digest_size, signature,
+                                                 &signature_size, silent)
+                             : CrSignData(key.hCryptProv, key.dwKeySpec, alg, set.data, set.size, signature,
+                                          &signature_size);
+            if (!ok) {
+                error = GetLastError();
+                if (!error)
+                    error = CRYPT_E_MSG_ERROR;
+            } else if (signature_size > sizeof(signature)) {
+                error = ERROR_MORE_DATA;
+            }
+        }
+    }
     if (release)
-        CrReleaseProvider((HCRYPTPROV)key);
+        CrReleaseKeyContext(&key);
     DerWriteFree(&set);
     CrFree(content);
-    if (!ok) {
+    if (error) {
         DerWriteFree(&attributes);
-        return CrFail(error ? error : CRYPT_E_MSG_ERROR);
+        return CrFail(error);
     }
-    for (DWORD i = 0; i < signature_size / 2; i++) {
-        BYTE swap = signature[i];
-        signature[i] = signature[signature_size - 1 - i];
-        signature[signature_size - 1 - i] = swap;
+    /* Only legacy providers return the signature in little-endian order. */
+    if (!ncrypt) {
+        for (DWORD i = 0; i < signature_size / 2; i++) {
+            BYTE swap = signature[i];
+            signature[i] = signature[signature_size - 1 - i];
+            signature[signature_size - 1 - i] = swap;
+        }
     }
 
     der_writer w;
