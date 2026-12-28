@@ -17,6 +17,7 @@ typedef struct AUDIO_SLOT {
     ULONG64 Pa;
     PVOID Section;
     PVOID User;
+    PVOID Reservation; /* identity of the pending create call, never dereferenced. */
     ULONG Stream; /* the host stream, 0 while not open. */
     BOOLEAN InUse;
 } AUDIO_SLOT;
@@ -79,7 +80,7 @@ NTSTATUS NTAPI NtGdiMimeAudioCreate(PVOID *base, PULONG index)
     if (!a)
         status = STATUS_NO_MEMORY;
     else {
-        while (i < MIME_AUDIO_MAX_STREAMS && a->Slots[i].InUse)
+        while (i < MIME_AUDIO_MAX_STREAMS && (a->Slots[i].InUse || a->Slots[i].Reservation))
             i++;
         if (i == MIME_AUDIO_MAX_STREAMS)
             status = STATUS_INSUFFICIENT_RESOURCES;
@@ -90,15 +91,27 @@ NTSTATUS NTAPI NtGdiMimeAudioCreate(PVOID *base, PULONG index)
     if (NT_SUCCESS(status)) {
         AUDIO_SLOT *s = &a->Slots[i];
         memset(s->Kernel, 0, MIME_AUDIO_HEADER_SIZE);
-        s->InUse = TRUE;
+        /* keep the slot unavailable to controls while copying the two outputs. */
+        s->Reservation = &i;
         user = s->User;
     }
     UserLeave();
     if (!NT_SUCCESS(status))
         return status;
     if (!NT_SUCCESS(copy_user_ptr(base, user)) || !NT_SUCCESS(MimeCopyToUser(index, &i, sizeof(i))))
-        return STATUS_ACCESS_VIOLATION;
-    return STATUS_SUCCESS;
+        status = STATUS_ACCESS_VIOLATION;
+
+    /* only finish this call's reservation. a failed copy leaves the view cached for reuse. */
+    UserEnter();
+    if (PsGetProcessWin32Process(PsGetCurrentProcess()) == p && p->Audio == a && a->Slots[i].Reservation == &i) {
+        AUDIO_SLOT *s = &a->Slots[i];
+        s->Reservation = nullptr;
+        s->InUse = NT_SUCCESS(status);
+    } else if (NT_SUCCESS(status)) {
+        status = STATUS_INVALID_HANDLE;
+    }
+    UserLeave();
+    return status;
 }
 
 NTSTATUS NTAPI NtGdiMimeAudioControl(ULONG index, ULONG op)

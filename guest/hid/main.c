@@ -107,6 +107,11 @@ static ULONG preparsed_tag(void)
 
 HIDAPI BOOLEAN NTAPI HidD_GetPreparsedData(HANDLE device, PHIDP_PREPARSED_DATA *data)
 {
+    if (!data) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *data = nullptr;
     UCHAR info[12];
     if (!control(device, IOCTL_HID_GET_COLLECTION_INFORMATION, nullptr, 0, info, sizeof(info)))
         return FALSE;
@@ -119,8 +124,14 @@ HIDAPI BOOLEAN NTAPI HidD_GetPreparsedData(HANDLE device, PHIDP_PREPARSED_DATA *
     }
     ULONG tag = preparsed_tag();
     memcpy(block, &tag, sizeof(tag));
+    if (!control(device, IOCTL_HID_GET_COLLECTION_DESCRIPTOR, nullptr, 0, block + 16, size)) {
+        DWORD err = GetLastError();
+        LocalFree(block);
+        SetLastError(err);
+        return FALSE;
+    }
     *data = (PHIDP_PREPARSED_DATA)(block + 16);
-    return control(device, IOCTL_HID_GET_COLLECTION_DESCRIPTOR, nullptr, 0, block + 16, size);
+    return TRUE;
 }
 
 HIDAPI BOOLEAN NTAPI HidD_FreePreparsedData(PHIDP_PREPARSED_DATA data)
@@ -202,7 +213,7 @@ HIDAPI BOOLEAN NTAPI HidD_GetMsGenreDescriptor(HANDLE device, PVOID buffer, ULON
 /* hidclass does not implement the driver configuration calls. */
 HIDAPI BOOLEAN NTAPI HidD_GetConfiguration(HANDLE device, PHIDD_CONFIGURATION configuration, ULONG length)
 {
-    if (length < sizeof(*configuration)) {
+    if (!configuration || length < sizeof(*configuration)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -212,11 +223,11 @@ HIDAPI BOOLEAN NTAPI HidD_GetConfiguration(HANDLE device, PHIDD_CONFIGURATION co
 
 HIDAPI BOOLEAN NTAPI HidD_SetConfiguration(HANDLE device, PHIDD_CONFIGURATION configuration, ULONG length)
 {
-    if (length < sizeof(*configuration) || configuration->cookie != (PVOID)HidD_GetConfiguration) {
+    if (!configuration || length < sizeof(*configuration) || configuration->cookie != (PVOID)HidD_GetConfiguration) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return control(device, IOCTL_HID_SET_DRIVER_CONFIG, nullptr, 0, &configuration->size, length - 4);
+    return control(device, IOCTL_HID_SET_DRIVER_CONFIG, nullptr, 0, &configuration->size, length - sizeof(PVOID));
 }
 
 /* ------------------------------------------------------------ preparsed data */

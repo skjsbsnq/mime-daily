@@ -24,7 +24,7 @@ SHSTDAPI BOOL WINAPI ShellExecuteExA(SHELLEXECUTEINFOA *info)
     LPWSTR verb = ShWiden(info->lpVerb), file = ShWiden(info->lpFile), parameters = ShWiden(info->lpParameters),
            directory = ShWiden(info->lpDirectory);
     /* lpClass is read only with the class name mask, callers leave it uninitialized otherwise. */
-    LPCSTR class_name = (info->fMask & SEE_MASK_CLASSNAME) ? info->lpClass : nullptr;
+    LPCSTR class_name = (info->fMask & SEE_MASK_CLASSKEY) == SEE_MASK_CLASSNAME ? info->lpClass : nullptr;
     LPWSTR cls = ShWiden(class_name);
     wide.lpVerb = verb;
     wide.lpFile = file;

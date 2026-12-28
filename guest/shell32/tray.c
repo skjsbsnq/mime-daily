@@ -29,8 +29,9 @@ static TRAY_ICON g_icons[MAX_ICONS];
 
 /* the original structure size, with a 64 character tip. */
 #define V1_SIZE (offsetof(NOTIFYICONDATAW, szTip) + 64 * sizeof(WCHAR))
-/* V2 adds the balloon text and title, V4 the balloon icon. */
+/* V2 adds state, version and balloon text, V3 the GUID, V4 the balloon icon. */
 #define V2_SIZE offsetof(NOTIFYICONDATAW, guidItem)
+#define V3_SIZE offsetof(NOTIFYICONDATAW, hBalloonIcon)
 #define V4_SIZE sizeof(NOTIFYICONDATAW)
 
 static TRAY_ICON *find_icon(HWND window, UINT id, const GUID *guid)
@@ -50,14 +51,14 @@ static TRAY_ICON *find_icon(HWND window, UINT id, const GUID *guid)
     return nullptr;
 }
 
-static void apply_icon(TRAY_ICON *icon, const NOTIFYICONDATAW *data, SIZE_T size)
+static void apply_icon(TRAY_ICON *icon, const NOTIFYICONDATAW *data, SIZE_T size, UINT flags)
 {
-    if (data->uFlags & NIF_MESSAGE)
+    if (flags & NIF_MESSAGE)
         icon->Callback = data->uCallbackMessage;
-    if (data->uFlags & NIF_ICON)
+    if (flags & NIF_ICON)
         icon->Icon = data->hIcon;
-    if (data->uFlags & NIF_TIP) {
-        SIZE_T chars = size >= sizeof(NOTIFYICONDATAW) - sizeof(HICON) - sizeof(GUID) ? 128 : 64;
+    if (flags & NIF_TIP) {
+        SIZE_T chars = size >= V2_SIZE ? 128 : 64;
         SIZE_T n = 0;
         while (n + 1 < chars && data->szTip[n]) {
             icon->Tip[n] = data->szTip[n];
@@ -65,14 +66,14 @@ static void apply_icon(TRAY_ICON *icon, const NOTIFYICONDATAW *data, SIZE_T size
         }
         icon->Tip[n] = 0;
     }
-    if (data->uFlags & NIF_STATE)
+    if (flags & NIF_STATE)
         icon->State = (icon->State & ~data->dwStateMask) | (data->dwState & data->dwStateMask);
 }
 
 #define H32(h) ((ULONG)(ULONG_PTR)(h))
 
 /* only the fields the program's structure size covers are passed on. */
-static void mirror(UINT op, const TRAY_ICON *icon, const NOTIFYICONDATAW *data, SIZE_T size)
+static void mirror(UINT op, const TRAY_ICON *icon, const NOTIFYICONDATAW *data, SIZE_T size, UINT flags)
 {
     MIME_TRAY_REQUEST r;
     memset(&r, 0, sizeof(r));
@@ -84,13 +85,13 @@ static void mirror(UINT op, const TRAY_ICON *icon, const NOTIFYICONDATAW *data, 
     r.State = icon->State;
     r.Version = icon->Version;
     if (data) {
-        r.Flags = data->uFlags;
-        if (data->uFlags & NIF_TIP) {
+        r.Flags = flags;
+        if (flags & NIF_TIP) {
             SIZE_T chars = size >= V2_SIZE ? 128 : 64;
             for (SIZE_T n = 0; n < chars && n + 1 < RTL_NUMBER_OF(r.Tip) && data->szTip[n]; n++)
                 r.Tip[n] = data->szTip[n];
         }
-        if ((data->uFlags & NIF_INFO) && size >= V2_SIZE) {
+        if ((flags & NIF_INFO) && size >= V2_SIZE) {
             for (SIZE_T n = 0; n + 1 < RTL_NUMBER_OF(r.Info) && data->szInfo[n]; n++)
                 r.Info[n] = data->szInfo[n];
             for (SIZE_T n = 0; n + 1 < RTL_NUMBER_OF(r.InfoTitle) && data->szInfoTitle[n]; n++)
@@ -108,13 +109,23 @@ static void mirror(UINT op, const TRAY_ICON *icon, const NOTIFYICONDATAW *data, 
 SHSTDAPI BOOL WINAPI Shell_NotifyIconW(DWORD message, PNOTIFYICONDATAW data)
 {
     SetLastError(ERROR_SUCCESS);
-    if (!data || data->cbSize < V1_SIZE) {
+    DWORD size = data ? data->cbSize : 0;
+    if (size < V1_SIZE || (message == NIM_SETVERSION && size < V2_SIZE)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    /* use the same set of available fields for lookup, local updates and the host request. */
+    UINT allowed = 0x1FF;
+    if (size < V2_SIZE)
+        allowed = 0x07;
+    else if (size < V3_SIZE)
+        allowed = 0x1F;
+    else if (size < V4_SIZE)
+        allowed = 0x3F;
+    UINT flags = data->uFlags & allowed;
     BOOL ok = FALSE;
     DWORD error = ERROR_SUCCESS;
-    const GUID *guid = (data->uFlags & NIF_GUID) && data->cbSize >= sizeof(NOTIFYICONDATAW) - sizeof(HICON) ? &data->guidItem : nullptr;
+    const GUID *guid = (flags & NIF_GUID) ? &data->guidItem : nullptr;
     AcquireSRWLockExclusive(&g_icon_lock);
     TRAY_ICON *icon = find_icon(data->hWnd, data->uID, guid);
     switch (message) {
@@ -142,8 +153,8 @@ SHSTDAPI BOOL WINAPI Shell_NotifyIconW(DWORD message, PNOTIFYICONDATAW data)
             icon->Guid = *guid;
             icon->HasGuid = TRUE;
         }
-        apply_icon(icon, data, data->cbSize);
-        mirror(MIME_TRAYOP_ADD, icon, data, data->cbSize);
+        apply_icon(icon, data, size, flags);
+        mirror(MIME_TRAYOP_ADD, icon, data, size, flags);
         ok = TRUE;
         break;
     }
@@ -152,8 +163,8 @@ SHSTDAPI BOOL WINAPI Shell_NotifyIconW(DWORD message, PNOTIFYICONDATAW data)
             error = ERROR_NOT_FOUND;
             break;
         }
-        apply_icon(icon, data, data->cbSize);
-        mirror(MIME_TRAYOP_MODIFY, icon, data, data->cbSize);
+        apply_icon(icon, data, size, flags);
+        mirror(MIME_TRAYOP_MODIFY, icon, data, size, flags);
         ok = TRUE;
         break;
     case NIM_DELETE:
@@ -161,7 +172,7 @@ SHSTDAPI BOOL WINAPI Shell_NotifyIconW(DWORD message, PNOTIFYICONDATAW data)
             error = ERROR_NOT_FOUND;
             break;
         }
-        mirror(MIME_TRAYOP_DELETE, icon, nullptr, 0);
+        mirror(MIME_TRAYOP_DELETE, icon, nullptr, 0, 0);
         memset(icon, 0, sizeof(*icon));
         ok = TRUE;
         break;
@@ -177,7 +188,7 @@ SHSTDAPI BOOL WINAPI Shell_NotifyIconW(DWORD message, PNOTIFYICONDATAW data)
             error = ERROR_INVALID_PARAMETER;
         } else {
             icon->Version = data->uVersion;
-            mirror(MIME_TRAYOP_MODIFY, icon, nullptr, 0);
+            mirror(MIME_TRAYOP_MODIFY, icon, nullptr, 0, 0);
             ok = TRUE;
         }
         break;
