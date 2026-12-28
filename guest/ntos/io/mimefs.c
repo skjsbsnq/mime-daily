@@ -2211,6 +2211,10 @@ static NTSTATUS snapshot_name(PFILE_OBJECT file, PUNICODE_STRING copy, PULONG vo
     *volume = fcb->Volume;
     *file_id = fcb->FileId;
     USHORT length = file->FileName.Length;
+    if (length & (sizeof(WCHAR) - 1)) {
+        FsWbNameUnlock();
+        return STATUS_INVALID_PARAMETER;
+    }
     if (length > 0xffffu - sizeof(WCHAR)) {
         FsWbNameUnlock();
         return STATUS_NAME_TOO_LONG;

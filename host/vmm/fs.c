@@ -551,10 +551,10 @@ static void delete_on_close(MimeFsHandle *fh)
         mime_fs_times_forget(&gone.st);
 }
 
-static void free_handle(MimeVm *vm, uint64_t h)
+static void free_handle(MimeVm *vm, uint64_t h, bool namespace_locked)
 {
     MimeFsHandle *fh = nullptr;
-    bool deleting = false;
+    bool namespace_acquired = false;
     pthread_mutex_lock(&vm->fs_lock);
     if (h && h <= vm->fs_handle_slots) {
         MimeFsHandle **slot = mime_fs_handle_slot(vm, (uint32_t)(h - 1));
@@ -562,10 +562,12 @@ static void free_handle(MimeVm *vm, uint64_t h)
         if (fh && fh->delete_on_close) {
             /* Leave the handle visible while waiting. A rename may update its
              * path or clear the disposition before we acquire the writer lock. */
-            pthread_mutex_unlock(&vm->fs_lock);
-            pthread_rwlock_wrlock(&g_namespace_lock);
-            deleting = true;
-            pthread_mutex_lock(&vm->fs_lock);
+            if (!namespace_locked) {
+                pthread_mutex_unlock(&vm->fs_lock);
+                pthread_rwlock_wrlock(&g_namespace_lock);
+                namespace_acquired = true;
+                pthread_mutex_lock(&vm->fs_lock);
+            }
             if (*slot != fh)
                 fh = nullptr;
         }
@@ -573,10 +575,11 @@ static void free_handle(MimeVm *vm, uint64_t h)
             *slot = nullptr;
     }
     pthread_mutex_unlock(&vm->fs_lock);
-    if (deleting) {
+    if (namespace_locked || namespace_acquired) {
         if (fh && fh->delete_on_close)
             delete_on_close(fh);
-        pthread_rwlock_unlock(&g_namespace_lock);
+        if (namespace_acquired)
+            pthread_rwlock_unlock(&g_namespace_lock);
     }
     if (!fh)
         return;
@@ -2031,8 +2034,11 @@ static uint64_t rename_locked(MimeVm *vm, const uint64_t a[8], RenameSync *sync)
         sync->error = error_slot;
         sync->passport = !strcasecmp(leaf, "passport.wrap");
         sync->parent_fd = open_parent(target);
-        if (sync->parent_fd < 0)
+        if (sync->parent_fd < 0) {
+            free(error_slot);
+            sync->error = nullptr;
             return errno_status(errno);
+        }
     }
     return MIME_HC_STATUS_OK;
 }
@@ -2164,7 +2170,9 @@ static uint64_t dispatch_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         break;
     }
     case MIME_HC_FS_CLOSE:
-        free_handle(vm, a[1]);
+        pthread_rwlock_wrlock(&g_namespace_lock);
+        free_handle(vm, a[1], true);
+        pthread_rwlock_unlock(&g_namespace_lock);
         break;
     case MIME_HC_FS_FLUSH: {
         MimeFsHandle *fh = get_handle(vm, a[1]);
@@ -2613,7 +2621,7 @@ void mime_fs_close_all(MimeVm *vm)
         MimeFsHandle *fh = get_handle(vm, i + 1);
         if (fh) {
             fh->delete_on_close = false;
-            free_handle(vm, i + 1);
+            free_handle(vm, i + 1, false);
         }
     }
     pthread_mutex_lock(WINDOW_LOCK(vm));
