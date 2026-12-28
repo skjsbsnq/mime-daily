@@ -2,7 +2,7 @@
  * registered processes receive WM_INPUT before legacy messages; RIDEV_NOLEGACY suppresses the latter. packets stay
  * valid until the ring wraps, unlike Windows, which frees them after message processing. guessed: no program
  * reads a packet that late. the host pointer follows ClipCursor and locks for relative motion when the foreground
- * program hides and confines the cursor, captures raw input, or recenters it.
+ * program hides the cursor and confines it to a small area, captures raw input, or recenters it.
  */
 #include "win32k.h"
 
@@ -114,7 +114,8 @@ void InputUpdatePointer(void)
         W32PROCESS *p = fg->Thread->Process;
         W32RAW *raw = p ? p->Raw : nullptr;
         BOOLEAN clip = g_clipped && g_clip_owner == p;
-        if (InputCursorHidden && (clip || captures_mouse(raw) || (raw && raw->Warped)))
+        BOOLEAN tiny_clip = clip && g_clip.right - g_clip.left <= 4 && g_clip.bottom - g_clip.top <= 4;
+        if (InputCursorHidden && (tiny_clip || captures_mouse(raw) || (raw && raw->Warped)))
             mode = MIME_POINTER_RELATIVE;
         else if (clip)
             mode = MIME_POINTER_CONFINED;
@@ -170,6 +171,71 @@ void InputForegroundChanged(void)
     InputUpdatePointer();
 }
 
+/* Clamp the origin before making a collapsed interval one pixel wide. */
+static RECT bound_clip(RECT r, const RECT *bounds)
+{
+    r.left = W32Max(bounds->left, W32Min(r.left, bounds->right - 1));
+    r.top = W32Max(bounds->top, W32Min(r.top, bounds->bottom - 1));
+    r.right = W32Max(r.left + 1, W32Min(r.right, bounds->right));
+    r.bottom = W32Max(r.top + 1, W32Min(r.bottom, bounds->bottom));
+    return r;
+}
+
+/* A clip can span several scales. Use the same origin and length rounding as
+ * DpiRectConvert, with the monitor fixed for each piece in both directions. */
+static RECT convert_clip(RECT r, ULONG from, ULONG to)
+{
+    RECT source = DpiVirtualScreen(from), dest = DpiVirtualScreen(to);
+    if (r.left <= source.left && r.top <= source.top && r.right >= source.right && r.bottom >= source.bottom)
+        return dest;
+
+    RECT layout[MIME_USER_MAX_MONITORS], result = {};
+    ULONG count = DpiVirtualMonitors(from == DPI_PHYSICAL ? to : from, layout);
+    RECT bounded = bound_clip(r, &source);
+    LONG64 nearest = -1;
+    for (ULONG i = 0; i < count; i++) {
+        MIME_MONITOR_INFO m;
+        if (!MonitorGet(i, &m) || RectEmpty(&m.Rect) || RectEmpty(&layout[i]))
+            continue;
+        const RECT *src = from == DPI_PHYSICAL ? &m.Rect : &layout[i];
+        const RECT *dst = from == DPI_PHYSICAL ? &layout[i] : &m.Rect;
+        RECT part;
+        if (!RectIntersect(&part, &bounded, src)) {
+            /* A rectangle in a gap goes to the nearest monitor only if none intersect. */
+            if (!nearest)
+                continue;
+            part = bound_clip(bounded, src);
+            LONG64 dx = (LONG64)part.left - W32Min(bounded.right - 1, W32Max(bounded.left, part.left));
+            LONG64 dy = (LONG64)part.top - W32Min(bounded.bottom - 1, W32Max(bounded.top, part.top));
+            LONG64 distance = dx * dx + dy * dy;
+            if (nearest >= 0 && distance >= nearest)
+                continue;
+            nearest = distance;
+            result = (RECT){};
+        } else if (nearest) {
+            nearest = 0;
+            result = (RECT){};
+        }
+
+        UINT dpi = m.Dpi ? m.Dpi : 96;
+        LONG x = dst->left + DpiLength(part.left - src->left, from, to, dpi);
+        LONG y = dst->top + DpiLength(part.top - src->top, from, to, dpi);
+        RECT mapped = {x, y, x + DpiLength(part.right - part.left, from, to, dpi),
+                       y + DpiLength(part.bottom - part.top, from, to, dpi)};
+        if (r.left >= src->right)
+            mapped.left = dst->right - 1;
+        if (r.top >= src->bottom)
+            mapped.top = dst->bottom - 1;
+        if (r.right <= src->left || r.right == r.left)
+            mapped.right = mapped.left;
+        if (r.bottom <= src->top || r.bottom == r.top)
+            mapped.bottom = mapped.top;
+        mapped = bound_clip(mapped, dst);
+        RectUnion(&result, &result, &mapped);
+    }
+    return RectEmpty(&result) ? bound_clip(r, &dest) : result;
+}
+
 BOOL NTAPI NtUserClipCursor(const RECT *user_rect)
 {
     RECT r;
@@ -193,14 +259,7 @@ BOOL NTAPI NtUserClipCursor(const RECT *user_rect)
             r.top = r.bottom;
             r.bottom = t;
         }
-        RECT s = screen();
-        RECT c = {r.left > s.left ? r.left : s.left, r.top > s.top ? r.top : s.top,
-                  r.right < s.right ? r.right : s.right, r.bottom < s.bottom ? r.bottom : s.bottom};
-        if (c.right <= c.left)
-            c.right = c.left + 1;
-        if (c.bottom <= c.top)
-            c.bottom = c.top + 1;
-        g_clip = c;
+        g_clip = convert_clip(r, DpiCurrentAwareness(), DPI_PHYSICAL);
         g_clipped = TRUE;
         g_clip_owner = W32GetProcess();
         InputCursorPos = InputClampCursor(InputCursorPos);
@@ -213,7 +272,8 @@ BOOL NTAPI NtUserClipCursor(const RECT *user_rect)
 BOOL NTAPI NtUserGetClipCursor(LPRECT user_rect)
 {
     UserEnter();
-    RECT r = g_clipped ? g_clip : screen();
+    ULONG awareness = DpiCurrentAwareness();
+    RECT r = g_clipped ? convert_clip(g_clip, DPI_PHYSICAL, awareness) : DpiVirtualScreen(awareness);
     UserLeave();
     if (!user_rect || !NT_SUCCESS(MimeCopyToUser(user_rect, &r, sizeof(r)))) {
         W32SetLastError(ERROR_NOACCESS);

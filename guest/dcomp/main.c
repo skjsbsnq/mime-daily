@@ -4,6 +4,7 @@
  * frames are numbered by the blank they start at.
  */
 #include "dcomp_private.h"
+#include <mime/display_config.h>
 
 int _fltused = 0x9875;
 
@@ -228,10 +229,70 @@ DCOMPAPI HRESULT WINAPI DCompositionGetFrameId(COMPOSITION_FRAME_ID_TYPE type, C
     return S_OK;
 }
 
-static void target_id(COMPOSITION_TARGET_ID *id)
+/* User32 exposes the public path and mode layouts through untyped buffers. */
+WINUSERAPI LONG WINAPI QueryDisplayConfig(UINT flags, UINT *paths, void *path_data, UINT *modes,
+                                           void *mode_data, UINT *topology);
+
+typedef struct DcDisplayPath {
+    struct {
+        LUID adapterId;
+        UINT id, modeInfoIdx, statusFlags;
+    } source;
+    struct {
+        LUID adapterId;
+        UINT id, modeInfoIdx, technology, rotation, scaling;
+        UINT refreshNumerator, refreshDenominator, scanLineOrdering;
+        BOOL available;
+        UINT statusFlags;
+    } target;
+    UINT flags;
+} DcDisplayPath;
+
+typedef struct DcDisplayMode {
+    UINT type, id;
+    LUID adapterId;
+    union {
+        struct {
+            UINT width, height, pixelFormat;
+            POINTL position;
+        } source;
+        UINT64 signal[6];
+    };
+} DcDisplayMode;
+
+static_assert(sizeof(DcDisplayPath) == 72 && sizeof(DcDisplayMode) == 64, "QueryDisplayConfig buffers");
+
+static BOOL same_adapter(LUID a, LUID b)
 {
-    memset(id, 0, sizeof(*id));
-    id->adapterLuid.LowPart = 0xD3D0;
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+/* The compositor clock follows the primary source. Request the maximum active
+ * set in one call so a display change cannot invalidate a prior size query. */
+static HRESULT target_id(COMPOSITION_TARGET_ID *id)
+{
+    DcDisplayPath paths[MIME_USER_MAX_MONITORS];
+    DcDisplayMode modes[2 * MIME_USER_MAX_MONITORS];
+    UINT count = RTL_NUMBER_OF(paths), mode_count = RTL_NUMBER_OF(modes);
+    LONG error = QueryDisplayConfig(MIME_QDC_ACTIVE, &count, paths, &mode_count, modes, nullptr);
+    if (error != ERROR_SUCCESS)
+        return HRESULT_FROM_WIN32(error);
+    if (count > RTL_NUMBER_OF(paths) || mode_count > RTL_NUMBER_OF(modes))
+        return E_FAIL;
+    for (UINT i = 0; i < count; i++) {
+        const DcDisplayPath *path = &paths[i];
+        if (!(path->flags & 1) || !path->target.available || path->source.modeInfoIdx >= mode_count)
+            continue;
+        const DcDisplayMode *mode = &modes[path->source.modeInfoIdx];
+        if (mode->type != 1 || mode->id != path->source.id || !same_adapter(mode->adapterId, path->source.adapterId) ||
+            mode->source.position.x || mode->source.position.y)
+            continue;
+        *id = (COMPOSITION_TARGET_ID){.adapterLuid = path->source.adapterId,
+                                      .vidPnSourceId = path->source.id,
+                                      .uniqueId = path->target.id};
+        return S_OK;
+    }
+    return S_FALSE;
 }
 
 DCOMPAPI HRESULT WINAPI DCompositionGetStatistics(COMPOSITION_FRAME_ID frame_id, COMPOSITION_FRAME_STATS *stats,
@@ -244,15 +305,21 @@ DCOMPAPI HRESULT WINAPI DCompositionGetStatistics(COMPOSITION_FRAME_ID frame_id,
     frame_range(&vblank, &first, &last);
     if (frame_id < first || frame_id > last)
         return E_INVALIDARG;
+    if (actual_target_count || (targets && target_count)) {
+        COMPOSITION_TARGET_ID current;
+        HRESULT hr = target_id(&current);
+        if (actual_target_count)
+            *actual_target_count = hr == S_OK ? 1 : 0;
+        if (FAILED(hr))
+            return hr;
+        if (hr == S_OK && targets && target_count)
+            targets[0] = current;
+    }
     if (stats) {
         stats->startTime = MimeVblankTime(&vblank, frame_id);
         stats->targetTime = stats->startTime + vblank.period;
         stats->framePeriod = vblank.period;
     }
-    if (targets && target_count)
-        target_id(&targets[0]);
-    if (actual_target_count)
-        *actual_target_count = 1;
     return S_OK;
 }
 
@@ -268,9 +335,12 @@ DCOMPAPI HRESULT WINAPI DCompositionGetTargetStatistics(COMPOSITION_FRAME_ID fra
     frame_range(&vblank, &first, &last);
     if (frame_id < first || frame_id > last)
         return E_INVALIDARG;
-    COMPOSITION_TARGET_ID only;
-    target_id(&only);
-    if (target->adapterLuid.LowPart != only.adapterLuid.LowPart || target->vidPnSourceId || target->uniqueId)
+    COMPOSITION_TARGET_ID current;
+    HRESULT hr = target_id(&current);
+    if (FAILED(hr))
+        return hr;
+    if (hr != S_OK || !same_adapter(target->adapterLuid, current.adapterLuid) ||
+        target->vidPnSourceId != current.vidPnSourceId || target->uniqueId != current.uniqueId)
         return E_INVALIDARG;
     memset(stats, 0, sizeof(*stats));
     UINT64 time = MimeVblankTime(&vblank, frame_id);

@@ -114,6 +114,9 @@ typedef struct UiWindow {
     double wheel_x, wheel_y;
     double motion_x, motion_y; /* fractions of guest pixels moved, kept for the next motion. */
     bool restore_pointer_pending;
+    bool confined;
+    MimeRect confine_rect; /* guest screen coordinates, independent of the current surface scale. */
+    MimeRect confine_region;
     bool center_resize; /* keep the centre of a new toplevel while it settles its first size. */
 
     pthread_mutex_t lock;
@@ -1136,7 +1139,7 @@ static bool g_pointer_known;
 static int32_t g_pointer_x, g_pointer_y;
 
 /* motion in guest pixels; locked, the device's own counts, as raw input reports them. */
-static void emit_motion(UiWindow *w, double x, double y, double dx, double dy)
+static void emit_motion(UiWindow *w, double x, double y, double dx, double dy, bool relative)
 {
     /* The compositor can restore pointer focus before the guest restores its window rectangle. */
     if (w->config.flags & MIME_WIN_MINIMIZED)
@@ -1146,7 +1149,7 @@ static void emit_motion(UiWindow *w, double x, double y, double dx, double dy)
     ev.window_id = w->id;
     ev.modifiers = mime_wl_mods();
     double scale = 1.0;
-    if (w->window && mime_wl_pointer_locked(w->window))
+    if (relative)
         ev.flags |= 4;
     else {
         window_point_to_guest(w, (float)x, (float)y, &ev.x, &ev.y);
@@ -1187,7 +1190,7 @@ static void refresh_restored_pointer(UiWindow *w)
 {
     double x, y;
     if (w->restore_pointer_pending && w->shown && mime_wl_pointer_position(w->window, &x, &y))
-        emit_motion(w, x, y, 0, 0);
+        emit_motion(w, x, y, 0, 0, false);
 }
 
 static uint32_t mouse_button(uint32_t button)
@@ -1344,6 +1347,7 @@ static void destroy_host_window(UiWindow *w)
     }
     MimeWlWindow *window = w->window;
     w->window = nullptr;
+    w->confine_region = (MimeRect){};
     if (w->panel) {
         wl_subsurface_destroy(w->panel);
         w->panel = nullptr;
@@ -2006,6 +2010,24 @@ static void hide_host(UiWindow *w)
     mime_wl_window_hide(w->window);
 }
 
+static void refresh_confinement(UiWindow *w)
+{
+    if (!w->confined || !w->window)
+        return;
+    MimeRect host = host_part(&w->config);
+    Fit fit = window_fit(w);
+    const MimeRect *rect = &w->confine_rect;
+    double left = fit.x + ((double)rect->left - w->config.rect.left - host.left) * fit.scale;
+    double top = fit.y + ((double)rect->top - w->config.rect.top - host.top) * fit.scale;
+    int width = MIME_MAX(1, (int)floor((rect->right - rect->left) * fit.scale));
+    int height = MIME_MAX(1, (int)floor((rect->bottom - rect->top) * fit.scale));
+    MimeRect region = {(int)ceil(left), (int)ceil(top), (int)ceil(left) + width, (int)ceil(top) + height};
+    if (memcmp(&region, &w->confine_region, sizeof(region))) {
+        mime_wl_pointer_confine(w->window, &region);
+        w->confine_region = region;
+    }
+}
+
 static void apply_config(UiWindow *w, const MimeWinConfig *given, bool display_change)
 {
     if (!display_change && w->state_pending) {
@@ -2233,6 +2255,7 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given, bool display_c
     }
     if (w->shown) {
         set_geometry(w);
+        refresh_confinement(w);
         draw(w);
         /* A panel or a prepared popup can already be configured, with no resize callback to come. */
         if (w->vk_pending && mime_wl_window_configured(w->window)) {
@@ -3712,25 +3735,26 @@ static void pointer_main(void *arg)
     static uint32_t held;
     UiWindow *w = find_window(c->window_id), *before = held ? find_window(held) : nullptr;
     MimeWlWindow *window = w && c->mode != MIME_POINTER_FREE ? w->window : nullptr;
-    if (before && before->window && before->window != window) {
-        mime_wl_pointer_lock(before->window, false);
-        mime_wl_pointer_confine(before->window, nullptr);
-    }
-    held = window ? w->id : 0;
-    if (window) {
-        mime_wl_pointer_lock(window, c->mode == MIME_POINTER_RELATIVE);
-        if (c->mode == MIME_POINTER_CONFINED) {
-            MimeRect host = host_part(&w->config);
-            Fit fit = window_fit(w);
-            double left = fit.x + (c->rect.left - w->config.rect.left - host.left) * fit.scale;
-            double top = fit.y + (c->rect.top - w->config.rect.top - host.top) * fit.scale;
-            int width = (int)floor((c->rect.right - c->rect.left) * fit.scale);
-            int height = (int)floor((c->rect.bottom - c->rect.top) * fit.scale);
-            MimeRect r = {(int)ceil(left), (int)ceil(top), (int)ceil(left) + width, (int)ceil(top) + height};
-            mime_wl_pointer_confine(window, width > 0 && height > 0 ? &r : nullptr);
-        } else {
-            mime_wl_pointer_confine(window, nullptr);
+    if (before && (before != w || c->mode == MIME_POINTER_FREE)) {
+        before->confined = false;
+        before->confine_region = (MimeRect){};
+        if (before->window) {
+            mime_wl_pointer_lock(before->window, false);
+            mime_wl_pointer_confine(before->window, nullptr);
         }
+    }
+    held = w && c->mode != MIME_POINTER_FREE ? w->id : 0;
+    if (window)
+        mime_wl_pointer_lock(window, c->mode == MIME_POINTER_RELATIVE);
+    if (w && c->mode == MIME_POINTER_CONFINED) {
+        w->confined = true;
+        w->confine_rect = c->rect;
+        refresh_confinement(w);
+    } else if (w && w->confined) {
+        w->confined = false;
+        w->confine_region = (MimeRect){};
+        if (window)
+            mime_wl_pointer_confine(window, nullptr);
     }
     free(c);
 }
@@ -3892,6 +3916,7 @@ static void displays_changed(void *arg)
             } else if (w->window && w->shown && !w->popup) {
                 w->display = 0;
                 report_window_display(w, mime_wl_window_output(w->window));
+                refresh_confinement(w);
             }
         }
 
@@ -3967,13 +3992,16 @@ static void on_motion(MimeWlWindow *window, double x, double y, double dx, doubl
     before_event(false, false);
     UiWindow *w = ui_of(window);
     if (w)
-        emit_motion(w, x, y, dx, dy);
+        emit_motion(w, x, y, dx, dy, w->window && mime_wl_pointer_locked(w->window));
 }
 
 static void on_pointer_enter(MimeWlWindow *window, double x, double y)
 {
     g_pointer_known = false;
-    on_motion(window, x, y, 0, 0);
+    before_event(false, false);
+    UiWindow *w = ui_of(window);
+    if (w)
+        emit_motion(w, x, y, 0, 0, false);
 }
 
 static void on_button(MimeWlWindow *window, double x, double y, uint32_t button, bool down)
@@ -4119,6 +4147,7 @@ static void on_resized(MimeWlWindow *window, bool sized)
     update_pixel_size(w);
     if (sized)
         report_size(w);
+    refresh_confinement(w);
     if (w->shown) {
         draw(w);
         if (w->vk || w->vk_pending) {
