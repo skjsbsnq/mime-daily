@@ -46,9 +46,14 @@ typedef struct Module {
 
 static const char *literal(const uint32_t *w) { return (const char *)w; }
 
+static bool valid_id(const Module *m, uint32_t id)
+{
+    return id && id < m->bound;
+}
+
 static const uint32_t *inst_of(const Module *m, uint32_t id)
 {
-    return id <= m->bound ? m->inst[id] : nullptr;
+    return valid_id(m, id) ? m->inst[id] : nullptr;
 }
 
 static void module_close(Module *m)
@@ -58,59 +63,128 @@ static void module_close(Module *m)
     memset(m, 0, sizeof(*m));
 }
 
+/* Validate the operands used by later passes before indexing a definition or
+ * letting a rewrite copy the instruction. Flag decorations have no literal. */
+static bool record_instruction(Module *m, const uint32_t *x, uint32_t count)
+{
+    uint32_t op = x[0] & 0xffff, id;
+    switch (op) {
+    case OpCapability:
+        return count == 2;
+    case OpEntryPoint: {
+        if (count < 4 || !valid_id(m, x[2]))
+            return false;
+        const char *end = memchr(x + 3, 0, (count - 3) * sizeof(*x));
+        if (!end)
+            return false;
+        for (size_t k = 4 + (size_t)(end - literal(x + 3)) / 4; k < count; k++)
+            if (!valid_id(m, x[k]))
+                return false;
+        return true;
+    }
+    case OpExecutionMode:
+    case OpExecutionModeId:
+        return count >= 3 && valid_id(m, x[1]);
+    case OpName:
+        if (count < 3 || !valid_id(m, x[1]) || !memchr(x + 2, 0, (count - 2) * sizeof(*x)))
+            return false;
+        m->name[x[1]] = literal(x + 2);
+        return true;
+    case OpMemberName:
+        return count >= 4 && valid_id(m, x[1]) && memchr(x + 3, 0, (count - 3) * sizeof(*x));
+    case OpDecorate:
+    case OpMemberDecorate: {
+        uint32_t kind = op == OpDecorate ? 2 : 3;
+        if (count <= kind || !valid_id(m, x[1]))
+            return false;
+        switch (x[kind]) {
+        case SpvDecorationSpecId:
+        case SpvDecorationLocation:
+        case SpvDecorationIndex:
+        case DecBuiltIn:
+        case DecOffset:
+        case DecXfbBuffer:
+        case DecXfbStride:
+            return count >= kind + 2;
+        default:
+            return true;
+        }
+    }
+    case SpvOpFunction:
+        return count == 5 && valid_id(m, x[1]) && valid_id(m, x[2]) && valid_id(m, x[4]);
+    case SpvOpLabel:
+    case OpEmitStreamVertex:
+        return count == 2 && valid_id(m, x[1]);
+    case OpTypeBool:
+        if (count != 2)
+            return false;
+        id = x[1];
+        break;
+    case OpTypeStruct:
+        if (count < 2)
+            return false;
+        for (uint32_t k = 2; k < count; k++)
+            if (!valid_id(m, x[k]))
+                return false;
+        id = x[1];
+        break;
+    case OpTypeFloat:
+        if (count < 3)
+            return false;
+        id = x[1];
+        break;
+    case OpTypeInt:
+    case OpTypeVector:
+    case OpTypeMatrix:
+    case OpTypeArray:
+    case OpTypePointer:
+        if (count < 4)
+            return false;
+        if ((op == OpTypeVector || op == OpTypeMatrix || op == OpTypeArray) && !valid_id(m, x[2]))
+            return false;
+        if ((op == OpTypeArray || op == OpTypePointer) && !valid_id(m, x[3]))
+            return false;
+        id = x[1];
+        break;
+    case OpConstant:
+    case OpVariable:
+        if (count < 4 || !valid_id(m, x[1]))
+            return false;
+        id = x[2];
+        break;
+    default:
+        return true;
+    }
+    if (!valid_id(m, id) || m->inst[id])
+        return false;
+    m->inst[id] = x;
+    return true;
+}
+
+static bool module_header(const uint32_t *w, size_t n)
+{
+    return w && n >= 5 && n <= SIZE_MAX / sizeof(*w) && w[0] == 0x07230203 && w[3] && w[3] <= (1u << 24);
+}
+
 static bool module_open(Module *m, const uint32_t *w, size_t n)
 {
     memset(m, 0, sizeof(*m));
-    if (n < 5 || w[0] != 0x07230203)
-        return false;
-    uint32_t bound = w[3];
-    if (bound > (1u << 24))
+    if (!module_header(w, n))
         return false;
     m->w = w;
     m->n = n;
-    m->bound = bound;
-    m->inst = calloc((size_t)m->bound + 1, sizeof(*m->inst));
-    m->name = calloc((size_t)m->bound + 1, sizeof(*m->name));
+    m->bound = w[3];
+    m->inst = calloc(m->bound, sizeof(*m->inst));
+    m->name = calloc(m->bound, sizeof(*m->name));
     if (!m->inst || !m->name) {
         module_close(m);
         return false;
     }
     for (size_t i = 5; i < n;) {
-        uint32_t count = w[i] >> 16, op = w[i] & 0xFFFF;
-        if (!count || i + count > n) {
+        uint32_t count = w[i] >> 16;
+        if (!count || count > n - i || !record_instruction(m, w + i, count)) {
             module_close(m);
             return false;
-        }
-        const uint32_t *x = w + i;
-        switch (op) {
-        case OpName:
-            if (count >= 3 && x[1] <= m->bound && memchr(x + 2, 0, (size_t)(count - 2) * sizeof(uint32_t)))
-                m->name[x[1]] = literal(x + 2);
-            break;
-        case OpTypeBool:
-        case OpTypeStruct:
-            if (count >= 2 && x[1] <= m->bound)
-                m->inst[x[1]] = x;
-            break;
-        case OpTypeFloat:
-            if (count >= 3 && x[1] <= m->bound)
-                m->inst[x[1]] = x;
-            break;
-        case OpTypeInt:
-        case OpTypeVector:
-        case OpTypeMatrix:
-        case OpTypeArray:
-        case OpTypePointer:
-            if (count >= 4 && x[1] <= m->bound)
-                m->inst[x[1]] = x;
-            break;
-        case OpConstant:
-        case OpVariable:
-            if (count >= 4 && x[2] <= m->bound)
-                m->inst[x[2]] = x;
-            break;
-        default:
-            break;
         }
         i += count;
     }
@@ -140,10 +214,10 @@ static bool member_builtin(const Module *m, uint32_t type, uint32_t index)
 }
 
 /* components of 4 bytes, the GL type of the element and the array size of a type. */
-static bool measure(const Module *m, uint32_t id, uint32_t *bytes, uint32_t *gl_type, uint32_t *elements, uint32_t *align)
+static bool measure(const Module *m, uint32_t id, unsigned depth, uint32_t *bytes, uint32_t *gl_type, uint32_t *elements, uint32_t *align)
 {
-    const uint32_t *t = id <= m->bound ? m->inst[id] : nullptr;
-    if (!t)
+    const uint32_t *t = inst_of(m, id);
+    if (!t || depth >= 256)
         return false;
     *elements = 1;
     *align = 4;
@@ -163,7 +237,7 @@ static bool measure(const Module *m, uint32_t id, uint32_t *bytes, uint32_t *gl_
         return true;
     case OpTypeVector: {
         uint32_t b, g, e, a;
-        if (!measure(m, t[2], &b, &g, &e, &a))
+        if (!measure(m, t[2], depth + 1, &b, &g, &e, &a))
             return false;
         *bytes = b * t[3];
         *align = a;
@@ -189,7 +263,7 @@ static bool measure(const Module *m, uint32_t id, uint32_t *bytes, uint32_t *gl_
     case OpTypeMatrix: {
         const uint32_t *col = inst_of(m, t[2]);
         uint32_t b, g, e, a;
-        if (!col || !measure(m, t[2], &b, &g, &e, &a))
+        if (!col || (col[0] & 0xffff) != OpTypeVector || !measure(m, t[2], depth + 1, &b, &g, &e, &a))
             return false;
         static const uint32_t mats[3][3] = {{0x8B5A, 0x8B65, 0x8B66}, {0x8B67, 0x8B5B, 0x8B68}, {0x8B69, 0x8B6A, 0x8B5C}};
         uint32_t rows = col[3];
@@ -201,7 +275,7 @@ static bool measure(const Module *m, uint32_t id, uint32_t *bytes, uint32_t *gl_
     case OpTypeArray: {
         uint32_t b, g, e, a;
         const uint32_t *len = inst_of(m, t[3]);
-        if (!len || !measure(m, t[2], &b, &g, &e, &a))
+        if (!len || (len[0] & 0xffff) != OpConstant || !measure(m, t[2], depth + 1, &b, &g, &e, &a))
             return false;
         *bytes = b * len[3];
         *gl_type = g;
@@ -216,64 +290,69 @@ static bool measure(const Module *m, uint32_t id, uint32_t *bytes, uint32_t *gl_
 
 void spirv_modes(const uint32_t *w, size_t n, MimeGpuStageInfo *info)
 {
+    if (!module_header(w, n))
+        return;
+    MimeGpuStageInfo staged = *info;
     for (size_t i = 5; i < n;) {
         uint32_t count = w[i] >> 16, op = w[i] & 0xFFFF;
-        if (!count || i + count > n)
-            break;
+        if (!count || count > n - i)
+            return;
         if (op == OpExecutionMode) {
+            if (count < 3 || ((w[i + 2] == 0 || w[i + 2] == 26) && count < 4))
+                return;
             uint32_t mode = w[i + 2], v = count > 3 ? w[i + 3] : 0;
             switch (mode) {
             case 0:
-                info->geometry_invocations = v;
+                staged.geometry_invocations = v;
                 break;
             case 1:
-                info->evaluation_spacing = 0x0202;
+                staged.evaluation_spacing = 0x0202;
                 break;
             case 2:
-                info->evaluation_spacing = 0x8E7C;
+                staged.evaluation_spacing = 0x8E7C;
                 break;
             case 3:
-                info->evaluation_spacing = 0x8E7B;
+                staged.evaluation_spacing = 0x8E7B;
                 break;
             case 5:
-                info->evaluation_ccw = 1;
+                staged.evaluation_ccw = 1;
                 break;
             case 10:
-                info->evaluation_point_mode = 1;
+                staged.evaluation_point_mode = 1;
                 break;
             case 19:
-                info->geometry_input = 0x0000;
+                staged.geometry_input = 0x0000;
                 break;
             case 20:
-                info->geometry_input = 0x0001;
+                staged.geometry_input = 0x0001;
                 break;
             case 21:
-                info->geometry_input = 0x000A;
+                staged.geometry_input = 0x000A;
                 break;
             case 22:
-                info->geometry_input = 0x0004;
-                info->evaluation_mode = 0x0004;
+                staged.geometry_input = 0x0004;
+                staged.evaluation_mode = 0x0004;
                 break;
             case 23:
-                info->geometry_input = 0x000C;
+                staged.geometry_input = 0x000C;
                 break;
             case 24:
-                info->evaluation_mode = 0x0007;
+                staged.evaluation_mode = 0x0007;
                 break;
             case 25:
-                info->evaluation_mode = 0x8E7A;
+                staged.evaluation_mode = 0x8E7A;
                 break;
             case 26:
-                info->geometry_vertices = info->control_vertices = v;
+                staged.geometry_vertices = staged.control_vertices = v;
                 break;
             case 27:
-                info->geometry_output = 0x0000;
+                staged.geometry_output = 0x0000;
                 break;
             case 28:
-                info->geometry_output = 0x0003;
+                staged.geometry_output = 0x0003;
                 break;
             case 29:
-                info->geometry_output = 0x0005;
+                staged.geometry_output = 0x0005;
                 break;
             default:
                 break;
@@ -281,6 +360,7 @@ void spirv_modes(const uint32_t *w, size_t n, MimeGpuStageInfo *info)
         }
         i += count;
     }
+    *info = staged;
 }
 
 /* names of the form "name", "name[0]" and "block.name". */
@@ -302,7 +382,7 @@ static uint32_t g_measure_failed;
 
 static bool find_target(const Module *m, const char *want, Target *out)
 {
-    for (uint32_t id = 1; id <= m->bound; id++) {
+    for (uint32_t id = 1; id < m->bound; id++) {
         const uint32_t *v = m->inst[id];
         if (!v || (v[0] & 0xFFFF) != OpVariable || v[3] != 3)
             continue;
@@ -331,14 +411,14 @@ static bool find_target(const Module *m, const char *want, Target *out)
                 out->id = type;
                 out->member = k;
                 out->is_member = true;
-                return measure(m, t[2 + k], &out->bytes, &out->gl_type, &out->elements, &out->align);
+                return measure(m, t[2 + k], 0, &out->bytes, &out->gl_type, &out->elements, &out->align);
             }
             continue;
         }
         if (m->name[id] && name_matches(want, m->name[id])) {
             out->id = id;
             out->is_member = false;
-            bool ok = measure(m, type, &out->bytes, &out->gl_type, &out->elements, &out->align);
+            bool ok = measure(m, type, 0, &out->bytes, &out->gl_type, &out->elements, &out->align);
             if (!ok)
                 g_measure_failed = t ? (t[0] & 0xFFFF) : 1;
             return ok;
@@ -350,16 +430,31 @@ static bool find_target(const Module *m, const char *want, Target *out)
 typedef struct Out {
     uint32_t *w;
     size_t n, cap;
+    bool failed;
 } Out;
 
 static void out_add(Out *o, const uint32_t *words, size_t count)
 {
-    if (o->n + count > o->cap) {
-        o->cap = (o->n + count) * 2;
-        o->w = realloc(o->w, o->cap * 4);
+    if (!count || o->failed)
+        return;
+    const size_t limit = SIZE_MAX / sizeof(*o->w);
+    if (count > limit - o->n) {
+        o->failed = true;
+        return;
     }
-    memcpy(o->w + o->n, words, count * 4);
-    o->n += count;
+    size_t needed = o->n + count;
+    if (needed > o->cap) {
+        size_t cap = needed <= limit / 2 ? needed * 2 : needed;
+        uint32_t *p = realloc(o->w, cap * sizeof(*p));
+        if (!p) {
+            o->failed = true;
+            return;
+        }
+        o->w = p;
+        o->cap = cap;
+    }
+    memcpy(o->w + o->n, words, count * sizeof(*words));
+    o->n = needed;
 }
 
 /* An OpenGL attribute holds up to four doubles. A Vulkan input location
@@ -376,8 +471,9 @@ static uint32_t double_width(const Module *m, uint32_t id, uint32_t *slots)
 {
   uint32_t width = 1;
   *slots = 1;
-  while (id < m->bound && m->inst[id]) {
-    const uint32_t *t = m->inst[id];
+  const uint32_t *t = inst_of(m, id);
+  /* Bound the recursion needed to construct nested arrays in fetch_value. */
+  for (unsigned depth = 0; t && depth < 256; depth++) {
     switch (t[0] & 0xffff) {
     case OpTypeArray: {
       const uint32_t *length = inst_of(m, t[3]);
@@ -397,6 +493,10 @@ static uint32_t double_width(const Module *m, uint32_t id, uint32_t *slots)
       *slots *= t[3];
       break;
     case OpTypeVector:
+      if (t[3] < 2 || t[3] > 4) {
+        *slots = 0;
+        return 0;
+      }
       width = t[3];
       break;
     case OpTypeFloat:
@@ -404,8 +504,9 @@ static uint32_t double_width(const Module *m, uint32_t id, uint32_t *slots)
     default:
       return 0;
     }
-    id = t[2];
+    t = inst_of(m, t[2]);
   }
+  *slots = 0;
   return 0;
 }
 
@@ -486,18 +587,37 @@ static void fetch_types(Fetch *f)
 
 static uint32_t fetch_value(Fetch *f, uint32_t type, uint32_t *slot)
 {
-  const uint32_t *t = f->m->inst[type];
+  const uint32_t *t = inst_of(f->m, type);
+  if (!t)
+    return 0;
   uint32_t op = t[0] & 0xffff;
   uint32_t values[MIME_GPU_MAX_ATTRIBS], count;
   if (op == OpTypeArray || op == OpTypeMatrix) {
-    count = op == OpTypeMatrix ? t[3] : f->m->inst[t[3]][3];
-    for (uint32_t i = 0; i < count; i++)
+    count = t[3];
+    if (op == OpTypeArray) {
+      const uint32_t *length = inst_of(f->m, t[3]);
+      if (!length || (length[0] & 0xffff) != OpConstant)
+        return 0;
+      count = length[3];
+    }
+    if (!count || count > MIME_GPU_MAX_ATTRIBS)
+      return 0;
+    for (uint32_t i = 0; i < count; i++) {
       values[i] = fetch_value(f, t[2], slot);
+      if (!values[i])
+        return 0;
+    }
   }
   else {
+    if (*slot >= MIME_GPU_MAX_ATTRIBS)
+      return 0;
     uint32_t loc = (*slot)++, words = 0, spec = 0;
     count = op == OpTypeVector ? t[3] : 1;
+    if (!count || count > 4)
+      return 0;
     if (count > 1) {
+      if (f->map->spec_base > UINT32_MAX - loc)
+        return 0;
       spec = f->next++;
       f->map->narrow |= 1u << loc;
       EMIT(f->decorations, Decorate, spec, SpvDecorationSpecId,
@@ -552,6 +672,8 @@ static bool fetch_inputs(Fetch *f, bool native, uint32_t limit)
       continue;
     if (x[2] == SpvDecorationSpecId &&
         x[3] >= f->map->spec_base) {
+      if (x[3] == UINT32_MAX)
+        return false;
       f->map->spec_base = x[3] + 1;
       continue;
     }
@@ -562,7 +684,7 @@ static bool fetch_inputs(Fetch *f, bool native, uint32_t limit)
       continue;
     const uint32_t *pt = inst_of(m, v[1]);
     if (!pt || (pt[0] & 0xffff) != OpTypePointer)
-      continue;
+      return false;
     uint32_t loc = x[3], slots;
     uint32_t width = double_width(m, pt[3], &slots);
     if (loc >= MIME_GPU_MAX_ATTRIBS || !slots ||
@@ -600,9 +722,11 @@ static bool fetch_inputs(Fetch *f, bool native, uint32_t limit)
       continue;
     uint32_t slot = i, type = double_input(m, inputs[i]);
     uint32_t value = fetch_value(f, type, &slot);
+    if (!value)
+      return false;
     EMIT(f->setup, Store, inputs[i], value);
   }
-  return true;
+  return !f->vars.failed && !f->inputs.failed && !f->decorations.failed && !f->setup.failed;
 }
 
 #undef EMIT
@@ -611,44 +735,39 @@ bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
                         uint32_t limit, SpirvVertexFetch *fetch)
 {
   const uint32_t *w = *code;
-  size_t n = *words, at = 5;
-  while (at < n && (w[at] & 0xffff) == OpCapability &&
-         w[at + 1] != SpvCapabilityFloat64)
-    at += w[at] >> 16;
-  if (at >= n || (w[at] & 0xffff) != OpCapability)
+  size_t n = *words;
+  if (!module_header(w, n))
+    return false;
+  bool doubles = false;
+  for (size_t i = 5; i < n && (w[i] & 0xffff) == OpCapability; i += 2) {
+    if (n - i < 2 || w[i] >> 16 != 2)
+      return false;
+    doubles |= w[i + 1] == SpvCapabilityFloat64;
+  }
+  if (!doubles)
     return true;
 
   Module m;
   if (!module_open(&m, w, n))
     return false;
   uint32_t entry_count = 0;
-  for (size_t i = 5; i < n; i += w[i] >> 16) {
-    const uint32_t *x = w + i;
-    uint32_t op = x[0] & 0xffff, count = x[0] >> 16;
-    if (op == OpEntryPoint) {
-      if (count < 4 || !memchr(x + 3, 0, (size_t)(count - 3) * sizeof(uint32_t))) {
-        module_close(&m);
-        return false;
-      }
+  for (size_t i = 5; i < n; i += w[i] >> 16)
+    if ((w[i] & 0xffff) == OpEntryPoint)
       entry_count++;
-    }
-  }
   if (entry_count != 1) {
     module_close(&m);
     return true;
   }
-  Fetch f = {.m = &m, .map = fetch, .next = m.bound};
+  SpirvVertexFetch map = {};
+  Fetch f = {.m = &m, .map = &map, .next = m.bound};
+  Out r = {};
   bool ok = fetch_inputs(&f, native, limit);
-  if (!ok || !fetch->packed) {
-    module_close(&m);
-    return ok;
-  }
+  if (!ok || !map.packed)
+    goto done;
 
   /* Keep the original inputs as private variables, including all pointers
    * into matrix columns and array elements. Initialize them once in main. */
-  Out r = {};
   out_add(&r, w, 5);
-  r.w[3] = f.next;
   uint32_t entry = 0;
   bool main = false, setup = false;
   for (size_t i = 5; i < n; i += w[i] >> 16) {
@@ -662,6 +781,10 @@ bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
         if (!double_input(&m, x[k]))
           out_add(&r, x + k, 1);
       out_add(&r, f.inputs.w, f.inputs.n);
+      if (r.failed || r.n - start > UINT16_MAX) {
+        ok = false;
+        goto done;
+      }
       r.w[start] = ((uint32_t)(r.n - start) << 16) | op;
       continue;
     }
@@ -681,6 +804,7 @@ bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
     }
     if (setup && op != OpVariable && op != SpvOpLine && op != SpvOpNoLine) {
       out_add(&r, f.setup.w, f.setup.n);
+      f.setup.n = 0;
       setup = false;
     }
     if (main && op == SpvOpLabel) {
@@ -689,6 +813,8 @@ bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
     }
     size_t pos = r.n;
     out_add(&r, x, count);
+    if (r.failed)
+      break;
     uint32_t slots;
     if (op == OpTypePointer && x[2] == SpvStorageClassInput &&
         double_width(&m, x[3], &slots))
@@ -696,22 +822,43 @@ bool spirv_vertex_fetch(uint32_t **code, size_t *words, bool native,
     if (op == OpVariable && double_input(&m, x[2]))
       r.w[pos + 3] = SpvStorageClassPrivate;
   }
+  ok = !r.failed && !f.decorations.n && !f.vars.n && !f.setup.n;
+done:
   free(f.setup.w);
   free(f.vars.w);
   free(f.inputs.w);
   free(f.decorations.w);
   module_close(&m);
+  if (!ok) {
+    free(r.w);
+    return false;
+  }
+  *fetch = map;
+  if (!map.packed)
+    return true;
+  r.w[3] = f.next;
   free(*code);
   *code = r.w;
   *words = r.n;
   return true;
 }
 
+/* Both link tables contain NUL-terminated strings within a byte span. */
+static const char *next_string(const char **cursor, const char *end)
+{
+    const char *start = *cursor;
+    const char *nul = memchr(start, 0, (size_t)(end - start));
+    if (!nul)
+        return nullptr;
+    *cursor = nul + 1;
+    return start;
+}
+
 bool spirv_feedback(const uint32_t *w, size_t n, const char *names, size_t names_len, bool separate, uint32_t **out_w,
-                    size_t *out_n, SpirvFeedback *fb, char *error, size_t error_size)
+                    size_t *out_n, SpirvFeedback *result, char *error, size_t error_size)
 {
     Module m;
-    memset(fb, 0, sizeof(*fb));
+    SpirvFeedback staged = {}, *fb = &staged;
     if (!module_open(&m, w, n)) {
         module_close(&m);
         snprintf(error, error_size, "transform feedback: bad module");
@@ -727,11 +874,21 @@ bool spirv_feedback(const uint32_t *w, size_t n, const char *names, size_t names
     uint32_t placed_count = 0;
     const char *p = names, *end = names + names_len;
     while (p < end && ok) {
-        const char *name = p;
-        p += strlen(p) + 1;
-        MimeGpuFeedbackInfo *info = &fb->info[fb->count];
+        const char *name = next_string(&p, end);
+        if (!name) {
+            snprintf(error, error_size, "unterminated transform feedback name");
+            ok = false;
+            break;
+        }
         if (fb->count == SPIRV_MAX_FEEDBACK) {
             snprintf(error, error_size, "too many transform feedback varyings");
+            ok = false;
+            break;
+        }
+        MimeGpuFeedbackInfo *info = &fb->info[fb->count];
+        if (buffer >= MIME_GPU_MAX_XFB_BUFFERS ||
+            (!separate && !strcmp(name, "gl_NextBuffer") && buffer + 1 >= MIME_GPU_MAX_XFB_BUFFERS)) {
+            snprintf(error, error_size, "transform feedback needs more than %d buffers", MIME_GPU_MAX_XFB_BUFFERS);
             ok = false;
             break;
         }
@@ -761,7 +918,7 @@ bool spirv_feedback(const uint32_t *w, size_t n, const char *names, size_t names
         Target t;
         if (!find_target(&m, name, &t)) {
             char have[100] = "";
-            for (uint32_t id = 1; id <= m.bound; id++) {
+            for (uint32_t id = 1; id < m.bound; id++) {
                 const uint32_t *v = m.inst[id];
                 if (v && (v[0] & 0xFFFF) == OpVariable && v[3] == 3 && m.name[id] && strlen(have) + strlen(m.name[id]) < 90)
                     snprintf(have + strlen(have), sizeof(have) - strlen(have), " %s", m.name[id]);
@@ -774,11 +931,6 @@ bool spirv_feedback(const uint32_t *w, size_t n, const char *names, size_t names
         if (separate)
             offset = 0;
         offset = (offset + t.align - 1) & ~(t.align - 1);
-        if (buffer >= MIME_GPU_MAX_XFB_BUFFERS) {
-            snprintf(error, error_size, "transform feedback needs more than %d buffers", MIME_GPU_MAX_XFB_BUFFERS);
-            ok = false;
-            break;
-        }
         info->gl_type = t.gl_type;
         info->size = t.elements;
         info->buffer = buffer;
@@ -838,6 +990,11 @@ bool spirv_feedback(const uint32_t *w, size_t n, const char *names, size_t names
             i += count;
         }
         Out r = {};
+        if (decorations.failed || !entry || cap_at > mode_at || mode_at > deco_at) {
+            snprintf(error, error_size, "transform feedback: invalid module or missing decorations");
+            ok = false;
+            goto done;
+        }
         uint32_t cap[2] = {(2u << 16) | OpCapability, 53};
         uint32_t mode[3] = {(3u << 16) | OpExecutionMode, entry, 11};
         out_add(&r, w, cap_at);
@@ -847,9 +1004,17 @@ bool spirv_feedback(const uint32_t *w, size_t n, const char *names, size_t names
         out_add(&r, w + mode_at, deco_at - mode_at);
         out_add(&r, decorations.w, decorations.n);
         out_add(&r, w + deco_at, n - deco_at);
+        if (r.failed) {
+            free(r.w);
+            snprintf(error, error_size, "transform feedback: allocation failed");
+            ok = false;
+            goto done;
+        }
         *out_w = r.w;
         *out_n = r.n;
+        *result = staged;
     }
+done:
     free(decorations.w);
     module_close(&m);
     return ok;
@@ -869,18 +1034,15 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
     Out decorations = {};
     const char *p = table, *end = table + table_len;
     while (p < end) {
-        const char *name = p;
-        p += strlen(p) + 1;
-        if (p >= end)
-            break;
-        uint32_t location = (uint32_t)atoi(p);
-        p += strlen(p) + 1;
-        if (p >= end)
-            break;
-        uint32_t index = (uint32_t)atoi(p);
-        p += strlen(p) + 1;
+        const char *name = next_string(&p, end);
+        const char *loc = next_string(&p, end);
+        const char *idx = next_string(&p, end);
+        if (!name || !loc || !idx)
+            goto fail;
+        uint32_t location = (uint32_t)strtoul(loc, nullptr, 10);
+        uint32_t index = (uint32_t)strtoul(idx, nullptr, 10);
         uint32_t id = 0;
-        for (uint32_t v = 1; v <= m.bound && !id; v++) {
+        for (uint32_t v = 1; v < m.bound && !id; v++) {
             const uint32_t *x = m.inst[v];
             if (x && (x[0] & 0xFFFF) == OpVariable && x[3] == 3 && m.name[v] && !strcmp(m.name[v], name))
                 id = v;
@@ -889,17 +1051,14 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
             continue;
         if (!copy) {
             copy = malloc(n * 4);
-            if (!copy) {
-                free(decorations.w);
-                module_close(&m);
-                return false;
-            }
+            if (!copy)
+                goto fail;
             memcpy(copy, w, n * 4);
         }
         bool has_location = false, has_index = false;
         for (size_t i = 5; i < n;) {
             uint32_t count = w[i] >> 16, op = w[i] & 0xFFFF;
-            if (op == OpDecorate && w[i + 1] == id) {
+            if (op == OpDecorate && count >= 4 && w[i + 1] == id) {
                 if (w[i + 2] == DecLocation) {
                     copy[i + 3] = location;
                     has_location = true;
@@ -922,11 +1081,8 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
             out_add(&decorations, d, 4);
         }
     }
-    if (!copy) {
-        free(decorations.w);
-        module_close(&m);
-        return false;
-    }
+    if (!copy || decorations.failed || decorations.n > SIZE_MAX / sizeof(*copy) - n)
+        goto fail;
     if (!decorations.n) {
         free(decorations.w);
         module_close(&m);
@@ -946,12 +1102,8 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
     Out r = {};
     r.cap = n + decorations.n;
     r.w = malloc(r.cap * 4);
-    if (!r.w) {
-        free(copy);
-        free(decorations.w);
-        module_close(&m);
-        return false;
-    }
+    if (!r.w)
+        goto fail;
     memcpy(r.w, copy, deco_at * 4);
     memcpy(r.w + deco_at, decorations.w, decorations.n * 4);
     memcpy(r.w + deco_at + decorations.n, copy + deco_at, (n - deco_at) * 4);
@@ -962,6 +1114,12 @@ bool spirv_bind_outputs(const uint32_t *w, size_t n, const char *table, size_t t
     *out_w = r.w;
     *out_n = r.n;
     return true;
+
+fail:
+    free(copy);
+    free(decorations.w);
+    module_close(&m);
+    return false;
 }
 
 static bool has_var_builtin(const uint32_t *w, size_t n, uint32_t id, uint32_t builtin)
@@ -991,6 +1149,8 @@ static bool find_member_builtin(const uint32_t *w, size_t n, uint32_t type, uint
 bool spirv_clip_mask(const uint32_t *w, size_t n, uint32_t **out_w, size_t *out_n)
 {
     /* glslang can declare ClipDistance in gl_PerVertex without using it. */
+    if (!module_header(w, n))
+        return false;
     bool clips = false;
     for (size_t i = 5; i + 1 < n && (w[i] & 0xFFFF) == OpCapability && w[i] >> 16 == 2; i += 2)
         clips |= w[i + 1] == CapClipDistance;
@@ -1023,15 +1183,15 @@ bool spirv_clip_mask(const uint32_t *w, size_t n, uint32_t **out_w, size_t *out_
     }
     uint32_t clip_var = 0, clip_member = 0, t_f32 = 0, clip_len = 0;
     bool is_member = false;
-    for (uint32_t id = 1; id <= m.bound && !clip_var; id++) {
+    for (uint32_t id = 1; id < m.bound && !clip_var; id++) {
         const uint32_t *v = m.inst[id];
         if (!v || (v[0] & 0xFFFF) != OpVariable || v[3] != 3)
             continue;
-        const uint32_t *ptr = m.inst[v[1]];
+        const uint32_t *ptr = inst_of(&m, v[1]);
         if (!ptr || (ptr[0] & 0xFFFF) != OpTypePointer || ptr[2] != 3)
             continue;
         uint32_t pt_id = ptr[3];
-        const uint32_t *pt = m.inst[pt_id];
+        const uint32_t *pt = inst_of(&m, pt_id);
         if (!pt)
             continue;
         const uint32_t *arr = nullptr;
@@ -1041,14 +1201,14 @@ bool spirv_clip_mask(const uint32_t *w, size_t n, uint32_t **out_w, size_t *out_
         } else if ((pt[0] & 0xFFFF) == OpTypeStruct && find_member_builtin(w, n, pt_id, 3, &clip_member)) {
             uint32_t members = (pt[0] >> 16) - 2;
             if (clip_member < members) {
-                arr = m.inst[pt[2 + clip_member]];
+                arr = inst_of(&m, pt[2 + clip_member]);
                 is_member = true;
             }
         }
         if (!arr || (arr[0] & 0xFFFF) != OpTypeArray)
             continue;
-        const uint32_t *elem = m.inst[arr[2]];
-        const uint32_t *len_c = m.inst[arr[3]];
+        const uint32_t *elem = inst_of(&m, arr[2]);
+        const uint32_t *len_c = inst_of(&m, arr[3]);
         if (!elem || (elem[0] & 0xFFFF) != OpTypeFloat || elem[2] != 32)
             continue;
         if (!len_c || (len_c[0] & 0xFFFF) != OpConstant || !len_c[3])
@@ -1057,7 +1217,7 @@ bool spirv_clip_mask(const uint32_t *w, size_t n, uint32_t **out_w, size_t *out_
         t_f32 = arr[2];
         clip_len = len_c[3] > 8 ? 8 : len_c[3];
     }
-    if (!clip_var || !entry_id || !deco_at || !func_at) {
+    if (!clip_var || !entry_id || !deco_at || !func_at || deco_at > func_at) {
         module_close(&m);
         return false;
     }
@@ -1191,7 +1351,7 @@ bool spirv_clip_mask(const uint32_t *w, size_t n, uint32_t **out_w, size_t *out_
     free(decos.w);
     free(globals.w);
     module_close(&m);
-    if (!injected) {
+    if (!injected || decos.failed || globals.failed || r.failed) {
         free(r.w);
         return false;
     }
