@@ -180,6 +180,7 @@ static SC_HANDLE open_service(PCWSTR name, DWORD access)
 typedef struct CONFIG_UNDO {
     PWSTR Name;
     DWORD Level, Value;
+    BOOL Applied;
     PWSTR List;
     SERVICE_FAILURE_ACTIONSW Actions;
     PWSTR Reboot, Command;
@@ -199,7 +200,7 @@ static UINT config_undo_run(void *context, BOOL rollback)
 {
     CONFIG_UNDO *undo = context;
     UINT error = ERROR_SUCCESS;
-    if (rollback) {
+    if (rollback && undo->Applied) {
         SC_HANDLE service = open_service(undo->Name, SERVICE_CHANGE_CONFIG);
         if (!service)
             error = GetLastError();
@@ -240,9 +241,18 @@ static CONFIG_UNDO *config_undo_new(PCWSTR name, DWORD level)
 static BYTE *query_level(SC_HANDLE service, DWORD level, UINT *error)
 {
     DWORD needed = 0;
-    QueryServiceConfig2W(service, level, nullptr, 0, &needed);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !needed) {
-        *error = GetLastError();
+    if (QueryServiceConfig2W(service, level, nullptr, 0, &needed)) {
+        *error = ERROR_INVALID_DATA;
+        return nullptr;
+    }
+    DWORD status = GetLastError();
+    if (status != ERROR_INSUFFICIENT_BUFFER) {
+        *error = status ? status : ERROR_INVALID_DATA;
+        return nullptr;
+    }
+    if (!needed || needed > UINT32_MAX - 2 * sizeof(WCHAR) ||
+        (level == SERVICE_CONFIG_DESCRIPTION && needed < sizeof(PWSTR))) {
+        *error = ERROR_INVALID_DATA;
         return nullptr;
     }
     BYTE *buffer = MimeMsiAllocate(needed + sizeof(WCHAR) * 2);
@@ -252,16 +262,20 @@ static BYTE *query_level(SC_HANDLE service, DWORD level, UINT *error)
     }
     if (!QueryServiceConfig2W(service, level, buffer, needed, &needed)) {
         *error = GetLastError();
+        if (!*error)
+            *error = ERROR_INVALID_DATA;
         MimeMsiFree(buffer);
         return nullptr;
     }
     return buffer;
 }
 
-static UINT note_config_undo(MIME_MSI_PACKAGE *package, CONFIG_UNDO *undo)
+/* The journal takes ownership before the SCM call. A failed call leaves a cleanup-only entry. */
+static UINT reserve_config_undo(MIME_MSI_PACKAGE *package, CONFIG_UNDO *undo, UINT error)
 {
-    UINT error = MimeMsiNoteUndo(package, config_undo_run, undo);
-    if (error)
+    if (!error)
+        error = MimeMsiNoteUndo(package, config_undo_run, undo);
+    if (error && undo)
         config_undo_free(undo);
     return error;
 }
@@ -327,6 +341,7 @@ static UINT configure_level(MIME_MSI_PACKAGE *package, SC_HANDLE service, PCWSTR
             undo->Value = *(DWORD *)old;
     }
     MimeMsiFree(old);
+    error = reserve_config_undo(package, undo, error);
     if (!error) {
         BOOL done;
         if (level == SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)
@@ -335,14 +350,11 @@ static UINT configure_level(MIME_MSI_PACKAGE *package, SC_HANDLE service, PCWSTR
             done = ChangeServiceConfig2W(service, level, &value);
         if (!done)
             error = GetLastError();
+        else
+            undo->Applied = TRUE;
     }
     MimeMsiFree(list);
-    if (error) {
-        if (undo)
-            config_undo_free(undo);
-        return error;
-    }
-    return note_config_undo(package, undo);
+    return error;
 }
 
 /* the actions of a failure, with their delays, from the two lists of the row. */
@@ -401,15 +413,14 @@ static UINT failure_actions(MIME_MSI_PACKAGE *package, PCWSTR name, SC_HANDLE se
             error = ERROR_NOT_ENOUGH_MEMORY;
     }
     MimeMsiFree(old);
+    error = reserve_config_undo(package, undo, error);
     if (!error) {
         SERVICE_FAILURE_ACTIONSW now = {period, (PWSTR)reboot, (PWSTR)command, count, actions};
         if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &now))
             error = GetLastError();
+        else
+            undo->Applied = TRUE;
     }
-    if (error && undo)
-        config_undo_free(undo);
-    else if (undo)
-        error = note_config_undo(package, undo);
     MimeMsiFree(actions);
     MimeMsiFree(type_items);
     MimeMsiFree(delay_items);
@@ -513,8 +524,9 @@ static PWSTR multi_copy(PCWSTR list)
 
 /* a service to start or stop again, kept by a rollback. */
 typedef struct SERVICE_OP {
+    struct SERVICE_OP *Next;
     PWSTR Name, Arguments;
-    BOOL Wait;
+    BOOL Wait, Applied;
 } SERVICE_OP;
 
 static void op_free(SERVICE_OP *op)
@@ -537,6 +549,20 @@ static SERVICE_OP *op_new(PCWSTR name, PCWSTR arguments, BOOL wait)
         return nullptr;
     }
     return op;
+}
+
+static DWORD reserve_op(MIME_MSI_PACKAGE *package, MIME_MSI_UNDO undo, PCWSTR name, PCWSTR arguments,
+                        BOOL wait, SERVICE_OP **out)
+{
+    SERVICE_OP *op = op_new(name, arguments, wait);
+    if (!op)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    UINT error = MimeMsiNoteUndo(package, undo, op);
+    if (error)
+        op_free(op);
+    else
+        *out = op;
+    return error;
 }
 
 /* the service is polled for half a minute at most, as windows polls it. */
@@ -575,78 +601,142 @@ static DWORD start_service(PCWSTR name, PCWSTR arguments, BOOL wait, BOOL *start
     return error;
 }
 
-static UINT start_undo(void *context, BOOL rollback)
+/* One reservation owns a whole stop operation. Successful stops are linked in
+ * reverse order, so a deleted service can be recreated before any restart. */
+typedef struct STOP_LIST {
+    SERVICE_OP *Head;
+} STOP_LIST;
+
+static void free_stops(STOP_LIST *stops)
 {
-    SERVICE_OP *op = context;
-    BOOL started;
-    DWORD error = rollback ? start_service(op->Name, op->Arguments, op->Wait, &started) : ERROR_SUCCESS;
-    if (error)
-        DbgPrint("msi: could not start service %ws again, error %u\n", op->Name, error);
-    op_free(op);
+    while (stops->Head) {
+        SERVICE_OP *op = stops->Head;
+        stops->Head = op->Next;
+        op_free(op);
+    }
+}
+
+static DWORD restart_stopped(STOP_LIST *stops)
+{
+    DWORD error = ERROR_SUCCESS;
+    for (SERVICE_OP *op = stops->Head; op; op = op->Next) {
+        if (!op->Applied)
+            continue;
+        BOOL started;
+        DWORD status = start_service(op->Name, op->Arguments, op->Wait, &started);
+        if (!status)
+            op->Applied = FALSE;
+        else {
+            DbgPrint("msi: could not start service %ws again, error %u\n", op->Name, status);
+            if (!error)
+                error = status;
+        }
+    }
     return error;
 }
 
-static DWORD stop_service(MIME_MSI_PACKAGE *package, PCWSTR name, PCWSTR arguments, BOOL wait);
+static UINT start_undo(void *context, BOOL rollback)
+{
+    STOP_LIST *stops = context;
+    DWORD error = rollback ? restart_stopped(stops) : ERROR_SUCCESS;
+    free_stops(stops);
+    MimeMsiFree(stops);
+    return error;
+}
 
-/* stops the active services that depend on one, each waited for. */
-static DWORD stop_dependents(MIME_MSI_PACKAGE *package, SC_HANDLE service)
+static DWORD stop_one(STOP_LIST *stops, PCWSTR name, PCWSTR arguments, BOOL wait, BOOL include_dependents);
+
+/* The SCM returns active dependents in stop order, including indirect ones. */
+static DWORD stop_dependents(STOP_LIST *stops, SC_HANDLE service)
 {
     DWORD size = 0, count = 0;
-    EnumDependentServicesW(service, SERVICE_ACTIVE, nullptr, 0, &size, &count);
-    if (GetLastError() != ERROR_MORE_DATA || !size)
+    if (EnumDependentServicesW(service, SERVICE_ACTIVE, nullptr, 0, &size, &count))
+        return ERROR_SUCCESS;
+    DWORD error = GetLastError();
+    if (error != ERROR_MORE_DATA)
+        return error ? error : ERROR_INVALID_DATA;
+    if (!size)
         return ERROR_SUCCESS;
     ENUM_SERVICE_STATUSW *list = MimeMsiAllocate(size);
     if (!list)
         return ERROR_NOT_ENOUGH_MEMORY;
-    DWORD error = ERROR_SUCCESS;
-    if (!EnumDependentServicesW(service, SERVICE_ACTIVE, list, size, &size, &count))
+    error = ERROR_SUCCESS;
+    if (!EnumDependentServicesW(service, SERVICE_ACTIVE, list, size, &size, &count)) {
         error = GetLastError();
+        if (!error)
+            error = ERROR_INVALID_DATA;
+    }
     for (DWORD i = 0; !error && i < count; i++)
-        error = stop_service(package, list[i].lpServiceName, nullptr, TRUE);
+        error = stop_one(stops, list[i].lpServiceName, nullptr, TRUE, FALSE);
     MimeMsiFree(list);
     return error;
 }
 
-/* a service that is missing, never started or already stopped counts as stopped. with a package the stop is journaled. */
-static DWORD stop_service(MIME_MSI_PACKAGE *package, PCWSTR name, PCWSTR arguments, BOOL wait)
+/* Reserve the restart before issuing STOP. Retry the parent just once after
+ * the dependent list, even if a concurrent start changes the graph. */
+static DWORD stop_one(STOP_LIST *stops, PCWSTR name, PCWSTR arguments, BOOL wait, BOOL include_dependents)
 {
     SC_HANDLE service = open_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS);
     if (!service) {
         DWORD error = GetLastError();
         return error == ERROR_SERVICE_DOES_NOT_EXIST ? ERROR_SUCCESS : error;
     }
-    DWORD result = ERROR_SUCCESS;
+    SERVICE_OP *op = stops ? op_new(name, arguments, wait) : nullptr;
+    if (stops && !op) {
+        CloseServiceHandle(service);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     SERVICE_STATUS status;
-    if (ControlService(service, SERVICE_CONTROL_STOP, &status)) {
-        SERVICE_OP *op = package ? op_new(name, arguments, wait) : nullptr;
-        if (package && !op)
-            result = ERROR_NOT_ENOUGH_MEMORY;
-        else if (op && MimeMsiNoteUndo(package, start_undo, op)) {
-            op_free(op);
-            result = ERROR_NOT_ENOUGH_MEMORY;
-        }
-    } else {
-        DWORD error = GetLastError();
-        if (error == ERROR_SERVICE_DOES_NOT_EXIST || error == ERROR_SERVICE_NOT_ACTIVE || error == ERROR_SERVICE_NEVER_STARTED) {
-            CloseServiceHandle(service);
-            return ERROR_SUCCESS;
-        }
-        if (error == ERROR_DEPENDENT_SERVICES_RUNNING) {
-            result = stop_dependents(package, service);
-            if (!result)
-                result = stop_service(package, name, arguments, wait);
+    DWORD error = ERROR_SUCCESS;
+    if (!ControlService(service, SERVICE_CONTROL_STOP, &status)) {
+        error = GetLastError();
+        if (include_dependents && error == ERROR_DEPENDENT_SERVICES_RUNNING) {
+            error = stop_dependents(stops, service);
+            if (!error && !ControlService(service, SERVICE_CONTROL_STOP, &status))
+                error = GetLastError();
         }
     }
-    if (wait && !wait_for(service, SERVICE_STOPPED))
-        result = ERROR_SERVICE_REQUEST_TIMEOUT;
+    if (!error) {
+        if (op) {
+            op->Applied = TRUE;
+            op->Next = stops->Head;
+            stops->Head = op;
+        }
+        if (wait && !wait_for(service, SERVICE_STOPPED))
+            error = ERROR_SERVICE_REQUEST_TIMEOUT;
+    } else {
+        if (op)
+            op_free(op);
+        if (error == ERROR_SERVICE_DOES_NOT_EXIST || error == ERROR_SERVICE_NOT_ACTIVE || error == ERROR_SERVICE_NEVER_STARTED)
+            error = ERROR_SUCCESS;
+    }
     CloseServiceHandle(service);
-    return result;
+    return error;
+}
+
+static DWORD stop_service(MIME_MSI_PACKAGE *package, PCWSTR name, PCWSTR arguments, BOOL wait)
+{
+    STOP_LIST *stops = nullptr;
+    if (package) {
+        stops = MimeMsiAllocate(sizeof(*stops));
+        if (!stops)
+            return ERROR_NOT_ENOUGH_MEMORY;
+        DWORD error = MimeMsiNoteUndo(package, start_undo, stops);
+        if (error) {
+            MimeMsiFree(stops);
+            return error;
+        }
+    }
+    DWORD error = stop_one(stops, name, arguments, wait, TRUE);
+    if (error && stops)
+        restart_stopped(stops);
+    return error;
 }
 
 static UINT stop_undo(void *context, BOOL rollback)
 {
     SERVICE_OP *op = context;
-    DWORD error = rollback ? stop_service(nullptr, op->Name, nullptr, op->Wait) : ERROR_SUCCESS;
+    DWORD error = rollback && op->Applied ? stop_service(nullptr, op->Name, nullptr, op->Wait) : ERROR_SUCCESS;
     if (error)
         DbgPrint("msi: could not stop service %ws again, error %u\n", op->Name, error);
     op_free(op);
@@ -655,125 +745,256 @@ static UINT stop_undo(void *context, BOOL rollback)
 
 /* the configuration of a service that goes away or changes, put back by a rollback. */
 typedef struct SAVED_SERVICE {
-    PWSTR Name, Display, Path, Group, Dependencies, Account, Description;
-    DWORD Type, Start, Error;
-    BOOL Recreate;
+    PWSTR Name, Description;
+    QUERY_SERVICE_CONFIGW *Config;
+    SERVICE_DELAYED_AUTO_START_INFO Delayed;
+    STOP_LIST Stopped;
+    BOOL Recreate, Applied, RestoreDescription;
 } SAVED_SERVICE;
 
 static void saved_free(SAVED_SERVICE *saved)
 {
+    free_stops(&saved->Stopped);
     MimeMsiFree(saved->Name);
-    MimeMsiFree(saved->Display);
-    MimeMsiFree(saved->Path);
-    MimeMsiFree(saved->Group);
-    MimeMsiFree(saved->Dependencies);
-    MimeMsiFree(saved->Account);
     MimeMsiFree(saved->Description);
+    MimeMsiFree(saved->Config);
     MimeMsiFree(saved);
 }
 
-static SAVED_SERVICE *saved_new(SC_HANDLE service, PCWSTR name, BOOL recreate)
+/* The strings in a QUERY_SERVICE_CONFIGW belong to the same allocation. */
+static DWORD read_config(SC_HANDLE service, QUERY_SERVICE_CONFIGW **out)
 {
     DWORD needed = 0;
-    QueryServiceConfigW(service, nullptr, 0, &needed);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !needed)
-        return nullptr;
+    if (QueryServiceConfigW(service, nullptr, 0, &needed))
+        return ERROR_INVALID_DATA;
+    DWORD status = GetLastError();
+    if (status != ERROR_INSUFFICIENT_BUFFER)
+        return status ? status : ERROR_INVALID_DATA;
+    if (needed < sizeof(QUERY_SERVICE_CONFIGW))
+        return ERROR_INVALID_DATA;
     QUERY_SERVICE_CONFIGW *config = MimeMsiAllocate(needed);
-    SAVED_SERVICE *saved = config ? MimeMsiAllocate(sizeof(*saved)) : nullptr;
-    if (!saved || !QueryServiceConfigW(service, config, needed, &needed)) {
+    if (!config)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    if (!QueryServiceConfigW(service, config, needed, &needed)) {
+        status = GetLastError();
         MimeMsiFree(config);
-        MimeMsiFree(saved);
-        return nullptr;
+        return status ? status : ERROR_INVALID_DATA;
     }
+    if (!config->lpBinaryPathName || !*config->lpBinaryPathName) {
+        MimeMsiFree(config);
+        return ERROR_INVALID_DATA;
+    }
+    *out = config;
+    return ERROR_SUCCESS;
+}
+
+/* The local SCM maps both a failed description read and an absent value to
+ * NULL. Read the stored string with explicit status, including the data read.
+ * Preserve an indirect resource name rather than its translated display text. */
+static DWORD read_description(HKEY key, PWSTR *out)
+{
+    DWORD type, bytes = 0;
+    DWORD error = RegQueryValueExW(key, L"Description", nullptr, &type, nullptr, &bytes);
+    if (error == ERROR_FILE_NOT_FOUND) {
+        *out = MimeMsiDuplicate(L"");
+        return *out ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (error)
+        return error;
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || bytes % sizeof(WCHAR) || bytes > UINT32_MAX - sizeof(WCHAR))
+        return ERROR_INVALID_DATA;
+    PWSTR text = MimeMsiAllocate(bytes + sizeof(WCHAR));
+    if (!text)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD actual = bytes, actual_type;
+    error = RegQueryValueExW(key, L"Description", nullptr, &actual_type, (BYTE *)text, &actual);
+    if (!error && (actual_type != type || actual != bytes))
+        error = ERROR_INVALID_DATA;
+    text[bytes / sizeof(WCHAR)] = 0;
+    if (!error && (wcslen(text) + 1) * sizeof(WCHAR) < bytes)
+        error = ERROR_INVALID_DATA;
+    if (error) {
+        MimeMsiFree(text);
+        return error;
+    }
+    *out = text;
+    return ERROR_SUCCESS;
+}
+
+static DWORD read_settings(PCWSTR name, DWORD start, PWSTR *description, SERVICE_DELAYED_AUTO_START_INFO *delayed)
+{
+    WCHAR path[300];
+    int n = _snwprintf(path, RTL_NUMBER_OF(path), L"System\\CurrentControlSet\\Services\\%s", name);
+    if (n < 0 || (SIZE_T)n >= RTL_NUMBER_OF(path))
+        return ERROR_INVALID_NAME;
+    HKEY key;
+    DWORD error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &key);
+    if (error)
+        return error;
+    delayed->fDelayedAutostart = FALSE;
+    if (start == SERVICE_AUTO_START) {
+        DWORD value, type, bytes = sizeof(value);
+        error = RegQueryValueExW(key, L"DelayedAutostart", nullptr, &type, (BYTE *)&value, &bytes);
+        if (error == ERROR_FILE_NOT_FOUND)
+            error = ERROR_SUCCESS;
+        else if (!error) {
+            if (type != REG_DWORD || bytes != sizeof(value))
+                error = ERROR_INVALID_DATA;
+            else
+                delayed->fDelayedAutostart = value != 0;
+        }
+    }
+    if (!error)
+        error = read_description(key, description);
+    RegCloseKey(key);
+    return error;
+}
+
+static UINT saved_undo(void *context, BOOL rollback);
+
+static DWORD reserve_saved(MIME_MSI_PACKAGE *package, SC_HANDLE service, PCWSTR name, BOOL recreate, SAVED_SERVICE **out)
+{
+    SAVED_SERVICE *saved = MimeMsiAllocate(sizeof(*saved));
+    if (!saved)
+        return ERROR_NOT_ENOUGH_MEMORY;
     saved->Recreate = recreate;
-    saved->Type = config->dwServiceType;
-    saved->Start = config->dwStartType;
-    saved->Error = config->dwErrorControl;
     saved->Name = MimeMsiDuplicate(name);
-    saved->Display = MimeMsiDuplicate(config->lpDisplayName ? config->lpDisplayName : name);
-    saved->Path = MimeMsiDuplicate(config->lpBinaryPathName ? config->lpBinaryPathName : L"");
-    saved->Group = MimeMsiDuplicate(config->lpLoadOrderGroup ? config->lpLoadOrderGroup : L"");
-    saved->Dependencies = multi_copy(config->lpDependencies);
-    saved->Account = config->lpServiceStartName ? MimeMsiDuplicate(config->lpServiceStartName) : nullptr;
-    UINT error = ERROR_SUCCESS;
-    BYTE *text = query_level(service, SERVICE_CONFIG_DESCRIPTION, &error);
-    PCWSTR description = text ? *(PCWSTR *)text : nullptr;
-    saved->Description = MimeMsiDuplicate(description ? description : L"");
-    BOOL account = !config->lpServiceStartName || saved->Account;
-    MimeMsiFree(text);
-    MimeMsiFree(config);
-    if (!saved->Name || !saved->Display || !saved->Path || !saved->Group || !saved->Dependencies || !saved->Description || !account) {
+    DWORD error = saved->Name ? read_config(service, &saved->Config) : ERROR_NOT_ENOUGH_MEMORY;
+    if (!error)
+        error = read_settings(name, saved->Config->dwStartType, &saved->Description, &saved->Delayed);
+    if (!error)
+        error = MimeMsiNoteUndo(package, saved_undo, saved);
+    if (error)
         saved_free(saved);
-        return nullptr;
+    else
+        *out = saved;
+    return error;
+}
+
+static BOOL same_dependencies(PCWSTR a, PCWSTR b)
+{
+    while (a && *a && b && *b) {
+        if (wcscmp(a, b))
+            return FALSE;
+        a += wcslen(a) + 1;
+        b += wcslen(b) + 1;
     }
-    return saved;
+    return (!a || !*a) && (!b || !*b);
+}
+
+static DWORD verify_restored(SC_HANDLE service, const SAVED_SERVICE *saved)
+{
+    const QUERY_SERVICE_CONFIGW *old = saved->Config;
+    QUERY_SERVICE_CONFIGW *now;
+    DWORD error = read_config(service, &now);
+    if (error)
+        return error;
+    if (old->dwServiceType != now->dwServiceType || old->dwStartType != now->dwStartType ||
+        old->dwErrorControl != now->dwErrorControl || wcscmp(old->lpBinaryPathName, now->lpBinaryPathName) ||
+        wcscmp(old->lpLoadOrderGroup ? old->lpLoadOrderGroup : L"", now->lpLoadOrderGroup ? now->lpLoadOrderGroup : L"") ||
+        wcscmp(old->lpDisplayName ? old->lpDisplayName : saved->Name, now->lpDisplayName ? now->lpDisplayName : saved->Name) ||
+        wcscmp(old->lpServiceStartName ? old->lpServiceStartName : L"", now->lpServiceStartName ? now->lpServiceStartName : L"") ||
+        !same_dependencies(old->lpDependencies, now->lpDependencies))
+        error = ERROR_INVALID_DATA;
+    MimeMsiFree(now);
+    if (error)
+        return error;
+
+    PWSTR description = nullptr;
+    SERVICE_DELAYED_AUTO_START_INFO delayed;
+    error = read_settings(saved->Name, old->dwStartType, &description, &delayed);
+    if (!error && (wcscmp(saved->Description, description) || saved->Delayed.fDelayedAutostart != delayed.fDelayedAutostart))
+        error = ERROR_INVALID_DATA;
+    MimeMsiFree(description);
+    return error;
+}
+
+/* Use the original handle for immediate compensation. A recreation already
+ * supplied the base settings to CreateServiceW. Only automatic services can
+ * accept delayed start, so restore it after the start type. */
+static DWORD restore_service(SC_HANDLE service, SAVED_SERVICE *saved)
+{
+    const QUERY_SERVICE_CONFIGW *c = saved->Config;
+    if (!saved->Recreate &&
+        !ChangeServiceConfigW(service, c->dwServiceType, c->dwStartType, c->dwErrorControl, c->lpBinaryPathName,
+                              c->lpLoadOrderGroup ? c->lpLoadOrderGroup : L"", nullptr,
+                              c->lpDependencies ? c->lpDependencies : L"\0", c->lpServiceStartName, nullptr,
+                              c->lpDisplayName ? c->lpDisplayName : saved->Name))
+        return GetLastError();
+
+    DWORD error = ERROR_SUCCESS;
+    if (c->dwStartType == SERVICE_AUTO_START &&
+        !ChangeServiceConfig2W(service, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &saved->Delayed))
+        error = GetLastError();
+    if (saved->Recreate || saved->RestoreDescription) {
+        SERVICE_DESCRIPTIONW description = {saved->Description};
+        if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &description) && !error)
+            error = GetLastError();
+    }
+    return error ? error : verify_restored(service, saved);
 }
 
 static UINT saved_undo(void *context, BOOL rollback)
 {
     SAVED_SERVICE *saved = context;
     DWORD error = ERROR_SUCCESS;
-    if (rollback) {
+    if (rollback && saved->Applied) {
         SC_HANDLE manager = OpenSCManagerW(nullptr, L"ServicesActive", SC_MANAGER_ALL_ACCESS);
         SC_HANDLE service = nullptr;
         if (!manager)
             error = GetLastError();
-        else if (saved->Recreate)
-            service = CreateServiceW(manager, saved->Name, saved->Display, SERVICE_ALL_ACCESS, saved->Type, saved->Start,
-                                     saved->Error, saved->Path, *saved->Group ? saved->Group : nullptr, nullptr,
-                                     *saved->Dependencies ? saved->Dependencies : nullptr, saved->Account, nullptr);
-        else
-            service = OpenServiceW(manager, saved->Name, SERVICE_CHANGE_CONFIG);
+        else if (saved->Recreate) {
+            const QUERY_SERVICE_CONFIGW *c = saved->Config;
+            service = CreateServiceW(manager, saved->Name, c->lpDisplayName, SERVICE_ALL_ACCESS, c->dwServiceType,
+                                     c->dwStartType, c->dwErrorControl, c->lpBinaryPathName, c->lpLoadOrderGroup, nullptr,
+                                     c->lpDependencies, c->lpServiceStartName, nullptr);
+        } else
+            service = OpenServiceW(manager, saved->Name, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG);
         if (manager && !service)
             error = GetLastError();
-        if (service && !saved->Recreate &&
-            !ChangeServiceConfigW(service, saved->Type, saved->Start, saved->Error, saved->Path, saved->Group, nullptr,
-                                  saved->Dependencies, saved->Account, nullptr, saved->Display))
-            error = GetLastError();
-        if (service && !error) {
-            PWSTR description = saved->Description;
-            if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &description))
-                error = GetLastError();
-        }
-        if (service)
+        if (service) {
+            error = restore_service(service, saved);
             CloseServiceHandle(service);
+        }
         if (manager)
             CloseServiceHandle(manager);
         if (error)
             DbgPrint("msi: could not restore service %ws, error %u\n", saved->Name, error);
     }
+    if (rollback) {
+        DWORD status = restart_stopped(&saved->Stopped);
+        if (!error)
+            error = status;
+    }
     saved_free(saved);
     return error;
 }
 
-static DWORD note_saved(MIME_MSI_PACKAGE *package, SAVED_SERVICE *saved)
-{
-    if (!MimeMsiNoteUndo(package, saved_undo, saved))
-        return ERROR_SUCCESS;
-    saved_free(saved);
-    return ERROR_NOT_ENOUGH_MEMORY;
-}
-
-/* stops a service and removes it. a rollback creates it again. */
+/* Snapshot and reserve before the first stop. If this row can be ignored,
+ * its own stops must still be compensated before the transaction commits. */
 static DWORD delete_service(MIME_MSI_PACKAGE *package, PCWSTR name)
 {
-    DWORD error = stop_service(package, name, nullptr, TRUE);
-    if (error)
-        return error;
     SC_HANDLE service = open_service(name, DELETE | READ_CONTROL | SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
     if (!service) {
-        error = GetLastError();
+        DWORD error = GetLastError();
         return error == ERROR_SERVICE_DOES_NOT_EXIST ? ERROR_SUCCESS : error;
     }
-    SAVED_SERVICE *saved = saved_new(service, name, TRUE);
-    if (!DeleteService(service)) {
-        error = GetLastError();
-        if (error == ERROR_SERVICE_MARKED_FOR_DELETE)
-            error = ERROR_SUCCESS;
-        if (saved)
-            saved_free(saved);
-    } else if (saved)
-        error = note_saved(package, saved);
+    SAVED_SERVICE *saved;
+    DWORD error = reserve_saved(package, service, name, TRUE, &saved);
+    if (!error) {
+        error = stop_one(&saved->Stopped, name, nullptr, TRUE, TRUE);
+        if (!error) {
+            if (DeleteService(service))
+                saved->Applied = TRUE;
+            else {
+                error = GetLastError();
+                if (error == ERROR_SERVICE_MARKED_FOR_DELETE)
+                    error = ERROR_SUCCESS;
+            }
+        }
+        if (error)
+            restart_stopped(&saved->Stopped);
+    }
     CloseServiceHandle(service);
     return error;
 }
@@ -782,7 +1003,7 @@ static UINT created_undo(void *context, BOOL rollback)
 {
     SERVICE_OP *op = context;
     DWORD error = ERROR_SUCCESS;
-    if (rollback) {
+    if (rollback && op->Applied) {
         error = stop_service(nullptr, op->Name, nullptr, TRUE);
         SC_HANDLE service = error ? nullptr : open_service(op->Name, DELETE);
         if (service) {
@@ -836,18 +1057,11 @@ static BOOL transient(DWORD error)
 static DWORD control_once(MIME_MSI_PACKAGE *package, ULONG kind, PCWSTR name, PCWSTR arguments, BOOL wait)
 {
     if (kind == CONTROL_START) {
-        BOOL started;
-        DWORD error = start_service(name, arguments, wait, &started);
-        if (!error && started) {
-            SERVICE_OP *op = op_new(name, nullptr, wait);
-            if (!op)
-                return ERROR_NOT_ENOUGH_MEMORY;
-            if (MimeMsiNoteUndo(package, stop_undo, op)) {
-                op_free(op);
-                return ERROR_NOT_ENOUGH_MEMORY;
-            }
-        }
-        return error;
+        SERVICE_OP *op;
+        DWORD error = reserve_op(package, stop_undo, name, nullptr, wait, &op);
+        if (error)
+            return error;
+        return start_service(name, arguments, wait, &op->Applied);
     }
     if (kind == CONTROL_STOP)
         return stop_service(package, name, arguments, wait);
@@ -934,18 +1148,6 @@ static PCWSTR non_empty(PCWSTR text)
     return text && *text ? text : nullptr;
 }
 
-static DWORD note_created(MIME_MSI_PACKAGE *package, PCWSTR name)
-{
-    SERVICE_OP *op = op_new(name, nullptr, TRUE);
-    if (!op)
-        return ERROR_NOT_ENOUGH_MEMORY;
-    if (MimeMsiNoteUndo(package, created_undo, op)) {
-        op_free(op);
-        return ERROR_NOT_ENOUGH_MEMORY;
-    }
-    return ERROR_SUCCESS;
-}
-
 /* creates the service, or sets an existing one to the row. */
 static DWORD install_one(MIME_MSI_PACKAGE *package, const INSTALL_ROW *row)
 {
@@ -956,22 +1158,42 @@ static DWORD install_one(MIME_MSI_PACKAGE *package, const INSTALL_ROW *row)
     SC_HANDLE service = OpenServiceW(manager, row->Name, READ_CONTROL | WRITE_DAC | WRITE_OWNER | SERVICE_QUERY_CONFIG |
                                                               SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS);
     if (!service) {
-        service = CreateServiceW(manager, row->Name, row->Display, SERVICE_ALL_ACCESS, row->Type, row->Start, row->Error,
-                                 row->Command, non_empty(row->Group), nullptr, non_empty(row->Dependencies),
-                                 non_empty(row->Account), non_empty(row->Password));
-        if (!service)
-            error = GetLastError();
-        else
-            error = note_created(package, row->Name);
+        error = GetLastError();
+        if (error == ERROR_SERVICE_DOES_NOT_EXIST) {
+            SERVICE_OP *op;
+            error = reserve_op(package, created_undo, row->Name, nullptr, TRUE, &op);
+            if (!error) {
+                service = CreateServiceW(manager, row->Name, row->Display, SERVICE_ALL_ACCESS, row->Type, row->Start,
+                                         row->Error, row->Command, non_empty(row->Group), nullptr,
+                                         non_empty(row->Dependencies), non_empty(row->Account), non_empty(row->Password));
+                if (service)
+                    op->Applied = TRUE;
+                else
+                    error = GetLastError();
+            }
+        }
     } else {
-        SAVED_SERVICE *saved = saved_new(service, row->Name, FALSE);
-        if (!ChangeServiceConfigW(service, row->Type, row->Start, row->Error, row->Command, row->Group, nullptr,
-                                  row->Dependencies, non_empty(row->Account), non_empty(row->Password), row->Display)) {
-            error = GetLastError();
-            if (saved)
-                saved_free(saved);
-        } else if (saved)
-            error = note_saved(package, saved);
+        SAVED_SERVICE *saved;
+        error = reserve_saved(package, service, row->Name, FALSE, &saved);
+        if (!error) {
+            /* DbChange can fail after writing the key. Compensate even a
+             * non-vital row now, and leave a failed restoration armed. */
+            saved->Applied = TRUE;
+            if (!ChangeServiceConfigW(service, row->Type, row->Start, row->Error, row->Command, row->Group, nullptr,
+                                      row->Dependencies, non_empty(row->Account), non_empty(row->Password), row->Display)) {
+                error = GetLastError();
+                /* A validation failure may have left the original settings
+                 * intact. Avoid rewriting them when the readback confirms it. */
+                DWORD restore = verify_restored(service, saved);
+                if (restore)
+                    restore = restore_service(service, saved);
+                if (restore)
+                    DbgPrint("msi: service %ws update failed, error %u, restoration error %u\n", row->Name, error, restore);
+                else
+                    saved->Applied = FALSE;
+            } else
+                saved->RestoreDescription = TRUE;
+        }
     }
     if (service && !error) {
         PWSTR description = row->Description;

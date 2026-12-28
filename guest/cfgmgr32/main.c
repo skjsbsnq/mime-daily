@@ -74,6 +74,8 @@ NTSTATUS request(MIME_PNP_CLASS klass, ULONG flags, const GUID *guid, PCWSTR in,
 {
     ULONG chars = 1024;
     for (;;) {
+        if (chars > (UINT32_MAX - sizeof(MIME_PNP_REQUEST)) / sizeof(WCHAR))
+            return STATUS_NO_MEMORY;
         ULONG size = (ULONG)sizeof(MIME_PNP_REQUEST) + chars * sizeof(WCHAR);
         MIME_PNP_REQUEST *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
         if (!r)
@@ -93,28 +95,47 @@ NTSTATUS request(MIME_PNP_CLASS klass, ULONG flags, const GUID *guid, PCWSTR in,
             HeapFree(GetProcessHeap(), 0, r);
             return status;
         }
+        if (klass == MIME_PNP_LIST_INTERFACES &&
+            (!r->OutChars || r->OutChars > chars || r->Out[r->OutChars - 1] ||
+             (r->OutChars > 1 && r->Out[r->OutChars - 2]))) {
+            HeapFree(GetProcessHeap(), 0, r);
+            return STATUS_INVALID_PARAMETER;
+        }
         *out = r;
         return status;
     }
 }
 
-BOOL present(PCWSTR id)
+static NTSTATUS presence_status(PCWSTR id)
 {
     if (is_root(id))
-        return TRUE;
+        return STATUS_SUCCESS;
     MIME_PNP_REQUEST *r;
-    if (!NT_SUCCESS(request(MIME_PNP_STATUS, 0, nullptr, id, &r)))
-        return FALSE;
-    HeapFree(GetProcessHeap(), 0, r);
-    return TRUE;
+    NTSTATUS status = request(MIME_PNP_STATUS, 0, nullptr, id, &r);
+    if (NT_SUCCESS(status))
+        HeapFree(GetProcessHeap(), 0, r);
+    return status;
+}
+
+BOOL present(PCWSTR id)
+{
+    return NT_SUCCESS(presence_status(id));
+}
+
+static CONFIGRET open_enum_checked(PCWSTR id, REGSAM access, HKEY *key)
+{
+    WCHAR path[MAX_DEVICE_ID_LEN + 64] = L"SYSTEM\\CurrentControlSet\\Enum\\";
+    lstrcatW(path, id);
+    LSTATUS error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, access, key);
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        return CR_NO_SUCH_DEVNODE;
+    return error == ERROR_NOT_ENOUGH_MEMORY ? CR_OUT_OF_MEMORY : from_registry(error);
 }
 
 HKEY open_enum(PCWSTR id, REGSAM access)
 {
-    WCHAR path[MAX_DEVICE_ID_LEN + 64] = L"SYSTEM\\CurrentControlSet\\Enum\\";
-    lstrcatW(path, id);
     HKEY key;
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, access, &key) ? nullptr : key;
+    return open_enum_checked(id, access, &key) ? nullptr : key;
 }
 
 /* ------------------------------------------------------------------ device nodes */
@@ -132,12 +153,12 @@ CMAPI CONFIGRET WINAPI CM_Locate_DevNodeW(PDEVINST devinst, PCWSTR id, ULONG fla
         return CR_INVALID_DEVICE_ID;
     if (!(flags & CM_LOCATE_DEVNODE_PHANTOM) && !present(id))
         return CR_NO_SUCH_DEVNODE;
-    if (flags & CM_LOCATE_DEVNODE_PHANTOM) {
-        HKEY key = is_root(id) ? nullptr : open_enum(id, KEY_READ);
-        if (!key && !is_root(id))
-            return CR_NO_SUCH_DEVNODE;
-        if (key)
-            RegCloseKey(key);
+    if ((flags & CM_LOCATE_DEVNODE_PHANTOM) && !is_root(id)) {
+        HKEY key;
+        CONFIGRET cr = open_enum_checked(id, KEY_READ, &key);
+        if (cr)
+            return cr;
+        RegCloseKey(key);
     }
     *devinst = node_of(id);
     return *devinst ? CR_SUCCESS : CR_OUT_OF_MEMORY;
@@ -897,14 +918,20 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKE
                    size);
     }
     if (key_is(key, &DEVPKEY_Device_ContainerId)) {
-        HKEY k = open_enum(id, KEY_READ);
-        WCHAR text[64];
+        HKEY k;
+        CONFIGRET cr = open_enum_checked(id, KEY_READ, &k);
+        if (cr)
+            return cr == CR_NO_SUCH_DEVNODE ? CR_NO_SUCH_VALUE : cr;
+        WCHAR text[64] = {};
         DWORD bytes = sizeof(text);
-        LSTATUS error = k ? RegQueryValueExW(k, L"ContainerID", nullptr, nullptr, (BYTE *)text, &bytes) : 1;
-        if (k)
-            RegCloseKey(k);
+        LSTATUS error = RegQueryValueExW(k, L"ContainerID", nullptr, nullptr, (BYTE *)text, &bytes);
+        RegCloseKey(k);
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_MORE_DATA)
+            return CR_NO_SUCH_VALUE;
+        if (error)
+            return error == ERROR_NOT_ENOUGH_MEMORY ? CR_OUT_OF_MEMORY : from_registry(error);
         GUID guid;
-        if (error || !parse_guid(text, &guid))
+        if (bytes % sizeof(WCHAR) || !parse_guid(text, &guid))
             return CR_NO_SUCH_VALUE;
         return put(DEVPROP_TYPE_GUID, &guid, sizeof(guid), type, buffer, size);
     }
@@ -1039,90 +1066,145 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKE
 
 /* ------------------------------------------------------------------ interfaces */
 
-static CONFIGRET interface_list(GUID *klass, PCWSTR device, MIME_PNP_REQUEST **out)
+/* Use the live result as the snapshot for both sizing and copying. OutChars includes the final nul. */
+static CONFIGRET interface_list(GUID *klass, PCWSTR device, ULONG flags, MIME_PNP_REQUEST **out)
 {
+    if (flags & ~CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES)
+        return CR_INVALID_FLAG;
     if (!klass)
         return CR_INVALID_POINTER;
-    if (device && device[0] && !present(device))
-        return CR_INVALID_DEVICE_ID;
-    return NT_SUCCESS(request(MIME_PNP_LIST_INTERFACES, 0, klass, device, out)) ? CR_SUCCESS : CR_FAILURE;
-}
+    BOOL all = (flags & CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES) != 0;
+    if (device && device[0]) {
+        if (lstrlenW(device) >= MAX_DEVICE_ID_LEN)
+            return CR_INVALID_DEVICE_ID;
+        NTSTATUS status = presence_status(device);
+        if (status == STATUS_NO_MEMORY || status == STATUS_INSUFFICIENT_RESOURCES)
+            return CR_OUT_OF_MEMORY;
+        if (status == STATUS_NO_SUCH_DEVICE) {
+            HKEY key = all ? open_enum(device, KEY_READ) : nullptr;
+            if (!key)
+                return CR_INVALID_DEVICE_ID;
+            RegCloseKey(key);
+        } else if (!NT_SUCCESS(status)) {
+            return CR_FAILURE;
+        }
+    }
 
-static ULONG multi_length(PCWSTR s)
-{
-    ULONG n = 0;
-    while (s[n])
-        n += (ULONG)lstrlenW(s + n) + 1;
-    return n + 1;
+    MIME_PNP_REQUEST *r;
+    NTSTATUS status = request(MIME_PNP_LIST_INTERFACES, 0, klass, device, &r);
+    if (!NT_SUCCESS(status))
+        return status == STATUS_NO_MEMORY || status == STATUS_INSUFFICIENT_RESOURCES ? CR_OUT_OF_MEMORY : CR_FAILURE;
+    if (!all) {
+        *out = r;
+        return CR_SUCCESS;
+    }
+
+    ULONG extra;
+    WCHAR *registered = registered_interfaces(klass, device, &extra);
+    if (!registered) {
+        DWORD error = GetLastError();
+        HeapFree(GetProcessHeap(), 0, r);
+        return error == ERROR_NOT_ENOUGH_MEMORY ? CR_OUT_OF_MEMORY : from_registry(error);
+    }
+    if (extra) {
+        const ULONG limit = (UINT32_MAX - sizeof(*r)) / sizeof(WCHAR);
+        MIME_PNP_REQUEST *grown = nullptr;
+        if (extra <= limit - r->OutChars)
+            grown = HeapReAlloc(GetProcessHeap(), 0, r, sizeof(*r) + (r->OutChars + extra) * sizeof(WCHAR));
+        if (!grown) {
+            HeapFree(GetProcessHeap(), 0, registered);
+            HeapFree(GetProcessHeap(), 0, r);
+            return CR_OUT_OF_MEMORY;
+        }
+        r = grown;
+        for (PCWSTR p = registered; *p; p += lstrlenW(p) + 1) {
+            PCWSTR q = r->Out;
+            while (*q && lstrcmpiW(q, p))
+                q += lstrlenW(q) + 1;
+            if (*q)
+                continue;
+            ULONG n = (ULONG)lstrlenW(p) + 1;
+            memcpy(r->Out + r->OutChars - 1, p, n * sizeof(WCHAR));
+            r->OutChars += n;
+            r->Out[r->OutChars - 1] = 0;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, registered);
+    *out = r;
+    return CR_SUCCESS;
 }
 
 CMAPI CONFIGRET WINAPI CM_Get_Device_Interface_List_SizeW(PULONG length, GUID *klass, PCWSTR device, ULONG flags)
 {
     if (!length)
         return CR_INVALID_POINTER;
-    if (flags & ~CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES)
-        return CR_INVALID_FLAG;
     MIME_PNP_REQUEST *r;
-    CONFIGRET cr = interface_list(klass, device, &r);
+    CONFIGRET cr = interface_list(klass, device, flags, &r);
     if (cr)
         return cr;
-    *length = multi_length(r->Out);
+    *length = r->OutChars;
     HeapFree(GetProcessHeap(), 0, r);
     return CR_SUCCESS;
 }
 
-CMAPI CONFIGRET WINAPI CM_Get_Device_Interface_List_SizeA(PULONG length, GUID *klass, PCSTR device, ULONG flags)
+static CONFIGRET interface_list_a(GUID *klass, PCSTR device, PSTR buffer, PULONG length, ULONG flags)
 {
     WCHAR w[MAX_DEVICE_ID_LEN];
-    if (device)
-        MultiByteToWideChar(CP_ACP, 0, device, -1, w, MAX_DEVICE_ID_LEN);
-    return CM_Get_Device_Interface_List_SizeW(length, klass, device ? w : nullptr, flags);
+    if (device && !MultiByteToWideChar(CP_ACP, 0, device, -1, w, MAX_DEVICE_ID_LEN))
+        return CR_INVALID_DEVICE_ID;
+    MIME_PNP_REQUEST *r;
+    CONFIGRET cr = interface_list(klass, device ? w : nullptr, flags, &r);
+    if (cr)
+        return cr;
+    int bytes = 0;
+    if (r->OutChars <= INT32_MAX)
+        bytes = WideCharToMultiByte(CP_ACP, 0, r->Out, (int)r->OutChars, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0)
+        cr = CR_FAILURE;
+    else if (!buffer)
+        *length = (ULONG)bytes;
+    else if ((ULONG)bytes > *length)
+        cr = CR_BUFFER_SMALL;
+    else if (WideCharToMultiByte(CP_ACP, 0, r->Out, (int)r->OutChars, buffer, bytes, nullptr, nullptr) != bytes)
+        cr = CR_FAILURE;
+    if (cr && buffer)
+        buffer[0] = 0;
+    HeapFree(GetProcessHeap(), 0, r);
+    return cr;
+}
+
+CMAPI CONFIGRET WINAPI CM_Get_Device_Interface_List_SizeA(PULONG length, GUID *klass, PCSTR device, ULONG flags)
+{
+    if (!length)
+        return CR_INVALID_POINTER;
+    return interface_list_a(klass, device, nullptr, length, flags);
 }
 
 CMAPI CONFIGRET WINAPI CM_Get_Device_Interface_ListW(GUID *klass, PCWSTR device, PWSTR buffer, ULONG length,
-                                                     ULONG flags)
+                                                    ULONG flags)
 {
     if (!buffer || !length)
         return CR_INVALID_POINTER;
-    if (flags & ~CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES)
-        return CR_INVALID_FLAG;
     MIME_PNP_REQUEST *r;
-    CONFIGRET cr = interface_list(klass, device, &r);
+    CONFIGRET cr = interface_list(klass, device, flags, &r);
     if (cr)
         return cr;
-    ULONG n = multi_length(r->Out);
-    if (n > length) {
+    if (r->OutChars > length) {
         buffer[0] = 0;
         cr = CR_BUFFER_SMALL;
     } else {
-        memcpy(buffer, r->Out, n * sizeof(WCHAR));
+        memcpy(buffer, r->Out, r->OutChars * sizeof(WCHAR));
     }
     HeapFree(GetProcessHeap(), 0, r);
     return cr;
 }
 
 CMAPI CONFIGRET WINAPI CM_Get_Device_Interface_ListA(GUID *klass, PCSTR device, PSTR buffer, ULONG length,
-                                                     ULONG flags)
+                                                    ULONG flags)
 {
     if (!buffer || !length)
         return CR_INVALID_POINTER;
-    WCHAR w[MAX_DEVICE_ID_LEN];
-    if (device)
-        MultiByteToWideChar(CP_ACP, 0, device, -1, w, MAX_DEVICE_ID_LEN);
-    ULONG chars;
-    CONFIGRET cr = CM_Get_Device_Interface_List_SizeW(&chars, klass, device ? w : nullptr, flags);
-    if (cr)
-        return cr;
-    PWSTR list = HeapAlloc(GetProcessHeap(), 0, chars * sizeof(WCHAR));
-    if (!list)
-        return CR_OUT_OF_MEMORY;
-    cr = CM_Get_Device_Interface_ListW(klass, device ? w : nullptr, list, chars, flags);
-    if (!cr && !WideCharToMultiByte(CP_ACP, 0, list, (int)chars, buffer, (int)length, nullptr, nullptr)) {
-        buffer[0] = 0;
-        cr = CR_BUFFER_SMALL;
-    }
-    HeapFree(GetProcessHeap(), 0, list);
-    return cr;
+    return interface_list_a(klass, device, buffer, &length, flags);
 }
 
 /* looks up the interface's device, then reads that device's properties. */

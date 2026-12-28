@@ -359,54 +359,116 @@ CMAPI CONFIGRET WINAPI CM_Unregister_Device_InterfaceW(PCWSTR link, ULONG flags)
     return CR_SUCCESS;
 }
 
-/* the links of the registry for a class that no driver has enabled, of one device or of all. */
+/* Return all registrations. Each caller filters duplicates against its own live snapshot.
+ * A successful empty list has one nul. On failure return nullptr and set the last error. */
 WCHAR *registered_interfaces(const GUID *klass, PCWSTR device, ULONG *chars)
 {
     WCHAR path[128] = INTERFACE_CLASS_PATH;
     format_guid(klass, path + lstrlenW(path));
+    *chars = 0;
     ULONG room = 1024, used = 0;
     WCHAR *list = HeapAlloc(GetProcessHeap(), 0, room * sizeof(WCHAR));
-    HKEY root;
-    if (list && !RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &root)) {
-        for (DWORD i = 0;; i++) {
-            WCHAR name[MAX_PATH + 64], instance[MAX_DEVICE_ID_LEN];
-            DWORD n = RTL_NUMBER_OF(name);
-            if (RegEnumKeyExW(root, i, name, &n, nullptr, nullptr, nullptr, nullptr))
-                break;
-            DWORD bytes = sizeof(instance);
-            HKEY entry;
-            if (RegGetValueW(root, name, L"DeviceInstance", RRF_RT_REG_SZ, nullptr, instance, &bytes) ||
-                (device && device[0] && lstrcmpiW(device, instance)) || RegOpenKeyExW(root, name, 0, KEY_READ, &entry))
-                continue;
-            for (DWORD j = 0;; j++) {
-                WCHAR reference[128], link[MAX_PATH + 128];
-                n = RTL_NUMBER_OF(reference);
-                if (RegEnumKeyExW(entry, j, reference, &n, nullptr, nullptr, nullptr, nullptr))
-                    break;
-                bytes = sizeof(link);
-                BOOL enabled;
-                if (reference[0] != L'#' || RegGetValueW(entry, reference, L"SymbolicLink", RRF_RT_REG_SZ, nullptr, link, &bytes) ||
-                    !interface_owner(link, nullptr, nullptr, &enabled) || enabled)
-                    continue;
-                ULONG length = (ULONG)lstrlenW(link) + 1;
-                if (used + length + 1 > room) {
-                    room = (used + length + 1) * 2;
-                    WCHAR *grown = HeapReAlloc(GetProcessHeap(), 0, list, room * sizeof(WCHAR));
-                    if (!grown)
-                        break;
-                    list = grown;
-                }
-                memcpy(list + used, link, length * sizeof(WCHAR));
-                used += length;
-            }
-            RegCloseKey(entry);
-        }
-        RegCloseKey(root);
+    if (!list) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
-    if (list)
-        list[used] = 0;
+
+    HKEY root, entry;
+    LSTATUS error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &root);
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+        list[0] = 0;
+        return list;
+    }
+    if (error)
+        goto failed;
+    for (DWORD i = 0;; i++) {
+        WCHAR name[MAX_PATH + 64], instance[MAX_DEVICE_ID_LEN];
+        DWORD n = RTL_NUMBER_OF(name);
+        error = RegEnumKeyExW(root, i, name, &n, nullptr, nullptr, nullptr, nullptr);
+        if (error == ERROR_NO_MORE_ITEMS)
+            break;
+        if (error)
+            goto close_root;
+        DWORD bytes = sizeof(instance);
+        error = RegGetValueW(root, name, L"DeviceInstance", RRF_RT_REG_SZ, nullptr, instance, &bytes);
+        /* Class metadata keys have no device instance. */
+        if (error == ERROR_FILE_NOT_FOUND)
+            continue;
+        if (error)
+            goto close_root;
+        if (!bytes || bytes % sizeof(WCHAR) || bytes > sizeof(instance) || instance[bytes / sizeof(WCHAR) - 1] ||
+            bytes != (lstrlenW(instance) + 1) * sizeof(WCHAR) || !id_valid(instance) ||
+            (device && device[0] && lstrcmpiW(device, instance)))
+            continue;
+
+        /* Match the registration writer's class and instance encoding without
+         * asking the live PnP provider for a second, possibly different list. */
+        WCHAR expected[MAX_PATH + 128];
+        make_link(instance, klass, nullptr, expected);
+        if (n < 4 || name[0] != L'#' || name[1] != L'#' || name[2] != L'?' || name[3] != L'#' ||
+            lstrcmpiW(name + 4, expected + 4))
+            continue;
+        error = RegOpenKeyExW(root, name, 0, KEY_READ, &entry);
+        if (error)
+            goto close_root;
+        for (DWORD j = 0;; j++) {
+            WCHAR reference[128], link[MAX_PATH + 128];
+            n = RTL_NUMBER_OF(reference);
+            error = RegEnumKeyExW(entry, j, reference, &n, nullptr, nullptr, nullptr, nullptr);
+            if (error == ERROR_NO_MORE_ITEMS)
+                break;
+            if (error)
+                goto close_entry;
+            if (reference[0] != L'#' || n > 65)
+                continue;
+            PCWSTR ref = reference + 1;
+            while (*ref && *ref != L'\\' && *ref != L'/')
+                ref++;
+            if (*ref)
+                continue;
+            bytes = sizeof(link);
+            error = RegGetValueW(entry, reference, L"SymbolicLink", RRF_RT_REG_SZ, nullptr, link, &bytes);
+            if (error)
+                goto close_entry;
+            make_link(instance, klass, reference + 1, expected);
+            ULONG length = (ULONG)lstrlenW(expected) + 1;
+            if (bytes != length * sizeof(WCHAR) || link[length - 1] || lstrcmpiW(link, expected))
+                continue;
+
+            const ULONG limit = UINT32_MAX / sizeof(WCHAR);
+            if (length >= limit - used) {
+                error = ERROR_NOT_ENOUGH_MEMORY;
+                goto close_entry;
+            }
+            ULONG needed = used + length + 1;
+            if (needed > room) {
+                ULONG wanted = needed <= limit / 2 ? needed * 2 : needed;
+                WCHAR *grown = HeapReAlloc(GetProcessHeap(), 0, list, wanted * sizeof(WCHAR));
+                if (!grown) {
+                    error = ERROR_NOT_ENOUGH_MEMORY;
+                    goto close_entry;
+                }
+                list = grown;
+                room = wanted;
+            }
+            memcpy(list + used, link, length * sizeof(WCHAR));
+            used += length;
+        }
+        RegCloseKey(entry);
+    }
+    RegCloseKey(root);
+    list[used] = 0;
     *chars = used;
     return list;
+
+close_entry:
+    RegCloseKey(entry);
+close_root:
+    RegCloseKey(root);
+failed:
+    HeapFree(GetProcessHeap(), 0, list);
+    SetLastError(error);
+    return nullptr;
 }
 
 /* ------------------------------------------------------------------ the calls with a machine handle */

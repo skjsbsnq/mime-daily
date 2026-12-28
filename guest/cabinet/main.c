@@ -500,7 +500,7 @@ FDIAPI HRESULT WINAPI DllGetVersion(CABINET_DLLVERSIONINFO *info)
     if (info && info->cbSize >= sizeof(*info)) {
         info->dwMajorVersion = 5;
         info->dwMinorVersion = 0;
-        info->dwBuildNumber = 26100;
+        info->dwBuildNumber = MIME_NT_BUILD_NUMBER;
         info->dwPlatformID = 2;
     }
     return 0;

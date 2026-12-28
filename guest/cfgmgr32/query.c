@@ -162,8 +162,12 @@ static BOOL add_id(WCHAR **list, ULONG *used, ULONG *room, PCWSTR id)
     for (PCWSTR p = *list; p && *p; p += lstrlenW(p) + 1)
         if (!lstrcmpiW(p, id))
             return TRUE;
-    if (*used + chars + 1 > *room) {
-        ULONG wanted = (*used + chars + 1) * 2;
+    const ULONG limit = UINT32_MAX / sizeof(WCHAR);
+    if (chars >= limit - *used)
+        return FALSE;
+    ULONG needed = *used + chars + 1;
+    if (needed > *room) {
+        ULONG wanted = needed <= limit / 2 ? needed * 2 : needed;
         WCHAR *grown = *list ? HeapReAlloc(GetProcessHeap(), 0, *list, wanted * sizeof(WCHAR)) : alloc(wanted * sizeof(WCHAR));
         if (!grown)
             return FALSE;
@@ -176,68 +180,111 @@ static BOOL add_id(WCHAR **list, ULONG *used, ULONG *room, PCWSTR id)
     return TRUE;
 }
 
-static BOOL fetch(ULONG type, PCWSTR id, const DEVPROPKEY *key, DEVPROPTYPE *kind, BYTE **data, ULONG *size);
+static CONFIGRET fetch_into(ULONG type, PCWSTR id, const DEVPROPKEY *key, DEVPROPTYPE *kind, BYTE *buffer, ULONG *size);
 
-/* the ids of the objects of a type, a multi-sz the caller frees. */
-static WCHAR *object_ids(ULONG type)
+static HRESULT hr_from_cr(CONFIGRET cr);
+
+static HRESULT add_ids(WCHAR **list, ULONG *used, ULONG *room, PCWSTR ids)
 {
-    WCHAR *list = nullptr;
-    ULONG used = 0, room = 0;
-    if (!add_id(&list, &used, &room, L""))
-        return nullptr;
-    used = 0;
-    list[0] = 0;
+    for (PCWSTR p = ids; *p; p += lstrlenW(p) + 1)
+        if (!add_id(list, used, room, p))
+            return QUERY_E_OUTOFMEMORY;
+    return QUERY_S_OK;
+}
+
+/* Publish only complete results. An empty MULTI_SZ is still a successful enumeration. */
+static HRESULT object_ids(ULONG type, WCHAR **out)
+{
+    *out = nullptr;
+    ULONG used = 0, room = 1;
+    WCHAR *list = alloc(sizeof(WCHAR));
+    if (!list)
+        return QUERY_E_OUTOFMEMORY;
+    HRESULT hr = QUERY_S_OK;
     if (type == TYPE_DEVICE || type == TYPE_CONTAINER) {
         ULONG chars = 0;
-        if (CM_Get_Device_ID_List_SizeW(&chars, nullptr, 0) || !chars)
-            return list;
-        WCHAR *devices = alloc(chars * sizeof(WCHAR));
-        if (devices && !CM_Get_Device_ID_ListW(nullptr, devices, chars, 0)) {
-            for (PCWSTR p = devices; *p; p += lstrlenW(p) + 1) {
-                if (type == TYPE_DEVICE) {
-                    add_id(&list, &used, &room, p);
-                    continue;
+        CONFIGRET cr = CM_Get_Device_ID_List_SizeW(&chars, nullptr, 0);
+        if (cr)
+            hr = hr_from_cr(cr);
+        else if (chars > UINT32_MAX / sizeof(WCHAR))
+            hr = QUERY_E_OUTOFMEMORY;
+        else if (chars) {
+            WCHAR *devices = alloc(chars * sizeof(WCHAR));
+            if (!devices)
+                hr = QUERY_E_OUTOFMEMORY;
+            else if ((cr = CM_Get_Device_ID_ListW(nullptr, devices, chars, 0)))
+                hr = hr_from_cr(cr);
+            else if (type == TYPE_DEVICE)
+                hr = add_ids(&list, &used, &room, devices);
+            else {
+                for (PCWSTR p = devices; *p && !hr; p += lstrlenW(p) + 1) {
+                    GUID value;
+                    DEVPROPTYPE kind;
+                    ULONG size = sizeof(value);
+                    cr = fetch_into(TYPE_DEVICE, p, &DEVPKEY_Device_ContainerId, &kind, (BYTE *)&value, &size);
+                    if (cr == CR_NO_SUCH_VALUE || cr == CR_NO_SUCH_DEVNODE)
+                        continue;
+                    if (cr) {
+                        hr = cr == CR_OUT_OF_MEMORY ? QUERY_E_OUTOFMEMORY : hr_from_cr(cr);
+                        break;
+                    }
+                    if (kind == DEVPROP_TYPE_GUID && size == sizeof(value)) {
+                        WCHAR text[MAX_GUID_STRING_LEN];
+                        format_guid(&value, text);
+                        lower(text);
+                        if (!add_id(&list, &used, &room, text))
+                            hr = QUERY_E_OUTOFMEMORY;
+                    }
                 }
-                DEVPROPTYPE kind;
-                BYTE *value;
-                ULONG size;
-                if (!fetch(TYPE_DEVICE, p, &DEVPKEY_Device_ContainerId, &kind, &value, &size))
-                    continue;
-                if (kind == DEVPROP_TYPE_GUID && size == sizeof(GUID)) {
-                    WCHAR text[MAX_GUID_STRING_LEN];
-                    format_guid((const GUID *)value, text);
-                    lower(text);
-                    add_id(&list, &used, &room, text);
-                }
-                release(value);
+            }
+            release(devices);
+        }
+    } else if (type == TYPE_INTERFACE || type == TYPE_INTERFACE_CLASS || type == TYPE_INSTALLER_CLASS) {
+        if (type == TYPE_INTERFACE) {
+            MIME_PNP_REQUEST *r;
+            NTSTATUS status = request(MIME_PNP_LIST_INTERFACES, 1, nullptr, nullptr, &r);
+            if (NT_SUCCESS(status)) {
+                hr = add_ids(&list, &used, &room, r->Out);
+                release(r);
+            } else {
+                hr = status == STATUS_NO_MEMORY || status == STATUS_INSUFFICIENT_RESOURCES
+                         ? QUERY_E_OUTOFMEMORY : hr_from_cr(CR_FAILURE);
             }
         }
-        release(devices);
-    } else if (type == TYPE_INTERFACE_CLASS || type == TYPE_INSTALLER_CLASS) {
-        GUID klass;
-        for (ULONG i = 0; !CM_Enumerate_Classes(i, &klass, type == TYPE_INTERFACE_CLASS); i++) {
-            WCHAR text[MAX_GUID_STRING_LEN];
-            format_guid(&klass, text);
-            lower(text);
-            add_id(&list, &used, &room, text);
-        }
-    } else if (type == TYPE_INTERFACE) {
-        MIME_PNP_REQUEST *r;
-        if (NT_SUCCESS(request(MIME_PNP_LIST_INTERFACES, 1, nullptr, nullptr, &r))) {
-            for (PCWSTR p = r->Out; *p; p += lstrlenW(p) + 1)
-                add_id(&list, &used, &room, p);
-            release(r);
-        }
-        GUID klass;
-        for (ULONG i = 0; !CM_Enumerate_Classes(i, &klass, 1); i++) {
-            ULONG chars;
-            WCHAR *registered = registered_interfaces(&klass, nullptr, &chars);
-            for (PCWSTR p = registered; p && *p; p += lstrlenW(p) + 1)
-                add_id(&list, &used, &room, p);
-            release(registered);
+        for (ULONG i = 0; !hr; i++) {
+            GUID klass;
+            CONFIGRET cr = CM_Enumerate_Classes(i, &klass, type != TYPE_INSTALLER_CLASS);
+            if (cr == CR_NO_SUCH_VALUE)
+                break;
+            if (cr) {
+                hr = hr_from_cr(cr);
+                break;
+            }
+            if (type == TYPE_INTERFACE) {
+                ULONG chars;
+                WCHAR *registered = registered_interfaces(&klass, nullptr, &chars);
+                if (!registered) {
+                    DWORD error = GetLastError();
+                    hr = error == ERROR_NOT_ENOUGH_MEMORY ? QUERY_E_OUTOFMEMORY
+                                                         : (HRESULT)(0x80070000u | (error & 0xffffu));
+                    break;
+                }
+                hr = add_ids(&list, &used, &room, registered);
+                release(registered);
+            } else {
+                WCHAR text[MAX_GUID_STRING_LEN];
+                format_guid(&klass, text);
+                lower(text);
+                if (!add_id(&list, &used, &room, text))
+                    hr = QUERY_E_OUTOFMEMORY;
+            }
         }
     }
-    return list;
+    if (hr)
+        release(list);
+    else
+        *out = list;
+    return hr;
 }
 
 /* ------------------------------------------------------------------ the properties of an object */
@@ -247,10 +294,10 @@ static CONFIGRET fetch_into(ULONG type, PCWSTR id, const DEVPROPKEY *key, DEVPRO
     GUID klass;
     DEVINST node;
     switch (type) {
-    case TYPE_DEVICE:
-        if (CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_PHANTOM))
-            return CR_NO_SUCH_DEVNODE;
-        return CM_Get_DevNode_PropertyW(node, key, kind, buffer, size, 0);
+    case TYPE_DEVICE: {
+        CONFIGRET cr = CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_PHANTOM);
+        return cr ? cr : CM_Get_DevNode_PropertyW(node, key, kind, buffer, size, 0);
+    }
     case TYPE_INTERFACE:
         return CM_Get_Device_Interface_PropertyW(id, key, kind, buffer, size, 0);
     case TYPE_INTERFACE_CLASS:
@@ -612,14 +659,18 @@ static HRESULT collect(ULONG type, ULONG flags, ULONG key_count, const COMPOUND_
                        const FILTER *filters, FOUND_LIST *out)
 {
     *out = (FOUND_LIST){0};
-    WCHAR *ids = object_ids(type);
-    if (!ids)
-        return QUERY_E_OUTOFMEMORY;
-    HRESULT hr = QUERY_S_OK;
+    WCHAR *ids;
+    HRESULT hr = object_ids(type, &ids);
+    if (hr)
+        return hr;
     for (PCWSTR id = ids; *id && hr == QUERY_S_OK; id += lstrlenW(id) + 1) {
         if (!filter_holds(type, id, filters, filter_count))
             continue;
         if (out->Count == out->Room) {
+            if (out->Room > UINT32_MAX / sizeof(FOUND) / 2) {
+                hr = QUERY_E_OUTOFMEMORY;
+                break;
+            }
             ULONG room = out->Room ? out->Room * 2 : 32;
             FOUND *grown = out->Items ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, out->Items, room * sizeof(FOUND))
                                       : alloc(room * sizeof(FOUND));
@@ -735,6 +786,7 @@ typedef struct QUERY {
     FILTER *Filters;
     QUERY_CALLBACK Callback;
     PVOID Context;
+    SRWLOCK Lock;
     HANDLE Thread;
     ULONG ThreadId;
     volatile LONG Closing;
@@ -796,7 +848,7 @@ static BOOL found_same(const FOUND *a, const FOUND *b)
  * updates what came, changed and went each time the kernel's device tree moves. read, the header of the calls: a
  * removal names the object without properties, and a query closed without waiting ends with the closed state.
  */
-static BOOL object_exists(ULONG type, PCWSTR id);
+static HRESULT object_exists(ULONG type, PCWSTR id, BOOL *found);
 CMAPI HRESULT WINAPI DevGetObjectProperties(
   ULONG type,
   PCWSTR id,
@@ -821,9 +873,10 @@ static HRESULT collect_for_query(
   *out = (FOUND_LIST){0};
 
   if (!q->TargetMulti) {
-    if (!object_exists(q->Type, q->TargetId)) {
-      return QUERY_S_OK;
-    }
+    BOOL found;
+    HRESULT hr = object_exists(q->Type, q->TargetId, &found);
+    if (hr || !found)
+      return hr;
 
     if (!filter_holds(q->Type, q->TargetId, q->Filters, q->FilterCount)) {
       return QUERY_S_OK;
@@ -854,6 +907,8 @@ static HRESULT collect_for_query(
     return QUERY_S_OK;
   }
 
+  if (total > UINT32_MAX / sizeof(FOUND))
+    return QUERY_E_OUTOFMEMORY;
   out->Items = alloc(total * sizeof(FOUND));
   if (!out->Items) {
     return QUERY_E_OUTOFMEMORY;
@@ -861,18 +916,22 @@ static HRESULT collect_for_query(
 
   out->Room = total;
   for (PCWSTR p = q->TargetId; *p; p += lstrlenW(p) + 1) {
-    if (!object_exists(q->Type, p) ||
-        !filter_holds(q->Type, p, q->Filters, q->FilterCount)) {
+    BOOL found;
+    HRESULT hr = object_exists(q->Type, p, &found);
+    if (hr) {
+      list_free(out);
+      return hr;
+    }
+    if (!found || !filter_holds(q->Type, p, q->Filters, q->FilterCount)) {
       continue;
     }
 
-    if (!found_fill(&out->Items[out->Count], q->Type, p,
+    if (!found_fill(&out->Items[out->Count++], q->Type, p,
                     q->Flags, q->KeyCount, q->Keys)) {
       list_free(out);
       return QUERY_E_OUTOFMEMORY;
     }
 
-    out->Count++;
   }
 
   return QUERY_S_OK;
@@ -882,6 +941,10 @@ static HRESULT collect_for_query(
 static DWORD WINAPI query_thread(void *param)
 {
     QUERY *q = param;
+    /* CreateThread can run us before it returns the handle to the creator. */
+    AcquireSRWLockExclusive(&q->Lock);
+    q->ThreadId = GetCurrentThreadId();
+    ReleaseSRWLockExclusive(&q->Lock);
     FOUND_LIST seen;
     HRESULT hr = collect_for_query(q, &seen);
     for (ULONG i = 0; hr == QUERY_S_OK && i < seen.Count && !q->Closing; i++)
@@ -903,8 +966,11 @@ static DWORD WINAPI query_thread(void *param)
         if (first || q->Closing)
             continue;
         FOUND_LIST now;
-        if (collect_for_query(q, &now) != QUERY_S_OK)
-            continue;
+        if (collect_for_query(q, &now) != QUERY_S_OK) {
+            if (!q->Closing)
+                call_state(q, STATE_ABORTED);
+            break;
+        }
         for (ULONG i = 0; i < seen.Count && !q->Closing; i++)
             if (!found_in(&now, seen.Items[i].Id)) {
                 FOUND gone = {seen.Items[i].Id, 0, nullptr};
@@ -925,6 +991,9 @@ static DWORD WINAPI query_thread(void *param)
         /* nobody waits for this thread: it tells the closing itself and takes the query with it. */
         while (!q->Closing)
             NtDelayExecution(TRUE, &(LARGE_INTEGER){.QuadPart = -10000000});
+        /* Finish using the handle in DevCloseObjectQuery before freeing it. */
+        AcquireSRWLockExclusive(&q->Lock);
+        ReleaseSRWLockExclusive(&q->Lock);
         call_state(q, STATE_CLOSED);
         query_free(q);
     }
@@ -1014,9 +1083,12 @@ static HRESULT create_query(
   }
 
   if (ok) {
-    *query = q;
-    q->Thread = start_device_worker(query_thread, q, &q->ThreadId);
+    AcquireSRWLockExclusive(&q->Lock);
+    q->Thread = start_device_worker(query_thread, q, nullptr);
     ok = q->Thread != nullptr;
+    if (ok)
+      *query = q;
+    ReleaseSRWLockExclusive(&q->Lock);
   }
 
   if (!ok) {
@@ -1206,31 +1278,40 @@ CMAPI void WINAPI DevCloseObjectQuery(HANDLE query)
     QUERY *q = query;
     if (!q || q->Signature != QUERY_SIGNATURE)
         return;
-    InterlockedExchange(&q->Closing, 1);
-    NtAlertThread(q->Thread);
-    if (q->Flags & FLAG_ASYNC_CLOSE)
-        return;
-    /* a close from the callback itself cannot wait for its own thread, which frees the query when it returns. */
-    if (GetCurrentThreadId() == q->ThreadId) {
-        q->Flags |= FLAG_ASYNC_CLOSE;
+    AcquireSRWLockExclusive(&q->Lock);
+    if (q->Closing) {
+        ReleaseSRWLockExclusive(&q->Lock);
         return;
     }
-    WaitForSingleObject(q->Thread, INFINITE);
-    query_free(q);
+    /* A callback cannot wait for its own thread. Hand cleanup to the worker. */
+    if (GetCurrentThreadId() == q->ThreadId)
+        q->Flags |= FLAG_ASYNC_CLOSE;
+    BOOL async = (q->Flags & FLAG_ASYNC_CLOSE) != 0;
+    HANDLE thread = q->Thread;
+    InterlockedExchange(&q->Closing, 1);
+    NtAlertThread(thread);
+    ReleaseSRWLockExclusive(&q->Lock);
+    if (!async) {
+        WaitForSingleObject(thread, INFINITE);
+        query_free(q);
+    }
 }
 
 /* ------------------------------------------------------------------ the properties of one object */
 
 #define QUERY_E_NOT_FOUND ((HRESULT)0x80070002)
 
-static BOOL object_exists(ULONG type, PCWSTR id)
+static HRESULT object_exists(ULONG type, PCWSTR id, BOOL *found)
 {
-    WCHAR *ids = object_ids(type);
-    BOOL found = FALSE;
-    for (PCWSTR p = ids; p && *p && !found; p += lstrlenW(p) + 1)
-        found = !lstrcmpiW(p, id);
+    WCHAR *ids;
+    HRESULT hr = object_ids(type, &ids);
+    if (hr)
+        return hr;
+    *found = FALSE;
+    for (PCWSTR p = ids; *p && !*found; p += lstrlenW(p) + 1)
+        *found = !lstrcmpiW(p, id);
     release(ids);
-    return found;
+    return QUERY_S_OK;
 }
 
 /*
@@ -1245,8 +1326,10 @@ CMAPI HRESULT WINAPI DevGetObjectProperties(ULONG type, PCWSTR id, ULONG flags, 
         return QUERY_E_INVALIDARG;
     if (!arguments_valid(flags, FLAG_ALL_PROPERTIES | FLAG_LOCALIZE, key_count, keys, 0, nullptr))
         return QUERY_E_INVALIDARG;
-    if (!object_exists(type, id))
-        return QUERY_E_NOT_FOUND;
+    BOOL found;
+    HRESULT hr = object_exists(type, id, &found);
+    if (hr || !found)
+        return hr ? hr : QUERY_E_NOT_FOUND;
     FOUND item = {0};
     if (!found_fill(&item, type, id, flags, key_count, keys)) {
         found_free(&item);
@@ -1329,9 +1412,10 @@ CMAPI HRESULT WINAPI DevSetObjectProperties(
     }
   }
 
-  if (!object_exists(type, id)) {
-    return QUERY_E_NOT_FOUND;
-  }
+  BOOL found;
+  HRESULT hr = object_exists(type, id, &found);
+  if (hr || !found)
+    return hr ? hr : QUERY_E_NOT_FOUND;
 
   for (ULONG i = 0; i < count; i++) {
     const PROPERTY *p = &properties[i];
