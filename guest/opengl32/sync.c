@@ -104,26 +104,7 @@ GLAPI GLenum APIENTRY glClientWaitSync(GLsync handle, GLbitfield flags,
   if (!timeout)
     return gl_fence_done(fence) ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
 
-  GLuint64 start = gl_timestamp();
-  for (unsigned i = 0; i < 2048; i++) {
-    if (gl_fence_done(fence))
-      return GL_CONDITION_SATISFIED;
-    if ((i & 31) == 31 && gl_timestamp() - start >= timeout)
-      return GL_TIMEOUT_EXPIRED;
-    YieldProcessor();
-  }
-
-  while (!gl_fence_done(fence)) {
-    GLuint64 elapsed = gl_timestamp() - start;
-    if (elapsed >= timeout)
-      return GL_TIMEOUT_EXPIRED;
-    GLuint64 left = timeout - elapsed;
-    ULONG ticks = left >= 1000000000 ? 10000000 : (ULONG)((left + 99) / 100);
-    NTSTATUS status = NtGdiMimeGpuWait(fence, ticks);
-    if (!NT_SUCCESS(status) && status != STATUS_TIMEOUT)
-      return GL_WAIT_FAILED;
-  }
-  return GL_CONDITION_SATISFIED;
+  return gl_wait_until(fence, timeout);
 }
 
 GLAPI void APIENTRY glWaitSync(GLsync handle, GLbitfield flags, GLuint64 timeout)

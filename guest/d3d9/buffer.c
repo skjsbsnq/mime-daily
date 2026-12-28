@@ -34,18 +34,30 @@ static BOOL readable_dynamic(const D9Buffer *b)
 }
 
 /* a plain lock of a dynamic buffer the gpu used waits for the gpu to finish. */
-static void wait_idle(D9Device *d)
+static HRESULT wait_idle(D9Device *d)
 {
     D3D11_QUERY_DESC desc = {D3D11_QUERY_EVENT};
-    ID3D11Query *query;
-    if (FAILED(d->d3d11->lpVtbl->CreateQuery(d->d3d11, &desc, &query)))
-        return;
+    ID3D11Query *query = nullptr;
+    HRESULT hr = d->d3d11->lpVtbl->CreateQuery(d->d3d11, &desc, &query);
+    if (FAILED(hr))
+        return hr;
+    if (!query)
+        return D3DERR_INVALIDCALL;
+
     d->context->lpVtbl->End(d->context, (ID3D11Asynchronous *)query);
     d->context->lpVtbl->Flush(d->context);
-    BOOL done = FALSE;
-    while (d->context->lpVtbl->GetData(d->context, (ID3D11Asynchronous *)query, &done, sizeof(done), 0) == S_FALSE)
+    BOOL done;
+    for (;;) {
+        done = FALSE;
+        hr = d->context->lpVtbl->GetData(d->context, (ID3D11Asynchronous *)query, &done, sizeof(done), 0);
+        if (hr != S_FALSE)
+            break;
         SwitchToThread();
+    }
     query->lpVtbl->Release(query);
+    if (FAILED(hr))
+        return hr;
+    return hr == S_OK && done ? S_OK : D3DERR_INVALIDCALL;
 }
 
 static HRESULT lock(D9Buffer *b, UINT offset, UINT size, void **data, DWORD flags)
@@ -64,7 +76,9 @@ static HRESULT lock(D9Buffer *b, UINT offset, UINT size, void **data, DWORD flag
             if ((flags & D3DLOCK_DISCARD) || !b->mapped_once) {
                 map = D3D11_MAP_WRITE_DISCARD;
             } else if (!(flags & D3DLOCK_NOOVERWRITE) && b->used) {
-                wait_idle(d);
+                if (wait_idle(d) != S_OK)
+                return D3DERR_INVALIDCALL;
+            b->used = FALSE;
             }
             D3D11_MAPPED_SUBRESOURCE m;
             HRESULT hr = d->context->lpVtbl->Map(d->context, (ID3D11Resource *)b->buffer, 0, map, 0, &m);

@@ -788,6 +788,11 @@ typedef struct PixelPart {
 static unsigned pixel_parts(uint32_t mtl, GLenum format, BOOL pack, PixelPart parts[2])
 {
   if (!gl_wave4_formats()) {
+    if (pack && format == GL_DEPTH_STENCIL && mtl == MTL_D32F_S8) {
+      parts[0] = (PixelPart){MTL_D32F, 0};
+      parts[1] = (PixelPart){MTL_S8, MIME_GPU_COPY_STENCIL};
+      return 2;
+    }
     parts[0] = (PixelPart){mtl, 0};
     if (pack && mtl == MTL_D32F_S8) {
       if (format == GL_STENCIL_INDEX)
@@ -1391,7 +1396,7 @@ static BOOL convert_depth(GlContext *ctx, GlTexture *t, GLint level, uint32_t sl
 static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, GLint dx, GLint dy,
                                   GLint x, GLint y, GLsizei w, GLsizei h)
 {
-    if (!gl_wave4_formats()) {
+    if (!gl_wave4_formats() && !gl_format_is_depth(t->mtl_format)) {
         MimeGpuAttachment src;
         uint32_t format, sw, sh;
         if (!gl_read_source(ctx, &src, &format, &sw, &sh) || !t->id || w <= 0 || h <= 0)
@@ -1430,28 +1435,20 @@ static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uin
     if (!ctx->read_fbo && ctx->surface && ctx->dc)
         gl_surface_refresh(ctx->surface, ctx->dc);
 
-    MimeGpuAttachment src[2] = {};
-    uint32_t mask[2] = {}, fmt = 0, sw = 0, sh = 0;
+    MimeGpuAttachment src;
+    uint32_t mask = MIME_GPU_CLEAR_COLOR, fmt, sw, sh;
     BOOL depth = gl_format_is_depth(t->mtl_format) && t->mtl_format != MTL_S8;
     BOOL stencil = gl_format_has_stencil(t->mtl_format);
     if (depth || stencil) {
-        uint32_t flags, sf, width, height;
-        if ((depth && !gl_read_depth_source(ctx, FALSE, &src[0], &fmt, &flags, &sw, &sh)) ||
-            (stencil && !gl_read_depth_source(ctx, TRUE, &src[1], &sf, &flags, &width, &height))) {
+        GLenum format = !depth ? GL_STENCIL_INDEX : stencil ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT;
+        uint32_t flags;
+        if (!gl_read_depth_source(ctx, format, &src, &fmt, &flags, &sw, &sh)) {
             gl_error(ctx, GL_INVALID_OPERATION);
             goto done;
         }
-        if (depth)
-            mask[0] = MIME_GPU_CLEAR_DEPTH;
-        if (stencil) {
-            sw = !depth || width < sw ? width : sw;
-            sh = !depth || height < sh ? height : sh;
-            mask[1] = MIME_GPU_CLEAR_STENCIL;
-        }
-    } else {
-        if (!gl_read_source(ctx, &src[0], &fmt, &sw, &sh))
-            goto done;
-        mask[0] = MIME_GPU_CLEAR_COLOR;
+        mask = (depth ? MIME_GPU_CLEAR_DEPTH : 0) | (stencil ? MIME_GPU_CLEAR_STENCIL : 0);
+    } else if (!gl_read_source(ctx, &src, &fmt, &sw, &sh)) {
+        goto done;
     }
     int64_t right = (int64_t)x + w, top = (int64_t)y + h;
     if (right > sw) right = sw;
@@ -1463,18 +1460,13 @@ static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uin
     w = (GLsizei)(right - x);
     h = (GLsizei)(top - y);
     if (depth && !gl_same_depth(fmt, t->mtl_format)) {
-        if (!convert_depth(ctx, t, level, slice, dx, dy, src[0], fmt, x, y, w, h))
+        if (!convert_depth(ctx, t, level, slice, dx, dy, src, fmt, x, y, w, h))
             goto done;
-        mask[0] = 0;
-    } else if (depth && stencil && !memcmp(&src[0], &src[1], sizeof(src[0]))) {
-        mask[0] |= mask[1];
-        mask[1] = 0;
+        mask &= ~MIME_GPU_CLEAR_DEPTH;
     }
-    for (int i = 0; i < 2; i++) {
-        if (!mask[i])
-            continue;
+    if (mask) {
         MimeGpuBlit *b = gl_emit(MIME_GPU_BLIT, sizeof(*b));
-        b->src = src[i];
+        b->src = src;
         b->dst = (MimeGpuAttachment){.id = t->id, .level = level, .slice = slice};
         b->src_x0 = x;
         b->src_y0 = y;
@@ -1484,7 +1476,7 @@ static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uin
         b->dst_y0 = dy;
         b->dst_x1 = dx + w;
         b->dst_y1 = dy + h;
-        b->mask = mask[i];
+        b->mask = mask;
         b->linear = FALSE;
     }
     t->invalidated = 0;
@@ -2208,6 +2200,8 @@ static BOOL read_pixels(GlContext *ctx, PixelData *dst, uint32_t mtl,
         uint8_t *at = dst->ptr + k * dst->image + r * dst->stride;
         if (op != PIXEL_CONVERT)
           gl_copy_bytes(at, src, row, op, FALSE);
+        else if (format == GL_DEPTH_STENCIL && mtl != MTL_S8)
+          gl_pack_depth_row(mtl, src, type, at, copy.width);
         else
           gl_pack_row(mtl, src, format, type, at, copy.width);
       }
@@ -2258,6 +2252,8 @@ BOOL gl_texture_read(GlContext *ctx, GlTexture *t, GLint level,
   }
   else {
     GLenum error = gl_pixel_transfer_error(mtl, format, type);
+    if (!error && format == GL_DEPTH_STENCIL && (!gl_format_has_stencil(mtl) || mtl == MTL_S8))
+      error = GL_INVALID_OPERATION;
     if (error) {
       gl_error(ctx, error);
       return FALSE;
@@ -2287,10 +2283,8 @@ BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w,
 {
   MimeGpuAttachment src;
   uint32_t mtl, sw, sh, flags = MIME_GPU_COPY_TEXTURE;
-  BOOL both = format == GL_DEPTH_STENCIL && gl_wave4_formats();
-  if (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || both) {
-    if (!gl_read_depth_source(ctx, format == GL_STENCIL_INDEX,
-                              &src, &mtl, &flags, &sw, &sh)) {
+  if (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || format == GL_DEPTH_STENCIL) {
+    if (!gl_read_depth_source(ctx, format, &src, &mtl, &flags, &sw, &sh)) {
       gl_error(ctx, GL_INVALID_OPERATION);
       return TRUE;
     }
@@ -2301,18 +2295,7 @@ BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w,
   else if (src.surface) {
     flags = MIME_GPU_COPY_SURFACE;
   }
-  MimeGpuAttachment stencil = {};
-  uint32_t stencil_flags = 0, stencil_mtl = 0;
-  if (both) {
-    uint32_t width, height;
-    if (!gl_read_depth_source(ctx, TRUE, &stencil, &stencil_mtl, &stencil_flags, &width, &height)) {
-      gl_error(ctx, GL_INVALID_OPERATION);
-      return TRUE;
-    }
-    sw = sw < width ? sw : width;
-    sh = sh < height ? sh : height;
-  }
-  GLenum error = gl_pixel_transfer_error(both ? MTL_D32F_S8 : mtl, format, type);
+  GLenum error = gl_pixel_transfer_error(mtl, format, type);
   if (error) {
     gl_error(ctx, error);
     return TRUE;
@@ -2334,16 +2317,14 @@ BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w,
     .id = src.id, .surface = flags, .level = src.level, .slice = src.slice,
     .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0, .depth = 1
   };
-  if (!transfer_pixels(ctx, nullptr, &dst, (PixelPart){mtl, flags}, format, type, copy, FALSE))
-    return FALSE;
-  if (!both)
-    return TRUE;
-  copy.id = stencil.id;
-  copy.level = stencil.level;
-  copy.slice = stencil.slice;
-  copy.surface = stencil_flags;
-  return transfer_pixels(ctx, nullptr, &dst, (PixelPart){stencil_mtl, stencil_flags},
-                           format, type, copy, FALSE);
+  PixelPart parts[2];
+  unsigned count = pixel_parts(mtl, format, TRUE, parts);
+  for (unsigned i = 0; i < count; i++) {
+    copy.surface = flags | parts[i].flags;
+    if (!transfer_pixels(ctx, nullptr, &dst, parts[i], format, type, copy, FALSE))
+      return FALSE;
+  }
+  return TRUE;
 }
 
 GLAPI void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *pixels)

@@ -652,47 +652,60 @@ BOOL gl_read_source(GlContext *ctx, MimeGpuAttachment *a, uint32_t *format, uint
     return TRUE;
 }
 
-/*
- * the buffer depth or stencil reads come from, the read framebuffer's or the window's, and the format a copy of it
- * gives: only the depth or the stencil part of a combined format. flags is what the copy names.
- */
-BOOL gl_read_depth_source(GlContext *ctx, BOOL stencil, MimeGpuAttachment *a, uint32_t *format, uint32_t *flags,
+/* A packed read names one image. Resolve just the requested attachments so
+ * an unrelated color or stencil attachment cannot change a single-plane read. */
+BOOL gl_read_depth_source(GlContext *ctx, GLenum format, MimeGpuAttachment *a, uint32_t *mtl, uint32_t *flags,
                           uint32_t *width, uint32_t *height)
 {
+    BOOL stencil = format == GL_STENCIL_INDEX;
+    BOOL both = format == GL_DEPTH_STENCIL;
+    if (!stencil && !both && format != GL_DEPTH_COMPONENT)
+        return FALSE;
+
     memset(a, 0, sizeof(*a));
-    GlFramebuffer *f = ctx->read_fbo ? gl_framebuffer(ctx, ctx->read_fbo) : nullptr;
-    uint32_t mtl;
-    if (!f) {
+    if (!ctx->read_fbo) {
         GlSurface *s = ctx->surface;
-        if (!s || !(stencil ? s->stencil_format : s->depth_format))
+        if (!s || !s->id || (both && s->depth_format != s->stencil_format))
             return FALSE;
         a->id = s->id;
-        a->surface = gl_wave4_formats();
-        mtl = stencil ? s->stencil_format : s->depth_format;
+        a->surface = 1;
+        *mtl = stencil ? s->stencil_format : s->depth_format;
         *flags = MIME_GPU_COPY_SURFACE_DEPTH;
         *width = s->info.Width;
         *height = s->info.Height;
     } else {
+        GlFramebuffer *f = gl_framebuffer(ctx, ctx->read_fbo);
         uint16_t fmt;
         uint32_t samples;
-        if (!resolve_attachment(ctx, stencil ? &f->stencil : &f->depth, a, &fmt, width, height, &samples) ||
+        if (!f || !resolve_attachment(ctx, stencil ? &f->stencil : &f->depth, a, &fmt, width, height, &samples) ||
             samples > 1)
             return FALSE;
-        mtl = fmt;
+        if (both) {
+            MimeGpuAttachment other;
+            uint16_t sf;
+            uint32_t w, h, n;
+            if (!resolve_attachment(ctx, &f->stencil, &other, &sf, &w, &h, &n) ||
+                sf != fmt || n != samples || w != *width || h != *height ||
+                other.id != a->id || other.surface != a->surface ||
+                other.level != a->level || other.slice != a->slice)
+                return FALSE;
+        }
+        *mtl = fmt;
         *flags = MIME_GPU_COPY_TEXTURE;
     }
+    if (both)
+        return *mtl == MTL_D24_S8 || *mtl == MTL_D32F_S8;
     if (stencil) {
-        if (!gl_format_has_stencil(mtl))
+        if (!gl_format_has_stencil(*mtl))
             return FALSE;
-        if (mtl != MTL_S8)
+        if (*mtl != MTL_S8)
             *flags |= MIME_GPU_COPY_STENCIL;
-        mtl = MTL_S8;
-    } else if (!gl_format_is_depth(mtl) || mtl == MTL_S8) {
+        *mtl = MTL_S8;
+    } else if (!gl_format_is_depth(*mtl) || *mtl == MTL_S8) {
         return FALSE;
-    } else if (!gl_wave4_formats() && mtl == MTL_D32F_S8) {
-        mtl = MTL_D32F;
+    } else if (!gl_wave4_formats() && *mtl == MTL_D32F_S8) {
+        *mtl = MTL_D32F;
     }
-    *format = mtl;
     return TRUE;
 }
 
@@ -1344,7 +1357,7 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     if ((!ctx->read_fbo || !ctx->draw_fbo) && ctx->surface && ctx->dc)
         gl_surface_refresh(ctx->surface, ctx->dc);
     BOOL stretch = FALSE;
-    if ((!gl_wave4_formats() || mask == GL_COLOR_BUFFER_BIT) && !ctx->draw_fbo && ctx->surface && !ctx->surface->memory &&
+    if (mask == GL_COLOR_BUFFER_BIT && !ctx->draw_fbo && ctx->surface && !ctx->surface->memory &&
         (ctx->surface->info.Flags & MIME_GPU_SURFACE_FULLSCREEN) && current_image_is_mewgenics()) {
         ULONG sw = ctx->surface->info.Width, sh = ctx->surface->info.Height;
         int64_t dw = (int64_t)dx1 - dx0, dh = (int64_t)dy1 - dy0;
@@ -1356,7 +1369,7 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
             dy1 = (GLint)sh;
         }
     }
-    if (gl_wave4_formats()) {
+    if (gl_wave4_formats() || (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))) {
         MimeGpuBlit rect = {
             .src_x0 = sx0, .src_x1 = sx1, .src_y0 = sy0, .src_y1 = sy1,
             .dst_x0 = dx0, .dst_x1 = dx1, .dst_y0 = dy0, .dst_y1 = dy1
@@ -1365,10 +1378,9 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
         gl_device_unlock();
         return;
     }
-    GlTarget src, dst;
-    const void *so, *dow;
-    uint32_t ss, ds;
-    gl_resolve_target(ctx, FALSE, &src, &so, &ss);
+    GlTarget dst;
+    const void *dow;
+    uint32_t ds;
     gl_resolve_target(ctx, TRUE, &dst, &dow, &ds);
     MimeGpuAttachment read;
     uint32_t rf, rw, rh;
@@ -1407,33 +1419,6 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
             b->mask = MIME_GPU_CLEAR_COLOR;
             b->linear = filter == GL_LINEAR || stretch;
         }
-    }
-    if ((mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && src.depth.id && dst.depth.id) {
-        if (!ctx->draw_fbo && ctx->surface) {
-            if (mask & GL_DEPTH_BUFFER_BIT)
-              ctx->surface->invalidated &= ~GL_INVALID_DEPTH;
-            if (mask & GL_STENCIL_BUFFER_BIT)
-              ctx->surface->invalidated &= ~GL_INVALID_STENCIL;
-        }
-        else if (ctx->draw_fbo) {
-            GlFramebuffer *f = gl_framebuffer(ctx, ctx->draw_fbo);
-            if (f && (mask & GL_DEPTH_BUFFER_BIT))
-              consume_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
-            if (f && (mask & GL_STENCIL_BUFFER_BIT))
-              consume_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
-        }
-        MimeGpuBlit *b = gl_emit(MIME_GPU_BLIT, sizeof(MimeGpuBlit));
-        b->src = src.depth;
-        b->dst = dst.depth;
-        b->src_x0 = sx0;
-        b->src_y0 = sy0;
-        b->src_x1 = sx1;
-        b->src_y1 = sy1;
-        b->dst_x0 = dx0;
-        b->dst_y0 = dy0;
-        b->dst_x1 = dx1;
-        b->dst_y1 = dy1;
-        b->mask = MIME_GPU_CLEAR_DEPTH;
     }
     gl_device_unlock();
 }

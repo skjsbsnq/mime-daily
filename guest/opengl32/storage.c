@@ -109,7 +109,7 @@ GLAPI void APIENTRY glGetInternalformati64v(GLenum target, GLenum internal, GLen
                 v[0] = supported && format && !gl_format_is_depth(format) ? gl_format_bytes(format) * 8 / (format == 70 || format == 71 || format == 80 ? 4 : 1) : 0;
                 break;
             case GL_INTERNALFORMAT_DEPTH_SIZE:
-                v[0] = supported && gl_format_is_depth(format) ? 32 : 0;
+                v[0] = supported && gl_format_is_depth(format) && format != MTL_S8 ? 32 : 0;
                 break;
             case GL_INTERNALFORMAT_STENCIL_SIZE:
                 v[0] = supported && gl_format_has_stencil(format) ? 8 : 0;
@@ -139,7 +139,7 @@ GLAPI void APIENTRY glGetInternalformati64v(GLenum target, GLenum internal, GLen
         }
         break;
     case GL_COLOR_RENDERABLE:
-        v[0] = supported && !compressed && !integer && (!gl_wave4_formats() || !gl_format_is_depth(format)) ?
+        v[0] = supported && !compressed && !integer && !gl_format_is_depth(format) ?
                GL_FULL_SUPPORT : GL_NONE;
         break;
     case GL_FRAMEBUFFER_RENDERABLE:
@@ -147,7 +147,7 @@ GLAPI void APIENTRY glGetInternalformati64v(GLenum target, GLenum internal, GLen
         v[0] = supported && !compressed && !integer ? GL_FULL_SUPPORT : GL_NONE;
         break;
     case GL_DEPTH_RENDERABLE:
-        v[0] = supported && gl_format_is_depth(format) && (!gl_wave4_formats() || format != MTL_S8) ? GL_FULL_SUPPORT : GL_NONE;
+        v[0] = supported && gl_format_is_depth(format) && format != MTL_S8 ? GL_FULL_SUPPORT : GL_NONE;
         break;
     case GL_STENCIL_RENDERABLE:
         v[0] = supported && gl_format_has_stencil(format) ? GL_FULL_SUPPORT : GL_NONE;

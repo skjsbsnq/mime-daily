@@ -4,6 +4,7 @@ typedef struct GlQuery {
     GLenum target;
     GLuint64 value;
     uint64_t timer_fence;
+    uint64_t result_fence; /* First fence after the non-timer END record. */
     BOOL ready;
     BOOL host;       /* counted by the gpu. */
     BOOL pending;    /* ended, the result is not read yet. */
@@ -67,11 +68,41 @@ BOOL gl_query_target_known(GLenum target)
     return target == GL_TIMESTAMP || target == GL_TIME_ELAPSED || host_target_ok(target);
 }
 
+/* The device lock keeps END, its result address and the covering fence
+ * together even when another context submits immediately after unlock. */
+static void end_host(GlQuery *q)
+{
+    MimeGpuQuery *c = gl_emit(MIME_GPU_QUERY_END, sizeof(*c));
+    c->id = q->id;
+    c->type = q->type;
+    c->result = gl_mem(&q->mem);
+    q->result_fence = gl_batch_fence();
+    q->pending = TRUE;
+}
+
+/* Called with the device lock held. The host publishes the result before
+ * signaling the covering fence. Close active queries before recycling IDs. */
+static void retire_host(GlQuery *q)
+{
+    if (!q->pending && !q->ready)
+        end_host(q);
+    if (q->pending && !q->result_fence) {
+        /* No recorded coverage. Keep the synchronous fallback. */
+        q->result_fence = gl_fence();
+        gl_wait(q->result_fence);
+    }
+    gl_heap_free_query(&q->mem, q->result_fence, q->id);
+    q->id = 0;
+}
+
 static void release_query(GlQuery *q)
 {
-    if (q->host && q->id)
-        gl_free_id(ID_QUERY, q->id);
-    gl_heap_free(&q->mem, q->timer_fence ? q->timer_fence : gl_batch_fence());
+    gl_device_lock();
+    if (q->id)
+        retire_host(q);
+    else
+        gl_heap_free(&q->mem, q->timer_fence);
+    gl_device_unlock();
     gl_free(q);
 }
 
@@ -140,14 +171,8 @@ GLAPI void APIENTRY glDeleteQueries(GLsizei count, const GLuint *names)
                     ctx->st.active_query[s][k] = 0;
         if (ctx->st.condition == names[i])
             ctx->st.condition = 0, ctx->st.skip = FALSE;
-        if (object != GL_RESERVED) {
-            GlQuery *q = object;
-            if (q->host && q->pending && !q->timer_fence) {
-                /* the host writes the result when the work is done: the memory must stay until then. */
-                gl_wait(gl_fence());
-            }
-            release_query(q);
-        }
+        if (object != GL_RESERVED)
+            release_query(object);
         gl_name_set(&ctx->queries, names[i], nullptr);
     }
 }
@@ -250,18 +275,27 @@ GLAPI void APIENTRY glQueryCounter(GLuint name, GLenum target)
 
 static void begin_host(GlContext *ctx, GlQuery *q, int slot, GLuint stream, GLuint name)
 {
-    if (!q->mem.ptr && !gl_heap_alloc(256, &q->mem)) {
+    /* A new begin must not clear a flag the host can still write.
+     * Allocate first so a failure leaves the old result intact. */
+    GlMem mem = {};
+    BOOL replace = q->pending && (!q->result_fence || !gl_fence_done(q->result_fence));
+    if ((!q->mem.ptr || replace) && !gl_heap_alloc(256, &mem)) {
         gl_error(ctx, GL_OUT_OF_MEMORY);
         return;
     }
+    gl_device_lock();
+    if (replace)
+        retire_host(q);
+    if (mem.ptr)
+        q->mem = mem;
     if (!q->id)
         q->id = gl_new_id(ID_QUERY);
     q->host = TRUE;
     q->stream = stream;
     q->ready = FALSE;
     q->pending = FALSE;
-    ((volatile uint64_t *)q->mem.ptr)[1] = 0;
-    gl_device_lock();
+    q->result_fence = 0;
+    __atomic_store_n(&((uint64_t *)q->mem.ptr)[1], 0, __ATOMIC_RELEASE);
     MimeGpuQuery *c = gl_emit(MIME_GPU_QUERY_BEGIN, sizeof(MimeGpuQuery));
     c->id = q->id;
     c->type = q->type;
@@ -361,14 +395,9 @@ static void end_query(GlContext *ctx, GLenum target, GLuint index)
         return;
     }
     gl_device_lock();
-    /* clears held back by a pass the query is counting for must reach the host first. */
-    MimeGpuQuery *c = gl_emit(MIME_GPU_QUERY_END, sizeof(MimeGpuQuery));
-    c->id = q->id;
-    c->type = q->type;
-    c->result = gl_mem(&q->mem);
-    gl_device_unlock();
-    q->pending = TRUE;
+    end_host(q);
     ctx->st.active_query[slot][index] = 0;
+    gl_device_unlock();
 }
 
 GLAPI void APIENTRY glEndQuery(GLenum target)

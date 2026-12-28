@@ -239,7 +239,50 @@ BOOL gl_wait_program(const MimeGpuProgramInfo *info)
     return FALSE;
 }
 
+#define WAIT_SPIN_NS 160000u
+#define WAIT_BRIEF_NS 5000u
+#define WAIT_SLICE_NS 1000000000u
+
 static BOOL g_wait_slow;
+
+/* The caller controls publication. A client wait without the flush bit must
+ * not submit unrelated commands. Limit the spin even if the clock stalls. */
+GLenum gl_wait_until(uint64_t fence, uint64_t timeout)
+{
+  uint64_t start = gl_timestamp();
+  uint64_t spin = __atomic_load_n(&g_wait_slow, __ATOMIC_RELAXED) ? WAIT_BRIEF_NS : WAIT_SPIN_NS;
+  uint64_t elapsed = 0;
+  for (unsigned round = 0; !gl_fence_done(fence); round++) {
+    uint64_t now = gl_timestamp();
+    if (start && now >= start && now - start > elapsed)
+      elapsed = now - start;
+    if (elapsed >= timeout)
+      return GL_TIMEOUT_EXPIRED;
+    if (start && now >= start && elapsed < spin && round < 512) {
+      for (unsigned i = 0; i < 32 && !gl_fence_done(fence); i++)
+        YieldProcessor();
+      continue;
+    }
+
+    uint64_t left = timeout - elapsed;
+    uint64_t slice = left < WAIT_SLICE_NS ? left : WAIT_SLICE_NS;
+    ULONG ticks = (ULONG)((slice + 99) / 100);
+    NTSTATUS status = NtGdiMimeGpuWait(fence, ticks);
+    if (status == STATUS_TIMEOUT) {
+      /* Measure partial waits again. Charge the slice only if the clock stopped. */
+      if (!start || gl_timestamp() <= now)
+        elapsed += slice;
+    } else if (!NT_SUCCESS(status)) {
+      return GL_WAIT_FAILED;
+    }
+  }
+  if (start) {
+    uint64_t now = gl_timestamp();
+    if (now >= start)
+      __atomic_store_n(&g_wait_slow, now - start >= WAIT_SPIN_NS, __ATOMIC_RELAXED);
+  }
+  return GL_CONDITION_SATISFIED;
+}
 
 void gl_wait(uint64_t fence)
 {
@@ -265,7 +308,7 @@ void gl_wait(uint64_t fence)
       }
       YieldProcessor();
     }
-    if (slow || !start || gl_timestamp() - start >= 160000)
+    if (slow || !start || gl_timestamp() - start >= WAIT_SPIN_NS)
       break;
   }
   while (!gl_fence_done(fence)) {
@@ -274,7 +317,7 @@ void gl_wait(uint64_t fence)
       return;
   }
   if (latest && start) {
-    BOOL exceeded = gl_timestamp() - start >= 160000;
+    BOOL exceeded = gl_timestamp() - start >= WAIT_SPIN_NS;
     __atomic_store_n(&g_wait_slow, exceeded, __ATOMIC_RELAXED);
   }
 }
@@ -337,6 +380,7 @@ BOOL gl_stream_alloc(uint64_t size, uint32_t align, GlMem *mem)
 
 typedef struct Range {
     uint32_t block;
+    uint32_t query_id; /* A retired query owns its ID until its result is safe. */
     uint64_t offset, size;
     uint64_t fence; /* free once the gpu passed it. */
 } Range;
@@ -456,7 +500,7 @@ static void heap_add_range(uint32_t block, uint64_t offset, uint64_t size)
     }
 
     memmove(&g_ranges[i + 1], &g_ranges[i], (g_range_count - i) * sizeof(Range));
-    g_ranges[i] = (Range){block, offset, size, 0};
+    g_ranges[i] = (Range){.block = block, .offset = offset, .size = size};
     g_range_count++;
 }
 
@@ -468,6 +512,10 @@ static void heap_add_block(uint32_t block, uint64_t offset, uint64_t size)
 
 static void give(Range r)
 {
+  if (r.query_id) {
+    gl_free_id(ID_QUERY, r.query_id);
+    r.query_id = 0;
+  }
     uint64_t bin = r.size / BIN_STEP - 1;
     if (bin >= BINS || !push_bin(&g_bins[bin], r))
         heap_add_range(r.block, r.offset, r.size);
@@ -696,19 +744,29 @@ BOOL gl_heap_alloc(uint64_t size, GlMem *mem)
     return ok;
 }
 
-void gl_heap_free(GlMem *mem, uint64_t fence)
+static void retire_memory(GlMem *mem, uint64_t fence, uint32_t query_id)
 {
     if (!mem->size)
         return;
     gl_device_lock();
     uint64_t size = (mem->size + 255) & ~255ull;
-    Range r = {mem->block, mem->offset, size, fence};
+    Range r = {.block = mem->block, .query_id = query_id, .offset = mem->offset, .size = size, .fence = fence};
     if (gl_fence_done(fence))
         give(r);
     else
         *retired(g_retired.count++) = r;
     gl_device_unlock();
     memset(mem, 0, sizeof(*mem));
+}
+
+void gl_heap_free(GlMem *mem, uint64_t fence)
+{
+  retire_memory(mem, fence, 0);
+}
+
+void gl_heap_free_query(GlMem *mem, uint64_t fence, uint32_t id)
+{
+  retire_memory(mem, fence, id);
 }
 
 /* ---------------------------------------------------------------- caches */

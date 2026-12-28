@@ -99,6 +99,7 @@ uint64_t gl_batch_fence(void); /* the fence that will cover the commands written
 BOOL gl_fence_done(uint64_t fence);
 void gl_want(uint64_t fence);
 void gl_wait(uint64_t fence);
+GLenum gl_wait_until(uint64_t fence, uint64_t timeout);
 BOOL gl_wait_program(const MimeGpuProgramInfo *info);
 BOOL gl_try_program_space(uint32_t bytes, uint32_t capacity, GlMem *mem);
 
@@ -135,6 +136,7 @@ static inline void *gl_emit(uint32_t op, uint32_t size)
 BOOL gl_stream_alloc(uint64_t size, uint32_t align, GlMem *mem);
 BOOL gl_heap_alloc(uint64_t size, GlMem *mem);
 void gl_heap_free(GlMem *mem, uint64_t fence);
+void gl_heap_free_query(GlMem *mem, uint64_t fence, uint32_t id);
 MimeGpuMem gl_mem(const GlMem *m);
 uint64_t gl_cache_lookup(int kind, const void *key, SIZE_T size, BOOL *created);
 
@@ -878,7 +880,7 @@ void gl_flush_clears(GlContext *ctx);
 GlFramebuffer *gl_framebuffer(GlContext *ctx, GLuint name);
 void gl_surface_to_bitmap(GlContext *ctx);
 BOOL gl_read_source(GlContext *ctx, MimeGpuAttachment *a, uint32_t *format, uint32_t *width, uint32_t *height);
-BOOL gl_read_depth_source(GlContext *ctx, BOOL stencil, MimeGpuAttachment *a, uint32_t *format, uint32_t *flags,
+BOOL gl_read_depth_source(GlContext *ctx, GLenum format, MimeGpuAttachment *a, uint32_t *mtl, uint32_t *flags,
                           uint32_t *width, uint32_t *height);
 
 /* buffers, buffer.c. */
