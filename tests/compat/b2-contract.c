@@ -137,5 +137,6 @@ void mainCRTStartup(void)
     test_profile_dirs();
     test_profile_io();
     test_pnp_device_parameters();
+    check(failures == 0, "REGRESSION PASS b2-contract");
     ExitProcess(failures ? 1 : 0);
 }
