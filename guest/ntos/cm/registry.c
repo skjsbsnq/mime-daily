@@ -358,27 +358,55 @@ static CM_VALUE *new_value(const WCHAR *name, ULONG chars)
     return v;
 }
 
-static void insert_value_bucket(CM_VALUE **buckets, ULONG mask, CM_VALUE *v)
+static CM_VALUE **value_insert_slot(CM_VALUE **buckets, ULONG mask, ULONG hash)
 {
-    ULONG slot = v->NameHash & mask;
-    while (buckets[slot] && buckets[slot] != CM_VALUE_TOMBSTONE)
+    ULONG first = hash & mask, slot = first;
+    do {
+        if (!buckets[slot] || buckets[slot] == CM_VALUE_TOMBSTONE)
+            return &buckets[slot];
         slot = (slot + 1) & mask;
-    buckets[slot] = v;
+    } while (slot != first);
+    return nullptr;
 }
 
-static void rehash_values(CM_NODE *node, ULONG capacity)
+static void drop_value_index(CM_NODE *node)
 {
-    CM_VALUE **buckets = ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity * sizeof(CM_VALUE *), KI_TAG('C', 'm', 'V', 'h'));
+    CM_VALUE **old = node->ValueBuckets;
+    node->ValueBuckets = nullptr;
+    node->ValueMask = 0;
+    node->ValueTombstones = 0;
+    if (old)
+        ExFreePool(old);
+}
+
+/* The list already includes the new value. Discard the incomplete index before
+ * any fallible work and publish a replacement only after indexing the whole list. */
+static void rehash_values(CM_NODE *node)
+{
+    drop_value_index(node);
+    ULONG capacity = 64;
+    while (node->ValueCount >= capacity / 2) {
+        if (capacity > UINT32_MAX / 2)
+            return;
+        capacity *= 2;
+    }
+    SIZE_T bytes;
+    if (__builtin_mul_overflow(capacity, sizeof(CM_VALUE *), &bytes))
+        return;
+    CM_VALUE **buckets = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, KI_TAG('C', 'm', 'V', 'h'));
     if (!buckets)
         return;
     ULONG mask = capacity - 1;
-    for (CM_VALUE *v = node->Values; v; v = v->Next)
-        insert_value_bucket(buckets, mask, v);
-    if (node->ValueBuckets)
-        ExFreePool(node->ValueBuckets);
+    for (CM_VALUE *v = node->Values; v; v = v->Next) {
+        CM_VALUE **slot = value_insert_slot(buckets, mask, v->NameHash);
+        if (!slot) {
+            ExFreePool(buckets);
+            return;
+        }
+        *slot = v;
+    }
     node->ValueBuckets = buckets;
     node->ValueMask = mask;
-    node->ValueTombstones = 0;
 }
 
 static void link_value(CM_NODE *node, CM_VALUE *v)
@@ -391,18 +419,22 @@ static void link_value(CM_NODE *node, CM_VALUE *v)
     node->ValueTail = v;
     node->ValueCount++;
 
-    if (node->ValueBuckets) {
-        if ((node->ValueCount + node->ValueTombstones) * 2 >= node->ValueMask + 1) {
-            ULONG cap = node->ValueMask + 1;
-            if (node->ValueCount * 4 > cap)
-                cap *= 2;
-            rehash_values(node, cap);
-        } else {
-            insert_value_bucket(node->ValueBuckets, node->ValueMask, v);
-        }
-    } else if (node->ValueCount >= 16) {
-        rehash_values(node, 64);
+    if (!node->ValueBuckets) {
+        if (node->ValueCount >= 16)
+            rehash_values(node);
+        return;
     }
+    ULONG64 capacity = (ULONG64)node->ValueMask + 1;
+    if ((ULONG64)node->ValueCount + node->ValueTombstones < capacity / 2) {
+        CM_VALUE **slot = value_insert_slot(node->ValueBuckets, node->ValueMask, v->NameHash);
+        if (slot) {
+            if (*slot == CM_VALUE_TOMBSTONE)
+                node->ValueTombstones--;
+            *slot = v;
+            return;
+        }
+    }
+    rehash_values(node);
 }
 
 NTSTATUS CmpLoadValues(CM_NODE *node)
@@ -428,6 +460,11 @@ NTSTATUS CmpLoadValues(CM_NODE *node)
         if (CmpFindValue(node, name, chars)) {
             ExFreePool(data); /* set since boot, that value wins. */
             continue;
+        }
+        if (node->ValueCount == UINT32_MAX) {
+            ExFreePool(data);
+            status = STATUS_INTEGER_OVERFLOW;
+            break;
         }
         CM_VALUE *v = new_value(name, chars);
         if (!v) {
@@ -502,8 +539,8 @@ CM_VALUE *CmpFindValue(CM_NODE *node, const WCHAR *name, ULONG chars)
 {
     if (node->ValueBuckets) {
         ULONG h = hash_name(name, chars);
-        ULONG slot = h & node->ValueMask;
-        for (;;) {
+        ULONG first = h & node->ValueMask, slot = first;
+        do {
             CM_VALUE *v = node->ValueBuckets[slot];
             if (!v)
                 return nullptr;
@@ -511,7 +548,7 @@ CM_VALUE *CmpFindValue(CM_NODE *node, const WCHAR *name, ULONG chars)
                 compare_names(v->Name, v->NameLength, name, chars) == 0)
                 return v;
             slot = (slot + 1) & node->ValueMask;
-        }
+        } while (slot != first);
     }
     for (CM_VALUE *v = node->Values; v; v = v->Next)
         if (compare_names(v->Name, v->NameLength, name, chars) == 0)
@@ -537,6 +574,10 @@ NTSTATUS CmpSetValue(CM_NODE *node, const WCHAR *name, ULONG chars, ULONG type, 
     }
     BOOLEAN created = v == nullptr;
     if (!v) {
+        if (node->ValueCount == UINT32_MAX) {
+            ExFreePool(copy);
+            return STATUS_INTEGER_OVERFLOW;
+        }
         v = new_value(name, chars);
         if (!v) {
             ExFreePool(copy);
@@ -565,6 +606,25 @@ NTSTATUS CmpSetValue(CM_NODE *node, const WCHAR *name, ULONG chars, ULONG type, 
     return STATUS_SUCCESS;
 }
 
+static void remove_value_bucket(CM_NODE *node, CM_VALUE *v)
+{
+    if (!node->ValueBuckets)
+        return;
+    ULONG first = v->NameHash & node->ValueMask, slot = first;
+    do {
+        if (node->ValueBuckets[slot] == v) {
+            node->ValueBuckets[slot] = CM_VALUE_TOMBSTONE;
+            node->ValueTombstones++;
+            return;
+        }
+        if (!node->ValueBuckets[slot])
+            break;
+        slot = (slot + 1) & node->ValueMask;
+    } while (slot != first);
+    /* A value from the list was missing from the index. */
+    drop_value_index(node);
+}
+
 NTSTATUS CmpDeleteValue(CM_NODE *node, const WCHAR *name, ULONG chars)
 {
     NTSTATUS status = CmpLoadValues(node);
@@ -582,17 +642,7 @@ NTSTATUS CmpDeleteValue(CM_NODE *node, const WCHAR *name, ULONG chars)
             if (node->ValueTail == v)
                 node->ValueTail = prev;
             node->ValueCount--;
-            if (node->ValueBuckets) {
-                ULONG slot = v->NameHash & node->ValueMask;
-                while (node->ValueBuckets[slot]) {
-                    if (node->ValueBuckets[slot] == v) {
-                        node->ValueBuckets[slot] = CM_VALUE_TOMBSTONE;
-                        node->ValueTombstones++;
-                        break;
-                    }
-                    slot = (slot + 1) & node->ValueMask;
-                }
-            }
+            remove_value_bucket(node, v);
             ExFreePool(v->Data);
             ExFreePool(v);
             node->LastWrite = changed;
@@ -1806,12 +1856,7 @@ static NTSTATUS delete_key(CM_NODE *node)
         if (!NT_SUCCESS(status))
             return status;
         unlink_child(node->Parent, node);
-        if (node->ValueBuckets) {
-            ExFreePool(node->ValueBuckets);
-            node->ValueBuckets = nullptr;
-            node->ValueMask = 0;
-            node->ValueTombstones = 0;
-        }
+        drop_value_index(node);
         node->Flags |= CM_NODE_DELETED;
         node->Parent->LastWrite = changed;
         __atomic_add_fetch(&CmpWriteGeneration, 1, __ATOMIC_RELEASE);
