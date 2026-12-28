@@ -534,11 +534,12 @@ static HRESULT place(const WCHAR *text, UINT32 length, const UINT16 *glyph_indic
     DwShapeInput in = {text,   length,  font,    analysis->script, analysis->shapes != 0, rtl, sideways, locale,
                        ranges, nranges, nullptr, nranges > 0};
     DwShaped shaped;
-    BOOL have = SUCCEEDED(DwShape(&in, &shaped)) && shaped.glyph_count == glyph_count &&
-                !memcmp(shaped.glyphs, glyph_indices, glyph_count * sizeof(UINT16));
+    BOOL shape_ok = SUCCEEDED(DwShape(&in, &shaped));
+    BOOL reuse = shape_ok && shaped.glyph_count == glyph_count &&
+                 !memcmp(shaped.glyphs, glyph_indices, glyph_count * sizeof(UINT16));
     FLOAT scale = em_size / (FLOAT)DwOtUnitsPerEm(font);
     for (UINT32 i = 0; i < glyph_count; i++) {
-        INT32 adv = have ? shaped.advances[i] : DwOtAdvance(font, glyph_indices[i]);
+        INT32 adv = reuse ? shaped.advances[i] : DwOtAdvance(font, glyph_indices[i]);
         FLOAT w = (FLOAT)adv * scale;
         if (gdi && !natural && pixels_per_dip > 0) {
             FLOAT px = w * pixels_per_dip;
@@ -546,10 +547,10 @@ static HRESULT place(const WCHAR *text, UINT32 length, const UINT16 *glyph_indic
             w = px / pixels_per_dip;
         }
         advances[i] = w;
-        offsets[i].advanceOffset = have ? (FLOAT)shaped.offset_x[i] * scale : 0;
-        offsets[i].ascenderOffset = have ? (FLOAT)shaped.offset_y[i] * scale : 0;
+        offsets[i].advanceOffset = reuse ? (FLOAT)shaped.offset_x[i] * scale : 0;
+        offsets[i].ascenderOffset = reuse ? (FLOAT)shaped.offset_y[i] * scale : 0;
     }
-    if (have)
+    if (shape_ok)
         DwShapedFree(&shaped);
     DwFree(ranges);
     DwOtClose(font);

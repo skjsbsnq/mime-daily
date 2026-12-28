@@ -627,10 +627,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t count, co
         VkResult result = VK_SUCCESS;
         for (uint32_t s = 0; s < count && result == VK_SUCCESS; s++) {
             const VkSubmitInfo2 *si = &submits[s];
-            Wait waits[64], signals[64];
-            VkCommandBuffer cmds[256];
-            uint32_t nw = MIME_MIN(si->waitSemaphoreInfoCount, 64u), ns = MIME_MIN(si->signalSemaphoreInfoCount, 64u);
-            uint32_t nc = MIME_MIN(si->commandBufferInfoCount, 256u);
+            uint32_t nw = si->waitSemaphoreInfoCount, ns = si->signalSemaphoreInfoCount;
+            uint32_t nc = si->commandBufferInfoCount;
+            if ((size_t)si->waitSemaphoreInfoCount > SIZE_MAX / sizeof(Wait) ||
+                (size_t)si->signalSemaphoreInfoCount > SIZE_MAX / sizeof(Wait) ||
+                (size_t)si->commandBufferInfoCount > SIZE_MAX / sizeof(VkCommandBuffer)) {
+                result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
+            Wait *waits = nw ? malloc(sizeof(*waits) * nw) : nullptr;
+            Wait *signals = ns ? malloc(sizeof(*signals) * ns) : nullptr;
+            VkCommandBuffer *cmds = nc ? malloc(sizeof(*cmds) * nc) : nullptr;
+            if ((nw && !waits) || (ns && !signals) || (nc && !cmds)) {
+                free(waits);
+                free(signals);
+                free(cmds);
+                result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
             for (uint32_t i = 0; i < nw; i++)
                 waits[i] = (Wait){si->pWaitSemaphoreInfos[i].semaphore, si->pWaitSemaphoreInfos[i].value};
             for (uint32_t i = 0; i < ns; i++)
@@ -638,6 +652,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t count, co
             for (uint32_t i = 0; i < nc; i++)
                 cmds[i] = si->pCommandBufferInfos[i].commandBuffer;
             result = submit_one(q, nw, waits, nc, cmds, ns, signals, s + 1 == count ? fence : VK_NULL_HANDLE);
+            free(waits);
+            free(signals);
+            free(cmds);
         }
         if (!count && fence)
             result = submit_one(q, 0, nullptr, 0, nullptr, 0, nullptr, fence);
@@ -657,8 +674,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue q, uint32_t count, con
             const VkSubmitInfo *si = &submits[s];
             const VkTimelineSemaphoreSubmitInfo *values =
                 vkm_find(si->pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
-            Wait waits[64], signals[64];
-            uint32_t nw = MIME_MIN(si->waitSemaphoreCount, 64u), ns = MIME_MIN(si->signalSemaphoreCount, 64u);
+            uint32_t nw = si->waitSemaphoreCount, ns = si->signalSemaphoreCount;
+            if ((size_t)si->waitSemaphoreCount > SIZE_MAX / sizeof(Wait) ||
+                (size_t)si->signalSemaphoreCount > SIZE_MAX / sizeof(Wait)) {
+                result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
+            Wait *waits = nw ? malloc(sizeof(*waits) * nw) : nullptr;
+            Wait *signals = ns ? malloc(sizeof(*signals) * ns) : nullptr;
+            if ((nw && !waits) || (ns && !signals)) {
+                free(waits);
+                free(signals);
+                result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
             for (uint32_t i = 0; i < nw; i++)
                 waits[i] = (Wait){si->pWaitSemaphores[i],
                                   values && i < values->waitSemaphoreValueCount ? values->pWaitSemaphoreValues[i] : 0};
@@ -668,6 +697,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue q, uint32_t count, con
                                                                   : 0};
             result = submit_one(q, nw, waits, si->commandBufferCount, si->pCommandBuffers, ns, signals,
                                 s + 1 == count ? fence : VK_NULL_HANDLE);
+            free(waits);
+            free(signals);
         }
         if (!count && fence)
             result = submit_one(q, 0, nullptr, 0, nullptr, 0, nullptr, fence);

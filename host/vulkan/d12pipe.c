@@ -1606,9 +1606,11 @@ void mvk_d12pipe_touch(MvkConnection *c, uint64_t pipeline_id)
             pc->lto_head = e;
         pc->lto_tail = e;
         if (!pc->lto_thread_count) {
-            for (uint32_t i = 0; i < 2; i++)
-                if (pthread_create(&pc->lto_threads[i], nullptr, lto_worker_main, pc) == 0)
-                    pc->lto_thread_count++;
+            for (uint32_t i = 0; i < 2; i++) {
+                pthread_t thread;
+                if (pthread_create(&thread, nullptr, lto_worker_main, pc) == 0)
+                    pc->lto_threads[pc->lto_thread_count++] = thread;
+            }
         }
         pthread_cond_signal(&pc->hot_work_cond);
     }

@@ -523,6 +523,13 @@ HRESULT D12CreateCommandSignature(D12Device *device, const D3D12_COMMAND_SIGNATU
         root->iface.lpVtbl->AddRef(&root->iface);
     /* a lone dispatch maps to Vulkan directly except for its count, which needs generated commands. */
     signature->layout = command_layout(device, desc, root, &signature->stages);
+    if (desc->NumArgumentDescs > 1 && !signature->layout) {
+        if (root)
+            root->iface.lpVtbl->Release(&root->iface);
+        HeapFree(GetProcessHeap(), 0, signature->args);
+        HeapFree(GetProcessHeap(), 0, signature);
+        return E_NOTIMPL;
+    }
     signature->child.refs = 1;
     D12ChildInit(&signature->child, device);
     *out = signature;

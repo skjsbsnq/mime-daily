@@ -3395,6 +3395,10 @@ static void STDMETHODCALLTYPE list_execute_indirect(ID3D12GraphicsCommandList10 
         generated_commands(list, signature, args, arguments_offset, max_count, counts, count_offset);
         return;
     }
+    if (counts && last->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
+        D12Log("d3d12: counted dispatch requires generated commands");
+        return;
+    }
     if (signature->arg_count != 1) {
         D12Log("d3d12: command signatures changing state per command are not supported without generated commands");
         return;

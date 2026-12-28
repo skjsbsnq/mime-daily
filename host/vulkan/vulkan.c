@@ -2716,6 +2716,7 @@ typedef struct MvkRecord {
     size_t stream_cap;
     size_t size;
     volatile int done;
+    VkResult result;
 } MvkRecord;
 
 #define RECORD_ASIDE_MIN 4096u
@@ -2726,6 +2727,8 @@ static pthread_mutex_t g_record_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_record_work = PTHREAD_COND_INITIALIZER;
 static MvkRecord *g_record_first, *g_record_last;
 static uint32_t g_recorders;
+#define RECORDERS_MAX 8
+static uint8_t *g_recorder_arenas[RECORDERS_MAX];
 
 static void record_recycle(MvkConnection *c, MvkRecord *r)
 {
@@ -2742,6 +2745,20 @@ static void record_recycle(MvkConnection *c, MvkRecord *r)
     }
     free(r->stream);
     free(r);
+}
+
+static void record_failed(MvkConnection *c, VkCommandBuffer buffer, VkCommandPool pool, VkResult result)
+{
+    MvkRecord *r = calloc(1, sizeof(*r));
+    if (!r)
+        return;
+    r->conn = c;
+    r->buffer = buffer;
+    r->pool = pool;
+    r->done = 1;
+    r->result = result;
+    r->next = c->records;
+    c->records = r;
 }
 
 static void record_free_pool(MvkConnection *c)
@@ -2767,18 +2784,21 @@ static void trim_arena_tail(uint8_t *arena, size_t used)
         madvise((void *)start, end - start, MADV_DONTNEED);
 }
 
-static size_t record_stream(MvkConnection *c, VkCommandBuffer buffer, const VkCommandBufferBeginInfo *info,
-                            const uint8_t *stream, size_t size, uint8_t *arena, size_t arena_size)
+static VkResult record_stream(MvkConnection *c, VkCommandBuffer buffer, const VkCommandBufferBeginInfo *info,
+                              const uint8_t *stream, size_t size, uint8_t *arena, size_t arena_size,
+                              size_t *used_out)
 {
     MvkCall outer = {.conn = c, .fn = &c->fn};
     outer.header.reply = MVK_NO_REPLY;
     outer.in = (MvkDecoder){nullptr, nullptr, nullptr, 0, c, arena, 0, arena_size};
-    c->fn.vkBeginCommandBuffer(buffer, info);
-    run_stream(&outer, buffer, stream, size);
-    VkResult result = c->fn.vkEndCommandBuffer(buffer);
+    VkResult result = c->fn.vkBeginCommandBuffer(buffer, info);
     if (result != VK_SUCCESS)
-        mime_warn("vulkan: vkEndCommandBuffer failed: %d", result);
-    return outer.in.arena_used;
+        return result;
+    run_stream(&outer, buffer, stream, size);
+    result = c->fn.vkEndCommandBuffer(buffer);
+    if (used_out)
+        *used_out = outer.in.arena_used;
+    return result;
 }
 
 static void wait_record(MvkConnection *c, MvkRecord *r)
@@ -2802,10 +2822,9 @@ static void wait_record(MvkConnection *c, MvkRecord *r)
 
 static void *recorder_main(void *arg)
 {
-    (void)arg;
+    uint8_t *arena = arg;
     mime_set_thread_name("mime-vk-record");
     t_recorder = true;
-    uint8_t *arena = malloc(ARENA_SIZE);
     for (;;) {
         pthread_mutex_lock(&g_record_lock);
         while (!g_record_first)
@@ -2818,10 +2837,14 @@ static void *recorder_main(void *arg)
         MvkConnection *c = r->conn;
         if (r->after)
             wait_record(c, r->after);
-        if (arena) {
-            size_t used = record_stream(c, r->buffer, &r->info, r->stream, r->size, arena, ARENA_SIZE);
+        if (r->after && r->after->result != VK_SUCCESS)
+            r->result = r->after->result;
+        else if (arena) {
+            size_t used = 0;
+            r->result = record_stream(c, r->buffer, &r->info, r->stream, r->size, arena, ARENA_SIZE, &used);
             trim_arena_tail(arena, used);
-        }
+        } else
+            r->result = VK_ERROR_OUT_OF_HOST_MEMORY;
         pthread_mutex_lock(&c->record_lock);
         __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
         __atomic_sub_fetch(&c->records_pending, 1, __ATOMIC_RELEASE);
@@ -2837,12 +2860,41 @@ static void record_push(MvkRecord *r)
     pthread_mutex_lock(&g_record_lock);
     if (!g_recorders) {
         long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        g_recorders = cpus > 4 ? (uint32_t)(cpus / 2 < 8 ? cpus / 2 : 8) : 2;
-        for (uint32_t i = 0; i < g_recorders; i++) {
+        uint32_t wanted = cpus > 4 ? (uint32_t)(cpus / 2 < RECORDERS_MAX ? cpus / 2 : RECORDERS_MAX) : 2;
+        for (uint32_t i = 0; i < wanted; i++) {
+            g_recorder_arenas[i] = malloc(ARENA_SIZE);
+            if (!g_recorder_arenas[i])
+                break;
             pthread_t thread;
-            pthread_create(&thread, nullptr, recorder_main, nullptr);
+            if (pthread_create(&thread, nullptr, recorder_main, g_recorder_arenas[i])) {
+                free(g_recorder_arenas[i]);
+                g_recorder_arenas[i] = nullptr;
+                continue;
+            }
             pthread_detach(thread);
+            g_recorders++;
         }
+    }
+    if (!g_recorders) {
+        pthread_mutex_unlock(&g_record_lock);
+        uint8_t *arena = malloc(ARENA_SIZE);
+        size_t used = 0;
+        if (r->after)
+            wait_record(r->conn, r->after);
+        if (r->after && r->after->result != VK_SUCCESS)
+            r->result = r->after->result;
+        else
+            r->result = arena ? record_stream(r->conn, r->buffer, &r->info, r->stream, r->size, arena, ARENA_SIZE,
+                                              &used)
+                              : VK_ERROR_OUT_OF_HOST_MEMORY;
+        free(arena);
+        pthread_mutex_lock(&r->conn->record_lock);
+        __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&r->conn->records_pending, 1, __ATOMIC_RELEASE);
+        if (r->conn->record_waiters)
+            pthread_cond_broadcast(&r->conn->record_done);
+        pthread_mutex_unlock(&r->conn->record_lock);
+        return;
     }
     r->queued = nullptr;
     if (g_record_last)
@@ -3010,13 +3062,20 @@ static void record(MvkCall *call)
             outer.in = (MvkDecoder){nullptr, nullptr, nullptr, 0, c, d->arena + d->arena_used, 0,
                                     d->arena_size - d->arena_used};
             MvkStreamState st = {};
-            c->fn.vkBeginCommandBuffer(buffer, &info);
+            VkResult begin = c->fn.vkBeginCommandBuffer(buffer, &info);
+            if (begin != VK_SUCCESS) {
+                mvk_check(call, begin, "vkBeginCommandBuffer");
+                record_failed(c, buffer, pool, begin);
+                return;
+            }
             for (uint32_t i = 0; i < nchunks && !st.failed; i++)
                 if (lens[i])
                     run_stream_part(&outer, buffer, ptrs[i], lens[i], &st);
             VkResult result = c->fn.vkEndCommandBuffer(buffer);
-            if (result != VK_SUCCESS)
-                mime_warn("vulkan: vkEndCommandBuffer failed: %d", result);
+            if (result != VK_SUCCESS) {
+                mvk_check(call, result, "vkEndCommandBuffer");
+                record_failed(c, buffer, pool, result);
+            }
             return;
         }
     }
@@ -3082,7 +3141,17 @@ static void record(MvkCall *call)
             wait_record(c, last);
         if (has_exec)
             drain_records(c);
-        d->arena_used += record_stream(c, buffer, &info, stream, at, d->arena + d->arena_used, d->arena_size - d->arena_used);
+        size_t used = 0;
+        VkResult result = record_stream(c, buffer, &info, stream, at, d->arena + d->arena_used,
+                                        d->arena_size - d->arena_used, &used);
+        if (result != VK_SUCCESS) {
+            mvk_check(call, result, result == VK_ERROR_OUT_OF_HOST_MEMORY ? "vkBeginCommandBuffer" : "vkEndCommandBuffer");
+            if (rec)
+                record_recycle(c, rec);
+            record_failed(c, buffer, pool, result);
+            return;
+        }
+        d->arena_used += used;
         if (rec)
             record_recycle(c, rec);
         return;
@@ -3096,6 +3165,7 @@ static void record(MvkCall *call)
     rec->info.pNext = nullptr;
     rec->size = at;
     rec->done = 0;
+    rec->result = VK_SUCCESS;
     rec->next = c->records;
     c->records = rec;
     pthread_mutex_lock(&c->record_lock);
@@ -3235,6 +3305,7 @@ static void queue_submit(MvkCall *call)
     VkResult result = VK_ERROR_DEVICE_LOST;
     if (!d->error && queue) {
         MvkConnection *c = call->conn;
+        result = VK_SUCCESS;
         /* wait only for background recordings of command buffers actually referenced in this submission. */
         if (c->records) {
             for (uint32_t i = 0; i < count; i++) {
@@ -3244,6 +3315,8 @@ static void queue_submit(MvkCall *call)
                         if (r->buffer == cb) {
                             if (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
                                 wait_record(c, r);
+                            if (r->result != VK_SUCCESS)
+                                result = r->result;
                             break;
                         }
                     }
@@ -3253,11 +3326,14 @@ static void queue_submit(MvkCall *call)
                 drain_records(c);
         }
         uint64_t lock_begin = call->conn->profile ? mime_now_ns() : 0;
-        MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
-        uint64_t driver_begin = call->conn->profile ? mime_now_ns() : 0;
-        result = call->fn->vkQueueSubmit(queue, count, submits, fence);
-        uint64_t driver_end = call->conn->profile ? mime_now_ns() : 0;
-        MvkQueueLeave(&guard);
+        uint64_t driver_begin = lock_begin, driver_end = lock_begin;
+        if (result == VK_SUCCESS) {
+            MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
+            driver_begin = call->conn->profile ? mime_now_ns() : 0;
+            result = call->fn->vkQueueSubmit(queue, count, submits, fence);
+            driver_end = call->conn->profile ? mime_now_ns() : 0;
+            MvkQueueLeave(&guard);
+        }
         MhpAdd(call->conn->profile, "queue_submit_lock", driver_begin - lock_begin);
         MhpAdd(call->conn->profile, "queue_submit_driver", driver_end - driver_begin);
         MhpCount(call->conn->profile, "queue_submit_batches", count);
@@ -3331,6 +3407,7 @@ static void queue_submit2(MvkCall *call)
     VkFence fence = (VkFence)mvk_get_handle(d, 0);
     VkResult result = VK_ERROR_DEVICE_LOST;
     if (!d->error && queue && call->fn->vkQueueSubmit2) {
+        result = VK_SUCCESS;
         /* wait only for background recordings of command buffers actually referenced in this submission. */
         if (c->records) {
             for (uint32_t i = 0; i < count; i++) {
@@ -3340,6 +3417,8 @@ static void queue_submit2(MvkCall *call)
                         if (r->buffer == cb) {
                             if (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
                                 wait_record(c, r);
+                            if (r->result != VK_SUCCESS)
+                                result = r->result;
                             break;
                         }
                     }
@@ -3349,11 +3428,14 @@ static void queue_submit2(MvkCall *call)
                 drain_records(c);
         }
         uint64_t lock_begin = call->conn->profile ? mime_now_ns() : 0;
-        MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
-        uint64_t driver_begin = call->conn->profile ? mime_now_ns() : 0;
-        result = call->fn->vkQueueSubmit2(queue, count, submits, fence);
-        uint64_t driver_end = call->conn->profile ? mime_now_ns() : 0;
-        MvkQueueLeave(&guard);
+        uint64_t driver_begin = lock_begin, driver_end = lock_begin;
+        if (result == VK_SUCCESS) {
+            MvkQueueGuard guard = MvkQueueEnter(call->conn, queue);
+            driver_begin = call->conn->profile ? mime_now_ns() : 0;
+            result = call->fn->vkQueueSubmit2(queue, count, submits, fence);
+            driver_end = call->conn->profile ? mime_now_ns() : 0;
+            MvkQueueLeave(&guard);
+        }
         MhpAdd(call->conn->profile, "queue_submit2_lock", driver_begin - lock_begin);
         MhpAdd(call->conn->profile, "queue_submit2_driver", driver_end - driver_begin);
         MhpCount(call->conn->profile, "queue_submit2_batches", count);

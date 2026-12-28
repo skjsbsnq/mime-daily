@@ -494,23 +494,19 @@ static HRESULT STDMETHODCALLTYPE vis_add_visual(void *This, IDCompositionVisual 
     }
     DcDeviceLock(v->base.device);
     HRESULT hr = S_OK;
-    if (is_within(child, v) || ref == child || (ref && child_index(v, ref) == ~0u)) {
+    DcVisual *old_parent = child->parent;
+    UINT old = old_parent ? child_index(old_parent, child) : ~0u;
+    if (is_within(child, v) || ref == child || (ref && child_index(v, ref) == ~0u) || (old_parent && old == ~0u)) {
         hr = E_INVALIDARG;
     } else {
-        DcObjectAddRef(&child->base);
-        if (child->parent) {
-            UINT old = child_index(child->parent, child);
-            if (old != ~0u)
-                remove_child(child->parent, old);
-        }
         DcVisualState *s = &v->pending;
-        /* without a reference the visual goes past an end of the list: above nothing is the bottom, below nothing the top. */
-        UINT at = above ? 0 : s->child_count;
-        if (ref)
-            at = child_index(v, ref) + (above ? 1 : 0);
-        if (s->child_count == s->child_capacity) {
+        /* reserve before detaching. a reorder reuses the child's existing slot. */
+        if (old_parent != v && s->child_count == s->child_capacity) {
             UINT capacity = s->child_capacity ? s->child_capacity * 2 : 4;
-            DcVisual **grown = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*grown));
+            SIZE_T bytes;
+            DcVisual **grown = nullptr;
+            if (capacity > s->child_capacity && !__builtin_mul_overflow(capacity, sizeof(*grown), &bytes))
+                grown = HeapAlloc(GetProcessHeap(), 0, bytes);
             if (!grown) {
                 hr = E_OUTOFMEMORY;
             } else {
@@ -523,13 +519,21 @@ static HRESULT STDMETHODCALLTYPE vis_add_visual(void *This, IDCompositionVisual 
             }
         }
         if (SUCCEEDED(hr)) {
+            DcObjectAddRef(&child->base);
+            if (old_parent) {
+                remove_child(old_parent, old);
+                if (old_parent != v)
+                    DcObjectDirty(&old_parent->base);
+            }
+            /* without a reference, above nothing is the bottom, below nothing the top. */
+            UINT at = above ? 0 : s->child_count;
+            if (ref)
+                at = child_index(v, ref) + (above ? 1 : 0);
             memmove(&s->children[at + 1], &s->children[at], (s->child_count - at) * sizeof(*s->children));
             s->children[at] = child;
             s->child_count++;
             child->parent = v;
             DcObjectDirty(&v->base);
-        } else {
-            DcObjectRelease(&child->base);
         }
     }
     DcDeviceUnlock(v->base.device);

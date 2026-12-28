@@ -1236,11 +1236,12 @@ static HRESULT STDMETHODCALLTYPE device_set_light(IDirect3DDevice9Ex *iface, DWO
     D9Device *d = impl(iface);
     if (!light || light->Type < D3DLIGHT_POINT || light->Type > D3DLIGHT_DIRECTIONAL)
         return D3DERR_INVALIDCALL;
+    D9Lock(d);
     if (d->recording) {
         D9RecordLight(d->recording, index, light);
+        D9Unlock(d);
         return D3D_OK;
     }
-    D9Lock(d);
     D9Light *l = light_slot(d, index, TRUE);
     if (l)
         l->light = *light;
@@ -1263,11 +1264,12 @@ static HRESULT STDMETHODCALLTYPE device_get_light(IDirect3DDevice9Ex *iface, DWO
 static HRESULT STDMETHODCALLTYPE device_light_enable(IDirect3DDevice9Ex *iface, DWORD index, BOOL enable)
 {
     D9Device *d = impl(iface);
+    D9Lock(d);
     if (d->recording) {
         D9RecordLightEnable(d->recording, index, !!enable);
+        D9Unlock(d);
         return D3D_OK;
     }
-    D9Lock(d);
     D9Light *l = light_slot(d, index, TRUE);
     if (l)
         l->enabled = !!enable;

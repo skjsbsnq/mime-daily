@@ -852,10 +852,49 @@ static void run_signal(D12Queue *queue, D12Fence *fence, UINT64 value)
         flush_pending(queue, nullptr, 0, FALSE);
         return;
     }
+    UINT64 prior = fence->gpu_queued;
+    UINT64 completed = __atomic_load_n(&fence->completed, __ATOMIC_ACQUIRE);
+    BOOL cross_queue = fence->last_signal_queue && fence->last_signal_queue != queue->queue && prior > completed;
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, fence->semaphore, value,
                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    if (flush_pending(queue, &signal, 1, FALSE))
+    BOOL accepted;
+    if (cross_queue) {
+        BOOL already_waited = FALSE;
+        for (UINT i = 0; i < queue->pending_wait_count; i++)
+            if (queue->pending_waits[i].semaphore == fence->semaphore && queue->pending_waits[i].value >= prior) {
+                already_waited = TRUE;
+                break;
+            }
+        if (!already_waited) {
+            if (queue->pending_wait_count == RTL_NUMBER_OF(queue->pending_waits) &&
+                !flush_pending(queue, nullptr, 0, FALSE))
+                return;
+            VkSemaphoreSubmitInfo waits[RTL_NUMBER_OF(queue->pending_waits) + 1];
+            UINT wait_count = queue->pending_wait_count;
+            if (wait_count)
+                memcpy(waits, queue->pending_waits, wait_count * sizeof(*waits));
+            waits[wait_count++] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                                          fence->semaphore, prior,
+                                                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+            accepted = submit(queue, queue->pending_cmds, queue->pending_cmd_count, waits, wait_count, &signal, 1,
+                              FALSE, FALSE, TRUE, nullptr);
+        } else {
+            accepted = submit(queue, queue->pending_cmds, queue->pending_cmd_count, queue->pending_waits,
+                              queue->pending_wait_count, &signal, 1, FALSE, FALSE, TRUE, nullptr);
+        }
+        queue->pending_wait_count = 0;
+        queue->pending_cmd_count = 0;
+    } else {
+        accepted = submit(queue, queue->pending_cmds, queue->pending_cmd_count, queue->pending_waits,
+                          queue->pending_wait_count, &signal, 1, FALSE, FALSE, TRUE, nullptr);
+        queue->pending_wait_count = 0;
+        queue->pending_cmd_count = 0;
+    }
+    if (accepted) {
         fence->queued = value;
+        fence->gpu_queued = value;
+        fence->last_signal_queue = queue->queue;
+    }
 }
 
 static void run_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, const VkCommandBuffer *buffers,
@@ -1113,11 +1152,19 @@ static void STDMETHODCALLTYPE queue_execute_command_lists(ID3D12CommandQueue *if
                                                           ID3D12CommandList *const *lists)
 {
     D12Queue *queue = queue_impl(iface);
+    if ((SIZE_T)count > (SIZE_T)-1 - 1 ||
+        (SIZE_T)count + 1 > (SIZE_T)-1 / sizeof(VkCommandBuffer)) {
+        D12DeviceFail(queue->child.device, E_OUTOFMEMORY);
+        return;
+    }
+    SIZE_T allocation_count = (SIZE_T)count + 1;
     VkCommandBuffer local[64];
     VkCommandBuffer *buffers =
-        count < RTL_NUMBER_OF(local) ? local : HeapAlloc(GetProcessHeap(), 0, (count + 1) * sizeof(*buffers));
-    if (!buffers)
+        count < RTL_NUMBER_OF(local) ? local : HeapAlloc(GetProcessHeap(), 0, allocation_count * sizeof(*buffers));
+    if (!buffers) {
+        D12DeviceFail(queue->child.device, E_OUTOFMEMORY);
         return;
+    }
     UINT n = 0;
     BOOL need_before = __atomic_exchange_n(&queue->need_boundary, FALSE, __ATOMIC_ACQ_REL);
     if (need_before)

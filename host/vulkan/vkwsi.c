@@ -101,6 +101,7 @@ typedef struct Swapchain {
     bool d3d11_fifo; /* marked by the windowed DX11 swapchain path, not inferred from FIFO alone. */
     bool image_semaphore; /* DX11 owns its wait semaphore per virtual image */
     uint32_t shown_refs[MAX_IMAGES]; /* pending capture/reshow reads of direct images */
+    bool reshow_closed; /* destroy has closed admission of new reshow jobs */
     bool guest_rendered; /* D3D renders into these images, which stay in GENERAL for read-only presentation. */
     bool d3d12;
     uint32_t space;
@@ -3937,7 +3938,7 @@ static void presenter_try_reshow(Presenter *p)
     pthread_mutex_unlock(&g_presenters_lock);
 
     pthread_mutex_lock(&w->lock);
-    if (w->stop) {
+    if (w->stop || job->s->reshow_closed) {
         pthread_mutex_unlock(&w->lock);
         pthread_mutex_lock(&p->lock);
         p->reshow_queued = false;
@@ -3979,6 +3980,7 @@ static void present_reshow(MvkConnection *c, PresentJob *job)
     }
     Swapchain *s = p->shown_from;
     uint32_t index = p->shown_index;
+    uint32_t source = p->source;
     MimeRect last_client = p->last_client;
     pthread_mutex_unlock(&p->lock);
     pthread_mutex_unlock(&g_presenters_lock);
@@ -3997,7 +3999,8 @@ static void present_reshow(MvkConnection *c, PresentJob *job)
         height = t.client.bottom - t.client.top;
     }
     MimeRect image = {t.client.left, t.client.top, t.client.left + width, t.client.top + height};
-    if (mime_ui_vk_frame(t.window, p->source, &place, image, &frame)) {
+    bool opaque = false;
+    if (mime_ui_vk_frame(t.window, source, &place, image, &frame)) {
         if (!frame.subsurface)
             refresh_shadow(p, &frame);
         bool shown = false;
@@ -4013,10 +4016,11 @@ static void present_reshow(MvkConnection *c, PresentJob *job)
                             s->compositor ? &result : nullptr);
             if (s->compositor)
                 shown = shown && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
+            opaque = full_opaque_frame(s, &frame);
         }
         pthread_mutex_unlock(&p->lock);
         if (frame.subsurface)
-            mime_ui_vk_shown(t.window, p->source, frame.serial, shown, full_opaque_frame(s, &frame));
+            mime_ui_vk_shown(t.window, source, frame.serial, shown, opaque);
     }
     presenter_put(c, p);
 }
@@ -4225,9 +4229,13 @@ void mvk_wsi_present(MvkCall *call, uint32_t d12_slot)
     VkQueue queue = (VkQueue)(uintptr_t)mvk_get_handle(d, 1);
     Waits waits = {};
     uint32_t wait_count = mvk_get_u32(d);
+    if (wait_count > MIME_ARRAY_COUNT(waits.semaphores) - 1) {
+        result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        goto reply;
+    }
     for (uint32_t i = 0; i < wait_count; i++) {
         VkSemaphore sem = (VkSemaphore)mvk_get_handle(d, 0);
-        if (sem && waits.count < 31) {
+        if (sem) {
             waits.semaphores[waits.count] = sem;
             waits.stages[waits.count++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         }
@@ -4577,6 +4585,12 @@ static void forget_shown(MvkConnection *c, Swapchain *s)
 
 static void free_swapchain(MvkConnection *c, Swapchain *s)
 {
+    MvkWsi *w = c->wsi;
+    if (w) {
+        pthread_mutex_lock(&w->lock);
+        s->reshow_closed = true;
+        pthread_mutex_unlock(&w->lock);
+    }
     mvk_wsi_drain(c);
     MvkDeviceGuard guard = MvkDeviceEnter(c);
     c->fn.vkDeviceWaitIdle(c->device);

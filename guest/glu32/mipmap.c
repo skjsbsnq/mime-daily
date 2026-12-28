@@ -30,6 +30,24 @@ static int type_size(GLenum type)
     return 0;
 }
 
+static BOOL image_extent(int width, int height, int components, SIZE_T element_size, SIZE_T *bytes)
+{
+    SIZE_T count;
+    if (width < 1 || height < 1 || components < 1)
+        return FALSE;
+    count = (SIZE_T)width;
+    if ((SIZE_T)height > SIZE_MAX / count)
+        return FALSE;
+    count *= (SIZE_T)height;
+    if ((SIZE_T)components > SIZE_MAX / count)
+        return FALSE;
+    count *= (SIZE_T)components;
+    if (element_size > SIZE_MAX / count)
+        return FALSE;
+    *bytes = count * element_size;
+    return TRUE;
+}
+
 static int format_components(GLenum format)
 {
     switch (format) {
@@ -152,12 +170,14 @@ static BOOL load_image(const PIXEL_STORE *store, int width, int height, GLenum f
                        const void *pixels, IMAGE *image)
 {
     int components, pixel_size = GluPixelSize(format, type, &components);
-    SIZE_T stride = row_stride(store, width, pixel_size);
+    SIZE_T stride = row_stride(store, width, pixel_size), bytes;
     int size = type_size(type);
+    if (!pixel_size || !size || !image_extent(width, height, components, sizeof(double), &bytes))
+        return FALSE;
     image->Width = width;
     image->Height = height;
     image->Components = components;
-    image->Data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)width * height * components * sizeof(double));
+    image->Data = HeapAlloc(GetProcessHeap(), 0, bytes);
     if (!image->Data)
         return FALSE;
     const BYTE *base = (const BYTE *)pixels + store->SkipRows * stride + store->SkipPixels * (SIZE_T)pixel_size;
@@ -175,10 +195,13 @@ static BOOL resample_axis(const IMAGE *source, int length, BOOL horizontal, IMAG
     int old = horizontal ? source->Width : source->Height;
     int width = horizontal ? length : source->Width, height = horizontal ? source->Height : length;
     int components = source->Components;
+    SIZE_T bytes;
+    if (!image_extent(width, height, components, sizeof(double), &bytes))
+        return FALSE;
     result->Width = width;
     result->Height = height;
     result->Components = components;
-    result->Data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)width * height * components * sizeof(double));
+    result->Data = HeapAlloc(GetProcessHeap(), 0, bytes);
     if (!result->Data)
         return FALSE;
     int other = horizontal ? height : width;
@@ -303,10 +326,13 @@ static int nearest_power_of_two(int value)
 static void *store_levels(const IMAGE *image, GLenum type)
 {
     int size = type_size(type), components = image->Components;
-    BYTE *bytes = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)image->Width * image->Height * components * size);
+    SIZE_T bytes_size;
+    if (!size || !image_extent(image->Width, image->Height, components, (SIZE_T)size, &bytes_size))
+        return nullptr;
+    BYTE *bytes = HeapAlloc(GetProcessHeap(), 0, bytes_size);
     if (!bytes)
         return nullptr;
-    for (SIZE_T i = 0; i < (SIZE_T)image->Width * image->Height * components; i++)
+    for (SIZE_T i = 0, count = bytes_size / (SIZE_T)size; i < count; i++)
         write_sample(bytes + i * size, type, FALSE, image->Data[i]);
     return bytes;
 }

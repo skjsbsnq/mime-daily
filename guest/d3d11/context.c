@@ -751,6 +751,7 @@ void D3dContextMarkTransfer(D3dContext *c, D3dResource *src, D3dResource *dst, U
 }
 
 static void end_stream_output(D3dContext *c, VkCommandBuffer cmd);
+static VkPipelineStageFlags2 view_stages(const D3dContext *c);
 
 static void end_rendering(D3dContext *c)
 {
@@ -780,7 +781,7 @@ static void end_rendering(D3dContext *c)
         if (c->rp_wrote_uav)
             for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
                 if (c->om_uav[i])
-                    mark_write(c, c->om_uav[i]->resource, ~0u, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    mark_write(c, c->om_uav[i]->resource, ~0u, view_stages(c),
                                VK_ACCESS_2_SHADER_WRITE_BIT);
         if (c->rp_wrote_so)
             for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++)
@@ -1263,8 +1264,10 @@ static void set_shader(D3dContext *c, D3dStage stage, void *iface)
     D3dShader *shader = D3dShaderFrom(iface, stage);
     if (c->stages[stage].shader == shader)
         return;
-    /* End XFB with its original shader. A new pixel shader can start using previously idle UAVs. */
-    if ((stage == D3D_GS && c->xfb_active) || (stage == D3D_PS && shader && shader->info.uav_mask))
+    /* End XFB with its original shader. A new graphics shader can change UAV stages. */
+    if ((stage == D3D_GS && c->xfb_active) ||
+        (stage <= D3D_PS && ((shader && shader->info.uav_mask) ||
+                             (c->stages[stage].shader && c->stages[stage].shader->info.uav_mask))))
         end_rendering(c);
     ref_D3dShader(c, &c->stages[stage].shader, shader);
     UINT bit = 1u << stage;
@@ -1694,7 +1697,8 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
     for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
         if (c->om_uav[i] && c->om_uav[i]->resource == r) {
             ref_view(c, &c->om_uav[i], nullptr);
-            c->stages[D3D_PS].table_valid = FALSE;
+            for (UINT stage = D3D_VS; stage <= D3D_PS; stage++)
+                c->stages[stage].table_valid = FALSE;
             outputs = TRUE;
         }
         for (UINT stage = 0; stage < D3D_STAGES; stage++)
@@ -1750,7 +1754,8 @@ static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAc
     c->om_uav_start = start;
     if (same)
         return;
-    c->stages[D3D_PS].table_valid = FALSE;
+    for (UINT stage = D3D_VS; stage <= D3D_PS; stage++)
+        c->stages[stage].table_valid = FALSE;
     c->targets_dirty = TRUE;
     c->outputs_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
@@ -2360,8 +2365,6 @@ static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, D3dResource *
         return v->heap_kind == kind ? v->heap_index : 0;
     }
     D3dView *const *uavs = stage == D3D_CS ? s->uav : c->om_uav;
-    if (stage != D3D_CS && stage != D3D_PS)
-        return 0;
     BOOL counter = entry >= DXBC_TABLE_UAV_COUNTER;
     UINT i = counter ? entry - DXBC_TABLE_UAV_COUNTER : entry - DXBC_TABLE_UAV;
     D3dView *v = uavs[i];
@@ -2865,10 +2868,20 @@ static UINT input_primitive(D3dContext *c)
     return 3;
 }
 
+static VkPipelineStageFlags2 view_stages(const D3dContext *c)
+{
+    VkPipelineStageFlags2 stages = 0;
+    for (UINT stage = D3D_VS; stage <= D3D_PS; stage++) {
+        const D3dShader *shader = c->stages[stage].shader;
+        if (shader && shader->info.uav_mask)
+            stages |= STAGE_VK[stage];
+    }
+    return stages;
+}
+
 static BOOL writes_views(D3dContext *c)
 {
-    D3dShader *ps = c->stages[D3D_PS].shader;
-    return ps && ps->info.uav_mask;
+    return view_stages(c) != 0;
 }
 
 /* checks hazards on a stage's bound shader inputs against prior writes. */
@@ -2904,8 +2917,6 @@ static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav,
                 check_read_hazard(c, v->resource, st, src_s, src_a, dst_s);
         } else if (include_uav) {
             D3dView *const *uavs = stage == D3D_CS ? s->uav : c->om_uav;
-            if (stage != D3D_CS && stage != D3D_PS)
-                continue;
             UINT i = entry >= DXBC_TABLE_UAV_COUNTER ? entry - DXBC_TABLE_UAV_COUNTER : entry - DXBC_TABLE_UAV;
             D3dView *v = uavs[i];
             if (v) {
@@ -2968,12 +2979,13 @@ static inline __attribute__((always_inline)) BOOL prepare_draw_core(D3dContext *
         if (indirect)
             check_read_hazard(c, indirect, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, &src_s, &src_a, &dst_s);
         for (UINT st = D3D_VS; st <= D3D_PS; st++)
-            check_stage_hazards(c, st, !c->rendering && st == D3D_PS, &src_s, &src_a, &dst_s);
+            check_stage_hazards(c, st, !c->rendering, &src_s, &src_a, &dst_s);
         if (src_s && c->rendering) {
             /* Closing the pass publishes new attachment, UAV and stream-output writes. */
             end_rendering(c);
             if (writes_views(c))
-                check_stage_hazards(c, D3D_PS, TRUE, &src_s, &src_a, &dst_s);
+                for (UINT st = D3D_VS; st <= D3D_PS; st++)
+                    check_stage_hazards(c, st, TRUE, &src_s, &src_a, &dst_s);
         }
         if (!c->rendering) {
             for (UINT i = 0; i < c->rtv_count; i++)

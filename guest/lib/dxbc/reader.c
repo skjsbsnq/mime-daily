@@ -186,6 +186,8 @@ int dxbc_read(DxbcReader *r, DxbcInstruction *ins)
         if (r->at + 1 >= r->count)
             return -1;
         length = start[1];
+        if (length < 2)
+            return -1;
     }
     if (!length || length > r->count - r->at)
         return -1;

@@ -43,17 +43,31 @@ void DdClipKill(DDCLIP *c)
     c->dd = nullptr;
 }
 
+static BOOL region_extent(DWORD count, SIZE_T *size)
+{
+    const SIZE_T header = sizeof(RGNDATAHEADER), rect = sizeof(RECT);
+    if (count > (~(DWORD)0 - (DWORD)header) / (DWORD)rect ||
+        (SIZE_T)count > (SIZE_MAX - header) / rect)
+        return FALSE;
+    *size = header + (SIZE_T)count * rect;
+    return TRUE;
+}
+
 static RGNDATA *make_region(const RECT *rects, DWORD count)
 {
-    RGNDATA *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(RGNDATAHEADER) + count * sizeof(RECT));
+    SIZE_T size;
+    if (!region_extent(count, &size))
+        return nullptr;
+    RGNDATA *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
     if (!r)
         return nullptr;
     r->rdh.dwSize = sizeof(RGNDATAHEADER);
     r->rdh.iType = RDH_RECTANGLES;
     r->rdh.nCount = count;
-    r->rdh.nRgnSize = count * sizeof(RECT);
+    r->rdh.nRgnSize = (DWORD)(size - sizeof(RGNDATAHEADER));
     SetRectEmpty(&r->rdh.rcBound);
-    memcpy(r->Buffer, rects, count * sizeof(RECT));
+    if (count)
+        memcpy(r->Buffer, rects, size - sizeof(RGNDATAHEADER));
     for (DWORD i = 0; i < count; i++)
         UnionRect(&r->rdh.rcBound, &r->rdh.rcBound, &rects[i]);
     return r;
@@ -77,8 +91,11 @@ static void clip_to(RGNDATA *r, const RECT *bounds)
     if (IntersectRect(&inside, &r->rdh.rcBound, bounds) && EqualRect(&inside, &r->rdh.rcBound))
         return;
     RECT *rects = (RECT *)r->Buffer;
+    DWORD count = r->rdh.nRgnSize / sizeof(RECT);
+    if (count > r->rdh.nCount)
+        count = r->rdh.nCount;
     DWORD n = 0;
-    for (DWORD i = 0; i < r->rdh.nCount; i++)
+    for (DWORD i = 0; i < count; i++)
         if (IntersectRect(&rects[n], &rects[i], bounds))
             n++;
     r->rdh.nCount = n;
@@ -93,7 +110,9 @@ RGNDATA *DdClipRegion(DDCLIP *c, const RECT *bounds)
             return make_region(nullptr, 0);
         r = make_region(&rect, 1);
     } else if (c->list) {
-        DWORD size = sizeof(RGNDATAHEADER) + c->list->rdh.nCount * sizeof(RECT);
+        SIZE_T size;
+        if (!region_extent(c->list->rdh.nCount, &size))
+            return nullptr;
         r = HeapAlloc(GetProcessHeap(), 0, size);
         if (r)
             memcpy(r, c->list, size);
@@ -175,18 +194,20 @@ static HRESULT STDMETHODCALLTYPE clipper_get_clip_list(IDirectDrawClipper *This,
         return hr;
     if (!size)
         return DdLeave(DDERR_INVALIDPARAMS);
-    if (data)
-        data->rdh.nCount = 0;
     if (!c->window && !c->list)
         return DdLeave(DDERR_NOCLIPLIST);
     RGNDATA *r = DdClipRegion(c, nullptr);
     if (!r)
         return DdLeave(DDERR_GENERIC);
-    DWORD needed = sizeof(RGNDATAHEADER) + r->rdh.nCount * sizeof(RECT);
+    SIZE_T needed;
+    if (!region_extent(r->rdh.nCount, &needed)) {
+        HeapFree(GetProcessHeap(), 0, r);
+        return DdLeave(DDERR_GENERIC);
+    }
     if (!data) {
-        *size = needed;
-    } else if (*size < needed) {
-        *size = needed;
+        *size = (DWORD)needed;
+    } else if (*size < sizeof(RGNDATAHEADER) || (SIZE_T)*size < needed) {
+        *size = (DWORD)needed;
         hr = DDERR_REGIONTOOSMALL;
     } else {
         memcpy(data, r, needed);
@@ -257,11 +278,15 @@ static HRESULT STDMETHODCALLTYPE clipper_set_clip_list(IDirectDrawClipper *This,
         return DdLeave(DDERR_CLIPPERISUSINGHWND);
     RGNDATA *copy = nullptr;
     if (data) {
-        DWORD size = sizeof(RGNDATAHEADER) + data->rdh.nCount * sizeof(RECT);
+        SIZE_T size;
+        if (!region_extent(data->rdh.nCount, &size) ||
+            (SIZE_T)data->rdh.nRgnSize < size - sizeof(RGNDATAHEADER))
+            return DdLeave(DDERR_INVALIDCLIPLIST);
         copy = HeapAlloc(GetProcessHeap(), 0, size);
         if (!copy)
             return DdLeave(DDERR_OUTOFMEMORY);
         memcpy(copy, data, size);
+        copy->rdh.nRgnSize = (DWORD)(size - sizeof(RGNDATAHEADER));
     }
     HeapFree(GetProcessHeap(), 0, c->list);
     c->list = copy;

@@ -1401,6 +1401,8 @@ static void fence_idle(VkQueue queue);
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_QUEUE_WAIT_IDLE);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, queue->obj.id);
     VkResult r = result_call(e);
     if (r == VK_SUCCESS)
@@ -1411,6 +1413,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue)
 VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_DEVICE_WAIT_IDLE);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, device->obj.id);
     VkResult r = result_call(e);
     for (struct VkQueue_T *q = device->queues; q && r == VK_SUCCESS; q = q->next)
@@ -1649,6 +1653,8 @@ static ULONG remaining_ms(uint64_t timeout, ULONGLONG start)
 static VkResult wait_fences_now(uint32_t count, const VkFence *fences, VkBool32 all)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_WAIT_FENCES);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u32(e, count);
     for (uint32_t i = 0; i < count; i++)
         mvk_put_u64(e, (uint64_t)fences[i]);
@@ -2175,6 +2181,8 @@ static VkResult get_semaphore_value(VkDevice device, VkSemaphore semaphore, uint
     }
     ReleaseSRWLockShared(&g_mirror_lock);
     MvkEncoder *e = mvk_call_begin(MVK_OP_SEMAPHORE_VALUE);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, (uint64_t)semaphore);
     MvkDecoder *d = mvk_call_wait(e);
     VkResult r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
@@ -2189,6 +2197,10 @@ VKAPI_ATTR void VKAPI_CALL vkGetDescriptorEXT(VkDevice device, const VkDescripto
                                               void *out)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_GET_DESCRIPTOR);
+    if (!e) {
+        memset(out, 0, size);
+        return;
+    }
     mvk_put_u32(e, (uint32_t)info->type);
     const VkDescriptorImageInfo *image = nullptr;
     const VkDescriptorAddressInfoEXT *address = nullptr;
@@ -2860,6 +2872,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
                                                      VkQueryResultFlags flags)
 {
     MvkEncoder *e = mvk_call_begin(MVK_OP_QUERY_POOL_RESULTS);
+    if (!e)
+        return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
     mvk_put_u64(e, (uint64_t)pool);
     mvk_put_u32(e, first);
     mvk_put_u32(e, count);

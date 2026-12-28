@@ -735,6 +735,11 @@ static HRESULT clip_rect(const D2dBitmap *b, const D2D1_RECT_U *r, UINT32 *x, UI
     return S_OK;
 }
 
+static BOOL bitmap_copy_fits(const D2dBitmap *b, UINT32 dx, UINT32 dy, UINT32 w, UINT32 h)
+{
+    return dx <= b->width && dy <= b->height && w <= b->width - dx && h <= b->height - dy;
+}
+
 static HRESULT STDMETHODCALLTYPE bm_copy_bitmap(ID2D1Bitmap1 *This, const D2D1_POINT_2U *dest, ID2D1Bitmap *source,
                                                 const D2D1_RECT_U *src_rect)
 {
@@ -747,7 +752,7 @@ static HRESULT STDMETHODCALLTYPE bm_copy_bitmap(ID2D1Bitmap1 *This, const D2D1_P
     if (FAILED(hr))
         return hr;
     UINT32 dx = dest ? dest->x : 0, dy = dest ? dest->y : 0;
-    if (dx + w > b->width || dy + h > b->height)
+    if (!bitmap_copy_fits(b, dx, dy, w, h))
         return E_INVALIDARG;
     const D2dSurface *view = D2dBitmapView(s);
     if (!view)
@@ -783,7 +788,7 @@ static HRESULT STDMETHODCALLTYPE bm_copy_rt(ID2D1Bitmap1 *This, const D2D1_POINT
         h = src_rect->bottom - sy;
     }
     UINT32 dx = dest ? dest->x : 0, dy = dest ? dest->y : 0;
-    if (dx + w > b->width || dy + h > b->height)
+    if (!bitmap_copy_fits(b, dx, dy, w, h))
         return E_INVALIDARG;
     const D2dSurface *dview = D2dBitmapView(b);
     if (!dview)

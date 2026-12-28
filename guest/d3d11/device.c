@@ -6,6 +6,14 @@
 #include "present_latency.h"
 #include <mime/mvk_wire.h>
 
+WINBASEAPI BOOL WINAPI TrySubmitThreadpoolCallback(
+    void (WINAPI *callback)(void *, void *), void *context, void *environment
+);
+WINBASEAPI BOOL WINAPI CallbackMayRunLong(void *instance);
+
+static ULONG STDMETHODCALLTYPE device_add_ref(ID3D11Device5 *iface);
+static ULONG STDMETHODCALLTYPE device_release(ID3D11Device5 *iface);
+
 HRESULT D3dHeapInit(D3dDevice *device);
 void D3dHeapDestroy(D3dDevice *device);
 void D3dCollectGarbage(D3dDevice *device);
@@ -1859,12 +1867,51 @@ static HRESULT STDMETHODCALLTYPE dxgi_reclaim_resources(IDXGIDevice4 *iface, UIN
     return S_OK;
 }
 
+typedef struct SerialEvent {
+    D3dDevice *device;
+    UINT64 serial;
+    HANDLE event;
+} SerialEvent;
+
+static void WINAPI serial_waiter(void *instance, void *context)
+{
+    SerialEvent *waiter = context;
+    CallbackMayRunLong(instance);
+    D3dWaitSerial(waiter->device, waiter->serial);
+    SetEvent(waiter->event);
+    CloseHandle(waiter->event);
+    device_release(&waiter->device->iface);
+    HeapFree(GetProcessHeap(), 0, waiter);
+}
+
+static HRESULT D3dEventAtSerial(D3dDevice *device, UINT64 serial, HANDLE event)
+{
+    if (D3dCompleted(device) >= serial)
+        return SetEvent(event) ? S_OK : E_INVALIDARG;
+    SerialEvent *waiter = HeapAlloc(GetProcessHeap(), 0, sizeof(*waiter));
+    if (!waiter)
+        return E_OUTOFMEMORY;
+    *waiter = (SerialEvent){device, serial, nullptr};
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &waiter->event, EVENT_MODIFY_STATE, FALSE, 0)) {
+        HeapFree(GetProcessHeap(), 0, waiter);
+        return E_INVALIDARG;
+    }
+    device_add_ref(&device->iface);
+    if (!TrySubmitThreadpoolCallback(serial_waiter, waiter, nullptr)) {
+        CloseHandle(waiter->event);
+        device_release(&device->iface);
+        HeapFree(GetProcessHeap(), 0, waiter);
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_enqueue_set_event(IDXGIDevice4 *iface, HANDLE event)
 {
     D3dDevice *device = dxgi_impl(iface);
+    D3D_SYNC(device->immediate);
     D3dContextFlush(device->immediate);
-    D3dWaitSerial(device, __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE) - 1);
-    return SetEvent(event) ? S_OK : E_INVALIDARG;
+    return D3dEventAtSerial(device, __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE) - 1, event);
 }
 
 /* what the device keeps for later goes back: empty blocks and the upload chunks the gpu is done with. */

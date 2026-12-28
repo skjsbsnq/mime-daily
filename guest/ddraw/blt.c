@@ -496,7 +496,10 @@ HRESULT DdBlt(DDSURF *dst, const RECT *dst_in, DDSURF *src, DWORD src_version, c
             return DDERR_NOCLIPLIST;
         RECT bounds = {0, 0, (LONG)dst->desc.dwWidth, (LONG)dst->desc.dwHeight};
         RECT *rects = (RECT *)region->Buffer;
-        for (DWORD i = 0; i < region->rdh.nCount; i++) {
+        DWORD count = region->rdh.nRgnSize / sizeof(RECT);
+        if (count > region->rdh.nCount)
+            count = region->rdh.nCount;
+        for (DWORD i = 0; i < count; i++) {
             RECT c;
             if (!IntersectRect(&c, &rects[i], &d) || !IntersectRect(&c, &c, &bounds))
                 continue;
