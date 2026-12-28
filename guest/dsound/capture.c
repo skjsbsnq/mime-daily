@@ -147,6 +147,7 @@ static void buffer_destroy(CBUFFER *b)
     HeapFree(heap(), 0, b->format);
     HeapFree(heap(), 0, b->data);
     HeapFree(heap(), 0, b);
+    DsObjectRelease();
 }
 
 static HRESULT buffer_query_any(CBUFFER *b, REFIID riid, void **out)
@@ -416,6 +417,7 @@ static HRESULT buffer_create(const CAPTURE *c, const DSCBUFFERDESC *desc, CBUFFE
     b->iface.lpVtbl = &buffer_vtbl;
     b->notify_iface.lpVtbl = &notify_vtbl;
     b->ref = 1;
+    DsObjectAdd();
     b->flags = desc->dwFlags;
     b->size = desc->dwBufferBytes - desc->dwBufferBytes % format->nBlockAlign;
     DWORD format_size = DsFormatSize(format);
@@ -493,8 +495,10 @@ static ULONG STDMETHODCALLTYPE capture_release(IDirectSoundCapture *This)
 {
     CAPTURE *c = capture_from(This);
     LONG ref = InterlockedDecrement(&c->ref);
-    if (!ref)
+    if (!ref) {
         HeapFree(heap(), 0, c);
+        DsObjectRelease();
+    }
     return ref;
 }
 
@@ -562,11 +566,12 @@ HRESULT DsCreateCapture(LPCGUID guid, IDirectSoundCapture **out, BOOL v8, BOOL i
         return DSERR_OUTOFMEMORY;
     c->iface.lpVtbl = &capture_vtbl;
     c->ref = 1;
+    DsObjectAdd();
     c->v8 = v8;
     if (initialize) {
         HRESULT hr = capture_initialize(&c->iface, guid);
         if (FAILED(hr)) {
-            HeapFree(heap(), 0, c);
+            capture_release(&c->iface);
             return hr;
         }
     }

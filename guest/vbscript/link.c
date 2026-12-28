@@ -116,7 +116,7 @@ static void link_expr(Linker *L, Expr *x, BOOL assign)
         link_args(L, &x->u.Member.Arguments);
         break;
     case X_CALL:
-        link_expr(L, x->u.Call.Target, assign && x->u.Call.Target->Kind == X_NAME ? FALSE : FALSE);
+        link_expr(L, x->u.Call.Target, FALSE);
         link_args(L, &x->u.Call.Arguments);
         break;
     case X_UNARY:
@@ -135,10 +135,7 @@ static void link_target(Linker *L, Expr *t)
 {
     if (t->Kind == X_NAME)
         bind_name(L, t, TRUE);
-    else if (t->Kind == X_CALL && t->u.Call.Target->Kind == X_NAME) {
-        bind_name(L, t->u.Call.Target, FALSE);
-        link_args(L, &t->u.Call.Arguments);
-    } else
+    else
         link_expr(L, t, FALSE);
 }
 

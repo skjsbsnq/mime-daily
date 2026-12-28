@@ -107,6 +107,18 @@ static void cleanup_hammer_files(void)
     }
 }
 
+static BOOL terminate_and_join(HANDLE thread, DWORD round, DWORD slot, PCSTR kind)
+{
+    char message[160];
+    BOOL terminated = TerminateThread(thread, 1);
+    _snprintf(message, sizeof(message), "%s terminate round=%lu slot=%lu thread=%p", kind, round, slot, thread);
+    check(terminated, message);
+    DWORD result = WaitForSingleObject(thread, 5000);
+    _snprintf(message, sizeof(message), "%s wait round=%lu slot=%lu thread=%p result=%lu", kind, round, slot, thread, result);
+    check(result == WAIT_OBJECT_0, message);
+    return result == WAIT_OBJECT_0;
+}
+
 void mainCRTStartup(void)
 {
     WCHAR seq_path[MAX_PATH];
@@ -147,8 +159,8 @@ void mainCRTStartup(void)
 
             for (int k = 0; k < 2; k++) {
                 if (hammers[k]) {
-                    TerminateThread(hammers[k], 1);
-                    WaitForSingleObject(hammers[k], 5000);
+                    if (!terminate_and_join(hammers[k], round, (DWORD)k, "writeback hammer"))
+                        ExitProcess(1);
                     CloseHandle(hammers[k]);
                     hammers[k] = nullptr;
                 }
@@ -157,7 +169,12 @@ void mainCRTStartup(void)
 
         InterlockedExchange(&g_stop_flusher, 1);
         if (flusher) {
-            WaitForSingleObject(flusher, 5000);
+            char message[128];
+            DWORD result = WaitForSingleObject(flusher, 5000);
+            _snprintf(message, sizeof(message), "flusher wait thread=%p result=%lu", flusher, result);
+            check(result == WAIT_OBJECT_0, message);
+            if (result != WAIT_OBJECT_0)
+                ExitProcess(1);
             CloseHandle(flusher);
         }
 
@@ -224,8 +241,8 @@ void mainCRTStartup(void)
                 }
             }
             if (rh) {
-                TerminateThread(rh, 1);
-                WaitForSingleObject(rh, 5000);
+                if (!terminate_and_join(rh, round, 0, "registry hammer"))
+                    ExitProcess(1);
                 CloseHandle(rh);
             }
         }

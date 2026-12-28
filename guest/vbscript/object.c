@@ -42,7 +42,9 @@ static IDispatch *dispatch_of(Frame *f, VARIANT *object)
 static int call_com(Frame *f, IDispatch *d, DISPID id, WORD flags, VARIANT *argv, UINT argc, VARIANT *result)
 {
     VARIANT stack[9];
-    VARIANT *rev = argc <= 9 ? stack : vbs_alloc(argc * sizeof(VARIANT));
+    VARIANT *rev = argc <= RTL_NUMBER_OF(stack) ? stack : vbs_alloc(argc * sizeof(VARIANT));
+    if (!rev)
+        return raise_error(f, E_VBS_OUT_OF_MEMORY, nullptr);
     for (UINT i = 0; i < argc; i++)
         rev[i] = argv[argc - 1 - i];
     DISPPARAMS dp = {rev, nullptr, argc, 0};
@@ -112,18 +114,26 @@ int obj_get(Frame *f, VARIANT *object, PCWSTR name, Args *unused, VARIANT *argv,
     return call_com(f, d, id, flags, argv, argc, result);
 }
 
+/* Let and Set borrow the indices followed by the value. Zero means the value would not fit. */
+UINT property_args(VARIANT *args, UINT capacity, const VARIANT *argv, UINT argc, const VARIANT *value)
+{
+    if (argc >= capacity)
+        return 0;
+    for (UINT i = 0; i < argc; i++)
+        args[i] = argv[i];
+    args[argc] = *value;
+    return argc + 1;
+}
+
 int obj_put(Frame *f, VARIANT *object, PCWSTR name, VARIANT *argv, UINT argc, VARIANT *value, BOOL by_ref)
 {
     IDispatch *d = dispatch_of(f, object);
     if (!d)
         return raise_error(f, E_VBS_OBJECT_REQUIRED, nullptr);
     VARIANT args[10];
-    UINT n = argc + 1;
-    if (n > 10)
+    UINT n = property_args(args, RTL_NUMBER_OF(args), argv, argc, value);
+    if (!n)
         return raise_error(f, E_VBS_WRONG_ARGS, nullptr);
-    for (UINT i = 0; i < argc; i++)
-        args[i] = argv[i];
-    args[argc] = *value;
     WORD flags = by_ref ? DISPATCH_PROPERTYPUTREF : DISPATCH_PROPERTYPUT;
     if (d == f->E->ErrObject)
         return err_invoke(f, 0, name, flags, args, n, nullptr);

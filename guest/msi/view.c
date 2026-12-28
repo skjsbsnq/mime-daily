@@ -38,6 +38,7 @@ typedef struct SQL_COLUMN_REF {
 
 typedef struct MSI_VIEW {
     MIME_MSI_OBJECT Object;
+    LIST_ENTRY Entry;
     MIME_MSI_DATABASE *Database;
     MIME_MSI_TABLE *Tables[MAX_TABLES];
     ULONG TableCount;
@@ -57,6 +58,20 @@ typedef struct MSI_VIEW {
     SQL_OPERAND Values[MAX_COLUMNS];
     BOOL Temporary;
 } MSI_VIEW;
+
+/* MimeMsiLock protects the list and table bindings. A replacement can change the column indices
+ * even if its name and revision are unchanged, so the query must be opened again. */
+static LIST_ENTRY open_views = {&open_views, &open_views};
+
+void MimeMsiInvalidateTableViews(const MIME_MSI_TABLE *table)
+{
+    for (LIST_ENTRY *entry = open_views.Flink; entry != &open_views; entry = entry->Flink) {
+        MSI_VIEW *view = CONTAINING_RECORD(entry, MSI_VIEW, Entry);
+        for (ULONG t = 0; t < view->TableCount; t++)
+            if (view->Tables[t] == table)
+                view->Tables[t] = nullptr;
+    }
+}
 
 static BOOL name_character(WCHAR ch)
 {
@@ -139,12 +154,11 @@ static void free_node(SQL_NODE *node)
 static void destroy_view(MIME_MSI_OBJECT *object)
 {
     MSI_VIEW *view = (void *)object;
+    RemoveEntryList(&view->Entry);
     free_node(view->Where);
     for (ULONG i = 0; i < MAX_COLUMNS; i++)
         MimeMsiFree(view->Values[i].Value.String);
     MimeMsiFree(view->Tuples);
-    for (ULONG i = 0; i < view->TableCount; i++)
-        view->Tables[i] = nullptr;
     if (view->Database)
         MimeMsiRelease(&view->Database->Object);
     MimeMsiFree(view);
@@ -558,6 +572,7 @@ UINT WINAPI MsiDatabaseOpenViewW(MSIHANDLE handle, LPCWSTR query, MSIHANDLE *out
         view->Object.Destroy = destroy_view;
         view->Database = database;
         database->Object.References++;
+        InsertTailList(&open_views, &view->Entry);
         error = parse_view(view, query);
         if (!error && !(*out = MimeMsiAddHandle(&view->Object)))
             error = ERROR_NOT_ENOUGH_MEMORY;
@@ -800,10 +815,10 @@ static void snapshot_table_revisions(MSI_VIEW *view)
         view->TableRevisions[t] = view->Tables[t]->Revision;
 }
 
-static BOOL view_revisions_current(const MSI_VIEW *view)
+static BOOL view_tables_current(const MSI_VIEW *view, BOOL check_revisions)
 {
     for (ULONG t = 0; t < view->TableCount; t++)
-        if (view->TableRevisions[t] != view->Tables[t]->Revision)
+        if (!view->Tables[t] || (check_revisions && view->TableRevisions[t] != view->Tables[t]->Revision))
             return FALSE;
     return TRUE;
 }
@@ -817,6 +832,8 @@ UINT WINAPI MsiViewExecute(MSIHANDLE handle, MSIHANDLE parameters)
     MSI_VIEW *view = (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_VIEW);
     MIME_MSI_RECORD *record = (void *)MimeMsiGetHandle(parameters, MIME_MSI_KIND_RECORD);
     UINT error = !view || (parameters && !record) ? ERROR_INVALID_HANDLE : ERROR_SUCCESS;
+    if (!error && !view_tables_current(view, FALSE))
+        error = ERROR_FUNCTION_FAILED;
     if (!error && view->Parameters && (!record || record->Count < view->Parameters))
         error = ERROR_INVALID_PARAMETER;
     if (!error && view->Operation != SQL_SELECT) {
@@ -901,7 +918,7 @@ UINT WINAPI MsiViewFetch(MSIHANDLE handle, MSIHANDLE *out)
     *out = 0;
     AcquireSRWLockExclusive(&MimeMsiLock);
     MSI_VIEW *view = (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_VIEW);
-    UINT error = !view ? ERROR_INVALID_HANDLE : !view->Executed || !view_revisions_current(view) ? ERROR_FUNCTION_FAILED :
+    UINT error = !view ? ERROR_INVALID_HANDLE : !view->Executed || !view_tables_current(view, TRUE) ? ERROR_FUNCTION_FAILED :
                  view->Position == view->TupleCount ? ERROR_NO_MORE_ITEMS : ERROR_SUCCESS;
     MIME_MSI_RECORD *record = nullptr;
     if (!error && !(record = MimeMsiRecordCreate(view->Count)))
@@ -1256,7 +1273,7 @@ static UINT execute_mutation(MSI_VIEW *view, const MIME_MSI_RECORD *parameters)
 static UINT modify_atomic(MSI_VIEW *view, int mode, const MIME_MSI_RECORD *record)
 {
     if (view->Operation != SQL_SELECT || view->TableCount != 1 || !view->Executed ||
-        !view_revisions_current(view) || view->Database->ReadOnly)
+        !view_tables_current(view, TRUE) || view->Database->ReadOnly)
         return ERROR_FUNCTION_FAILED;
     if (mode == MODIFY_INSERT_TEMPORARY && view->Database->Writable)
         return ERROR_CALL_NOT_IMPLEMENTED;
@@ -1334,6 +1351,8 @@ UINT WINAPI MsiViewGetColumnInfo(MSIHANDLE handle, UINT info, MSIHANDLE *out)
     AcquireSRWLockExclusive(&MimeMsiLock);
     MSI_VIEW *view = (void *)MimeMsiGetHandle(handle, MIME_MSI_KIND_VIEW);
     UINT error = view ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    if (!error && !view_tables_current(view, FALSE))
+        error = ERROR_FUNCTION_FAILED;
     MIME_MSI_RECORD *record = nullptr;
     if (!error && !(record = MimeMsiRecordCreate(view->Count)))
         error = ERROR_NOT_ENOUGH_MEMORY;

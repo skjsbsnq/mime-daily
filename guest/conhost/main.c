@@ -12,7 +12,7 @@ BOOL HostControl(ULONG code, void *in, ULONG in_size, void *out, ULONG out_size)
 {
     IO_STATUS_BLOCK io = {};
     NTSTATUS status = NtDeviceIoControlFile(g.Device, nullptr, nullptr, nullptr, &io, code, in, in_size, out, out_size);
-    return NT_SUCCESS(status);
+    return NT_SUCCESS(status) && (code != IOCTL_CONDRV_HOST_CELLS || io.Information == out_size);
 }
 
 static BOOL host_open(void)
@@ -69,20 +69,30 @@ void HostSetSelection(void)
     HostControl(IOCTL_CONDRV_HOST_SELECTION, &s, sizeof(s), nullptr, 0);
 }
 
-void HostFetchRows(int top, int rows, int left, int width, Cell *out)
+BOOL HostTryFetchRows(int top, int rows, int left, int width, Cell **out)
 {
-    MIME_CONDRV_HOST_CELLS rq = {top, (ULONG)rows, left, (ULONG)width};
-    ULONG size = (ULONG)rows * (ULONG)width * sizeof(Cell);
-    if (size < sizeof(rq))
-        size = sizeof(rq);
-    /* the request and the cells share one buffer. */
-    Cell *buffer = (Cell *)HeapAlloc(GetProcessHeap(), 0, size);
-    if (!buffer)
-        return;
-    memcpy(buffer, &rq, sizeof(rq));
-    if (HostControl(IOCTL_CONDRV_HOST_CELLS, buffer, sizeof(rq), buffer, size))
-        memcpy(out, buffer, (SIZE_T)rows * (SIZE_T)width * sizeof(Cell));
-    HeapFree(GetProcessHeap(), 0, buffer);
+    /* ConDrv accepts at most 0x40000 cells per request. Publish only a complete set of rows. */
+    enum { max_cells = 0x40000 };
+    *out = nullptr;
+    if (width < 1 || width > max_cells || rows < 1 || top < 0 || top > INT32_MAX - rows ||
+        left < 0 || left > INT32_MAX - width || (SIZE_T)rows > (SIZE_T)-1 / sizeof(Cell) / width)
+        return FALSE;
+    Cell *cells = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)rows * width * sizeof(Cell));
+    if (!cells)
+        return FALSE;
+    int limit = max_cells / width;
+    for (int done = 0; done < rows;) {
+        int count = min(rows - done, limit);
+        MIME_CONDRV_HOST_CELLS rq = {top + done, (ULONG)count, left, (ULONG)width};
+        ULONG bytes = (ULONG)count * (ULONG)width * sizeof(Cell);
+        if (!HostControl(IOCTL_CONDRV_HOST_CELLS, &rq, sizeof(rq), cells + (SIZE_T)done * width, bytes)) {
+            HeapFree(GetProcessHeap(), 0, cells);
+            return FALSE;
+        }
+        done += count;
+    }
+    *out = cells;
+    return TRUE;
 }
 
 /* tells the console what the font and the screen allow. */

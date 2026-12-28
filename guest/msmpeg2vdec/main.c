@@ -180,19 +180,41 @@ static HRESULT open_codec(H264Mft *m, IMFMediaType *type)
     return S_OK;
 }
 
+/* A zero stride requests the packed layout advertised by the transform. */
+static DWORD video_size(UINT32 w, UINT32 h, UINT32 format, UINT32 stride)
+{
+    if (!w || !h || w > MIME_CODEC_MAX_FRAME_BYTES || h > MIME_CODEC_MAX_FRAME_BYTES)
+        return 0;
+    UINT32 uv_bytes = (w + 1u) & ~1u;
+    UINT32 minimum = format == MIME_CODEC_OUT_VIDEO_I420 ? w : uv_bytes;
+    if (!stride)
+        stride = minimum;
+    if (stride < minimum)
+        return 0;
+    UINT32 uv_stride = format == MIME_CODEC_OUT_VIDEO_I420 ? uv_bytes : stride;
+    UINT64 size = (UINT64)stride * h + (UINT64)uv_stride * ((h + 1u) / 2u);
+    return size <= MIME_CODEC_MAX_FRAME_BYTES ? (DWORD)size : 0;
+}
+
+static BOOL valid_frame(const MimeCodecFrameInfo *info, UINT32 format)
+{
+    DWORD needed = video_size(info->width, info->height, format, info->stride);
+    return needed && needed <= info->data_size && info->data_size <= MIME_CODEC_MAX_FRAME_BYTES;
+}
+
 static HRESULT build_video_type(H264Mft *m, const GUID *subtype, IMFMediaType **out)
 {
+    UINT32 w = m->width ? m->width : 1920u;
+    UINT32 h = m->height ? m->height : 1080u;
+    BOOL nv12 = IsEqualGUID(subtype, &MFVideoFormat_NV12);
+    DWORD sample_size = video_size(w, h, nv12 ? MIME_CODEC_OUT_DEFAULT : MIME_CODEC_OUT_VIDEO_I420, 0);
+    if (!sample_size)
+        return MF_E_INVALIDMEDIATYPE;
+    UINT32 stride = nv12 ? ((w + 1u) & ~1u) : w;
     IMFMediaType *mt = nullptr;
     HRESULT hr = MFCreateMediaType(&mt);
     if (FAILED(hr))
         return hr;
-    UINT32 w = m->width ? m->width : 1920u;
-    UINT32 h = m->height ? m->height : 1080u;
-    UINT32 uv_h = (h + 1u) / 2u;
-    UINT32 stride = IsEqualGUID(subtype, &MFVideoFormat_NV12) ? ((w + 1u) & ~1u) : w;
-    UINT32 sample_size = IsEqualGUID(subtype, &MFVideoFormat_NV12) ? (stride * h + stride * uv_h)
-                                                                   : (w * h + 2u * ((w + 1u) / 2u) * uv_h);
-
     mt->lpVtbl->SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
     mt->lpVtbl->SetGUID(mt, &MF_MT_SUBTYPE, subtype);
     mt->lpVtbl->SetUINT64(mt, &MF_MT_FRAME_SIZE, ((UINT64)w << 32) | h);
@@ -304,13 +326,14 @@ static HRESULT STDMETHODCALLTYPE h264_get_output_stream_info(IMFTransform *iface
     EnterCriticalSection(&m->lock);
     UINT32 w = m->width ? m->width : 1920u;
     UINT32 h = m->height ? m->height : 1080u;
-    UINT32 uv_h = (h + 1u) / 2u;
-    UINT32 stride = (m->out_format == MIME_CODEC_OUT_VIDEO_I420) ? w : ((w + 1u) & ~1u);
+    info->cbSize = video_size(w, h, m->out_format, 0);
+    if (!info->cbSize) {
+        LeaveCriticalSection(&m->lock);
+        return MF_E_INVALIDMEDIATYPE;
+    }
     info->dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER |
                     MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE | MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
                     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES;
-    info->cbSize = (m->out_format == MIME_CODEC_OUT_VIDEO_I420) ? (w * h + 2u * ((w + 1u) / 2u) * uv_h)
-                                                                : (stride * h + stride * uv_h);
     info->cbAlignment = 16;
     LeaveCriticalSection(&m->lock);
     return S_OK;
@@ -484,7 +507,8 @@ static HRESULT STDMETHODCALLTYPE h264_set_output_type(IMFTransform *iface, DWORD
     GUID major = {}, sub = {};
     UINT32 want_fmt = MIME_CODEC_OUT_DEFAULT;
     if (FAILED(type->lpVtbl->GetGUID(type, &MF_MT_MAJOR_TYPE, &major)) || !IsEqualGUID(&major, &MFMediaType_Video) ||
-        FAILED(type->lpVtbl->GetGUID(type, &MF_MT_SUBTYPE, &sub)) || !is_supported_out_subtype(&sub, &want_fmt)) {
+        FAILED(type->lpVtbl->GetGUID(type, &MF_MT_SUBTYPE, &sub)) || !is_supported_out_subtype(&sub, &want_fmt) ||
+        !video_size(m->width ? m->width : 1920u, m->height ? m->height : 1080u, want_fmt, 0)) {
         LeaveCriticalSection(&m->lock);
         return MF_E_INVALIDMEDIATYPE;
     }
@@ -648,7 +672,7 @@ static HRESULT STDMETHODCALLTYPE h264_process_input(IMFTransform *iface, DWORD i
         LeaveCriticalSection(&m->lock);
         return S_OK;
     }
-    if (cur_len > MIME_CODEC_MAX_PACKET) {
+    if (!data || cur_len > max_len || cur_len > MIME_CODEC_MAX_PACKET) {
         buf->lpVtbl->Unlock(buf);
         buf->lpVtbl->Release(buf);
         LeaveCriticalSection(&m->lock);
@@ -695,14 +719,23 @@ static HRESULT write_video_sample(const BYTE *src, const MimeCodecFrameInfo *inf
         if (FAILED(hr))
             return hr;
         DWORD fourcc = (out_format == MIME_CODEC_OUT_VIDEO_I420) ? 0x30323449u : 0x3231564Eu;
-        hr = MFCreate2DMediaBuffer(info->width, info->height, fourcc, FALSE, &buf);
+        /* The planar 2D I420 layout requires whole chroma pairs. */
+        if (out_format == MIME_CODEC_OUT_VIDEO_I420 && ((info->width | info->height) & 1u))
+            hr = MF_E_INVALIDMEDIATYPE;
+        else
+            hr = MFCreate2DMediaBuffer(info->width, info->height, fourcc, FALSE, &buf);
         if (FAILED(hr))
             hr = MFCreateMemoryBuffer(info->data_size, &buf);
         if (FAILED(hr)) {
             sample->lpVtbl->Release(sample);
             return hr;
         }
-        sample->lpVtbl->AddBuffer(sample, buf);
+        hr = sample->lpVtbl->AddBuffer(sample, buf);
+        if (FAILED(hr)) {
+            buf->lpVtbl->Release(buf);
+            sample->lpVtbl->Release(sample);
+            return hr;
+        }
         own_sample = TRUE;
     } else {
         hr = sample->lpVtbl->GetBufferByIndex(sample, 0, &buf);
@@ -710,46 +743,48 @@ static HRESULT write_video_sample(const BYTE *src, const MimeCodecFrameInfo *inf
             return hr;
     }
 
-    IMF2DBuffer *b2d = nullptr;
+    IMF2DBuffer2 *b2d = nullptr;
     if (out_format == MIME_CODEC_OUT_DEFAULT &&
-        SUCCEEDED(buf->lpVtbl->QueryInterface(buf, &IID_IMF2DBuffer, (void **)&b2d))) {
-        BYTE *dst = nullptr;
+        SUCCEEDED(buf->lpVtbl->QueryInterface(buf, &IID_IMF2DBuffer2, (void **)&b2d))) {
+        BYTE *dst = nullptr, *start = nullptr;
+        DWORD length = 0;
         LONG pitch = 0;
-        hr = b2d->lpVtbl->Lock2D(b2d, &dst, &pitch);
+        hr = b2d->lpVtbl->Lock2DSize(b2d, MF2DBuffer_LockFlags_Write, &dst, &pitch, &start, &length);
         if (SUCCEEDED(hr)) {
             UINT32 w = info->width, h = info->height, uvh = (h + 1u) / 2u;
-            UINT32 src_stride = info->stride ? info->stride : ((w + 1u) & ~1u);
-            UINT32 abs_pitch = pitch < 0 ? (UINT32)(-pitch) : (UINT32)pitch;
-            if (abs_pitch < src_stride) {
-                b2d->lpVtbl->Unlock2D(b2d);
+            UINT32 uv_bytes = (w + 1u) & ~1u;
+            UINT32 src_stride = info->stride ? info->stride : uv_bytes;
+            UINT_PTR offset = (UINT_PTR)dst - (UINT_PTR)start;
+            UINT64 size = (UINT64)(UINT32)pitch * (h + uvh);
+            /* NV12 is top-down. Both planes must fit after the scanline offset. */
+            if (!start || !dst || pitch <= 0 || (UINT32)pitch < uv_bytes || (UINT_PTR)dst < (UINT_PTR)start ||
+                (UINT_PTR)start + length < (UINT_PTR)start || offset > length || size > length - offset) {
                 hr = MF_E_BUFFERTOOSMALL;
             } else {
-                const BYTE *sy = src;
                 const BYTE *suv = src + (size_t)src_stride * h;
+                BYTE *duv = dst + (size_t)pitch * h;
                 for (UINT32 y = 0; y < h; y++)
-                    memcpy(dst + (ptrdiff_t)y * pitch, sy + (size_t)y * src_stride, w);
-                BYTE *duv = dst + (ptrdiff_t)h * pitch;
-                UINT32 uv_bytes = ((w + 1u) / 2u) * 2u;
+                    memcpy(dst + (size_t)y * pitch, src + (size_t)y * src_stride, w);
                 for (UINT32 y = 0; y < uvh; y++)
-                    memcpy(duv + (ptrdiff_t)y * pitch, suv + (size_t)y * src_stride, uv_bytes);
-                b2d->lpVtbl->Unlock2D(b2d);
-                buf->lpVtbl->SetCurrentLength(buf, (DWORD)((size_t)(h + uvh) * abs_pitch));
+                    memcpy(duv + (size_t)y * pitch, suv + (size_t)y * src_stride, uv_bytes);
             }
+            HRESULT unlocked = b2d->lpVtbl->Unlock2D(b2d);
+            if (SUCCEEDED(hr))
+                hr = FAILED(unlocked) ? unlocked : buf->lpVtbl->SetCurrentLength(buf, (DWORD)size);
         }
         b2d->lpVtbl->Release(b2d);
     } else {
         BYTE *dst = nullptr;
-        DWORD max_len = 0, cur_len = 0;
-        hr = buf->lpVtbl->Lock(buf, &dst, &max_len, &cur_len);
+        DWORD max_len = 0;
+        hr = buf->lpVtbl->Lock(buf, &dst, &max_len, nullptr);
         if (SUCCEEDED(hr)) {
-            if (max_len < info->data_size) {
-                buf->lpVtbl->Unlock(buf);
+            if (!dst || max_len < info->data_size)
                 hr = MF_E_BUFFERTOOSMALL;
-            } else {
+            else
                 memcpy(dst, src, info->data_size);
-                buf->lpVtbl->Unlock(buf);
-                buf->lpVtbl->SetCurrentLength(buf, info->data_size);
-            }
+            HRESULT unlocked = buf->lpVtbl->Unlock(buf);
+            if (SUCCEEDED(hr))
+                hr = FAILED(unlocked) ? unlocked : buf->lpVtbl->SetCurrentLength(buf, info->data_size);
         }
     }
     buf->lpVtbl->Release(buf);
@@ -792,6 +827,10 @@ static HRESULT STDMETHODCALLTYPE h264_process_output(IMFTransform *iface, DWORD 
     if (m->has_pending) {
         info = m->pending_info;
         m->has_pending = FALSE;
+        if (!valid_frame(&info, m->out_format)) {
+            LeaveCriticalSection(&m->lock);
+            return MF_E_INVALIDSTREAMDATA;
+        }
         if (!ensure_scratch(&m->scratch, &m->scratch_cap, info.data_size)) {
             m->has_pending = TRUE;
             LeaveCriticalSection(&m->lock);
@@ -808,7 +847,7 @@ static HRESULT STDMETHODCALLTYPE h264_process_output(IMFTransform *iface, DWORD 
     } else {
         DWORD est_w = m->width ? m->width : 1920u;
         DWORD est_h = m->height ? m->height : 1080u;
-        DWORD est = (DWORD)sizeof(MimeCodecRecvOut) + ((est_w + 1u) & ~1u) * (est_h + (est_h + 1u) / 2u) + 65536u;
+        DWORD est = (DWORD)sizeof(MimeCodecRecvOut) + video_size(est_w, est_h, m->out_format, 0) + 65536u;
         if (est < 4u * 1024u * 1024u)
             est = 4u * 1024u * 1024u;
         if (est > (DWORD)sizeof(MimeCodecRecvOut) + MIME_CODEC_MAX_FRAME_BYTES)
@@ -830,7 +869,13 @@ static HRESULT STDMETHODCALLTYPE h264_process_output(IMFTransform *iface, DWORD 
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
         }
         info = ro->info;
-        if (info.width && info.height && (info.width != m->out_width || info.height != m->out_height)) {
+        if ((ro->status != MIME_CODEC_RECV_READY && ro->status != MIME_CODEC_RECV_BUFFER_TOO_SMALL) ||
+            !valid_frame(&info, m->out_format) || got > m->scratch_cap ||
+            (ro->status == MIME_CODEC_RECV_READY && info.data_size > got - sizeof(*ro))) {
+            LeaveCriticalSection(&m->lock);
+            return MF_E_INVALIDSTREAMDATA;
+        }
+        if (info.width != m->out_width || info.height != m->out_height) {
             m->width = info.width;
             m->height = info.height;
             m->pending_info = info;

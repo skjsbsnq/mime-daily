@@ -399,5 +399,5 @@ DSOUNDAPI HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **o
 
 DSOUNDAPI HRESULT WINAPI DllCanUnloadNow(void)
 {
-    return g_objects ? S_FALSE : S_OK;
+    return InterlockedCompareExchange(&g_objects, 0, 0) ? S_FALSE : S_OK;
 }

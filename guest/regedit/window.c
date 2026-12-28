@@ -908,36 +908,59 @@ static void delete_key(void)
     after_change(parent);
 }
 
+static LSTATUS create_copy_key(HKEY parent, PCWSTR name, HKEY *key)
+{
+    DWORD disposition;
+    LSTATUS status = RegCreateKeyExW(parent, name, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, key, &disposition);
+    if (status == ERROR_SUCCESS && disposition != REG_CREATED_NEW_KEY) {
+        RegCloseKey(*key);
+        return ERROR_ALREADY_EXISTS;
+    }
+    return status;
+}
+
 /* copies the values and subkeys of one key into another. */
-static void copy_tree(HKEY from, HKEY to)
+static LSTATUS copy_tree(HKEY from, HKEY to)
 {
     DWORD values = 0, longest_name = 0, longest_data = 0, subkeys = 0, longest_key = 0;
-    RegQueryInfoKeyW(from, nullptr, nullptr, nullptr, &subkeys, &longest_key, nullptr, &values, &longest_name,
-                     &longest_data, nullptr, nullptr);
-    WCHAR *name = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(longest_name > longest_key ? longest_name : longest_key) * 2 + 8);
-    BYTE *data = HeapAlloc(GetProcessHeap(), 0, longest_data + 8);
-    for (DWORD i = 0; name && data && i < values; i++) {
+    LSTATUS status = RegQueryInfoKeyW(from, nullptr, nullptr, nullptr, &subkeys, &longest_key, nullptr, &values,
+                                     &longest_name, &longest_data, nullptr, nullptr);
+    if (status != ERROR_SUCCESS || (!values && !subkeys))
+        return status;
+    DWORD longest = longest_name > longest_key ? longest_name : longest_key;
+    if (longest >= UINT32_MAX / sizeof(WCHAR))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    WCHAR *name = HeapAlloc(GetProcessHeap(), 0, (longest + 1) * sizeof(WCHAR));
+    BYTE *data = values ? HeapAlloc(GetProcessHeap(), 0, longest_data ? longest_data : 1) : nullptr;
+    if (!name || (values && !data))
+        status = ERROR_NOT_ENOUGH_MEMORY;
+    for (DWORD i = 0; status == ERROR_SUCCESS && i < values; i++) {
         DWORD name_size = longest_name + 1, size = longest_data, type;
-        if (RegEnumValueW(from, i, name, &name_size, nullptr, &type, data, &size) == ERROR_SUCCESS)
-            RegSetValueExW(to, name, 0, type, data, size);
+        status = RegEnumValueW(from, i, name, &name_size, nullptr, &type, data, &size);
+        if (status == ERROR_SUCCESS)
+            status = RegSetValueExW(to, name, 0, type, data, size);
     }
-    for (DWORD i = 0; name && i < subkeys; i++) {
+    if (data)
+        HeapFree(GetProcessHeap(), 0, data);
+    for (DWORD i = 0; status == ERROR_SUCCESS && i < subkeys; i++) {
         DWORD length = longest_key + 1;
         HKEY a, b;
-        if (RegEnumKeyExW(from, i, name, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-            continue;
-        if (RegOpenKeyExW(from, name, 0, KEY_READ, &a) != ERROR_SUCCESS)
-            continue;
-        if (RegCreateKeyExW(to, name, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &b, nullptr) == ERROR_SUCCESS) {
-            copy_tree(a, b);
+        status = RegEnumKeyExW(from, i, name, &length, nullptr, nullptr, nullptr, nullptr);
+        if (status != ERROR_SUCCESS)
+            break;
+        status = RegOpenKeyExW(from, name, 0, KEY_READ, &a);
+        if (status != ERROR_SUCCESS)
+            break;
+        status = create_copy_key(to, name, &b);
+        if (status == ERROR_SUCCESS) {
+            status = copy_tree(a, b);
             RegCloseKey(b);
         }
         RegCloseKey(a);
     }
     if (name)
         HeapFree(GetProcessHeap(), 0, name);
-    if (data)
-        HeapFree(GetProcessHeap(), 0, data);
+    return status;
 }
 
 static void rename_key(void)
@@ -952,6 +975,10 @@ static void rename_key(void)
     d.Owner = g_window;
     d.Title = L"Rename Key";
     d.NameOnly = TRUE;
+    if (wcslen(leaf) >= RTL_NUMBER_OF(d.Name)) {
+        RegeditBox(g_window, L"The key name is too long.", MB_ICONERROR);
+        return;
+    }
     wcscpy(d.Name, leaf);
     if (!run_value_dialog(&d) || !d.Name[0] || !wcscmp(d.Name, leaf))
         return;
@@ -961,25 +988,38 @@ static void rename_key(void)
     }
     WCHAR parent_sub[1100], target[1200];
     SIZE_T parent_length = slash ? (SIZE_T)(slash - node->Sub) : 0;
+    if (parent_length >= RTL_NUMBER_OF(parent_sub) ||
+        parent_length + (slash ? 1 : 0) + wcslen(d.Name) >= RTL_NUMBER_OF(target) - 1) {
+        RegeditBox(g_window, L"The key path is too long.", MB_ICONERROR);
+        return;
+    }
     memcpy(parent_sub, node->Sub, parent_length * sizeof(WCHAR));
     parent_sub[parent_length] = 0;
     _snwprintf(target, RTL_NUMBER_OF(target) - 1, parent_length ? L"%s\\%s" : L"%s%s", parent_sub, d.Name);
     target[RTL_NUMBER_OF(target) - 1] = 0;
     HKEY root = MimeRegSysRootKey(node->Root), from, to;
-    if (RegOpenKeyExW(root, target, 0, KEY_READ, &to) == ERROR_SUCCESS) {
-        RegCloseKey(to);
-        RegeditBox(g_window, L"A key with that name already exists.", MB_ICONERROR);
-        return;
-    }
-    if (RegOpenKeyExW(root, node->Sub, 0, KEY_READ, &from) != ERROR_SUCCESS ||
-        RegCreateKeyExW(root, target, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &to, nullptr) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(root, node->Sub, 0, KEY_READ, &from) != ERROR_SUCCESS) {
         RegeditBox(g_window, L"The key could not be renamed.", MB_ICONERROR);
         return;
     }
-    copy_tree(from, to);
+    LSTATUS status = create_copy_key(root, target, &to);
+    if (status != ERROR_SUCCESS) {
+        RegCloseKey(from);
+        RegeditBox(g_window, status == ERROR_ALREADY_EXISTS ? L"A key with that name already exists." :
+                   L"The key could not be created.", MB_ICONERROR);
+        return;
+    }
+    status = copy_tree(from, to);
     RegCloseKey(from);
     RegCloseKey(to);
-    MimeRegSysDeleteTree(root, node->Sub, 0);
+    if (status != ERROR_SUCCESS) {
+        RegeditBox(g_window, L"The copy is incomplete. The original key was kept.", MB_ICONERROR);
+        return;
+    }
+    if (MimeRegSysDeleteTree(root, node->Sub, 0) != ERROR_SUCCESS) {
+        RegeditBox(g_window, L"The key was copied, but the original could not be fully deleted.", MB_ICONERROR);
+        return;
+    }
     WCHAR path[1300];
     _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%s\\%s", MimeRegSysRootName(node->Root), target);
     path[RTL_NUMBER_OF(path) - 1] = 0;

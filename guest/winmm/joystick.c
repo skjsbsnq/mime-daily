@@ -40,7 +40,7 @@ static DIRECTINPUTCREATEW g_create;
 static IDirectInputW *g_di;
 static IDirectInputJoyConfig *g_config;
 static UINT g_changed_message;
-static LONG g_captures;
+static UINT g_captures;
 static JOYINFO g_previous[2];
 static BOOL g_monitor;
 static HANDLE g_event;
@@ -581,12 +581,12 @@ static void CALLBACK poll(HWND hwnd, UINT msg, UINT_PTR event, DWORD time)
     for (UINT i = 0; i < MAX_JOYSTICKS && !j; i++)
         if (g_joysticks[i] && g_joysticks[i]->timer == event)
             j = g_joysticks[i];
-    UINT c = j ? j->capture_index : 0;
+    UINT c = j ? j->capture_index : RTL_NUMBER_OF(g_previous);
     HWND window = j ? j->capture : nullptr;
     BOOL changed = j && j->changed;
     UINT threshold = j ? j->threshold : 0;
     RtlLeaveCriticalSection(&g_lock);
-    if (!j)
+    if (c >= RTL_NUMBER_OF(g_previous))
         return;
     if (!window || !IsWindow(window))
         joyReleaseCapture(c);
@@ -610,12 +610,14 @@ WINMMAPI MMRESULT WINAPI joySetCapture(HWND hwnd, UINT id, UINT period, BOOL cha
 {
     if (!hwnd || !IsWindow(hwnd) || id >= MAX_JOYSTICKS)
         return JOYERR_PARMS;
-    if (g_captures >= 2)
-        return MMSYSERR_NODRIVER;
     if (!init())
         return JOYERR_NOCANDO;
     period = period < 10 ? 10 : period > 1000 ? 1000 : period;
     RtlEnterCriticalSection(&g_lock);
+    if (g_captures >= RTL_NUMBER_OF(g_previous)) {
+        RtlLeaveCriticalSection(&g_lock);
+        return MMSYSERR_NODRIVER;
+    }
     JOYSTICK *j = g_joysticks[id];
     if (j && j->capture == hwnd) {
         MMRESULT r = JOYERR_NOCANDO;
@@ -644,6 +646,15 @@ WINMMAPI MMRESULT WINAPI joySetCapture(HWND hwnd, UINT id, UINT period, BOOL cha
     if (FAILED(open_joystick(id, nullptr)) || !(j = g_joysticks[id])) {
         RtlLeaveCriticalSection(&g_lock);
         return MMSYSERR_NODRIVER;
+    }
+    /* The capability and position queries ran without the capture lock. */
+    if (g_captures >= RTL_NUMBER_OF(g_previous)) {
+        RtlLeaveCriticalSection(&g_lock);
+        return MMSYSERR_NODRIVER;
+    }
+    if (j->capture && IsWindow(j->capture)) {
+        RtlLeaveCriticalSection(&g_lock);
+        return JOYERR_NOCANDO;
     }
     UINT_PTR timer = SetTimer(nullptr, 0, period, poll);
     if (!timer) {

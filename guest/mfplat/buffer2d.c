@@ -46,6 +46,7 @@ typedef struct {
     DWORD locks_1d;
     BOOL clean;
     IMFMediaBuffer *copy;
+    BYTE *copy_data;
     DWORD lock_flags;
     struct {
         DWORD refs;
@@ -71,12 +72,26 @@ static Buffer2D *from_service(IMFGetService *iface)
     return CONTAINING_RECORD(iface, Buffer2D, service);
 }
 
-static DWORD plane_size(Buffer2D *b, LONG pitch)
+static DWORD row_bytes(LONG pitch)
 {
-    DWORD row = pitch < 0 ? (DWORD)-pitch : (DWORD)pitch, size = row * b->height;
-    if (b->height_div * b->width_div)
-        size += b->height * b->pitch_mul * (row / b->width_div) / b->height_div;
-    return size;
+    return pitch < 0 ? 0u - (DWORD)pitch : (DWORD)pitch;
+}
+
+static DWORD chroma_rows(const Buffer2D *b)
+{
+    return b->height / b->height_div + (b->height % b->height_div != 0);
+}
+
+/* Zero denotes a layout that cannot be represented by a Media Foundation length. */
+static DWORD plane_size(const Buffer2D *b, LONG pitch)
+{
+    DWORD row = row_bytes(pitch);
+    ULONGLONG size = (ULONGLONG)row * b->height;
+    if (size > 0xFFFFFFFFu)
+        return 0;
+    if (b->width_div)
+        size += (ULONGLONG)chroma_rows(b) * b->pitch_mul * (row / b->width_div);
+    return size <= 0xFFFFFFFFu ? (DWORD)size : 0;
 }
 
 /* the surface is locked whole, and a busy surface is tried again a millisecond later. */
@@ -86,11 +101,15 @@ static HRESULT surface_lock(Buffer2D *b, BYTE **scanline0, LONG *pitch)
     HRESULT hr;
     if (b->memory) {
         DWORD length = 0;
-        hr = b->memory->lpVtbl->Lock(b->memory, scanline0, nullptr, &length);
+        hr = b->memory->lpVtbl->Lock(b->memory, scanline0, &length, nullptr);
         if (FAILED(hr))
             return hr;
+        if (length < plane_size(b, b->allocated_pitch)) {
+            b->memory->lpVtbl->Unlock(b->memory);
+            return MF_E_BUFFERTOOSMALL;
+        }
         if (b->allocated_pitch < 0)
-            *scanline0 += -b->allocated_pitch * (LONG)(b->height - 1);
+            *scanline0 += row_bytes(b->allocated_pitch) * (b->height - 1);
         *pitch = b->allocated_pitch;
         return hr;
     }
@@ -98,6 +117,11 @@ static HRESULT surface_lock(Buffer2D *b, BYTE **scanline0, LONG *pitch)
            D3DERR_WASSTILLDRAWING_HR)
         Sleep(1);
     if (SUCCEEDED(hr)) {
+        if (!locked.pBits || row_bytes(locked.Pitch) < b->valid_bytes || (b->width_div && locked.Pitch < 0) ||
+            !plane_size(b, locked.Pitch)) {
+            b->surface->lpVtbl->UnlockRect(b->surface);
+            return MF_E_BUFFERTOOSMALL;
+        }
         *scanline0 = locked.pBits;
         *pitch = locked.Pitch;
     }
@@ -129,7 +153,7 @@ static HRESULT do_lock_2d(Buffer2D *b, DWORD flags, BYTE **scanline0, LONG *pitc
     if (start) {
         *start = b->lock_2d.scanline0;
         if (b->lock_2d.pitch < 0)
-            *start = b->lock_2d.scanline0 + b->lock_2d.pitch * (LONG)(b->height - 1);
+            *start = b->lock_2d.scanline0 - row_bytes(b->lock_2d.pitch) * (b->height - 1);
     }
     if (scanline0)
         *scanline0 = b->lock_2d.scanline0;
@@ -162,37 +186,31 @@ static HRESULT do_unlock_2d(Buffer2D *b)
     return hr;
 }
 
-/* both sides are checked to hold height rows of their pitch, then the first plane and the chroma rows are copied. */
+/* Check both planes on each side before copying the first row. */
 static HRESULT copy_image(Buffer2D *b, BYTE *dest, DWORD dest_size, LONG dest_pitch, const BYTE *src,
                           DWORD src_size, LONG src_pitch)
 {
     const HRESULT overflow = HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
     const HRESULT too_small = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     DWORD lines = b->height;
-    DWORD dest_row = dest_pitch < 0 ? (DWORD)-dest_pitch : (DWORD)dest_pitch;
-    DWORD src_row = src_pitch < 0 ? (DWORD)-src_pitch : (DWORD)src_pitch;
-    if ((ULONGLONG)lines * dest_row > 0xFFFFFFFF || (ULONGLONG)lines * src_row > 0xFFFFFFFF)
+    DWORD dest_row = row_bytes(dest_pitch), src_row = row_bytes(src_pitch);
+    DWORD dest_needed = plane_size(b, dest_pitch), src_needed = plane_size(b, src_pitch);
+    if (!dest_needed || !src_needed)
         return overflow;
-    if (lines * dest_row > dest_size || lines * src_row > src_size)
+    if (!dest || !src || dest_row < b->valid_bytes || src_row < b->valid_bytes ||
+        dest_needed > dest_size || src_needed > src_size)
         return too_small;
-    BYTE *to = dest_pitch < 0 ? dest + (DWORD)(dest_pitch * (LONG)(1 - lines)) : dest;
-    const BYTE *from = src_pitch < 0 ? src + (DWORD)(src_pitch * (LONG)(1 - lines)) : src;
-    MFCopyImage(to, dest_pitch, from, src_pitch, b->valid_bytes, lines);
-    if (!(b->height_div * b->width_div))
-        return S_OK;
-    DWORD chroma_lines = b->height / b->height_div;
-    DWORD chroma_dest = b->pitch_mul * ((DWORD)dest_pitch / b->width_div);
-    DWORD chroma_src = b->pitch_mul * ((DWORD)src_pitch / b->width_div);
-    BYTE *chroma_to = to + (DWORD)dest_pitch * b->height;
-    const BYTE *chroma_from = from + (DWORD)src_pitch * b->height;
-    if ((ULONGLONG)chroma_lines * chroma_dest > 0xFFFFFFFF || (ULONGLONG)chroma_lines * chroma_src > 0xFFFFFFFF)
-        return overflow;
-    if ((DWORD)(chroma_to - dest) + chroma_lines * chroma_dest > dest_size ||
-        (DWORD)(chroma_from - src) + chroma_lines * chroma_src > src_size)
-        return too_small;
-    MFCopyImage(chroma_to, (LONG)chroma_dest, chroma_from, (LONG)chroma_src, b->valid_bytes / b->width_div,
-                chroma_lines);
-    return S_OK;
+    if (b->width_div && (dest_pitch < 0 || src_pitch < 0))
+        return MF_E_INVALIDMEDIATYPE;
+    BYTE *to = dest_pitch < 0 ? dest + dest_row * (lines - 1) : dest;
+    const BYTE *from = src_pitch < 0 ? src + src_row * (lines - 1) : src;
+    HRESULT hr = MFCopyImage(to, dest_pitch, from, src_pitch, b->valid_bytes, lines);
+    if (FAILED(hr) || !b->width_div)
+        return hr;
+    DWORD chroma_dest = b->pitch_mul * (dest_row / b->width_div);
+    DWORD chroma_src = b->pitch_mul * (src_row / b->width_div);
+    return MFCopyImage(dest + dest_row * lines, (LONG)chroma_dest, src + src_row * lines, (LONG)chroma_src,
+                       b->valid_bytes / b->width_div, chroma_rows(b));
 }
 
 static HRESULT copy_from(Buffer2D *b, const BYTE *src, DWORD size)
@@ -263,8 +281,10 @@ static ULONG release(Buffer2D *b)
             b->surface->lpVtbl->Release(b->surface);
         if (b->memory)
             b->memory->lpVtbl->Release(b->memory);
-        if (b->copy)
+        if (b->copy) {
+            b->copy->lpVtbl->Unlock(b->copy);
             b->copy->lpVtbl->Release(b->copy);
+        }
         DeleteCriticalSection(&b->lock);
         MfFree(b);
     }
@@ -298,30 +318,38 @@ static HRESULT STDMETHODCALLTYPE buffer_lock(IMFMediaBuffer *iface, BYTE **data,
     hr = MF_E_INVALIDREQUEST;
     if (b->lock_2d.refs)
         goto failed_data;
+    /* Nested plain locks share one locked, packed image. */
+    DWORD length = plane_size(b, b->contiguous_pitch);
     if (!b->copy) {
         IMFMediaBuffer *copy = nullptr;
-        BYTE *bytes = nullptr;
-        DWORD length = plane_size(b, b->contiguous_pitch);
         hr = MfCreateMemoryBuffer(length, 0, &copy);
         if (FAILED(hr))
             goto failed_data;
-        hr = copy->lpVtbl->Lock(copy, &bytes, nullptr, nullptr);
-        if (SUCCEEDED(hr)) {
-            if (!b->clean && !b->locks_1d)
-                hr = copy_to(b, bytes, length);
-            if (SUCCEEDED(hr))
-                hr = copy->lpVtbl->SetCurrentLength(copy, length);
-            copy->lpVtbl->Unlock(copy);
-        }
+        DWORD capacity = 0;
+        BYTE *bytes = nullptr;
+        hr = copy->lpVtbl->Lock(copy, &bytes, &capacity, nullptr);
         if (FAILED(hr)) {
             copy->lpVtbl->Release(copy);
             goto failed_data;
         }
+        if (!bytes || capacity < length)
+            hr = MF_E_BUFFERTOOSMALL;
+        else if (!b->clean)
+            hr = copy_to(b, bytes, length);
+        if (FAILED(hr)) {
+            copy->lpVtbl->Unlock(copy);
+            copy->lpVtbl->Release(copy);
+            goto failed_data;
+        }
         b->copy = copy;
+        b->copy_data = bytes;
     }
-    hr = b->copy->lpVtbl->Lock(b->copy, data, max_length, current_length);
-    if (FAILED(hr))
-        goto failed_data;
+    *data = b->copy_data;
+    if (max_length)
+        *max_length = length;
+    if (current_length)
+        *current_length = b->current_length < length ? b->current_length : length;
+    hr = S_OK;
     b->locks_1d++;
     b->clean = FALSE;
     LeaveCriticalSection(&b->lock);
@@ -346,21 +374,14 @@ static HRESULT STDMETHODCALLTYPE buffer_unlock(IMFMediaBuffer *iface)
         LeaveCriticalSection(&b->lock);
         return ERROR_WAS_UNLOCKED_HR;
     }
-    if (!--b->locks_1d && b->copy) {
-        const BYTE *bytes = nullptr;
-        DWORD length = 0;
-        hr = b->copy->lpVtbl->Lock(b->copy, (BYTE **)&bytes, nullptr, &length);
-        if (SUCCEEDED(hr)) {
-            hr = copy_from(b, bytes, length);
-            if (SUCCEEDED(hr))
-                hr = b->copy->lpVtbl->Unlock(b->copy);
-        }
+    if (!--b->locks_1d) {
+        hr = copy_from(b, b->copy_data, plane_size(b, b->contiguous_pitch));
+        HRESULT unlocked = b->copy->lpVtbl->Unlock(b->copy);
         if (SUCCEEDED(hr))
-            hr = b->copy->lpVtbl->Unlock(b->copy);
-        if (SUCCEEDED(hr)) {
-            b->copy->lpVtbl->Release(b->copy);
-            b->copy = nullptr;
-        }
+            hr = unlocked;
+        b->copy->lpVtbl->Release(b->copy);
+        b->copy = nullptr;
+        b->copy_data = nullptr;
     }
     LeaveCriticalSection(&b->lock);
     return hr;
@@ -660,7 +681,12 @@ static HRESULT buffer_init(Buffer2D *b, DWORD width, DWORD height, DWORD format,
         if (FAILED(hr))
             return hr;
     }
-    if (!stride)
+    if (format == FCC('N', 'V', '1', '2')) {
+        if (width > 0x7FFFFFFEu)
+            return MF_E_INVALIDMEDIATYPE;
+        stride = (LONG)((width + 1u) & ~1u);
+    }
+    if (!stride || !height || row_bytes(stride) > 0x7FFFFFFFu)
         return MF_E_INVALIDMEDIATYPE;
     LONG magnitude = stride < 0 ? -stride : stride;
     b->contiguous_pitch = bottom_up ? -magnitude : magnitude;
@@ -674,7 +700,7 @@ static HRESULT buffer_init(Buffer2D *b, DWORD width, DWORD height, DWORD format,
             break;
         }
     }
-    if (b->width_div && b->contiguous_pitch < 0)
+    if ((b->width_div && b->contiguous_pitch < 0) || !plane_size(b, b->contiguous_pitch))
         return MF_E_INVALIDMEDIATYPE;
     return S_OK;
 }
@@ -718,10 +744,11 @@ HRESULT WINAPI MFCreateDXSurfaceBuffer(REFIID riid, IUnknown *object, BOOL botto
 /* rows of memory are aligned to 64 bytes, or to the alignment of the planar format. */
 static LONG align_cpu_stride(DWORD alignment, LONG pitch)
 {
-    LONG unit = alignment ? (LONG)alignment : 64;
-    if (pitch < 0)
-        return -(LONG)(~(unit - 1) & (unit - pitch - 1));
-    return (LONG)(~(DWORD)(unit - 1) & (DWORD)(unit + pitch - 1));
+    DWORD unit = alignment ? alignment : 64;
+    DWORD aligned = (row_bytes(pitch) + unit - 1) & ~(unit - 1);
+    if (aligned > 0x7FFFFFFFu)
+        return 0;
+    return pitch < 0 ? -(LONG)aligned : (LONG)aligned;
 }
 
 HRESULT WINAPI MFCreate2DMediaBuffer(DWORD width, DWORD height, DWORD format, BOOL bottom_up, IMFMediaBuffer **out)
@@ -747,7 +774,8 @@ HRESULT WINAPI MFCreate2DMediaBuffer(DWORD width, DWORD height, DWORD format, BO
     HRESULT hr = buffer_init(b, width, height, format, bottom_up);
     if (SUCCEEDED(hr)) {
         b->allocated_pitch = align_cpu_stride(b->alignment, b->contiguous_pitch);
-        hr = MfCreateMemoryBuffer(plane_size(b, b->allocated_pitch), 0x1000, &b->memory);
+        DWORD length = plane_size(b, b->allocated_pitch);
+        hr = length ? MfCreateMemoryBuffer(length, 0x1000, &b->memory) : MF_E_INVALIDMEDIATYPE;
     }
     if (SUCCEEDED(hr))
         hr = query_interface(b, &IID_IMFMediaBuffer, (void **)out);

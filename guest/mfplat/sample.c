@@ -185,30 +185,43 @@ static HRESULT STDMETHODCALLTYPE sample_copy_to_buffer(IMFSample *iface, IMFMedi
     if (!dest)
         return E_INVALIDARG;
     BYTE *out = nullptr;
-    DWORD max = 0, total = 0;
+    DWORD max = 0, copied = 0;
     HRESULT hr = dest->lpVtbl->Lock(dest, &out, &max, nullptr);
     if (FAILED(hr)) {
         dest->lpVtbl->SetCurrentLength(dest, 0);
         return hr;
     }
-    hr = sample_get_total_length(iface, &total);
-    if (SUCCEEDED(hr) && total > max)
-        hr = MF_E_BUFFERTOOSMALL;
     for (DWORD i = 0; SUCCEEDED(hr) && i < sample->count; i++) {
+        IMFMediaBuffer *src = sample->buffers[i];
         BYTE *data = nullptr;
-        DWORD length = 0;
-        hr = sample->buffers[i]->lpVtbl->Lock(sample->buffers[i], &data, nullptr, &length);
+        DWORD current = 0, capacity = 0, length = 0;
+        hr = src->lpVtbl->GetCurrentLength(src, &current);
+        if (SUCCEEDED(hr))
+            hr = src->lpVtbl->Lock(src, &data, &capacity, &length);
         if (FAILED(hr))
             break;
-        memcpy(out, data, length);
-        out += length;
-        sample->buffers[i]->lpVtbl->Unlock(sample->buffers[i]);
+        /* A 2D buffer's contiguous lock can differ from its reported length. */
+        if (length > current)
+            length = current;
+        if (length > capacity)
+            length = capacity;
+        if (length && (!data || !out))
+            hr = E_POINTER;
+        else if (length > max - copied)
+            hr = MF_E_BUFFERTOOSMALL;
+        else if (length) {
+            memmove(out + copied, data, length);
+            copied += length;
+        }
+        HRESULT unlocked = src->lpVtbl->Unlock(src);
+        if (SUCCEEDED(hr))
+            hr = unlocked;
     }
+    HRESULT unlocked = dest->lpVtbl->Unlock(dest);
     if (SUCCEEDED(hr))
-        hr = dest->lpVtbl->SetCurrentLength(dest, total);
+        hr = FAILED(unlocked) ? unlocked : dest->lpVtbl->SetCurrentLength(dest, copied);
     if (FAILED(hr))
         dest->lpVtbl->SetCurrentLength(dest, 0);
-    dest->lpVtbl->Unlock(dest);
     return hr;
 }
 

@@ -155,34 +155,40 @@ static void cab_release(void *memory)
     HeapFree(GetProcessHeap(), 0, memory);
 }
 
-static void copy_name(char *out, const BYTE *data, ULONG size, ULONG at)
-{
-    ULONG i = 0;
-    out[0] = 0;
-    for (; at + i < size && i < NAME_MAX_ - 1 && data[at + i]; i++)
-        out[i] = (char)data[at + i];
-    out[i] = 0;
-}
-
 /* the previous and next cabinet names follow the header's reserved bytes. */
-static void read_names(CABINET *cabinet)
+static BOOL read_names(CABINET *cabinet)
 {
     const BYTE *p = cabinet->Data;
     USHORT flags = word(p + 30);
     ULONG at = CFHEADER_SIZE;
     cabinet->Previous[0] = cabinet->PreviousDisk[0] = cabinet->Next[0] = cabinet->NextDisk[0] = 0;
-    if (flags & CAB_FLAG_RESERVE)
-        at += 4 + word(p + at);
+    if (flags & CAB_FLAG_RESERVE) {
+        if (cabinet->Size - at < 4)
+            return FALSE;
+        ULONG reserved = word(p + at);
+        at += 4;
+        if (reserved > cabinet->Size - at)
+            return FALSE;
+        at += reserved;
+    }
     char *names[4] = {cabinet->Previous, cabinet->PreviousDisk, cabinet->Next, cabinet->NextDisk};
     for (int i = 0; i < 4; i++) {
         bool present = i < 2 ? (flags & CAB_FLAG_PREV) : (flags & CAB_FLAG_NEXT);
         if (!present)
             continue;
-        copy_name(names[i], p, cabinet->Size, at);
+        ULONG start = at;
         while (at < cabinet->Size && p[at])
             at++;
+        if (at == cabinet->Size)
+            return FALSE;
+        ULONG length = at - start;
+        if (length >= NAME_MAX_)
+            length = NAME_MAX_ - 1;
+        memcpy(names[i], p + start, length);
+        names[i][length] = 0;
         at++;
     }
+    return TRUE;
 }
 
 /* reads as far as the header says the cabinet goes. */
@@ -222,7 +228,13 @@ static BOOL load(FDI *fdi, INT_PTR file, CABINET *cabinet)
     cabinet->Fdi = fdi;
     cabinet->Data = data;
     cabinet->Size = size;
-    read_names(cabinet);
+    if (!read_names(cabinet)) {
+        fdi->Free(data);
+        cabinet->Data = nullptr;
+        cabinet->Size = 0;
+        fail(fdi, FDIERROR_CORRUPT_CABINET, 0);
+        return FALSE;
+    }
     return TRUE;
 }
 

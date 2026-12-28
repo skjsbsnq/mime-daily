@@ -298,46 +298,39 @@ static void restart_blink(void)
     invalidate_cursor();
 }
 
+BOOL HostTryFetchRows(int top, int rows, int left, int width, Cell **out);
+
 /* the cells of the window, from the console. the rows that differ are drawn again. */
 static void fetch_view(BOOL force)
 {
     int columns = window_columns(), rows = window_rows();
-    if (columns < 1 || rows < 1)
+    Cell *fresh;
+    if (!HostTryFetchRows(g.State.Window.Top, rows, g.State.Window.Left, columns, &fresh))
         return;
+    Cell *previous = g.View;
+    g.View = fresh;
     BOOL resized = columns != g.ViewCols || rows != g.ViewRows;
     if (resized) {
-        if (g.View)
-            HeapFree(GetProcessHeap(), 0, g.View);
-        g.View = (Cell *)HeapAlloc(GetProcessHeap(), 8 /* HEAP_ZERO_MEMORY */, (SIZE_T)columns * rows * sizeof(Cell));
         g.ViewCols = columns;
         g.ViewRows = rows;
-        if (!g.View) {
-            g.ViewCols = g.ViewRows = 0;
-            return;
-        }
         back_resize(columns, rows);
         force = TRUE;
     }
-    Cell *fresh = (Cell *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)columns * rows * sizeof(Cell));
-    if (!fresh)
-        return;
-    HostFetchRows(g.State.Window.Top, rows, g.State.Window.Left, columns, fresh);
     BOOL moved = g.ViewTop != g.State.Window.Top || g.ViewLeft != g.State.Window.Left;
     g.ViewTop = g.State.Window.Top;
     g.ViewLeft = g.State.Window.Left;
     int first = -1, last = -1;
     for (int r = 0; r < rows; r++) {
-        Cell *old = g.View + (size_t)r * columns;
-        Cell *now = fresh + (size_t)r * columns;
-        if (force || moved || memcmp(old, now, (size_t)columns * sizeof(Cell))) {
-            memcpy(old, now, (size_t)columns * sizeof(Cell));
+        SIZE_T offset = (SIZE_T)r * columns;
+        if (force || moved || !previous || memcmp(previous + offset, fresh + offset, (SIZE_T)columns * sizeof(Cell))) {
             render_row(r);
             if (first < 0)
                 first = r;
             last = r;
         }
     }
-    HeapFree(GetProcessHeap(), 0, fresh);
+    if (previous)
+        HeapFree(GetProcessHeap(), 0, previous);
     if (first >= 0)
         invalidate_rows(first, last);
 }
@@ -856,12 +849,13 @@ BOOL WindowCopy(void)
     }
     int top = min(a.y, b.y), bottom = max(a.y, b.y);
     int width = g.State.Size.X;
-    int rows = bottom - top + 1;
-    Cell *cells = (Cell *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)rows * width * sizeof(Cell));
-    if (!cells)
+    if (top < 0 || bottom >= g.State.Size.Y)
         return FALSE;
-    HostFetchRows(top, rows, 0, width, cells);
-    SIZE_T capacity = ((SIZE_T)rows * (width + 2) + 1) * sizeof(WCHAR);
+    int rows = bottom - top + 1;
+    Cell *cells;
+    if (!HostTryFetchRows(top, rows, 0, width, &cells))
+        return FALSE;
+    SIZE_T capacity = ((SIZE_T)rows * (2 * width + 2) + 1) * sizeof(WCHAR);
     WCHAR *text = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, capacity);
     if (!text) {
         HeapFree(GetProcessHeap(), 0, cells);

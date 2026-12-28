@@ -19,6 +19,28 @@ static bool signal_submitted;
 
 uint64_t mime_now_ns(void) { return 1000; }
 
+/* These jobs carry no early-acquire ticket. A failed release must leave
+ * fallback possible without reporting device loss or waking the VM. */
+void mime_log(MimeLogLevel level, const char *fmt, ...)
+{
+    (void)level;
+    (void)fmt;
+    assert(!"unexpected presentation transport error");
+}
+
+void mime_vm_raise_irq(MimeVm *vm, uint32_t bits)
+{
+    (void)vm;
+    (void)bits;
+    assert(!"unexpected guest interrupt");
+}
+
+void mime_wake_signal(MimeWake *wake)
+{
+    (void)wake;
+    assert(!"unexpected guest wake");
+}
+
 static VkResult VKAPI_CALL counter_value(VkDevice device, VkSemaphore semaphore, uint64_t *value)
 {
     assert(semaphore == wsi.ready);

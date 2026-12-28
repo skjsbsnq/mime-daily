@@ -779,9 +779,15 @@ static int arglist_eval(Frame *f, Args *args, Proc *callee, BOOL refs, ArgList *
     a->Count = args ? args->Count : 0;
     a->V = a->Local;
     a->Owned = a->OwnedLocal;
-    if (a->Count > 8) {
+    if (a->Count > RTL_NUMBER_OF(a->Local)) {
         a->V = vbs_alloc(a->Count * sizeof(VARIANT));
         a->Owned = vbs_alloc(a->Count * sizeof(BOOL));
+        if (!a->V || !a->Owned) {
+            vbs_free(a->V);
+            vbs_free(a->Owned);
+            *a = (ArgList){};
+            return raise_error(f, E_VBS_OUT_OF_MEMORY, nullptr);
+        }
         a->Heap = TRUE;
     }
     for (UINT i = 0; i < a->Count; i++)
@@ -1474,6 +1480,8 @@ static int assign_array_element(Frame *f, VARIANT *arr, VARIANT *argv, UINT argc
     return R_OK;
 }
 
+UINT property_args(VARIANT *args, UINT capacity, const VARIANT *argv, UINT argc, const VARIANT *value);
+
 static int property_let(Frame *f, Instance *inst, Member *m, VARIANT *argv, UINT argc, VARIANT *value, BOOL set)
 {
     Proc *p = set ? m->Set : m->Let;
@@ -1482,12 +1490,9 @@ static int property_let(Frame *f, Instance *inst, Member *m, VARIANT *argv, UINT
     if (!p)
         return raise_error(f, E_VBS_ILLEGAL_ASSIGN, m->Name);
     VARIANT args[9];
-    UINT n = argc + 1;
-    if (n > 9)
+    UINT n = property_args(args, RTL_NUMBER_OF(args), argv, argc, value);
+    if (!n)
         return raise_error(f, E_VBS_WRONG_ARGS, m->Name);
-    for (UINT i = 0; i < argc; i++)
-        args[i] = argv[i];
-    args[argc] = *value;
     return call_proc(f->E, p, inst, args, n, nullptr, f);
 }
 
@@ -1615,10 +1620,11 @@ static int assign_to(Frame *f, Expr *target, VARIANT *value, BOOL set)
                 rc = assign_array_element(f, cell, a.V, a.Count, value);
             else if (cell && (cell->vt == VT_DISPATCH || cell->vt == VT_UNKNOWN)) {
                 VARIANT args[9];
-                for (UINT i = 0; i < a.Count && i < 8; i++)
-                    args[i] = a.V[i];
-                args[a.Count] = *value;
-                rc = obj_default(f, cell, set ? DISPATCH_PROPERTYPUTREF : DISPATCH_PROPERTYPUT, args, a.Count + 1, nullptr);
+                UINT n = property_args(args, RTL_NUMBER_OF(args), a.V, a.Count, value);
+                if (!n)
+                    rc = raise_error(f, E_VBS_WRONG_ARGS, nullptr);
+                else
+                    rc = obj_default(f, cell, set ? DISPATCH_PROPERTYPUTREF : DISPATCH_PROPERTYPUT, args, n, nullptr);
             } else
                 rc = raise_error(f, E_VBS_TYPE_MISMATCH, base->Kind == X_NAME ? base->u.Name.Name : nullptr);
             arglist_free(&a);

@@ -376,6 +376,8 @@ static UINT db_store_stream(
   return ERROR_SUCCESS;
 }
 
+void MimeMsiInvalidateTableViews(const MIME_MSI_TABLE *table);
+
 static UINT db_register_table(
   MIME_MSI_DATABASE *database,
   MIME_MSI_TABLE *table
@@ -452,6 +454,7 @@ static UINT db_register_table(
     if (!wcscmp((*link)->Name, table->Name)) {
       MIME_MSI_TABLE *old = *link;
       table->Next = old->Next;
+      MimeMsiInvalidateTableViews(old);
       *link = table;
       MimeMsiFree(old->Data);
       MimeMsiFree(old);

@@ -712,7 +712,7 @@ static void parse_args(Parser *p, Args *args, BOOL parenthesized)
         } else {
             item = parse_expr(p);
         }
-        if (count >= 64)
+        if (count >= RTL_NUMBER_OF(items))
             fail(p, E_VBS_SYNTAX, t);
         items[count++] = item;
         if (accept(p, T_COMMA)) {

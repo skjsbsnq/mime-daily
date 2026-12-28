@@ -55,7 +55,7 @@ typedef struct WAVE_OUT {
     DWORD pitch, rate;           /* 16.16 fixed-point multipliers. */
     UINT32 phase;                /* 16.16 resampling phase accumulator. */
     HANDLE thread, wake;
-    volatile BOOL quit;
+    BOOL quit, close_on_exit;
 } WAVE_OUT;
 
 static RTL_CRITICAL_SECTION g_lock = {nullptr, -1, 0, nullptr, nullptr, 0};
@@ -462,11 +462,24 @@ static void finish(WAVE_OUT *w, WAVEHDR **finished, UINT32 n)
     }
 }
 
+static void destroy_out(WAVE_OUT *w)
+{
+    CloseHandle(w->thread);
+    CloseHandle(w->wake);
+    MimeOutputClose(&w->out);
+    if (w->mapped)
+        close_acm(&w->acm);
+    notify(w, WOM_CLOSE, 0);
+    RtlDeleteCriticalSection(&w->lock);
+    HeapFree(heap(), 0, w->done);
+    HeapFree(heap(), 0, w);
+}
+
 static DWORD WINAPI feed_thread(void *arg)
 {
     WAVE_OUT *w = arg;
     WAVEHDR *finished[64];
-    while (!w->quit) {
+    for (;;) {
         WaitForSingleObject(w->wake, FEED_MS);
         RtlEnterCriticalSection(&w->lock);
         if (w->quit) {
@@ -479,6 +492,8 @@ static DWORD WINAPI feed_thread(void *arg)
         RtlLeaveCriticalSection(&w->lock);
         finish(w, finished, n);
     }
+    if (w->close_on_exit)
+        destroy_out(w);
     return 0;
 }
 
@@ -675,8 +690,8 @@ WINMMAPI MMRESULT WINAPI waveOutOpen(LPHWAVEOUT out, UINT id, LPCWAVEFORMATEX fo
     w->rate = 0x00010000u;
     RtlInitializeCriticalSection(&w->lock);
     w->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    w->thread = CreateThread(nullptr, 0, feed_thread, w, 0, nullptr);
-    if (!w->wake || !w->thread) {
+    w->thread = w->wake ? CreateThread(nullptr, 0, feed_thread, w, 0, nullptr) : nullptr;
+    if (!w->thread) {
         if (w->wake)
             CloseHandle(w->wake);
         MimeOutputClose(&w->out);
@@ -698,35 +713,34 @@ WINMMAPI MMRESULT WINAPI waveOutOpen(LPHWAVEOUT out, UINT id, LPCWAVEFORMATEX fo
 
 WINMMAPI MMRESULT WINAPI waveOutClose(HWAVEOUT handle)
 {
-    WAVE_OUT *w = find_out(handle);
-    if (!w)
-        return MMSYSERR_INVALHANDLE;
-    RtlEnterCriticalSection(&w->lock);
-    BOOL playing = w->head || w->done_count;
-    RtlLeaveCriticalSection(&w->lock);
-    if (playing)
-        return WAVERR_STILLPLAYING;
+    /* Claim the output under the list lock so only one caller can shut it down. */
     RtlEnterCriticalSection(&g_lock);
-    for (WAVE_OUT **p = &g_outs; *p; p = &(*p)->next) {
-        if (*p == w) {
-            *p = w->next;
-            break;
-        }
+    WAVE_OUT **link = &g_outs;
+    while (*link && *link != (WAVE_OUT *)handle)
+        link = &(*link)->next;
+    WAVE_OUT *w = *link;
+    if (!w) {
+        RtlLeaveCriticalSection(&g_lock);
+        return MMSYSERR_INVALHANDLE;
     }
-    RtlLeaveCriticalSection(&g_lock);
+    RtlEnterCriticalSection(&w->lock);
+    if (w->head || w->done_count) {
+        RtlLeaveCriticalSection(&w->lock);
+        RtlLeaveCriticalSection(&g_lock);
+        return WAVERR_STILLPLAYING;
+    }
+    *link = w->next;
+    /* WOM_DONE can close its own output. Finish the callback batch first. */
+    BOOL self = GetCurrentThreadId() == GetThreadId(w->thread);
+    w->close_on_exit = self;
     w->quit = TRUE;
+    RtlLeaveCriticalSection(&w->lock);
+    RtlLeaveCriticalSection(&g_lock);
     SetEvent(w->wake);
-    if (GetCurrentThreadId() != GetThreadId(w->thread))
+    if (!self) {
         WaitForSingleObject(w->thread, INFINITE);
-    CloseHandle(w->thread);
-    CloseHandle(w->wake);
-    MimeOutputClose(&w->out);
-    if (w->mapped)
-        close_acm(&w->acm);
-    notify(w, WOM_CLOSE, 0);
-    RtlDeleteCriticalSection(&w->lock);
-    HeapFree(heap(), 0, w->done);
-    HeapFree(heap(), 0, w);
+        destroy_out(w);
+    }
     return MMSYSERR_NOERROR;
 }
 
