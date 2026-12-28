@@ -442,6 +442,10 @@ HBLUETOOTH_DEVICE_FIND WINAPI BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SE
         SetLastError(ERROR_REVISION_MISMATCH);
         return nullptr;
     }
+    if (params->fIssueInquiry && (!params->cTimeoutMultiplier || params->cTimeoutMultiplier > 48)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     device_search *s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
     if (!s) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);

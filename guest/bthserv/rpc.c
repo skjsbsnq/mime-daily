@@ -6,6 +6,7 @@
 #include <mime/win32/bluetoothapis.h>
 
 DWORD BthQueryRadioDevice(BOOL local, ULONGLONG address, BLUETOOTH_DEVICE_INFO *out);
+DWORD BthQueryRadioDevices(BOOL inquire, UCHAR multiplier, BLUETOOTH_DEVICE_INFO **records, DWORD *count);
 
 #define PARAMETERS L"System\\CurrentControlSet\\Services\\BTHPORT\\Parameters"
 #define PROCESS_DUP_HANDLE_ 0x0040
@@ -55,7 +56,7 @@ static void authenticate(BTHSERV_HANDLE handle)
         RpcRaiseException(RPC_S_ACCESS_DENIED);
 }
 
-/* mime has no bluetooth radio here; calls that need one end as on a machine without one. */
+/* Operations without a radio implementation retain the no-radio result. */
 static DWORD radio_call(void)
 {
     return ERROR_INVALID_HANDLE;
@@ -314,18 +315,56 @@ error_status_t WINAPI BthServ_GetAuthRequest_s(BTHSERV_HANDLE client, long *resu
     return RPC_S_OK;
 }
 
-/* an inquiry is asked of the radio first, then the list of its devices is read, sized by a first call. */
+static DWORD copy_device_list(const BLUETOOTH_DEVICE_INFO *records, DWORD count, unsigned long size,
+                              byte *devices, unsigned long *needed)
+{
+    _Static_assert(sizeof(*records) == DEVICE_INFO_SIZE && sizeof(BTHSERV_DEVICE_INFO) == DEVICE_INFO_SIZE,
+                   "BthServ device list ABI");
+    _Static_assert(offsetof(BLUETOOTH_DEVICE_INFO, Address) == offsetof(BTHSERV_DEVICE_INFO, Address),
+                   "BthServ device address offset");
+    unsigned long bytes;
+    if (__builtin_mul_overflow(count, DEVICE_INFO_SIZE, &bytes))
+        return ERROR_ARITHMETIC_OVERFLOW;
+    *needed = bytes;
+    if (bytes > size || (bytes && !devices))
+        return ERROR_MORE_DATA;
+
+    /* Leave the alignment gap after dwSize zero on both widths. */
+    const SIZE_T offset = offsetof(BLUETOOTH_DEVICE_INFO, Address);
+    for (DWORD i = 0; i < count; i++) {
+        byte *out = devices + i * DEVICE_INFO_SIZE;
+        memcpy(out, &records[i].dwSize, sizeof(records[i].dwSize));
+        memcpy(out + offset, (const byte *)&records[i] + offset, DEVICE_INFO_SIZE - offset);
+    }
+    return ERROR_SUCCESS;
+}
+
+/* Slot 7 marshals the entire input capacity, independently of the required byte count. */
 error_status_t WINAPI BthServ_GetDeviceList_s(BTHSERV_HANDLE client, long *result, long inquire, char timeout,
                                               unsigned long size, byte *devices, unsigned long *needed)
 {
     authenticate(client);
     *needed = 0;
-    if (inquire && !timeout)
-        *result = hresult(ERROR_BAD_ARGUMENTS);
-    else
-        *result = hresult(radio_call());
-    (void)size;
-    (void)devices;
+    if (devices && size)
+        memset(devices, 0, size);
+    UCHAR multiplier = (UCHAR)timeout;
+    if (inquire && (!multiplier || multiplier > 48)) {
+        *result = hresult(multiplier ? ERROR_INVALID_PARAMETER : ERROR_BAD_ARGUMENTS);
+        return RPC_S_OK;
+    }
+    if (RpcImpersonateClient(nullptr))
+        return RPC_S_ACCESS_DENIED;
+    BLUETOOTH_DEVICE_INFO *records = nullptr;
+    DWORD count = 0;
+    DWORD error = BthQueryRadioDevices(!!inquire, inquire ? multiplier : 0, &records, &count);
+    RPC_STATUS status = RpcRevertToSelf();
+    if (status == RPC_S_OK && !error)
+        error = copy_device_list(records, count, size, devices, needed);
+    if (records)
+        HeapFree(GetProcessHeap(), 0, records);
+    if (status != RPC_S_OK)
+        return RPC_S_ACCESS_DENIED;
+    *result = hresult(error);
     return RPC_S_OK;
 }
 

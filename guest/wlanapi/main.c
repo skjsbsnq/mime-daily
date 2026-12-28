@@ -162,18 +162,21 @@ DWORD WINAPI WlanQueryInterface(HANDLE client, const GUID *interface_guid, DWORD
     DWORD status = validate_client(client);
     if (status)
         return status;
-    NET_LUID luid;
-    if (ConvertInterfaceGuidToLuid(interface_guid, &luid) || luid.Info.IfType != IF_TYPE_IEEE80211)
+    /* A type/index LUID can be reused between snapshots. Resolve the GUID and
+     * read the state in the same IP Helper lookup. */
+    MIB_IF_ROW2 row = {.InterfaceGuid = *interface_guid};
+    status = GetIfEntry2(&row);
+    if (status == ERROR_INVALID_PARAMETER || status == ERROR_FILE_NOT_FOUND)
+        return ERROR_NOT_FOUND;
+    if (status)
+        return status;
+    if (!wireless(&row) || memcmp(&row.InterfaceGuid, interface_guid, sizeof(*interface_guid)))
         return ERROR_NOT_FOUND;
     /* This opcode includes the BSSID and needs a location-consent provider. */
     if (op_code == wlan_intf_opcode_current_connection)
         return ERROR_ACCESS_DENIED;
     if (op_code != wlan_intf_opcode_interface_state)
         return ERROR_NOT_SUPPORTED;
-    MIB_IF_ROW2 row = {.InterfaceLuid = luid};
-    status = GetIfEntry2(&row);
-    if (status)
-        return status;
     WLAN_INTERFACE_STATE *state = WlanAllocateMemory(sizeof(*state));
     if (!state)
         return ERROR_NOT_ENOUGH_MEMORY;
