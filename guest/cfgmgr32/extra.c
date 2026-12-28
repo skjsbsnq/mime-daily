@@ -263,7 +263,7 @@ static WCHAR *put_hex(WCHAR *out, ULONG value, int digits)
     return out;
 }
 
-static void format_guid(const GUID *g, WCHAR *out)
+void format_guid(const GUID *g, WCHAR *out)
 {
     *out++ = L'{';
     out = put_hex(out, g->Data1, 8);
@@ -281,7 +281,7 @@ static void format_guid(const GUID *g, WCHAR *out)
     *out = 0;
 }
 
-static CONFIGRET from_registry(LSTATUS error)
+CONFIGRET from_registry(LSTATUS error)
 {
     if (!error)
         return CR_SUCCESS;
@@ -910,7 +910,7 @@ CMAPI CONFIGRET WINAPI CM_Get_Class_Property_Keys(const GUID *klass, DEVPROPKEY 
 /* ------------------------------------------------------------------ interfaces */
 
 /* the key under DeviceClasses names the path with \\?\ as ##?#; its parent holds the properties. */
-static BOOL interface_path(PCWSTR link, WCHAR *path, ULONG chars)
+BOOL interface_path(PCWSTR link, WCHAR *path, ULONG chars)
 {
     PCWSTR brace = nullptr;
     for (PCWSTR p = link; *p; p++)
