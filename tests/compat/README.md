@@ -35,6 +35,19 @@ Prepare an isolated, usable C: drive and freeze the intended `mime` build as an 
 XDG_DATA_HOME=/absolute/path/to/test-data XDG_STATE_HOME=/absolute/path/to/test-state python3 -I tests/compat/run.py --build /absolute/path/to/build --run --mime /absolute/path/to/frozen/mime
 ```
 
+For GPU tests with a private `XDG_RUNTIME_DIR`, run the following from the Wayland session, before changing its runtime directory. The helper resolves the session's display socket first, then creates a private runtime directory for Mime. A relative `WAYLAND_DISPLAY` would otherwise point inside the empty directory. Without a native surface, checked presentation in `batch28-dcomp` keeps returning `S_FALSE` even when Vulkan device creation succeeds.
+
+```sh
+box=$(mktemp -d /tmp/mime-compat.XXXXXXXX)
+export XDG_DATA_HOME="$box/data" XDG_STATE_HOME="$box/state"
+export XDG_CONFIG_HOME="$box/config" XDG_CACHE_HOME="$box/cache"
+tests/compat/with-private-runtime.sh "$box/runtime" \
+    python3 -I tests/compat/run.py --build /absolute/path/to/build --output "$box/results" \
+    --run --mime /absolute/path/to/frozen/mime
+```
+
+Use a short, fresh absolute runtime path so the Mime socket fits the Unix socket path limit. The helper leaves the directory available for the lifetime of the test VM.
+
 The automatic runtime guard currently supports Linux. A test VM is left running after the suite; close it yourself only after checking that it has no user programs. Do not run the suite during an installation or while editing a document.
 
 ## Coverage
