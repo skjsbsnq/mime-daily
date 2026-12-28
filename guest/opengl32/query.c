@@ -80,8 +80,8 @@ static void end_host(GlQuery *q)
     q->pending = TRUE;
 }
 
-/* Called with the device lock held. The host publishes the result before
- * signaling the covering fence. Close active queries before recycling IDs. */
+/* Called with the device lock held. Close active queries so retirement
+ * can track both the covering fence and the host's result publication. */
 static void retire_host(GlQuery *q)
 {
     if (!q->pending && !q->ready)
@@ -278,7 +278,7 @@ static void begin_host(GlContext *ctx, GlQuery *q, int slot, GLuint stream, GLui
     /* A new begin must not clear a flag the host can still write.
      * Allocate first so a failure leaves the old result intact. */
     GlMem mem = {};
-    BOOL replace = q->pending && (!q->result_fence || !gl_fence_done(q->result_fence));
+    BOOL replace = q->pending && !gl_query_reusable(q->result_fence, q->mem.block, q->mem.offset);
     if ((!q->mem.ptr || replace) && !gl_heap_alloc(256, &mem)) {
         gl_error(ctx, GL_OUT_OF_MEMORY);
         return;
@@ -484,8 +484,17 @@ static BOOL host_ready(GlQuery *q, BOOL wait)
         gl_device_unlock();
         return FALSE;
     }
-    gl_wait(gl_fence());
-    return __atomic_load_n(&r[1], __ATOMIC_ACQUIRE) != 0 || GlDev.hdr->lost;
+    uint64_t fence = gl_fence();
+    gl_wait(fence);
+    if (!gl_fence_done(fence))
+        return FALSE;
+    /* A blocking read may still be waiting for the host's result writer. */
+    while (GlDev.open && !__atomic_load_n(&GlDev.hdr->lost, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&r[1], __ATOMIC_ACQUIRE))
+            return TRUE;
+        NtYieldExecution();
+    }
+    return FALSE;
 }
 
 static BOOL query_value(GlContext *ctx, GlQuery *q, GLenum pname, GLuint64 *value)

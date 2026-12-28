@@ -350,24 +350,18 @@ static BOOL resolve_attachment(GlContext *ctx, const GlAttachment *a, MimeGpuAtt
     memset(out, 0, sizeof(*out));
     if (a->type == ATTACH_TEXTURE) {
         GlTexture *t = gl_texture(ctx, a->name);
-        if (!t || !t->id || (uint32_t)a->level >= 32)
+        if (!t || !t->id || (uint32_t)a->level >= t->levels)
             return FALSE;
-        if (gl_wave4_formats()) {
-            if ((uint32_t)a->level >= t->levels)
-                return FALSE;
-            GlTextureExtent extent = gl_texture_extent(t, a->level);
-            uint32_t layers = t->target == GL_TEXTURE_1D_ARRAY ? extent.height : extent.depth;
-            if ((uint32_t)a->layer >= layers)
-                return FALSE;
-        }
+        GlTextureExtent extent = gl_texture_extent(t, a->level);
+        uint32_t layers = t->target == GL_TEXTURE_1D_ARRAY ? extent.height : extent.depth;
+        if ((uint32_t)a->layer >= layers)
+            return FALSE;
         out->id = t->id;
         out->level = (uint32_t)a->level;
         out->slice = (uint32_t)a->layer;
         *format = (uint16_t)t->mtl_format;
-        *w = t->width >> a->level ? t->width >> a->level : 1;
-        *h = t->height >> a->level ? t->height >> a->level : 1;
-        if (t->target == GL_TEXTURE_1D_ARRAY && gl_wave4_formats())
-            *h = 1;
+        *w = extent.width;
+        *h = t->target == GL_TEXTURE_1D_ARRAY ? 1 : extent.height;
         *samples = t->samples ? t->samples : 1;
         return TRUE;
     }

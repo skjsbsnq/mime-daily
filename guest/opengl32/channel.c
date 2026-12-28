@@ -382,7 +382,7 @@ typedef struct Range {
     uint32_t block;
     uint32_t query_id; /* A retired query owns its ID until its result is safe. */
     uint64_t offset, size;
-    uint64_t fence; /* free once the gpu passed it. */
+    uint64_t fence; /* Queries also require result publication. */
 } Range;
 
 /* A heap block is partitioned into live, retired, binned and free ranges.
@@ -531,9 +531,28 @@ static void empty_bins(void)
     }
 }
 
+/* One host thread can signal the fence while another still owns the
+ * result. Pair with the host's release store before reusing either ID or memory. */
+BOOL gl_query_reusable(uint64_t fence, uint32_t block, uint64_t offset)
+{
+    if (!gl_fence_done(fence))
+        return FALSE;
+    if (!GlDev.open || __atomic_load_n(&GlDev.hdr->lost, __ATOMIC_ACQUIRE))
+        return TRUE;
+    if (!fence)
+        return FALSE;
+    const uint64_t *words = (const uint64_t *)(GlDev.block_base[block] + offset);
+    return __atomic_load_n(&words[1], __ATOMIC_ACQUIRE) != 0;
+}
+
+static BOOL range_ready(const Range *r)
+{
+    return r->query_id ? gl_query_reusable(r->fence, r->block, r->offset) : gl_fence_done(r->fence);
+}
+
 static void reclaim(void)
 {
-    while (g_retired.count && gl_fence_done(retired(0)->fence)) {
+    while (g_retired.count && range_ready(retired(0))) {
         give(*retired(0));
         g_retired.head = (g_retired.head + 1) & (g_retired.cap - 1);
         g_retired.count--;
@@ -546,7 +565,7 @@ static void reclaim_all(void)
     uint32_t keep = 0;
     for (uint32_t i = 0; i < g_retired.count; i++) {
         Range r = *retired(i);
-        if (gl_fence_done(r.fence))
+        if (range_ready(&r))
             give(r);
         else
             *retired(keep++) = r;
@@ -751,7 +770,7 @@ static void retire_memory(GlMem *mem, uint64_t fence, uint32_t query_id)
     gl_device_lock();
     uint64_t size = (mem->size + 255) & ~255ull;
     Range r = {.block = mem->block, .query_id = query_id, .offset = mem->offset, .size = size, .fence = fence};
-    if (gl_fence_done(fence))
+    if (range_ready(&r))
         give(r);
     else
         *retired(g_retired.count++) = r;

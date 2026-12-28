@@ -553,6 +553,16 @@ static void create_host(GlTexture *t, uint32_t levels)
     t->invalidated = 0;
 }
 
+/* Copy validation and definition must agree on whether the old ID survives. */
+static BOOL replaces_backing(const GlTexture *t, GLint level, GLenum internal, uint32_t mtl,
+                             uint32_t w, uint32_t h, uint32_t d)
+{
+    if (level)
+        return !t->id || (uint32_t)level >= t->levels;
+    return !t->id || t->mtl_format != mtl || t->internal_format != internal ||
+           t->width != w || t->height != h || t->depth != d;
+}
+
 /* makes the host texture fit an image of level; returns FALSE on a bad size. */
 static BOOL define(GlContext *ctx, GlTexture *t, GLint level, GLenum internal, GLenum format, GLenum type, uint32_t w,
                    uint32_t h, uint32_t d)
@@ -575,8 +585,8 @@ static BOOL define(GlContext *ctx, GlTexture *t, GLint level, GLenum internal, G
         bh = h;
     if (t->target == GL_TEXTURE_1D)
         bh = 1;
-    BOOL same = t->id && t->mtl_format == mtl && t->internal_format == internal;
-    if (level == 0 && (!same || t->width != w || t->height != h || t->depth != d)) {
+    BOOL replace = replaces_backing(t, level, internal, mtl, w, h, d);
+    if (replace && !level) {
         t->mtl_format = mtl;
         t->mtl_type = mtl_type_of(t->target);
         t->internal_format = internal;
@@ -589,7 +599,7 @@ static BOOL define(GlContext *ctx, GlTexture *t, GLint level, GLenum internal, G
         uint32_t levels = t->levels > 1 && t->id ? full_levels(t) : 1;
         destroy_host(t);
         create_host(t, levels);
-    } else if (level > 0 && (!t->id || level >= (GLint)t->levels)) {
+    } else if (replace) {
         if (!t->id) {
             t->mtl_format = mtl;
             t->mtl_type = mtl_type_of(t->target);
@@ -1393,10 +1403,12 @@ static BOOL convert_depth(GlContext *ctx, GlTexture *t, GLint level, uint32_t sl
     return ok;
 }
 
+/* A nonzero internal format requests a new depth/stencil image. Keep the
+ * source resolved under the device lock until the copy has been recorded. */
 static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, GLint dx, GLint dy,
-                                  GLint x, GLint y, GLsizei w, GLsizei h)
+                                  GLint x, GLint y, GLsizei w, GLsizei h, GLenum internal, uint32_t dst_format)
 {
-    if (!gl_wave4_formats() && !gl_format_is_depth(t->mtl_format)) {
+    if (!gl_wave4_formats() && !gl_format_is_depth(dst_format)) {
         MimeGpuAttachment src;
         uint32_t format, sw, sh;
         if (!gl_read_source(ctx, &src, &format, &sw, &sh) || !t->id || w <= 0 || h <= 0)
@@ -1421,13 +1433,18 @@ static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uin
         gl_device_unlock();
         return;
     }
-    GlTextureExtent size = gl_texture_extent(t, level);
-    if (dx < 0 || dy < 0 || w < 0 || h < 0 || (uint32_t)level >= t->levels ||
-        (uint64_t)dx + w > size.width || (uint64_t)dy + h > size.height || slice >= size.depth) {
-        gl_error(ctx, GL_INVALID_VALUE);
-        return;
+    /* Check existing storage before changing the set of defined levels.
+     * A new base image takes its size directly from the request. */
+    if (!internal || (level && t->id)) {
+        GlTextureExtent size = gl_texture_extent(t, level);
+        uint32_t levels = internal && (uint32_t)level >= t->levels ? full_levels(t) : t->levels;
+        if (dx < 0 || dy < 0 || w < 0 || h < 0 || (uint32_t)level >= levels ||
+            (uint64_t)dx + w > size.width || (uint64_t)dy + h > size.height || slice >= size.depth) {
+            gl_error(ctx, GL_INVALID_VALUE);
+            return;
+        }
     }
-    if (!t->id || !w || !h)
+    if (!internal && (!t->id || !w || !h))
         return;
     gl_device_lock();
     gl_take_channel(ctx);
@@ -1437,8 +1454,8 @@ static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uin
 
     MimeGpuAttachment src;
     uint32_t mask = MIME_GPU_CLEAR_COLOR, fmt, sw, sh;
-    BOOL depth = gl_format_is_depth(t->mtl_format) && t->mtl_format != MTL_S8;
-    BOOL stencil = gl_format_has_stencil(t->mtl_format);
+    BOOL depth = gl_format_is_depth(dst_format) && dst_format != MTL_S8;
+    BOOL stencil = gl_format_has_stencil(dst_format);
     if (depth || stencil) {
         GLenum format = !depth ? GL_STENCIL_INDEX : stencil ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT;
         uint32_t flags;
@@ -1449,6 +1466,16 @@ static void copy_from_framebuffer(GlContext *ctx, GlTexture *t, GLint level, uin
         mask = (depth ? MIME_GPU_CLEAR_DEPTH : 0) | (stencil ? MIME_GPU_CLEAR_STENCIL : 0);
     } else if (!gl_read_source(ctx, &src, &fmt, &sw, &sh)) {
         goto done;
+    }
+    if (internal) {
+        /* Replacing the backing of an attached source would invalidate src. */
+        if (!src.surface && src.id == t->id && replaces_backing(t, level, internal, dst_format, w, h, 1)) {
+            gl_error(ctx, GL_INVALID_OPERATION);
+            goto done;
+        }
+        if (!define(ctx, t, level, internal, gl_wave4_formats() ? 0 : GL_RGBA, GL_UNSIGNED_BYTE, w, h, 1) ||
+            !t->id || !w || !h)
+            goto done;
     }
     int64_t right = (int64_t)x + w, top = (int64_t)y + h;
     if (right > sw) right = sw;
@@ -1489,18 +1516,35 @@ GLAPI void APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum internal
 {
     GL_CONTEXT_OR_RETURN();
     GlTexture *t = bound(ctx, target);
-    if (!t || !define(ctx, t, level, internal, gl_wave4_formats() ? 0 : GL_RGBA, GL_UNSIGNED_BYTE, (uint32_t)w, (uint32_t)h, 1))
+    if (!t)
         return;
+    if ((uint32_t)level >= 16 || w < 0 || h < 0 ||
+        (!t->id && ((uint32_t)w > (UINT32_MAX >> level) || (uint32_t)h > (UINT32_MAX >> level)))) {
+        gl_error(ctx, GL_INVALID_VALUE);
+        return;
+    }
     uint32_t slice;
     face_of(target, &slice);
-    copy_from_framebuffer(ctx, t, level, slice, 0, 0, x, y, w, h);
+    GLenum layout = gl_wave4_formats() ? 0 : GL_RGBA;
+    uint32_t swizzle;
+    BOOL compressed;
+    uint32_t mtl = gl_mtl_format(internal, layout, GL_UNSIGNED_BYTE, &swizzle, &compressed);
+    if (level && t->id && mtl != t->mtl_format &&
+        (gl_format_is_depth(mtl) || gl_format_is_depth(t->mtl_format))) {
+        gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
+    if (gl_format_is_depth(mtl))
+        copy_from_framebuffer(ctx, t, level, slice, 0, 0, x, y, w, h, internal, mtl);
+    else if (define(ctx, t, level, internal, layout, GL_UNSIGNED_BYTE, w, h, 1))
+        gl_texture_copy_sub(ctx, t, level, slice, 0, 0, x, y, w, h);
 }
 
 /* a region of the read framebuffer into a slice of a level of the texture. */
 void gl_texture_copy_sub(GlContext *ctx, GlTexture *t, GLint level, uint32_t slice, GLint dx, GLint dy, GLint x, GLint y,
                          GLsizei w, GLsizei h)
 {
-    copy_from_framebuffer(ctx, t, level, slice, dx, dy, x, y, w, h);
+    copy_from_framebuffer(ctx, t, level, slice, dx, dy, x, y, w, h, 0, t->mtl_format);
 }
 
 GLAPI void APIENTRY glCopyTexSubImage2D(GLenum target, GLint level, GLint dx, GLint dy, GLint x, GLint y, GLsizei w,
@@ -1511,7 +1555,7 @@ GLAPI void APIENTRY glCopyTexSubImage2D(GLenum target, GLint level, GLint dx, GL
     uint32_t slice;
     face_of(target, &slice);
     if (t)
-        copy_from_framebuffer(ctx, t, level, slice, dx, dy, x, y, w, h);
+        gl_texture_copy_sub(ctx, t, level, slice, dx, dy, x, y, w, h);
 }
 
 /* ---------------------------------------------------------------- parameters */
@@ -2612,7 +2656,7 @@ GLAPI void APIENTRY glCopyTexSubImage3D(GLenum target, GLint level, GLint dx, GL
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
-    copy_from_framebuffer(ctx, t, level, (uint32_t)dz, dx, dy, x, y, w, h);
+    gl_texture_copy_sub(ctx, t, level, (uint32_t)dz, dx, dy, x, y, w, h);
 }
 
 /* multisample array textures are not made by the hosts. */

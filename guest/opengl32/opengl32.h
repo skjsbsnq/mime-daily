@@ -136,6 +136,7 @@ static inline void *gl_emit(uint32_t op, uint32_t size)
 BOOL gl_stream_alloc(uint64_t size, uint32_t align, GlMem *mem);
 BOOL gl_heap_alloc(uint64_t size, GlMem *mem);
 void gl_heap_free(GlMem *mem, uint64_t fence);
+BOOL gl_query_reusable(uint64_t fence, uint32_t block, uint64_t offset);
 void gl_heap_free_query(GlMem *mem, uint64_t fence, uint32_t id);
 MimeGpuMem gl_mem(const GlMem *m);
 uint64_t gl_cache_lookup(int kind, const void *key, SIZE_T size, BOOL *created);
