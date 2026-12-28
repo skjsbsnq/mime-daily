@@ -10,6 +10,7 @@
 #define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2L)
 
 #define MIMEFS_CHUNK (128 * 1024)
+#define DIR_BATCH 64
 #define STATUS_USER_MAPPED_FILE ((NTSTATUS)0xC0000243L)
 #define STATUS_CANNOT_DELETE ((NTSTATUS)0xC0000121L)
 #define STATUS_FILE_DELETED ((NTSTATUS)0xC0000123L)
@@ -48,6 +49,7 @@ typedef struct MIMEFS_VOLUME {
 
 static NTSTATUS volume_bytes(MIMEFS_VOLUME *vol, ULONGLONG *bytes);
 static BOOLEAN stat_name(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info);
+static NTSTATUS stat_name_status(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info);
 static NTSTATUS volume_size(MIMEFS_VOLUME *vol, ULONG64 host, MimeFsVolumeInfo *out);
 
 typedef struct MIMEFS_FCB {
@@ -71,6 +73,9 @@ typedef struct MIMEFS_FCB {
     LONG OpenInfoToken;
     LONGLONG OpenInfoTime;
     PFILE_OBJECT OpenFile;
+    struct MIMEFS_FCB *NameNext; /* Lives through cleanup until the file object closes. */
+    UNICODE_STRING PendingName;
+    NTSTATUS JournalSyncError; /* Sticky for the replacement, including buffered writes. */
     BOOLEAN Directory;
     BOOLEAN Link;         /* opened as the symbolic link or junction itself, which has no data. */
     ACCESS_MASK Access;   /* what the handle was given. */
@@ -115,6 +120,7 @@ typedef struct SHARE_FILE {
     struct SHARE_FILE *Next;
     ULONG Volume;
     ULONG64 FileId;
+    MIMEFS_FCB *Names; /* Same identity, possibly opened through distinct hard links. */
     ULONG Handles; /* every open with a host handle. */
     ULONG Opens;   /* those that read, write or may delete. */
     ULONG Readers, Writers, Deleters;
@@ -124,6 +130,17 @@ typedef struct SHARE_FILE {
 #define SHARE_BUCKETS 256
 static SHARE_FILE *g_share[SHARE_BUCKETS];
 static FAST_MUTEX g_share_lock;
+/* One rename or link at a time. Publication takes the name mutex before
+ * g_share_lock. Neither is held over a host call. Joining opens and closes
+ * use g_share_lock, so no FCB or share record needs pinning across the move. */
+static FAST_MUTEX g_rename_lock;
+static struct {
+    PCUNICODE_STRING From, To;
+    ULONG Volume;
+    ULONG64 FileId;
+    BOOLEAN Directory;
+    BOOLEAN MultipleLinks;
+} g_move;
 
 static UCHAR share_bits(ACCESS_MASK access, ULONG share)
 {
@@ -174,6 +191,41 @@ static BOOLEAN share_writers(ULONG volume, ULONG64 file_id)
     return writers;
 }
 
+/* Under g_share_lock. A new open can join while the rename is on the host.
+ * Reserve every replacement before publishing any of them. A hard link
+ * reached by another name keeps that name. */
+static NTSTATUS prepare_name(MIMEFS_FCB *open)
+{
+    if (!g_move.From || open->Volume != g_move.Volume)
+        return STATUS_SUCCESS;
+    UNICODE_STRING name = open->OpenFile->FileName;
+    USHORT prefix = g_move.From->Length;
+    if (name.Length < prefix)
+        return STATUS_SUCCESS;
+    if (name.Length == prefix) {
+        if (open->FileId != g_move.FileId)
+            return STATUS_SUCCESS;
+    } else if (!g_move.Directory || name.Buffer[prefix / sizeof(WCHAR)] != L'\\') {
+        return STATUS_SUCCESS;
+    }
+    UNICODE_STRING head = {prefix, prefix, name.Buffer};
+    if (!RtlEqualUnicodeString(&head, g_move.From, !g_move.MultipleLinks))
+        return STATUS_SUCCESS;
+    ULONG suffix = name.Length - prefix;
+    ULONG bytes = g_move.To->Length + suffix;
+    if (bytes > sizeof(((MimeFsOpen *)nullptr)->path))
+        return STATUS_NAME_TOO_LONG;
+    PWCHAR buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes + sizeof(WCHAR), KI_TAG('I', 'o', 'F', 'n'));
+    if (!buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    memcpy(buffer, g_move.To->Buffer, g_move.To->Length);
+    if (suffix)
+        memcpy((PUCHAR)buffer + g_move.To->Length, (PUCHAR)name.Buffer + prefix, suffix);
+    buffer[bytes / sizeof(WCHAR)] = 0;
+    open->PendingName = (UNICODE_STRING){(USHORT)bytes, (USHORT)(bytes + sizeof(WCHAR)), buffer};
+    return STATUS_SUCCESS;
+}
+
 /* counts the open of the file, or refuses it. */
 static NTSTATUS share_open(MIMEFS_FCB *fcb, UCHAR bits)
 {
@@ -191,6 +243,17 @@ static NTSTATUS share_open(MIMEFS_FCB *fcb, UCHAR bits)
             f->FileId = fcb->FileId;
             *link = f;
         }
+        status = prepare_name(fcb);
+        if (!NT_SUCCESS(status)) {
+            if (!f->Names) {
+                *link = f->Next;
+                ExFreePool(f);
+            }
+            ExReleaseFastMutex(&g_share_lock);
+            return status;
+        }
+        fcb->NameNext = f->Names;
+        f->Names = fcb;
         f->Handles++;
         if (bits) {
             f->Opens++;
@@ -208,14 +271,15 @@ static NTSTATUS share_open(MIMEFS_FCB *fcb, UCHAR bits)
     return status;
 }
 
-/* the handle of the open closed. */
-static void share_close(MIMEFS_FCB *fcb)
+/* Cleanup releases share access. Sections can reference the file object
+ * beyond cleanup, so keep its name registered until final close. */
+static void share_close(MIMEFS_FCB *fcb, BOOLEAN final)
 {
-    if (!fcb->ShareHeld)
+    if (!fcb->ShareHeld && (!final || !fcb->OpenFile))
         return;
     ExAcquireFastMutex(&g_share_lock);
     SHARE_FILE **link = share_slot(fcb->Volume, fcb->FileId), *f = *link;
-    if (f) {
+    if (f && fcb->ShareHeld) {
         UCHAR bits = fcb->Sharing;
         f->Handles--;
         if (bits) {
@@ -227,7 +291,18 @@ static void share_close(MIMEFS_FCB *fcb)
             f->LetWrite -= (bits & SHARE_LETS_WRITE) != 0;
             f->LetDelete -= (bits & SHARE_LETS_DELETE) != 0;
         }
-        if (!f->Handles) {
+    }
+    if (f && final) {
+        MIMEFS_FCB **slot = &f->Names;
+        while (*slot && *slot != fcb)
+            slot = &(*slot)->NameNext;
+        if (*slot) {
+            *slot = fcb->NameNext;
+            fcb->NameNext = nullptr;
+            ExFreePool(fcb->PendingName.Buffer);
+            fcb->PendingName = (UNICODE_STRING){};
+        }
+        if (!f->Names) {
             *link = f->Next;
             ExFreePool(f);
         }
@@ -246,8 +321,10 @@ static void share_moved(MIMEFS_FCB *fcb, ULONG64 file_id)
         return;
     BOOLEAN held = fcb->ShareHeld;
     UCHAR bits = fcb->Sharing;
-    share_close(fcb);
+    share_close(fcb, TRUE);
+    FsWbNameLock();
     fcb->FileId = file_id;
+    FsWbNameUnlock();
     if (held)
         share_open(fcb, bits);
 }
@@ -716,12 +793,8 @@ NTSTATUS MimeFsDirectoryVolume(PFILE_OBJECT file, PULONG volume, PULONG64 host_h
 static ULONG64 open_deferred(MIMEFS_FCB *fcb, PFILE_OBJECT file, BOOLEAN by_id)
 {
     MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('M', 'f', 'O', 'p'));
-    ULONG chars = file->FileName.Length / sizeof(WCHAR);
-    if (!req || (!by_id && chars > RTL_NUMBER_OF(req->path))) {
-        if (req)
-            ExFreePool(req);
+    if (!req)
         return 0;
-    }
     memset(req, 0, sizeof(*req));
     req->volume = fcb->Volume;
     req->flags = fcb->DeferredFlags;
@@ -731,7 +804,15 @@ static ULONG64 open_deferred(MIMEFS_FCB *fcb, PFILE_OBJECT file, BOOLEAN by_id)
         memcpy(req->path, &fcb->FileId, sizeof(fcb->FileId));
         req->path_chars = sizeof(fcb->FileId) / sizeof(WCHAR);
     } else {
-        memcpy(req->path, file->FileName.Buffer, chars * sizeof(WCHAR));
+        FsWbNameLock();
+        ULONG chars = file->FileName.Length / sizeof(WCHAR);
+        if (chars <= RTL_NUMBER_OF(req->path))
+            memcpy(req->path, file->FileName.Buffer, chars * sizeof(WCHAR));
+        FsWbNameUnlock();
+        if (chars > RTL_NUMBER_OF(req->path)) {
+            ExFreePool(req);
+            return 0;
+        }
         req->path_chars = chars;
     }
     ULONG64 host = 0;
@@ -771,13 +852,39 @@ static NTSTATUS ensure_host(MIMEFS_FCB *fcb, PFILE_OBJECT file)
     return STATUS_SUCCESS;
 }
 
+/* Attribute and directory queries can wait for the host while another
+ * open publishes a new name. Keep a bounded private copy through the
+ * lookup, without a pool allocation on cached attribute queries. */
+typedef struct QUERY_PATH {
+    UNICODE_STRING Name;
+    WCHAR Text[RTL_NUMBER_OF(((MimeFsOpen *)nullptr)->path) + 1];
+} QUERY_PATH;
+
+static BOOLEAN copy_query_path(PFILE_OBJECT file, QUERY_PATH *path)
+{
+    FsWbNameLock();
+    USHORT bytes = file->FileName.Length;
+    if ((bytes & 1) || bytes > sizeof(path->Text) - sizeof(WCHAR)) {
+        FsWbNameUnlock();
+        return FALSE;
+    }
+    if (bytes)
+        memcpy(path->Text, file->FileName.Buffer, bytes);
+    FsWbNameUnlock();
+    path->Text[bytes / sizeof(WCHAR)] = 0;
+    path->Name = (UNICODE_STRING){bytes, (USHORT)sizeof(path->Text), path->Text};
+    return TRUE;
+}
+
 /* the attributes of a deferred open, from its open while the name is unchanged, then by its name. */
 static NTSTATUS query_deferred(MIMEFS_FCB *fcb, MimeFsInfo *info)
 {
-    PFILE_OBJECT file = fcb->OpenFile;
+    QUERY_PATH path;
+    if (!copy_query_path(fcb->OpenFile, &path))
+        return STATUS_MORE_PROCESSING_REQUIRED;
     if (fcb->OpenInfoWatched) {
         if ((LONGLONG)KeQueryInterruptTime() - fcb->OpenInfoTime <= OPEN_INFO_LIFE && !share_writers(fcb->Volume, fcb->FileId) &&
-            FsAttrUnchanged(fcb->Volume, &file->FileName, fcb->OpenInfoToken)) {
+            FsAttrUnchanged(fcb->Volume, &path.Name, fcb->OpenInfoToken)) {
             *info = fcb->OpenInfo;
             return STATUS_SUCCESS;
         }
@@ -789,10 +896,10 @@ static NTSTATUS query_deferred(MIMEFS_FCB *fcb, MimeFsInfo *info)
     if (!NT_SUCCESS(status))
         return status;
     BOOLEAN missing;
-    if (!drained && FsAttrLookup(fcb->Volume, &file->FileName, &missing, nullptr, info, nullptr, nullptr))
+    if (!drained && FsAttrLookup(fcb->Volume, &path.Name, &missing, nullptr, info, nullptr, nullptr))
         return !missing && info->file_id == fcb->FileId ? STATUS_SUCCESS : STATUS_MORE_PROCESSING_REQUIRED;
-    ULONG chars = file->FileName.Length / sizeof(WCHAR);
-    if (stat_name(fcb->Volume, file->FileName.Buffer, chars, info) && info->file_id == fcb->FileId &&
+    ULONG chars = path.Name.Length / sizeof(WCHAR);
+    if (stat_name(fcb->Volume, path.Name.Buffer, chars, info) && info->file_id == fcb->FileId &&
         !(info->attributes & FILE_ATTRIBUTE_REPARSE_POINT))
         return STATUS_SUCCESS;
     return STATUS_MORE_PROCESSING_REQUIRED;
@@ -821,9 +928,10 @@ static NTSTATUS query(MIMEFS_FCB *fcb, MimeFsInfo *info)
      * while: every change the guest or a host program makes to the name is told to the attribute cache.
      */
     if (fcb->OpenInfoWatched) {
+        QUERY_PATH path;
         if ((LONGLONG)KeQueryInterruptTime() - fcb->OpenInfoTime <= OPEN_INFO_LIFE && fcb->Cache &&
-            !share_writers(fcb->Volume, fcb->FileId) &&
-            FsAttrUnchanged(fcb->Volume, &fcb->OpenFile->FileName, fcb->OpenInfoToken)) {
+            !share_writers(fcb->Volume, fcb->FileId) && copy_query_path(fcb->OpenFile, &path) &&
+            FsAttrUnchanged(fcb->Volume, &path.Name, fcb->OpenInfoToken)) {
             *info = fcb->OpenInfo;
             return STATUS_SUCCESS;
         }
@@ -1301,6 +1409,7 @@ have_opened:
     memset(fcb, 0, sizeof(*fcb));
     fcb->Volume = vol->HostVolume;
     fcb->FileId = opened.file_id;
+    fcb->IsRoot = chars == 0 || (chars == 1 && file->FileName.Buffer[0] == '\\');
     /* the other opens of the file have their say once the descriptor has had its own, as on windows. */
     /* a deferred open counts as a handle too: a file with a handle open is not replaced by a rename. */
     fcb->Deferred = deferred && !host;
@@ -1311,7 +1420,27 @@ have_opened:
             if (disposition == FILE_SUPERSEDE)
                 share_access |= DELETE;
         }
+        /* Admission and rename publication share one lock. Recheck the resolved
+         * name after the host open so a paused opener cannot register an old
+         * spelling after its entry moved. */
+        ExAcquireFastMutex(&g_rename_lock);
+        NTSTATUS admission = STATUS_SUCCESS;
+        if (!by_id && action == FILE_OPENED) {
+            MimeFsInfo current;
+            admission = stat_name_status(vol->HostVolume, file->FileName.Buffer, chars, &current);
+            if (NT_SUCCESS(admission) && current.file_id != opened.file_id)
+                admission = STATUS_FILE_DELETED;
+        }
+        if (!NT_SUCCESS(admission)) {
+            ExReleaseFastMutex(&g_rename_lock);
+            ExFreePool(fcb);
+            if (host)
+                HalHypercallUnlocked(MIME_HC_FS_CLOSE, host, 0, 0, 0, 0, 0, nullptr);
+            return complete(irp, admission, 0);
+        }
+        fcb->OpenFile = file;
         NTSTATUS shared = share_open(fcb, share_bits(share_access, stack->Parameters.Create.ShareAccess));
+        ExReleaseFastMutex(&g_rename_lock);
         if (!NT_SUCCESS(shared)) {
             ExFreePool(fcb);
             if (host)
@@ -1323,7 +1452,6 @@ have_opened:
     fcb->StatOnly = (req_flags & MIME_FS_OPEN_STAT_ONLY) != 0 && !fcb->Deferred;
     if (fcb->Deferred) {
         fcb->DeferredFlags = req_flags & ~(ULONG)(MIME_FS_OPEN_STAT_ONLY | MIME_FS_OPEN_WANT_SD);
-        fcb->OpenFile = file;
         fcb->OpenInfoWatched = info_watched;
         fcb->OpenInfoToken = info_token;
         fcb->OpenInfoTime = (LONGLONG)KeQueryInterruptTime();
@@ -1338,14 +1466,19 @@ have_opened:
         FsWbOpen(&fcb->Wb, vol->HostVolume, opened.file_id, host, &file->FileName);
     if (overwrite && action == FILE_OPENED && !directory) {
         ULONG kept = opened.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-        ULONG leaf = chars;
-        while (leaf && name[leaf - 1] != L'\\')
+        /* A completed rename can replace the original open buffer once
+         * share_open has registered this file. */
+        FsWbNameLock();
+        ULONG current = file->FileName.Length / sizeof(WCHAR), leaf = current;
+        while (leaf && file->FileName.Buffer[leaf - 1] != L'\\')
             leaf--;
+        BOOLEAN dotted = leaf < current && file->FileName.Buffer[leaf] == '.';
+        FsWbNameUnlock();
         NTSTATUS status = STATUS_ACCESS_DENIED;
-        if (!fcb->Link && (!(kept & ~(ULONG)stack->Parameters.Create.FileAttributes) || (leaf < chars && name[leaf] == '.')))
+        if (!fcb->Link && (!(kept & ~(ULONG)stack->Parameters.Create.FileAttributes) || dotted))
             status = FsWbSetSize(&fcb->Wb, 0, FALSE);
         if (!NT_SUCCESS(status)) {
-            share_close(fcb);
+            share_close(fcb, TRUE);
             HalHypercallUnlocked(MIME_HC_FS_CLOSE, host, 0, 0, 0, 0, 0, nullptr);
             ExFreePool(fcb);
             return complete(irp, status, 0);
@@ -1364,10 +1497,8 @@ have_opened:
             fcb->OpenInfoWatched = info_watched;
             fcb->OpenInfoToken = info_token;
             fcb->OpenInfoTime = (LONGLONG)KeQueryInterruptTime();
-            fcb->OpenFile = file;
         }
     }
-    fcb->IsRoot = chars == 0 || (chars == 1 && file->FileName.Buffer[0] == '\\');
     fcb->DeleteOnClose = (file->Flags & FO_DELETE_ON_CLOSE) != 0;
     if (action == FILE_CREATED) {
         NTSTATUS status = MimeFsAssignNewFile(vol->HostVolume, host, &file->FileName, fcb->Directory,
@@ -1381,7 +1512,7 @@ have_opened:
             FsCacheInvalidate(fcb->Volume, fcb->FileId);
             if (fcb->Cache)
                 FsCacheClose(fcb->Cache);
-            share_close(fcb);
+            share_close(fcb, TRUE);
             ExFreePool(fcb);
             return complete(irp, status, 0);
         }
@@ -1431,9 +1562,12 @@ static NTSTATUS NTAPI mimefs_cleanup(PDEVICE_OBJECT device, PIRP irp)
     NTSTATUS status = STATUS_SUCCESS;
     if (fcb && !fcb->Rom && !fcb->Directory)
         status = FsWbSync(&fcb->Wb);
+    NTSTATUS durable = fcb ? __atomic_load_n(&fcb->JournalSyncError, __ATOMIC_ACQUIRE) : STATUS_SUCCESS;
+    if (NT_SUCCESS(status) && !NT_SUCCESS(durable))
+        status = durable;
     /* and the open no longer stands in the way of others. */
     if (fcb && !fcb->Rom)
-        share_close(fcb);
+        share_close(fcb, FALSE);
     return complete(irp, status, 0);
 }
 
@@ -1441,6 +1575,7 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
 {
     PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
     MIMEFS_FCB *fcb = file->FsContext;
+    NTSTATUS durable = fcb ? __atomic_load_n(&fcb->JournalSyncError, __ATOMIC_ACQUIRE) : STATUS_SUCCESS;
     file->SectionObjectPointer = nullptr;
     if (fcb && fcb->Rom) {
         if (fcb->Genuine)
@@ -1448,7 +1583,7 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
         ExFreePool(fcb);
         file->FsContext = nullptr;
     } else if (fcb) {
-        share_close(fcb);
+        share_close(fcb, TRUE);
         if (fcb->Cache)
             FsCacheClose(fcb->Cache);
         /* like ntfs, whose MmFlushImageSection fails while an image of the file is in use, a mapped image or a
@@ -1464,7 +1599,7 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
                                fcb->Directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME);
         }
         if (fcb->Batch)
-            ExFreePool(fcb->Batch);
+            MmFreeContiguousPages(fcb->Batch, DIR_BATCH * sizeof(*fcb->Batch));
         file->FsContext = nullptr;
         if (!FsWbFinishClose(&fcb->Wb, fcb, &file->FileName)) {
             if (fcb->HostHandle)
@@ -1472,7 +1607,7 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
             ExFreePool(fcb);
         }
     }
-    return complete(irp, STATUS_SUCCESS, 0);
+    return complete(irp, NT_SUCCESS(durable) ? STATUS_SUCCESS : durable, 0);
 }
 
 /* a read sets the access time of the file, at most once a second for a handle. */
@@ -1813,6 +1948,11 @@ static NTSTATUS NTAPI mimefs_read_write(PDEVICE_OBJECT device, PIRP irp)
     ULONG64 offset = (ULONG64)stack->Parameters.Read.ByteOffset.QuadPart;
     BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
     BOOLEAN append = write && offset == MIMEFS_WRITE_TO_END;
+    if (write && fcb) {
+        NTSTATUS error = __atomic_load_n(&fcb->JournalSyncError, __ATOMIC_ACQUIRE);
+        if (!NT_SUCCESS(error))
+            return complete(irp, error, 0);
+    }
     FS_IO_RANGE range = {};
     if (append || (irp->RequestorMode == UserMode && !(irp->Flags & IRP_PAGING_IO))) {
         NTSTATUS checked = FsLocksBeginIo(&range, file, IoGetRequestorProcess(irp), write,
@@ -1992,7 +2132,7 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
     header->BytesNeeded = 8;
     header->EntriesReturned = 0;
     PUCHAR raw = nullptr;
-    ULONG64 need = 0;
+    ULONG64 need = 0, capacity = 2048;
     /* a file the rom serves has one name, and no directory of its own to give an id for. */
     UCHAR rom_name[sizeof(MimeFsLinkName) + 520 * sizeof(WCHAR)];
     if (fcb->Rom) {
@@ -2010,19 +2150,20 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
         raw = rom_name;
         need = record->size;
     } else {
-        ULONG64 capacity = 2048;
         for (int attempt = 0; attempt < 3; attempt++) {
-            raw = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)capacity, KI_TAG('M', 'f', 'L', 's'));
+            if (capacity > (ULONG64)HalBootInfo->ram_size)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            raw = MmAllocateContiguousPages((SIZE_T)capacity);
             if (!raw)
                 return STATUS_INSUFFICIENT_RESOURCES;
             ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_LINKS, fcb->HostHandle, HalPhysicalOf(raw), capacity, 0, 0, 0, &need);
             if (hs != MIME_HC_STATUS_OK) {
-                ExFreePool(raw);
+                MmFreeContiguousPages(raw, (SIZE_T)capacity);
                 return host_status(hs, FALSE);
             }
             if (need <= capacity)
                 break;
-            ExFreePool(raw);
+            MmFreeContiguousPages(raw, (SIZE_T)capacity);
             raw = nullptr;
             capacity = need;
         }
@@ -2056,9 +2197,180 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
     if (last)
         last->NextEntryOffset = 0;
     if (!fcb->Rom)
-        ExFreePool(raw);
+        MmFreeContiguousPages(raw, (SIZE_T)capacity);
     *written = (ULONG)(cursor - out);
     return overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+/* Snapshot length and bytes together under the name mutex. Directory
+ * opens and enumeration use only the private copy. */
+static NTSTATUS snapshot_name(PFILE_OBJECT file, PUNICODE_STRING copy, PULONG volume, PULONG64 file_id)
+{
+    FsWbNameLock();
+    MIMEFS_FCB *fcb = file->FsContext;
+    *volume = fcb->Volume;
+    *file_id = fcb->FileId;
+    USHORT length = file->FileName.Length;
+    if (length > 0xffffu - sizeof(WCHAR)) {
+        FsWbNameUnlock();
+        return STATUS_NAME_TOO_LONG;
+    }
+    PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, length + sizeof(WCHAR), KI_TAG('I', 'o', 'F', 'n'));
+    if (text) {
+        if (length)
+            memcpy(text, file->FileName.Buffer, length);
+        text[length / sizeof(WCHAR)] = 0;
+        *copy = (UNICODE_STRING){length, (USHORT)(length + sizeof(WCHAR)), text};
+    }
+    FsWbNameUnlock();
+    return text ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+typedef struct NAME_WALK {
+    MimeFsOpen Open;
+    WCHAR Pattern[256];
+    MimeFsDirEntry Batch[DIR_BATCH];
+} NAME_WALK;
+
+/* Prefer exact spelling across the entire enumeration. Two entries can
+ * differ only in case on a case-sensitive host. */
+static NTSTATUS stored_leaf(NAME_WALK *walk, ULONG volume, PCWSTR dir, ULONG dir_chars,
+                            PWCHAR leaf, ULONG chars, ULONG64 file_id)
+{
+    MimeFsOpen *req = &walk->Open;
+    if (dir_chars > RTL_NUMBER_OF(req->path) || chars > RTL_NUMBER_OF(walk->Pattern))
+        return STATUS_NAME_TOO_LONG;
+    memset(req, 0, sizeof(*req));
+    req->volume = volume;
+    req->flags = MIME_FS_OPEN_READ | MIME_FS_OPEN_DIRECTORY | MIME_FS_OPEN_NO_ACCESS_TIME;
+    req->disposition = MIME_FS_DISP_OPEN;
+    req->path_chars = dir_chars;
+    memcpy(req->path, dir, dir_chars * sizeof(WCHAR));
+    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0, 0, nullptr);
+    if (hs != MIME_HC_STATUS_OK)
+        return host_status(hs, TRUE);
+    if (!req->handle_out)
+        return STATUS_DATA_ERROR;
+
+    USHORT bytes = (USHORT)(chars * sizeof(WCHAR));
+    memcpy(walk->Pattern, leaf, bytes);
+    UNICODE_STRING typed = {bytes, bytes, walk->Pattern};
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
+    for (ULONG64 index = 0;;) {
+        ULONG64 got = 0;
+        hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, req->handle_out, index, HalPhysicalOf(walk->Batch),
+                                  DIR_BATCH, HalPhysicalOf(walk->Pattern), chars, &got);
+        if (hs != MIME_HC_STATUS_OK) {
+            status = host_status(hs, FALSE);
+            break;
+        }
+        if (got > DIR_BATCH || index + got > 0xffffffffu) {
+            status = STATUS_DATA_ERROR;
+            break;
+        }
+        for (ULONG i = 0; i < got; i++) {
+            MimeFsDirEntry *entry = &walk->Batch[i];
+            if (entry->name_chars > RTL_NUMBER_OF(entry->name)) {
+                status = STATUS_DATA_ERROR;
+                goto done;
+            }
+            if (entry->name_chars != chars || (file_id && entry->info.file_id != file_id))
+                continue;
+            UNICODE_STRING candidate = {bytes, bytes, (PWCHAR)entry->name};
+            BOOLEAN exact = !memcmp(entry->name, walk->Pattern, bytes);
+            if (exact || (status != STATUS_SUCCESS && RtlEqualUnicodeString(&typed, &candidate, TRUE))) {
+                memcpy(leaf, entry->name, bytes);
+                status = STATUS_SUCCESS;
+                if (exact)
+                    goto done;
+            }
+        }
+        if (got < DIR_BATCH)
+            break;
+        index += got;
+    }
+done:
+    HalHypercallUnlocked(MIME_HC_FS_CLOSE, req->handle_out, 0, 0, 0, 0, 0, nullptr);
+    return status;
+}
+
+static NTSTATUS normalize_name(ULONG volume, ULONG64 file_id, const MimeRomEntry *rom, PUNICODE_STRING name)
+{
+    PWCHAR text = name->Buffer;
+    ULONG chars = name->Length / sizeof(WCHAR);
+    while (chars > 1 && text[chars - 1] == '\\')
+        chars--;
+    if (!chars || (chars == 1 && text[0] == '\\'))
+        return STATUS_SUCCESS;
+    if (rom) {
+        if (chars > sizeof(rom->path) || (chars < sizeof(rom->path) && rom->path[chars]))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        for (ULONG i = 0; i < chars; i++) {
+            if (fold((UCHAR)rom->path[i]) != fold(text[i]))
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            text[i] = (UCHAR)rom->path[i];
+        }
+        return STATUS_SUCCESS;
+    }
+    if (text[0] != '\\')
+        return STATUS_OBJECT_NAME_INVALID;
+
+    NAME_WALK *walk = MmAllocateContiguousPages(sizeof(*walk));
+    if (!walk)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    /* Every sub-buffer, including the last batch entry, must fit in RAM. */
+    ULONG64 pa = HalPhysicalOf(walk);
+    NTSTATUS status = STATUS_DATA_ERROR;
+    if (pa >= HalBootInfo->ram_base && sizeof(*walk) <= HalBootInfo->ram_size &&
+        pa - HalBootInfo->ram_base <= HalBootInfo->ram_size - sizeof(*walk)) {
+        for (ULONG at = 0; at < chars;) {
+            ULONG dir = at;
+            while (at < chars && text[at] == '\\')
+                at++;
+            ULONG first = at;
+            while (at < chars && text[at] != '\\')
+                at++;
+            status = stored_leaf(walk, volume, text, dir ? dir : 1, text + first, at - first,
+                                 at == chars ? file_id : 0);
+            if (!NT_SUCCESS(status))
+                break;
+        }
+    }
+    MmFreeContiguousPages(walk, sizeof(*walk));
+    return status;
+}
+
+static NTSTATUS query_name(PFILE_OBJECT file, MIMEFS_FCB *fcb, PFILE_NAME_INFORMATION out,
+                           ULONG length, BOOLEAN normalized, PULONG written)
+{
+    const ULONG header = offsetof(FILE_NAME_INFORMATION, FileName);
+    if (length < header)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    UNICODE_STRING copy = {};
+    ULONG volume;
+    ULONG64 file_id;
+    const MimeRomEntry *rom = fcb->Rom;
+    NTSTATUS status = snapshot_name(file, &copy, &volume, &file_id);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (normalized)
+        status = normalize_name(volume, file_id, rom, &copy);
+    if (NT_SUCCESS(status)) {
+        ULONG bytes = copy.Length ? copy.Length : sizeof(WCHAR);
+        ULONG n = length - header < bytes ? length - header : bytes;
+        out->FileNameLength = bytes;
+        if (!copy.Length) {
+            copy.Buffer[0] = '\\';
+            if (n < sizeof(WCHAR))
+                n = 0;
+        }
+        memcpy(out->FileName, copy.Buffer, n);
+        *written = header + n;
+        if (n < bytes)
+            status = STATUS_BUFFER_OVERFLOW;
+    }
+    ExFreePool(copy.Buffer);
+    return status;
 }
 
 static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
@@ -2069,6 +2381,12 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
     if (!fcb)
         return complete(irp, STATUS_INVALID_HANDLE, 0);
     FILE_INFORMATION_CLASS klass = stack->Parameters.QueryFile.FileInformationClass;
+    if (klass == FileNameInformation || (ULONG)klass == 48 /* FileNormalizedNameInformation */) {
+        ULONG written = 0;
+        NTSTATUS status = query_name(file, fcb, irp->UserBuffer, stack->Parameters.QueryFile.Length,
+                                     klass != FileNameInformation, &written);
+        return complete(irp, status, written);
+    }
     if (!fcb->Rom && fcb->Deferred &&
         (klass == FileStatInformation || klass == FileStatLxInformation || klass == FileHardLinkInformation ||
           klass == FileStatBasicInformation)) {
@@ -2153,33 +2471,6 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         *(PULONG)out = 0;
         written = sizeof(ULONG);
         break;
-    case FileNameInformation: {
-        if (length < offsetof(FILE_NAME_INFORMATION, FileName)) {
-            status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        PFILE_NAME_INFORMATION n = (PFILE_NAME_INFORMATION)out;
-        ULONG name_len = file->FileName.Length;
-        if (!name_len) {
-            n->FileNameLength = 2;
-            if (length >= offsetof(FILE_NAME_INFORMATION, FileName) + 2) {
-                n->FileName[0] = '\\';
-                written = offsetof(FILE_NAME_INFORMATION, FileName) + 2;
-            } else {
-                status = STATUS_BUFFER_OVERFLOW;
-                written = offsetof(FILE_NAME_INFORMATION, FileName);
-            }
-            break;
-        }
-        n->FileNameLength = name_len;
-        ULONG room = length - (ULONG)offsetof(FILE_NAME_INFORMATION, FileName);
-        ULONG copy = name_len < room ? name_len : room;
-        memcpy(n->FileName, file->FileName.Buffer, copy);
-        written = (ULONG)offsetof(FILE_NAME_INFORMATION, FileName) + copy;
-        if (copy < name_len)
-            status = STATUS_BUFFER_OVERFLOW;
-        break;
-    }
     case FileStandardLinkInformation: {
         if (length < sizeof(FILE_STANDARD_LINK_INFORMATION)) {
             status = STATUS_INFO_LENGTH_MISMATCH;
@@ -2308,28 +2599,39 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
 
 static PWCHAR name_in_directory(PFILE_OBJECT file, PFILE_OBJECT dir, const WCHAR *leaf, ULONG leaf_chars, PULONG chars);
 
-/* what the host has under a name of the volume, without opening it. */
-static BOOLEAN stat_name(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info)
+/* Preserve lookup failures when testing whether a destination may be replaced. */
+static NTSTATUS probe_name(MimeFsOpen *req, ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info)
 {
-    MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('M', 'f', 'O', 'p'));
-    if (!req || chars > RTL_NUMBER_OF(req->path)) {
-        if (req)
-            ExFreePool(req);
-        return FALSE;
-    }
+    if (chars > RTL_NUMBER_OF(req->path))
+        return STATUS_NAME_TOO_LONG;
     memset(req, 0, sizeof(*req));
     memcpy(req->path, path, chars * sizeof(WCHAR));
     req->path_chars = chars;
     req->volume = volume;
     req->flags = MIME_FS_OPEN_STAT_ONLY | MIME_FS_OPEN_REPARSE_POINT;
     req->disposition = MIME_FS_DISP_OPEN;
-    BOOLEAN found = HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0, 0, nullptr) == MIME_HC_STATUS_OK;
-    if (found && req->handle_out)
+    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0, 0, nullptr);
+    NTSTATUS status = host_status(hs, req->action_out == 1);
+    if (NT_SUCCESS(status) && req->handle_out)
         HalHypercallUnlocked(MIME_HC_FS_CLOSE, req->handle_out, 0, 0, 0, 0, 0, nullptr);
-    if (found)
+    if (NT_SUCCESS(status))
         *info = req->info_out;
-    ExFreePool(req);
-    return found;
+    return status;
+}
+
+static NTSTATUS stat_name_status(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info)
+{
+    MimeFsOpen *req = MmAllocateContiguousPages(sizeof(*req));
+    if (!req)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = probe_name(req, volume, path, chars, info);
+    MmFreeContiguousPages(req, sizeof(*req));
+    return status;
+}
+
+static BOOLEAN stat_name(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info)
+{
+    return NT_SUCCESS(stat_name_status(volume, path, chars, info));
 }
 
 BOOLEAN MimeFsRegistryPrivatePath(ULONG volume, PCUNICODE_STRING path, BOOLEAN ancestor);
@@ -2351,12 +2653,91 @@ static NTSTATUS protect_registry_names(PFILE_OBJECT file, PFILE_OBJECT dir, ULON
     return blocked ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
+/* No FCB pointer is carried from preparation to publication. A close can
+ * remove its own reservation while the host is working. */
+static void finish_group(SHARE_FILE *f, BOOLEAN moved)
+{
+    for (MIMEFS_FCB *open = f->Names; open; open = open->NameNext) {
+        if (!open->PendingName.Buffer)
+            continue;
+        if (moved) {
+            UNICODE_STRING old = open->OpenFile->FileName;
+            open->OpenFile->FileName = open->PendingName;
+            open->PendingName = old;
+            open->OpenInfoWatched = FALSE;
+        }
+        ExFreePool(open->PendingName.Buffer);
+        open->PendingName = (UNICODE_STRING){};
+    }
+}
+
+/* Directories can have descendants in any identity bucket. File moves
+ * need only their own group. All reservations are discarded on failure. */
+static void finish_names(BOOLEAN moved)
+{
+    if (g_move.Directory) {
+        for (ULONG i = 0; i < SHARE_BUCKETS; i++)
+            for (SHARE_FILE *f = g_share[i]; f; f = f->Next)
+                if (f->Volume == g_move.Volume)
+                    finish_group(f, moved);
+    } else {
+        SHARE_FILE *f = *share_slot(g_move.Volume, g_move.FileId);
+        if (f)
+            finish_group(f, moved);
+    }
+    g_move.From = g_move.To = nullptr;
+}
+
+static NTSTATUS prepare_group(SHARE_FILE *f)
+{
+    for (MIMEFS_FCB *open = f->Names; open; open = open->NameNext) {
+        NTSTATUS status = prepare_name(open);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS prepare_names(MIMEFS_FCB *fcb, ULONG64 file_id, PCUNICODE_STRING from, PCUNICODE_STRING to,
+                              BOOLEAN multiple_links)
+{
+    NTSTATUS status = STATUS_INVALID_HANDLE;
+    ExAcquireFastMutex(&g_share_lock);
+    SHARE_FILE *f = *share_slot(fcb->Volume, file_id);
+    /* A referenced kernel file can outlive its last handle. Cleanup ends
+     * sharing, but final close alone removes the name registration. */
+    MIMEFS_FCB *registered = f ? f->Names : nullptr;
+    while (registered && registered != fcb)
+        registered = registered->NameNext;
+    if (registered && fcb->FileId == file_id) {
+        g_move.From = from;
+        g_move.To = to;
+        g_move.Volume = fcb->Volume;
+        g_move.FileId = file_id;
+        g_move.Directory = fcb->Directory;
+        g_move.MultipleLinks = multiple_links;
+        if (fcb->Directory) {
+            status = STATUS_SUCCESS;
+            for (ULONG i = 0; i < SHARE_BUCKETS && NT_SUCCESS(status); i++)
+                for (SHARE_FILE *group = g_share[i]; group && NT_SUCCESS(status); group = group->Next)
+                    if (group->Volume == fcb->Volume)
+                        status = prepare_group(group);
+        } else {
+            status = prepare_group(f);
+        }
+        if (!NT_SUCCESS(status))
+            finish_names(FALSE);
+    }
+    ExReleaseFastMutex(&g_share_lock);
+    return status;
+}
+
 /*
  * moves the file into the directory the i/o manager opened for it. the leaf is the part of the new name after its
  * last backslash, and the file object takes its new name in the directory.
  */
 static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MIMEFS_FCB *fcb, PIO_STACK_LOCATION stack,
-                                    const UCHAR *in, ULONG length)
+                                    const UCHAR *in, ULONG length, PBOOLEAN moved)
 {
     PFILE_OBJECT dir = stack->Parameters.SetFile.FileObject;
     MIMEFS_FCB *dfcb = dir ? dir->FsContext : nullptr;
@@ -2365,6 +2746,8 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
         return STATUS_NOT_SAME_DEVICE;
     if (dir && (dfcb->Rom || !dfcb->Directory))
         return STATUS_NOT_A_DIRECTORY;
+    if (length < 20 || (*(PULONG)(in + 16) & 1) || *(PULONG)(in + 16) > length - 20)
+        return STATUS_INFO_LENGTH_MISMATCH;
     const WCHAR *name = (const WCHAR *)(in + 20);
     ULONG chars = *(PULONG)(in + 16) / sizeof(WCHAR), start = chars;
     while (start && name[start - 1] != '\\')
@@ -2380,57 +2763,114 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
     NTSTATUS allowed = protect_registry_names(file, dir, fcb->Volume, name + start, leaf, fcb->Directory);
     if (!NT_SUCCESS(allowed))
         return allowed;
-    PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, leaf * sizeof(WCHAR), KI_TAG('M', 'f', 'R', 'n'));
-    if (!text)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    memcpy(text, name + start, leaf * sizeof(WCHAR));
-    /* like windows, a file that has a handle open is not replaced: STATUS_ACCESS_DENIED. */
-    if (stack->Parameters.SetFile.ReplaceIfExists) {
-        ULONG target_chars = 0;
-        PWCHAR target = name_in_directory(file, dir, text, leaf, &target_chars);
-        MimeFsInfo there;
-        BOOLEAN found = target && stat_name(fcb->Volume, target, target_chars, &there);
-        if (target)
-            ExFreePool(target);
-        if (found && there.file_id != fcb->FileId && share_handles(fcb->Volume, there.file_id)) {
-            ExFreePool(text);
-            return STATUS_ACCESS_DENIED;
-        }
+    UNICODE_STRING from = {};
+    ULONG volume;
+    ULONG64 file_id;
+    NTSTATUS status = snapshot_name(file, &from, &volume, &file_id);
+    if (!NT_SUCCESS(status))
+        return status;
+    MimeFsOpen *probe = nullptr;
+    ULONG chars_to = 0;
+    PWCHAR full = name_in_directory(file, dir, name + start, leaf, &chars_to);
+    if (!full || chars_to > RTL_NUMBER_OF(((MimeFsOpen *)nullptr)->path)) {
+        status = full ? STATUS_NAME_TOO_LONG : STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
     }
-    /* buffered writes for the file, or for anything below a directory, are flushed before the name changes. */
-    NTSTATUS synced = fcb->Directory ? FsWbSyncPath(fcb->Volume, &file->FileName, TRUE) : FsWbSync(&fcb->Wb);
-    if (!NT_SUCCESS(synced)) {
-        ExFreePool(text);
-        return synced;
+    UNICODE_STRING to = {(USHORT)(chars_to * sizeof(WCHAR)), (USHORT)((chars_to + 1) * sizeof(WCHAR)), full};
+    probe = MmAllocateContiguousPages(sizeof(*probe));
+    if (!probe) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
     }
-    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_RENAME, fcb->HostHandle, dfcb ? dfcb->HostHandle : 0, HalPhysicalOf(text), leaf,
-                                      stack->Parameters.SetFile.ReplaceIfExists ? MIME_FS_RENAME_REPLACE : 0, 0, nullptr);
-    NTSTATUS status = host_status(hs, FALSE);
+    MimeFsInfo source, there;
+    status = probe_name(probe, volume, from.Buffer, from.Length / sizeof(WCHAR), &source);
+    if (!NT_SUCCESS(status))
+        goto done;
+    if (source.file_id != file_id) {
+        status = STATUS_FILE_DELETED;
+        goto done;
+    }
+    BOOLEAN multiple = !fcb->Directory && source.links > 1;
+    status = probe_name(probe, volume, full, chars_to, &there);
+    BOOLEAN same = NT_SUCCESS(status) && there.file_id == file_id;
     if (NT_SUCCESS(status)) {
-        /* the volume relative name: the directory's, a backslash and the leaf. */
-        PCUNICODE_STRING where = dir ? &dir->FileName : &file->FileName;
-        ULONG base = where->Length / sizeof(WCHAR);
-        while (!dir && base && where->Buffer[base - 1] != '\\')
-            base--;
-        while (base && where->Buffer[base - 1] == '\\')
-            base--;
-        PWCHAR full = ExAllocatePool2(POOL_FLAG_NON_PAGED, (base + 1 + leaf + 1) * sizeof(WCHAR), KI_TAG('I', 'o', 'F', 'n'));
-        if (full) {
-            memcpy(full, where->Buffer, base * sizeof(WCHAR));
-            full[base] = '\\';
-            memcpy(full + base + 1, text, leaf * sizeof(WCHAR));
-            full[base + 1 + leaf] = 0;
-            PWCHAR old = file->FileName.Buffer;
-            FsWbNameLock();
-            file->FileName.Buffer = full;
-            file->FileName.Length = (USHORT)((base + 1 + leaf) * sizeof(WCHAR));
-            file->FileName.MaximumLength = (USHORT)(file->FileName.Length + sizeof(WCHAR));
-            FsWbNameUnlock();
-            if (old)
-                ExFreePool(old);
+        /* POSIX rename between existing hard links to one file is a no-op.
+         * Keep case-only changes to a single directory entry possible. */
+        if (there.file_id == file_id && (!RtlEqualUnicodeString(&from, &to, TRUE) ||
+                                         RtlEqualUnicodeString(&from, &to, FALSE)))
+            goto done;
+        if (same && multiple) {
+            /* A case-sensitive volume can hold both spellings as links.
+             * Resolve the exact directory entries before treating this as
+             * a case-only change to a single name. */
+            memcpy(probe->path, full, to.Length);
+            UNICODE_STRING stored = {to.Length, to.Length, probe->path};
+            status = normalize_name(volume, file_id, nullptr, &stored);
+            if (!NT_SUCCESS(status))
+                goto done;
+            UNICODE_STRING original = from;
+            WCHAR original_text[RTL_NUMBER_OF(probe->path)];
+            memcpy(original_text, from.Buffer, from.Length);
+            original.Buffer = original_text;
+            status = normalize_name(volume, file_id, nullptr, &original);
+            if (!NT_SUCCESS(status) || !RtlEqualUnicodeString(&original, &stored, FALSE))
+                goto done;
         }
+        if (stack->Parameters.SetFile.ReplaceIfExists && there.file_id != file_id && share_handles(volume, there.file_id)) {
+            status = STATUS_ACCESS_DENIED;
+            goto done;
+        }
+    } else if (status != STATUS_OBJECT_NAME_NOT_FOUND) {
+        goto done;
     }
-    ExFreePool(text);
+    status = fcb->Directory ? FsWbSyncPath(volume, &from, TRUE) : FsWbSync(&fcb->Wb);
+    if (!NT_SUCCESS(status))
+        goto done;
+    status = prepare_names(fcb, file_id, &from, &to, multiple);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    /* The contiguous probe also carries the leaf across the host call. */
+    memcpy(probe->path, name + start, leaf * sizeof(WCHAR));
+    BOOLEAN private_target = MimeFsRegistryPrivatePath(volume, &to, FALSE);
+    UNICODE_STRING journal = RTL_CONSTANT_STRING(L"registry.journal");
+    UNICODE_STRING target_leaf = {(USHORT)(leaf * sizeof(WCHAR)), (USHORT)(leaf * sizeof(WCHAR)), full + chars_to - leaf};
+    MimeFsSecurityChanged();
+    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_RENAME, fcb->HostHandle, dfcb ? dfcb->HostHandle : 0,
+                                      HalPhysicalOf(probe->path), leaf,
+                                      stack->Parameters.SetFile.ReplaceIfExists ? MIME_FS_RENAME_REPLACE : 0, 0, nullptr);
+    status = host_status(hs, FALSE);
+    MimeFsSecurityChanged();
+    *moved = hs == MIME_HC_STATUS_OK;
+    BOOLEAN journal_target = private_target && RtlEqualUnicodeString(&target_leaf, &journal, TRUE);
+    if (*moved && private_target) {
+        /* A successful replacement can have a deferred parent sync error.
+         * Read it before the first possible buffered append. */
+        hs = HalHypercallUnlocked(MIME_HC_FS_FLUSH, fcb->HostHandle, 0, 0, 0, 0, 0, nullptr);
+        status = host_status(hs, FALSE);
+        if (!NT_SUCCESS(status))
+            __atomic_store_n(&fcb->JournalSyncError, status, __ATOMIC_RELEASE);
+    } else if (!*moved && private_target && !journal_target && !same) {
+        /* Legacy passport renames can report a parent error after movement.
+         * Require both a new matching identity and loss of the source name.
+         * Leave the original error intact even when the move is confirmed. */
+        MimeFsInfo check;
+        if (NT_SUCCESS(probe_name(probe, volume, full, chars_to, &check)) && check.file_id == file_id &&
+            probe_name(probe, volume, from.Buffer, from.Length / sizeof(WCHAR), &check) == STATUS_OBJECT_NAME_NOT_FOUND)
+            *moved = TRUE;
+    }
+    FsWbNameLock();
+    ExAcquireFastMutex(&g_share_lock);
+    finish_names(*moved);
+    ExReleaseFastMutex(&g_share_lock);
+    FsWbNameUnlock();
+    if (*moved)
+        FsNotifyRename(volume, &from, &to, fcb->Directory);
+done:
+    if (probe)
+        MmFreeContiguousPages(probe, sizeof(*probe));
+    ExFreePool(full);
+    ExFreePool(from.Buffer);
     return status;
 }
 
@@ -2608,25 +3048,23 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
         return complete(irp, STATUS_SUCCESS, 0);
     }
     case FileLinkInformation:
-    case FileLinkInformationEx:
+    case FileLinkInformationEx: {
         if (length < 24)
             return complete(irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        return complete(irp, link_in_directory(device, stack->FileObject, fcb, stack, in, length), 0);
+        ExAcquireFastMutex(&g_rename_lock);
+        NTSTATUS status = link_in_directory(device, stack->FileObject, fcb, stack, in, length);
+        ExReleaseFastMutex(&g_rename_lock);
+        return complete(irp, status, 0);
+    }
     case FileRenameInformation:
     case FileRenameInformationEx: {
-        PFILE_OBJECT file = stack->FileObject;
-        UNICODE_STRING from = {};
-        if (file->FileName.Length && (from.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, file->FileName.Length, KI_TAG('M', 'f', 'N', 'm')))) {
-            memcpy(from.Buffer, file->FileName.Buffer, file->FileName.Length);
-            from.Length = from.MaximumLength = file->FileName.Length;
-        }
-        MimeFsSecurityChanged();
-        NTSTATUS status = rename_in_directory(device, file, fcb, stack, in, length);
-        MimeFsSecurityChanged();
-        if (NT_SUCCESS(status) && from.Buffer)
-            FsNotifyRename(fcb->Volume, &from, &file->FileName, fcb->Directory);
-        ExFreePool(from.Buffer);
-        return complete(irp, status, 0);
+        ExAcquireFastMutex(&g_rename_lock);
+        BOOLEAN moved = FALSE;
+        NTSTATUS status = rename_in_directory(device, stack->FileObject, fcb, stack, in, length, &moved);
+        ExReleaseFastMutex(&g_rename_lock);
+        /* retarget_file consumes Information internally. User IOSBs keep
+         * their normal set-information layout and zero byte count. */
+        return complete(irp, status, moved);
     }
     case FileBasicInformation: {
         if (length < sizeof(FILE_BASIC_INFORMATION))
@@ -2791,12 +3229,10 @@ static void write_entry(PUCHAR out, FILE_INFORMATION_CLASS klass, const MimeFsIn
 }
 
 /* the host lists a directory several entries per call, instead of one call per entry. */
-#define DIR_BATCH 64
-
-static BOOLEAN host_dir_entry(MIMEFS_FCB *fcb, ULONG index, MimeFsDirEntry *out)
+static NTSTATUS host_dir_entry(MIMEFS_FCB *fcb, ULONG index, MimeFsDirEntry *out)
 {
     if (fcb->BatchEof && index == fcb->BatchFirst + fcb->BatchCount)
-        return FALSE;
+        return STATUS_NO_MORE_FILES;
     ULONG chars = 0;
     ULONG64 pattern = 0;
     if (!index && fcb->Pattern.Length && !(fcb->Pattern.Length == sizeof(WCHAR) && fcb->PatternBuffer[0] == '*')) {
@@ -2805,25 +3241,33 @@ static BOOLEAN host_dir_entry(MIMEFS_FCB *fcb, ULONG index, MimeFsDirEntry *out)
         fcb->HostFiltered = TRUE;
     }
     if (!fcb->Batch)
-        fcb->Batch = ExAllocatePool2(POOL_FLAG_NON_PAGED, DIR_BATCH * sizeof(MimeFsDirEntry), KI_TAG('M', 'f', 'D', 'b'));
+        fcb->Batch = MmAllocateContiguousPages(DIR_BATCH * sizeof(*fcb->Batch));
     if (!fcb->Batch) {
         ULONG64 more = 0;
         ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(out), 0, pattern, chars, &more);
-        return hs == MIME_HC_STATUS_OK && more;
+        if (hs != MIME_HC_STATUS_OK)
+            return host_status(hs, FALSE);
+        if (more > 1 || (more && out->name_chars > RTL_NUMBER_OF(out->name)))
+            return STATUS_DATA_ERROR;
+        return more ? STATUS_SUCCESS : STATUS_NO_MORE_FILES;
     }
     if (index < fcb->BatchFirst || index - fcb->BatchFirst >= fcb->BatchCount) {
         ULONG64 got = 0;
         ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(fcb->Batch), DIR_BATCH,
                                           pattern, chars, &got);
         fcb->BatchCount = 0;
-        if (hs != MIME_HC_STATUS_OK || !got || got > DIR_BATCH)
-            return FALSE;
+        if (hs != MIME_HC_STATUS_OK)
+            return host_status(hs, FALSE);
+        if (got > DIR_BATCH)
+            return STATUS_DATA_ERROR;
+        if (!got)
+            return STATUS_NO_MORE_FILES;
         fcb->BatchFirst = index;
         fcb->BatchCount = (ULONG)got;
         fcb->BatchEof = got < DIR_BATCH;
     }
     *out = fcb->Batch[index - fcb->BatchFirst];
-    return TRUE;
+    return out->name_chars <= RTL_NUMBER_OF(out->name) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 
 static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
@@ -2838,6 +3282,10 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
     if (!entry_size(klass, 0))
         return complete(irp, STATUS_INVALID_INFO_CLASS, 0);
 
+    QUERY_PATH path;
+    if (!copy_query_path(stack->FileObject, &path))
+        return complete(irp, STATUS_NAME_TOO_LONG, 0);
+    PCUNICODE_STRING dir = &path.Name;
     BOOLEAN first_query = fcb->Pattern.Buffer == nullptr;
     PUNICODE_STRING pattern = stack->Parameters.QueryDirectory.FileName;
     BOOLEAN changed = fcb->HostFiltered && pattern && pattern->Length &&
@@ -2852,7 +3300,7 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
         fcb->DotIndex = 0;
         fcb->DotsDone = fcb->IsRoot;
         /* the listing's sizes come from the host: flush buffered writes for files of this directory first. */
-        NTSTATUS synced = FsWbSyncPath(fcb->Volume, &stack->FileObject->FileName, TRUE);
+        NTSTATUS synced = FsWbSyncPath(fcb->Volume, dir, TRUE);
         if (!NT_SUCCESS(synced))
             return complete(irp, synced, 0);
     }
@@ -2873,7 +3321,6 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
     MimeFsDirEntry *de = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsDirEntry), KI_TAG('M', 'f', 'D', 'e'));
     if (!de)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
-    PCUNICODE_STRING dir = &stack->FileObject->FileName;
     BOOLEAN has_rom = fcb->Volume == MIME_FS_VOLUME_SYSTEM && rom_dir_has_children(dir);
     PUCHAR out = irp->UserBuffer;
     ULONG length = stack->Parameters.QueryDirectory.Length;
@@ -2891,9 +3338,14 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
             name_chars = fcb->DotIndex + 1;
             index = fcb->DirIndex;
         } else if (!fcb->HostDone) {
-            if (!host_dir_entry(fcb, fcb->DirIndex, de)) {
+            NTSTATUS entry = host_dir_entry(fcb, fcb->DirIndex, de);
+            if (entry == STATUS_NO_MORE_FILES) {
                 fcb->HostDone = TRUE;
                 continue;
+            }
+            if (!NT_SUCCESS(entry)) {
+                status = entry;
+                break;
             }
             name = de->name;
             name_chars = de->name_chars;
@@ -4067,7 +4519,8 @@ static NTSTATUS NTAPI mimefs_flush(PDEVICE_OBJECT device, PIRP irp)
         return complete(irp, kept, 0);
     /* the host writes the file out, which takes milliseconds, so the kernel lock is not held meanwhile. */
     ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_FLUSH, fcb->HostHandle, 0, 0, 0, 0, 0, nullptr);
-    return complete(irp, host_status(hs, FALSE), 0);
+    NTSTATUS error = __atomic_load_n(&fcb->JournalSyncError, __ATOMIC_ACQUIRE);
+    return complete(irp, NT_SUCCESS(error) ? host_status(hs, FALSE) : error, 0);
 }
 
 static NTSTATUS create_volume(PDRIVER_OBJECT driver, PCWSTR name, ULONG host_volume, PCSTR label, ULONG serial)
@@ -4178,6 +4631,7 @@ NTSTATUS MimeFsDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     g_driver = driver;
     index_rom_dirs();
     ExInitializeFastMutex(&g_share_lock);
+    ExInitializeFastMutex(&g_rename_lock);
     FsCacheInitialize();
     FsAttrInitialize();
     FsWbInitialize();

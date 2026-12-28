@@ -13,6 +13,7 @@ typedef struct IO_COMPLETION_PACKET {
     PVOID KeyContext;
     PVOID ApcContext;
     IO_STATUS_BLOCK IoStatus;
+    struct WAIT_PACKET *Owner;
     /* a mini packet of a driver: kept by the driver and handed back to this callback once taken. */
     void(NTAPI *MiniCallback)(PVOID packet, PVOID context);
     PVOID MiniContext;
@@ -79,11 +80,39 @@ static void packet_release(IO_COMPLETION_PACKET *p)
     ExFreePool(p);
 }
 
+static void packet_taken(IO_COMPLETION_PACKET *p);
+
+/* Dequeue and port teardown detach under the port lock, then retire the
+ * owner without holding it. A cancellation may still name this port until
+ * packet_taken clears the back pointer. */
+static IO_COMPLETION_PACKET *take_packet(IO_COMPLETION *port, BOOLEAN teardown)
+{
+    IO_COMPLETION_PACKET *p = nullptr;
+    ULONG64 state = KiAcquireRawLock(&port->Lock);
+    if (!IsListEmpty(&port->Queue)) {
+        p = CONTAINING_RECORD(RemoveHeadList(&port->Queue), IO_COMPLETION_PACKET, Links);
+        p->Links.Flink = nullptr;
+        /* Normal consumers waited for their permit. The delete routine
+         * has no waiter and must retire the permit itself. */
+        if (teardown) {
+            ULONG64 dispatch = KiAcquireDispatcherLock();
+            if (port->Packets.Header.SignalState > 0)
+                port->Packets.Header.SignalState--;
+            KiReleaseDispatcherLock(dispatch);
+        }
+        __atomic_sub_fetch(&port->Count, 1, __ATOMIC_RELEASE);
+    }
+    KiReleaseRawLock(&port->Lock, state);
+    if (p)
+        packet_taken(p);
+    return p;
+}
+
 static void completion_delete(PVOID object)
 {
-    IO_COMPLETION *port = object;
-    while (!IsListEmpty(&port->Queue))
-        packet_release(CONTAINING_RECORD(RemoveHeadList(&port->Queue), IO_COMPLETION_PACKET, Links));
+    IO_COMPLETION_PACKET *p;
+    while ((p = take_packet(object, TRUE)))
+        packet_release(p);
 }
 
 void IopInitializeCompletion(void)
@@ -101,24 +130,53 @@ void IopInitializeCompletion(void)
     IoCompletionReserveObjectType = ObCreateObjectType(L"IoCompletionReserve", &res_init);
 }
 
-static void insert_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p)
+/* The publication owns p on success. Dequeue can release it as soon as
+ * the port lock is dropped, so callers save their trace context first. */
+static BOOLEAN publish_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p, PVOID *factory)
 {
     ULONG64 state = KiAcquireRawLock(&port->Lock);
+    if (port->Count >= port->Packets.Limit) {
+        KiReleaseRawLock(&port->Lock, state);
+        return FALSE;
+    }
     InsertTailList(&port->Queue, &p->Links);
-    port->Count++;
-    PVOID factory = port->Factory ? ExWorkerFactoryPacketQueued(port->Factory) : nullptr;
+    __atomic_add_fetch(&port->Count, 1, __ATOMIC_RELEASE);
+    if (KeReleaseSemaphore(&port->Packets, IO_NO_INCREMENT, 1, FALSE) < 0) {
+        RemoveEntryList(&p->Links);
+        p->Links.Flink = nullptr;
+        __atomic_sub_fetch(&port->Count, 1, __ATOMIC_RELEASE);
+        KiReleaseRawLock(&port->Lock, state);
+        return FALSE;
+    }
+    *factory = port->Factory ? ExWorkerFactoryPacketQueued(port->Factory) : nullptr;
     KiReleaseRawLock(&port->Lock, state);
-    KeReleaseSemaphore(&port->Packets, IO_NO_INCREMENT, 1, FALSE);
+    return TRUE;
+}
+
+/* Schedule the referenced factory after releasing both owner and port. */
+static void packet_published(IO_COMPLETION *port, PVOID context, PVOID factory)
+{
     if (factory)
         ExWorkerFactoryCheck(factory);
     if (KiTimelineOn) {
         char text[24];
         mime_format(text, sizeof(text), "port%llx", (ULONG64)(ULONG_PTR)port & 0xFFFFFFFFFFFull);
-        KiTimelineNote(3, text, (ULONG64)(ULONG_PTR)p->ApcContext);
+        KiTimelineNote(3, text, (ULONG64)(ULONG_PTR)context);
     }
 }
 
-static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
+static NTSTATUS insert_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p)
+{
+    PVOID context = p->ApcContext, factory;
+    if (!publish_packet(port, p, &factory)) {
+        packet_release(p);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    packet_published(port, context, factory);
+    return STATUS_SUCCESS;
+}
+
+static IO_COMPLETION_PACKET *new_packet(PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
 {
     IO_COMPLETION_PACKET *p = nullptr;
     if (!MmVerifyPool) {
@@ -134,8 +192,9 @@ static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, 
     if (!p) {
         p = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, sizeof(*p), KI_TAG('I', 'o', 'C', 'p'));
         if (!p)
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return nullptr;
     }
+    p->Owner = nullptr;
     p->Links.Flink = nullptr;
     p->Links.Blink = nullptr;
     p->KeyContext = key;
@@ -144,8 +203,15 @@ static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, 
     p->IoStatus.Information = information;
     p->MiniCallback = nullptr;
     p->MiniContext = nullptr;
-    insert_packet(port, p);
-    return STATUS_SUCCESS;
+    return p;
+}
+
+static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
+{
+    IO_COMPLETION_PACKET *p = new_packet(key, apc_context, status, information);
+    if (!p)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    return insert_packet(port, p);
 }
 
 NTSTATUS IopQueueCompletion(PVOID port, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
@@ -312,9 +378,9 @@ NTSTATUS NTAPI NtSetIoCompletionEx(HANDLE handle, HANDLE reserve, PVOID key, PVO
             p->IoStatus.Information = information;
             p->MiniCallback = reserve_packet_free;
             p->MiniContext = res;
-            insert_packet(port, p);
+            status = insert_packet(port, p);
             ObDereferenceObject(port);
-            return STATUS_SUCCESS;
+            return status;
         }
         ObDereferenceObject(res);
     }
@@ -326,14 +392,7 @@ NTSTATUS NTAPI NtSetIoCompletionEx(HANDLE handle, HANDLE reserve, PVOID key, PVO
 /* the oldest packet of a port, whose semaphore the caller has waited for. */
 BOOLEAN IopRemoveCompletionPacket(PVOID object, ULONG64 values[4])
 {
-    IO_COMPLETION *port = object;
-    IO_COMPLETION_PACKET *p = nullptr;
-    ULONG64 state = KiAcquireRawLock(&port->Lock);
-    if (!IsListEmpty(&port->Queue)) {
-        p = CONTAINING_RECORD(RemoveHeadList(&port->Queue), IO_COMPLETION_PACKET, Links);
-        port->Count--;
-    }
-    KiReleaseRawLock(&port->Lock, state);
+    IO_COMPLETION_PACKET *p = take_packet(object, FALSE);
     if (!p)
         return FALSE;
     values[0] = (ULONG64)(ULONG_PTR)p->KeyContext;
@@ -498,7 +557,7 @@ NTSTATUS NTAPI NtQueryIoCompletion(HANDLE handle, ULONG klass, PVOID info, ULONG
     NTSTATUS status = ObReferenceHandleFor(handle, IO_COMPLETION_QUERY_STATE, IoCompletionObjectType, KeGetPreviousMode(), &port);
     if (!NT_SUCCESS(status))
         return status;
-    IO_COMPLETION_BASIC_INFORMATION basic = {port->Count};
+    IO_COMPLETION_BASIC_INFORMATION basic = {IopCompletionDepth(port)};
     ObDereferenceObject(port);
     status = KiCopyToUser(info, &basic, sizeof(basic));
     ULONG n = sizeof(basic);
@@ -564,62 +623,148 @@ typedef struct PACKET_WAIT {
     IO_COMPLETION *Port;
     PVOID Target;
     PDISPATCHER_HEADER TargetWait;
-    PVOID Key;
-    PVOID ApcContext;
-    NTSTATUS IoStatus;
-    ULONG_PTR Information;
+    IO_COMPLETION_PACKET *Completion;
     KEVENT Cancel;
 } PACKET_WAIT;
 
 struct WAIT_PACKET {
-    KSPIN_LOCK Lock;
+    volatile LONG Lock; /* Fast dequeue runs outside the kernel lock. */
     PACKET_WAIT *Active;
+    IO_COMPLETION_PACKET *Queued;
+    IO_COMPLETION *QueuedPort;
 };
 
 static POBJECT_TYPE WaitPacketObjectType;
 
-/* ends the pending wait of a packet, and tells whether there was one. */
-static BOOLEAN cancel_wait(WAIT_PACKET *packet)
+/* Only the queued entry references the owner. Keeping a port reference
+ * here would prevent the last port close from draining the queue. */
+static void packet_taken(IO_COMPLETION_PACKET *p)
 {
-    KIRQL irql;
-    KeAcquireSpinLock(&packet->Lock, &irql);
+    WAIT_PACKET *owner = p->Owner;
+    if (!owner)
+        return;
+    ULONG64 state = KiAcquireRawLock(&owner->Lock);
+    owner->Queued = nullptr;
+    owner->QueuedPort = nullptr;
+    KiReleaseRawLock(&owner->Lock, state);
+#ifdef __x86_64__
+    if (KiCurrentThread()->FastService) {
+        if (ObDereferenceObjectFast(owner))
+            return;
+        KiLeaveFastService(KiCurrentThread());
+    }
+#endif
+    ObDereferenceObject(owner);
+}
+
+/* Lock order is owner, port, dispatcher. A waiter has already consumed
+ * a permit for each entry at the front of the queue above SignalState.
+ * Cancellation cannot withdraw a reserved entry or steal its permit. */
+static BOOLEAN withdraw_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p)
+{
+    BOOLEAN removed = FALSE;
+    ULONG64 state = KiAcquireRawLock(&port->Lock);
+    if (p->Links.Flink) {
+        ULONG64 dispatch = KiAcquireDispatcherLock();
+        LONG available = port->Packets.Header.SignalState;
+        LONG reserved = available > 0 && available <= port->Count ? port->Count - available : -1;
+        PLIST_ENTRY e = port->Queue.Flink;
+        while (reserved > 0 && e != &port->Queue && e != &p->Links) {
+            e = e->Flink;
+            reserved--;
+        }
+        if (reserved == 0 && e != &port->Queue) {
+            RemoveEntryList(&p->Links);
+            p->Links.Flink = nullptr;
+            __atomic_sub_fetch(&port->Count, 1, __ATOMIC_RELEASE);
+            port->Packets.Header.SignalState--;
+            removed = TRUE;
+        }
+        KiReleaseDispatcherLock(dispatch);
+    }
+    KiReleaseRawLock(&port->Lock, state);
+    return removed;
+}
+
+static NTSTATUS cancel_wait(WAIT_PACKET *packet, BOOLEAN remove_signaled)
+{
+    IO_COMPLETION_PACKET *removed = nullptr;
+    NTSTATUS status = STATUS_CANCELLED;
+    ULONG64 state = KiAcquireRawLock(&packet->Lock);
     PACKET_WAIT *wait = packet->Active;
-    packet->Active = nullptr;
-    if (wait)
+    if (wait) {
+        packet->Active = nullptr;
         KeSetEvent(&wait->Cancel, IO_NO_INCREMENT, FALSE);
-    KeReleaseSpinLock(&packet->Lock, irql);
-    return wait != nullptr;
+        status = STATUS_SUCCESS;
+    } else if (packet->Queued) {
+        status = STATUS_PENDING;
+        if (remove_signaled && withdraw_packet(packet->QueuedPort, packet->Queued)) {
+            removed = packet->Queued;
+            packet->Queued = nullptr;
+            packet->QueuedPort = nullptr;
+            status = STATUS_SUCCESS;
+        }
+    }
+    KiReleaseRawLock(&packet->Lock, state);
+    if (removed) {
+        packet_release(removed);
+        ObDereferenceObject(packet);
+    }
+    return status;
 }
 
 static void packet_close(PEPROCESS process, PVOID object, ULONG handle_count)
 {
     if (handle_count <= 1)
-        cancel_wait(object);
+        cancel_wait(object, FALSE);
+}
+
+/* The association owns the preallocated entry until publication.
+ * A canceled wait may finish after a new association is already active. */
+static NTSTATUS finish_wait(PACKET_WAIT *wait, BOOLEAN signaled)
+{
+    WAIT_PACKET *packet = wait->Packet;
+    IO_COMPLETION_PACKET *p = wait->Completion;
+    PVOID context = p->ApcContext, factory = nullptr;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG64 state = KiAcquireRawLock(&packet->Lock);
+    if (packet->Active == wait) {
+        packet->Active = nullptr;
+        if (signaled) {
+            packet->Queued = p;
+            packet->QueuedPort = wait->Port;
+            p->Owner = packet;
+            /* Transfer the association's owner reference to the queue. */
+            if (publish_packet(wait->Port, p, &factory)) {
+                p = nullptr;
+            } else {
+                packet->Queued = nullptr;
+                packet->QueuedPort = nullptr;
+                p->Owner = nullptr;
+                status = STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+    }
+    KiReleaseRawLock(&packet->Lock, state);
+    if (p) {
+        packet_release(p);
+        ObDereferenceObject(packet);
+    } else {
+        packet_published(wait->Port, context, factory);
+    }
+    ObDereferenceObject(wait->Target);
+    ObDereferenceObject(wait->Port);
+    ExFreePool(wait);
+    return status;
 }
 
 static void NTAPI packet_thread(PVOID context)
 {
     PACKET_WAIT *wait = context;
-    PVOID objects[2] = {wait->TargetWait, &wait->Cancel};
+    PVOID objects[2] = {&wait->Cancel, wait->TargetWait};
     KWAIT_BLOCK blocks[2];
     NTSTATUS status = KiWaitObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, blocks);
-    WAIT_PACKET *packet = wait->Packet;
-    BOOLEAN post = FALSE;
-    if (status == STATUS_WAIT_0) {
-        KIRQL irql;
-        KeAcquireSpinLock(&packet->Lock, &irql);
-        if (packet->Active == wait) {
-            packet->Active = nullptr;
-            post = TRUE;
-        }
-        KeReleaseSpinLock(&packet->Lock, irql);
-    }
-    if (post)
-        queue_packet(wait->Port, wait->Key, wait->ApcContext, wait->IoStatus, wait->Information);
-    ObDereferenceObject(wait->Target);
-    ObDereferenceObject(wait->Port);
-    ObDereferenceObject(packet);
-    ExFreePool(wait);
+    finish_wait(wait, status == STATUS_WAIT_0 + 1 || status == STATUS_ABANDONED + 1);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -635,7 +780,6 @@ NTSTATUS NTAPI NtCreateWaitCompletionPacket(PHANDLE handle, ACCESS_MASK access, 
                             (PVOID *)&packet);
     if (NT_SUCCESS(status)) {
         memset(packet, 0, sizeof(*packet));
-        KeInitializeSpinLock(&packet->Lock);
         HANDLE h;
         status = ObInsertObjectNamed(packet, attributes ? &oa : nullptr, access ? access : IO_COMPLETION_ALL_ACCESS,
                                      KeGetPreviousMode(), &h);
@@ -679,25 +823,16 @@ NTSTATUS NTAPI NtAssociateWaitCompletionPacket(HANDLE packet_handle, HANDLE port
         if (!NT_SUCCESS(status))
             goto fail;
     }
-    /* a wait already pending is no place for a second one. */
-    if (packet->Active) {
-        status = STATUS_INVALID_PARAMETER;
-        goto fail;
-    }
-    /* an object that is signalled now completes at once. */
-    LARGE_INTEGER zero = {};
-    PVOID now[1] = {target_wait};
-    KWAIT_BLOCK block;
-    if (KiWaitObjects(1, now, WaitAny, Executive, KernelMode, FALSE, &zero, &block) == STATUS_WAIT_0) {
-        if (already_signaled) {
-            BOOLEAN yes = TRUE;
-            KiCopyToUser(already_signaled, &yes, sizeof(yes));
-        }
-        status = queue_packet(port, key, apc_context, io_status, information);
-        goto fail;
-    }
+    /* Reserve the association before consuming a signal. Both immediate
+     * delivery and the worker use the same ownership transition. */
     PACKET_WAIT *wait = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*wait), KI_TAG('W', 'p', 'W', 't'));
     if (!wait) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+    wait->Completion = new_packet(key, apc_context, io_status, information);
+    if (!wait->Completion) {
+        ExFreePool(wait);
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
@@ -705,22 +840,40 @@ NTSTATUS NTAPI NtAssociateWaitCompletionPacket(HANDLE packet_handle, HANDLE port
     wait->Port = port;
     wait->Target = target;
     wait->TargetWait = target_wait;
-    wait->Key = key;
-    wait->ApcContext = apc_context;
-    wait->IoStatus = io_status;
-    wait->Information = information;
     KeInitializeEvent(&wait->Cancel, NotificationEvent, FALSE);
-    KIRQL irql;
-    KeAcquireSpinLock(&packet->Lock, &irql);
+    ULONG64 state = KiAcquireRawLock(&packet->Lock);
+    if (packet->Active || packet->Queued) {
+        KiReleaseRawLock(&packet->Lock, state);
+        packet_release(wait->Completion);
+        ExFreePool(wait);
+        status = STATUS_INVALID_PARAMETER_1;
+        goto fail;
+    }
     packet->Active = wait;
-    KeReleaseSpinLock(&packet->Lock, irql);
-    status = PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, packet_thread, wait);
-    if (NT_SUCCESS(status))
-        return STATUS_SUCCESS;
-    KeAcquireSpinLock(&packet->Lock, &irql);
-    packet->Active = nullptr;
-    KeReleaseSpinLock(&packet->Lock, irql);
-    ExFreePool(wait);
+    KiReleaseRawLock(&packet->Lock, state);
+
+    LARGE_INTEGER zero = {};
+    PVOID now[2] = {&wait->Cancel, target_wait};
+    KWAIT_BLOCK blocks[2];
+    status = KiWaitObjects(2, now, WaitAny, Executive, KernelMode, FALSE, &zero, blocks);
+    if (status == STATUS_WAIT_0 + 1 || status == STATUS_ABANDONED + 1) {
+        if (already_signaled) {
+            BOOLEAN yes = TRUE;
+            status = KiCopyToUser(already_signaled, &yes, sizeof(yes));
+        } else {
+            status = STATUS_SUCCESS;
+        }
+        NTSTATUS posted = finish_wait(wait, NT_SUCCESS(status));
+        return NT_SUCCESS(status) ? posted : status;
+    }
+    if (status == STATUS_TIMEOUT) {
+        status = PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, packet_thread, wait);
+        if (NT_SUCCESS(status))
+            return STATUS_SUCCESS;
+    }
+    finish_wait(wait, FALSE);
+    return status;
+
 fail:
     ObDereferenceObject(target);
     ObDereferenceObject(port);
@@ -728,14 +881,14 @@ fail:
     return status;
 }
 
-/* a cancelled wait reports STATUS_CANCELLED, a packet that was queued already STATUS_SUCCESS. */
+/* A queued or already reserved completion remains pending until taken. */
 NTSTATUS NTAPI NtCancelWaitCompletionPacket(HANDLE packet_handle, BOOLEAN remove_signaled)
 {
     WAIT_PACKET *packet;
     NTSTATUS status = ObReferenceHandle(packet_handle, WaitPacketObjectType, KeGetPreviousMode(), (PVOID *)&packet, nullptr);
     if (!NT_SUCCESS(status))
         return status;
-    status = cancel_wait(packet) ? STATUS_CANCELLED : STATUS_SUCCESS;
+    status = cancel_wait(packet, remove_signaled);
     ObDereferenceObject(packet);
     return status;
 }

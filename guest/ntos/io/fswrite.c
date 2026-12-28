@@ -19,8 +19,15 @@
 #define WB_BUCKETS 64
 
 static FAST_MUTEX g_lock;
+/* Writeback pins buffers under g_lock. Name publication never needs it.
+ * Readers taking both locks take g_lock first and drop the name lock
+ * before issuing host I/O. */
+static FAST_MUTEX g_name_lock;
 static LIST_ENTRY g_kept; /* buffers held by handles. */
 static ULONG g_buffers;
+/* Only the periodic worker starts a pass. Under g_lock, this is the last
+ * unvisited entry of that pass, even if a close removes it while we yield. */
+static PLIST_ENTRY g_tick_end;
 /* per file bucket, buffers with unflushed data: read without the lock to see whether a file has any. */
 static volatile LONG g_pending[WB_BUCKETS];
 static volatile LONG g_dirty;
@@ -88,8 +95,10 @@ static NTSTATUS flush_locked(FS_WB *wb)
 
 static void release_buffer(FS_WB *wb)
 {
+    if (g_tick_end == &wb->Links)
+        g_tick_end = wb->Links.Blink == &g_kept ? nullptr : wb->Links.Blink;
     RemoveEntryList(&wb->Links);
-    ExFreePool(wb->Buffer);
+    MmFreeContiguousPages(wb->Buffer, WB_SIZE);
     wb->Buffer = nullptr;
     wb->Kept = FALSE;
     g_buffers--;
@@ -120,21 +129,35 @@ static BOOLEAN name_matches(PCUNICODE_STRING name, PCUNICODE_STRING path, BOOLEA
     return RtlEqualUnicodeString(&head, &dir, TRUE);
 }
 
-/* flushes everything dirty and frees buffers idle for a while. TRUE when none are left. */
+/* Rotate at most the buffers present at entry. A write retains the lock
+ * through suffix accounting. Never keep a cursor across the handoff. */
 static BOOLEAN tick(void)
 {
     ExAcquireFastMutex(&g_lock);
-    for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept;) {
-        FS_WB *wb = CONTAINING_RECORD(e, FS_WB, Links);
-        e = e->Flink;
+    g_tick_end = IsListEmpty(&g_kept) ? nullptr : g_kept.Blink;
+    while (g_tick_end) {
+        PLIST_ENTRY entry = RemoveHeadList(&g_kept);
+        if (entry == g_tick_end)
+            g_tick_end = nullptr;
+        InsertTailList(&g_kept, entry);
+        FS_WB *wb = CONTAINING_RECORD(entry, FS_WB, Links);
         if (wb->Length) {
-            if (NT_SUCCESS(wb->Failed) || ++wb->Idle >= 100) {
-                flush_locked(wb);
-                wb->Idle = 0;
-            }
-        } else if (++wb->Idle >= WB_IDLE_TICKS) {
-            release_buffer(wb);
+            if (!NT_SUCCESS(wb->Failed) && ++wb->Idle < 100)
+                continue;
+            flush_locked(wb);
+            wb->Idle = 0;
+        } else {
+            if (++wb->Idle < WB_IDLE_TICKS)
+                continue;
+            release_buffer(wb); /* May close the host handle and free its owner. */
         }
+        BOOLEAN waiters = __atomic_load_n(&g_lock.Count, __ATOMIC_RELAXED) < 0;
+        ExReleaseFastMutex(&g_lock);
+        if (waiters) {
+            LARGE_INTEGER zero = {};
+            KeDelayExecutionThread(KernelMode, FALSE, &zero);
+        }
+        ExAcquireFastMutex(&g_lock);
     }
     BOOLEAN empty = IsListEmpty(&g_kept);
     ExReleaseFastMutex(&g_lock);
@@ -155,6 +178,7 @@ static void NTAPI worker(PVOID context)
 void FsWbInitialize(void)
 {
     ExInitializeFastMutex(&g_lock);
+    ExInitializeFastMutex(&g_name_lock);
     InitializeListHead(&g_kept);
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_mapped_files); i++)
         InitializeListHead(&g_mapped_files[i]);
@@ -322,7 +346,7 @@ BOOLEAN FsWbWrite(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, NTS
             ExReleaseFastMutex(&g_lock);
             return FALSE;
         }
-        wb->Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, WB_SIZE, KI_TAG('M', 'f', 'W', 'b'));
+        wb->Buffer = MmAllocateContiguousPages(WB_SIZE);
         if (!wb->Buffer) {
             ExReleaseFastMutex(&g_lock);
             return FALSE;
@@ -461,9 +485,13 @@ NTSTATUS FsWbSyncPath(ULONG volume, PCUNICODE_STRING path, BOOLEAN directory)
     ExAcquireFastMutex(&g_lock);
     for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept; e = e->Flink) {
         FS_WB *wb = CONTAINING_RECORD(e, FS_WB, Links);
-        if (wb->Length && wb->Volume == volume && name_matches(wb->Name, path, directory))
-            if (!NT_SUCCESS(status = flush_locked(wb)))
-                break;
+        if (!wb->Length || wb->Volume != volume)
+            continue;
+        FsWbNameLock();
+        BOOLEAN match = name_matches(wb->Name, path, directory);
+        FsWbNameUnlock();
+        if (match && !NT_SUCCESS(status = flush_locked(wb)))
+            break;
     }
     ExReleaseFastMutex(&g_lock);
     return status;
@@ -471,18 +499,20 @@ NTSTATUS FsWbSyncPath(ULONG volume, PCUNICODE_STRING path, BOOLEAN directory)
 
 void FsWbNameLock(void)
 {
-    ExAcquireFastMutex(&g_lock);
+    ExAcquireFastMutex(&g_name_lock);
 }
 
 void FsWbNameUnlock(void)
 {
-    ExReleaseFastMutex(&g_lock);
+    ExReleaseFastMutex(&g_name_lock);
 }
 
 /* A final close can transfer its FCB and host handle to the flusher until retry succeeds. */
 BOOLEAN FsWbFinishClose(FS_WB *wb, PVOID owner, PUNICODE_STRING closing_name)
 {
-    if (!wb->Kept)
+    /* A worker clearing Kept can still be inspecting ClosedOwner. Wait
+     * for it to leave g_lock before allowing the caller to free the FCB. */
+    if (!g_ready)
         return FALSE;
     BOOLEAN retained = FALSE;
     ExAcquireFastMutex(&g_lock);

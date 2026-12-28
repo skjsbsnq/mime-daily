@@ -711,7 +711,39 @@ static NP_INSTANCE *listening_instance(NP_PIPE *p)
 typedef struct NP_PIPE_WAITER {
     LIST_ENTRY Links;
     KEVENT Event;
+    NP_REQUEST *Request;
 } NP_PIPE_WAITER;
+
+/* NtCancelIoFileEx identifies the request by its IOSB. The low bit is
+ * private to the 32-bit status-block conversion. */
+static BOOLEAN matches_request(NP_REQUEST *r, PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID iosb,
+                               PETHREAD issuer)
+{
+    return r->File == file && (!process || r->Process == process) &&
+           (!issuer || r->Thread == issuer) &&
+           (!one || ((ULONG_PTR)r->Iosb & ~(ULONG_PTR)1) == (ULONG_PTR)iosb);
+}
+
+/* Publish cancellation before returning to a caller that may reuse its
+ * IOSB. Only the waiting thread unlinks the stack record and frees the
+ * request. A late wake cannot publish a second result. */
+static NTSTATUS cancel_pipe_waiters(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID iosb,
+                                    PETHREAD issuer)
+{
+    NTSTATUS status = STATUS_NOT_FOUND;
+    for (PLIST_ENTRY l = g_pipe_waiters.Flink; l != &g_pipe_waiters; l = l->Flink) {
+        NP_PIPE_WAITER *w = CONTAINING_RECORD(l, NP_PIPE_WAITER, Links);
+        NP_REQUEST *r = w->Request;
+        if (!r->Completed && matches_request(r, file, process, one, iosb, issuer)) {
+            r->Completed = TRUE;
+            r->Immediate = TRUE;
+            finish_request(r, STATUS_CANCELLED, 0);
+            KeSetEvent(&w->Event, IO_NO_INCREMENT, FALSE);
+            status = STATUS_SUCCESS;
+        }
+    }
+    return status;
+}
 
 /* lock held. */
 static void wake_pipe_waiters(void)
@@ -1200,8 +1232,10 @@ static NTSTATUS NTAPI np_set_security(PDEVICE_OBJECT device, PIRP irp)
 static NTSTATUS NTAPI np_cleanup(PDEVICE_OBJECT device, PIRP irp)
 {
     PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
-    NP_INSTANCE *in = file->FsContext;
     lock();
+    NP_INSTANCE *in = file->FsContext;
+    if (file->FsContext2 == END_ROOT)
+        cancel_pipe_waiters(file, nullptr, FALSE, nullptr, nullptr);
     if (in && file->FsContext2 == END_SERVER && in->ServerOpen) {
         in->ServerOpen = FALSE;
         fail_all(&in->ToServer.Readers, STATUS_PIPE_BROKEN);
@@ -1262,10 +1296,13 @@ static NTSTATUS NTAPI np_query(PDEVICE_OBJECT device, PIRP irp)
     PFILE_OBJECT file = stack->FileObject;
     PVOID buf = irp->AssociatedIrp.SystemBuffer;
     ULONG length = stack->Parameters.QueryFile.Length;
-    NP_INSTANCE *in = file->FsContext2 == END_ROOT ? nullptr : file->FsContext;
+    /* FileNormalizedNameInformation is unsupported on the pipe volume. */
+    if ((ULONG)stack->Parameters.QueryFile.FileInformationClass == 48)
+        return complete_irp(irp, STATUS_INVALID_INFO_CLASS, 0);
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     ULONG_PTR info = 0;
     lock();
+    NP_INSTANCE *in = file->FsContext2 == END_ROOT ? nullptr : file->FsContext;
     switch (stack->Parameters.QueryFile.FileInformationClass) {
     case FilePipeInformation:
         if (!in) {
@@ -1709,67 +1746,66 @@ static NTSTATUS transceive(NP_REQUEST *r, NP_INSTANCE *in, PFILE_OBJECT file, PV
 }
 
 /* waits for a listening instance of a pipe, for at most the timeout. */
-static NTSTATUS wait_pipe(const FILE_PIPE_WAIT_FOR_BUFFER *w, ULONG in_len)
+static NTSTATUS wait_pipe(NP_REQUEST *request, const FILE_PIPE_WAIT_FOR_BUFFER *w, ULONG in_len)
 {
-    if (in_len < offsetof(FILE_PIPE_WAIT_FOR_BUFFER, Name) || w->NameLength > in_len - offsetof(FILE_PIPE_WAIT_FOR_BUFFER, Name))
+    if (in_len < offsetof(FILE_PIPE_WAIT_FOR_BUFFER, Name) || (w->NameLength & 1) ||
+        w->NameLength > in_len - offsetof(FILE_PIPE_WAIT_FOR_BUFFER, Name))
         return STATUS_INVALID_PARAMETER;
     UNICODE_STRING name = {(USHORT)w->NameLength, (USHORT)w->NameLength, (PWSTR)w->Name};
-    ULONG64 deadline = 0;
-    BOOLEAN have_timeout = FALSE;
-    BOOLEAN infinite = FALSE;
-    for (;;) {
-        NP_PIPE_WAITER waiter;
-        lock();
-        NP_PIPE *p = find_pipe(&name);
-        BOOLEAN ready = p && listening_instance(p);
-        if (p && !have_timeout) {
-            LONGLONG rel = w->TimeoutSpecified ? w->Timeout.QuadPart : p->DefaultTimeout;
-            if (rel == (LONGLONG)0x8000000000000000ULL) {
-                infinite = TRUE;
-            } else if (rel < 0) {
-                deadline = KeQueryInterruptTime() + (ULONG64)(-rel);
-            }
-            have_timeout = TRUE;
-        }
-        BOOLEAN queued = FALSE;
-        if (p && !ready) {
-            KeInitializeEvent(&waiter.Event, NotificationEvent, FALSE);
-            InsertTailList(&g_pipe_waiters, &waiter.Links);
-            queued = TRUE;
-        }
+    lock();
+    NP_PIPE *p = find_pipe(&name);
+    if (!p) {
         unlock();
-        /* a pipe to discord is there whenever the host serves it. */
         ULONG index;
-        if (!p && discord_index(&name, &index))
+        if (discord_index(&name, &index))
             return host_call(MIME_HC_NET_IPC, index, 1, 0, nullptr) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_SUCCESS;
-        if (!p)
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        if (ready)
-            return STATUS_SUCCESS;
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (listening_instance(p)) {
+        unlock();
+        return STATUS_SUCCESS;
+    }
+
+    LONGLONG rel = w->TimeoutSpecified ? w->Timeout.QuadPart : p->DefaultTimeout;
+    BOOLEAN infinite = rel == (LONGLONG)0x8000000000000000ULL;
+    ULONG64 deadline = !infinite && rel < 0 ? KeQueryInterruptTime() + (ULONG64)(-rel) : 0;
+    NP_PIPE_WAITER waiter = {.Request = request};
+    KeInitializeEvent(&waiter.Event, NotificationEvent, FALSE);
+    InsertTailList(&g_pipe_waiters, &waiter.Links);
+    NTSTATUS status;
+    for (;;) {
         LARGE_INTEGER step;
-        PLARGE_INTEGER timeout_ptr = nullptr;
         if (!infinite) {
             ULONG64 now = KeQueryInterruptTime();
             if (now >= deadline) {
-                if (queued) {
-                    lock();
-                    RemoveEntryList(&waiter.Links);
-                    unlock();
-                }
-                return STATUS_IO_TIMEOUT;
+                status = STATUS_IO_TIMEOUT;
+                break;
             }
             step.QuadPart = -(LONGLONG)(deadline - now);
-            timeout_ptr = &step;
         }
-        NTSTATUS st = KeWaitForSingleObject(&waiter.Event, Executive, UserMode, TRUE, timeout_ptr);
-        lock();
-        RemoveEntryList(&waiter.Links);
         unlock();
-        if (st == STATUS_TIMEOUT)
-            return STATUS_IO_TIMEOUT;
-        if (st != STATUS_SUCCESS)
-            return st;
+        status = KeWaitForSingleObject(&waiter.Event, Executive, UserMode, TRUE, infinite ? nullptr : &step);
+        lock();
+        if (request->Completed) {
+            status = request->Status;
+            break;
+        }
+        if (status == STATUS_TIMEOUT)
+            status = STATUS_IO_TIMEOUT;
+        if (status != STATUS_SUCCESS)
+            break;
+        p = find_pipe(&name);
+        if (!p) {
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
+            break;
+        }
+        if (listening_instance(p))
+            break;
+        KeClearEvent(&waiter.Event);
     }
+    RemoveEntryList(&waiter.Links);
+    unlock();
+    return status;
 }
 
 NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID apc_context, PIO_STATUS_BLOCK iosb,
@@ -1785,7 +1821,11 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
         UCHAR buf[1024];
         status = KiCopyFromUser(buf, input, in_len);
         if (NT_SUCCESS(status))
-            status = wait_pipe((FILE_PIPE_WAIT_FOR_BUFFER *)buf, in_len);
+            status = wait_pipe(r, (FILE_PIPE_WAIT_FOR_BUFFER *)buf, in_len);
+        if (r->Completed) {
+            free_request(r);
+            return status;
+        }
         return immediate(r, status, 0);
     }
     lock();
@@ -1960,11 +2000,13 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
     }
 }
 
-/* cancels a caller's pending requests on a file: all of them, or the one with apc_context. */
-NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc_context)
+/* Apply the same issuer and IOSB filters to root waits and instance queues. */
+static NTSTATUS cancel_requests(PFILE_OBJECT file, PEPROCESS process, PETHREAD issuer, BOOLEAN one, PVOID iosb)
 {
-    NTSTATUS found = STATUS_NOT_FOUND;
     lock();
+    NTSTATUS found = STATUS_NOT_FOUND;
+    if (file->FsContext2 == END_ROOT)
+        found = cancel_pipe_waiters(file, process, one, iosb, issuer);
     NP_INSTANCE *in = file->FsContext;
     if (in) {
         NP_QUEUE *q = write_queue(in, file);
@@ -1972,7 +2014,7 @@ NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc
             NP_DATA *d = CONTAINING_RECORD(l, NP_DATA, Links);
             l = l->Flink;
             NP_REQUEST *r = d->Writer;
-            if (r && r->File == file && r->Process == process && (!one || r->ApcContext == apc_context)) {
+            if (r && matches_request(r, file, process, one, iosb, issuer)) {
                 release_data(q, d, STATUS_CANCELLED);
                 found = STATUS_SUCCESS;
             }
@@ -1985,7 +2027,7 @@ NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc
             while (l != lists[i]) {
                 NP_REQUEST *r = CONTAINING_RECORD(l, NP_REQUEST, Links);
                 l = l->Flink;
-                if (r->File != file || r->Process != process || (one && r->ApcContext != apc_context))
+                if (!matches_request(r, file, process, one, iosb, issuer))
                     continue;
                 RemoveEntryList(&r->Links);
                 complete_request(r, STATUS_CANCELLED, 0);
@@ -1995,4 +2037,14 @@ NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc
     }
     unlock();
     return found;
+}
+
+NTSTATUS NpfsCancelThread(PFILE_OBJECT file, PEPROCESS process, PETHREAD issuer)
+{
+    return cancel_requests(file, process, issuer, FALSE, nullptr);
+}
+
+NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID iosb)
+{
+    return cancel_requests(file, process, nullptr, one, iosb);
 }

@@ -212,6 +212,25 @@ static ACCESS_MASK control_rights(ULONG code)
     return (code & 0x4000 ? FILE_READ_DATA : 0) | (code & 0x8000 ? FILE_WRITE_DATA : 0);
 }
 
+/* Keep the handle's granted mask with the control dispatch. A driver must see
+ * the same read/write decision that admitted the system call. */
+static NTSTATUS reference_control_file(HANDLE handle, ULONG code, PFILE_OBJECT *file, ACCESS_MASK *granted_out)
+{
+    KPROCESSOR_MODE mode = KeGetPreviousMode();
+    ACCESS_MASK granted = 0;
+    NTSTATUS status = ObReferenceHandle(handle, IoFileObjectTypeObject, mode, (PVOID *)file, &granted);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!ObHandleAllows(*file, granted, control_rights(code), mode, __func__)) {
+        ObDereferenceObject(*file);
+        *file = nullptr;
+        return STATUS_ACCESS_DENIED;
+    }
+    if (granted_out)
+        *granted_out = granted;
+    return STATUS_SUCCESS;
+}
+
 /*
  * moves the bytes from done on between a kernel buffer and the user's: one buffer, or the pages of a scatter or gather
  * request, whose addresses are in an array.
@@ -734,7 +753,7 @@ static NTSTATUS check_replaced_name(HANDLE root, PWCHAR name, ULONG bytes)
  * program that asked, so the directory must allow it to add a file; the kernel's own renames are not held to that.
  */
 static NTSTATUS retarget_file(PFILE_OBJECT file, PUCHAR buf, ULONG length, FILE_INFORMATION_CLASS klass,
-                              ACCESS_MASK granted)
+                              ACCESS_MASK granted, PIO_STATUS_BLOCK result)
 {
     const ULONG name_offset = 20;
     BOOLEAN link = klass == FileLinkInformation || klass == FileLinkInformationEx;
@@ -763,12 +782,11 @@ static NTSTATUS retarget_file(PFILE_OBJECT file, PUCHAR buf, ULONG length, FILE_
     /* a program that opened the file without the right to write its attributes is held to the descriptor for a link. */
     if (link && user && !(granted & FILE_WRITE_ATTRIBUTES))
         params.Flags |= SL_LINK_CHECK_SOURCE;
-    IO_STATUS_BLOCK ignored = {};
     if (!root && name[0] != '\\') {
         /* a name of the file's own directory has no directory part. */
         if (slash)
             return STATUS_OBJECT_NAME_INVALID;
-        return IopSynchronousRequest(file, IRP_MJ_SET_INFORMATION, 0, buf, length, &params, &ignored);
+        return IopSynchronousRequest(file, IRP_MJ_SET_INFORMATION, 0, buf, length, &params, result);
     }
 
     PFILE_OBJECT directory = nullptr;
@@ -807,7 +825,7 @@ static NTSTATUS retarget_file(PFILE_OBJECT file, PUCHAR buf, ULONG length, FILE_
             /* the program may not delete what the link would replace. */
         } else {
             params.Parameters.SetFile.FileObject = directory;
-            status = IopSynchronousRequest(file, IRP_MJ_SET_INFORMATION, 0, buf, length, &params, &ignored);
+            status = IopSynchronousRequest(file, IRP_MJ_SET_INFORMATION, 0, buf, length, &params, result);
         }
         ObDereferenceObject(directory);
     }
@@ -827,8 +845,21 @@ NTSTATUS IoRenameFileObject(PFILE_OBJECT file, PCWSTR new_name, BOOLEAN replace)
     buf[0] = replace;
     *(PULONG)(buf + 16) = name_length;
     memcpy(buf + 20, new_name, name_length);
-    NTSTATUS status = retarget_file(file, buf, size, FileRenameInformation, 0);
+    IO_STATUS_BLOCK result = {};
+    NTSTATUS status = retarget_file(file, buf, size, FileRenameInformation, 0, &result);
     ExFreePool(buf);
+    /* The legacy compactor adopts the new file only on success. MimeFS
+     * reports movement separately and keeps the writeback error on that
+     * file. Other rename callers still receive the original sync error. */
+    if (!NT_SUCCESS(status) && result.Information == 1 && IopIsMimeFs(file)) {
+        UNICODE_STRING journal = RTL_CONSTANT_STRING(L"\\??\\C:\\Windows\\System32\\config\\registry.journal");
+        UNICODE_STRING target;
+        RtlInitUnicodeString(&target, new_name);
+        if (RtlEqualUnicodeString(&target, &journal, TRUE)) {
+            KiLogPrintf("registry: journal replaced with pending sync error %08x", status);
+            return STATUS_SUCCESS;
+        }
+    }
     return status;
 }
 
@@ -891,7 +922,7 @@ NTSTATUS NTAPI NtSetInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOID 
         } else if ((klass == FileRenameInformation || klass == FileRenameInformationEx || klass == FileLinkInformation ||
                     klass == FileLinkInformationEx) &&
                    file->DeviceObject && file->DeviceObject->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM) {
-            status = retarget_file(file, buf, length, klass, granted);
+            status = retarget_file(file, buf, length, klass, granted, nullptr);
         } else {
             IO_STACK_LOCATION params;
             memset(&params, 0, sizeof(params));
@@ -1210,12 +1241,14 @@ NTSTATUS NTAPI NtFlushBuffersFileEx(HANDLE handle, ULONG flags, PVOID parameters
 }
 
 /* a device or file system control with buffered input and output, completed before it returns. */
-static NTSTATUS buffered_control(PFILE_OBJECT file, UCHAR major, HANDLE event, PVOID apc, PVOID apc_context,
-                                 PIO_STATUS_BLOCK iosb, ULONG code, PVOID input, ULONG in_len, PVOID output,
-                                 ULONG out_len)
+static NTSTATUS buffered_control(PFILE_OBJECT file, ACCESS_MASK granted, UCHAR major, HANDLE event, PVOID apc,
+                                 PVOID apc_context, PIO_STATUS_BLOCK iosb, ULONG code, PVOID input, ULONG in_len,
+                                 PVOID output, ULONG out_len)
 {
     NTSTATUS status = STATUS_SUCCESS;
     KPROCESSOR_MODE mode = KeGetPreviousMode();
+    if (!ObHandleGrants(file, granted, control_rights(code), mode))
+        return STATUS_ACCESS_DENIED;
     if (mode == UserMode && IopIsLoadedDriverDevice(file))
         return IopSubmitUserControl(file, major, event, apc, apc_context, iosb, code, input, in_len, output, out_len);
     IO_STATUS_BLOCK io = {};
@@ -1280,7 +1313,8 @@ NTSTATUS NTAPI NtDeviceIoControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTIN
                                      ULONG out_len)
 {
     PFILE_OBJECT file;
-    NTSTATUS status = reference_file(handle, control_rights(code), 0, &file);
+    ACCESS_MASK granted = 0;
+    NTSTATUS status = reference_control_file(handle, code, &file, &granted);
     if (!NT_SUCCESS(status))
         return status;
     IopCountOperation(IO_COUNT_OTHER, TRUE);
@@ -1295,8 +1329,8 @@ NTSTATUS NTAPI NtDeviceIoControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTIN
     else if (IopIsPad(file))
         status = PadDeviceControl(file, event, routine, apc_context, iosb, code, input, in_len, output, out_len);
     else
-        status = buffered_control(file, IRP_MJ_DEVICE_CONTROL, event, routine, apc_context, iosb, code, input, in_len, output,
-                                  out_len);
+        status = buffered_control(file, granted, IRP_MJ_DEVICE_CONTROL, event, routine, apc_context, iosb, code, input,
+                                  in_len, output, out_len);
     IopCountDone();
     ObDereferenceObject(file);
     return status;
@@ -1307,7 +1341,8 @@ NTSTATUS NTAPI NtFsControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
                                ULONG out_len)
 {
     PFILE_OBJECT file;
-    NTSTATUS status = reference_file(handle, control_rights(code), 0, &file);
+    ACCESS_MASK granted = 0;
+    NTSTATUS status = reference_control_file(handle, code, &file, &granted);
     if (!NT_SUCCESS(status))
         return status;
     IopCountOperation(IO_COUNT_OTHER, TRUE);
@@ -1317,12 +1352,14 @@ NTSTATUS NTAPI NtFsControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
     if (IopIsNamedPipe(file))
         status = NpfsFsControl(file, event, routine, apc_context, iosb, code, input, in_len, output, out_len);
     else
-        status = buffered_control(file, IRP_MJ_FILE_SYSTEM_CONTROL, event, routine, apc_context, iosb, code, input, in_len,
-                                  output, out_len);
+        status = buffered_control(file, granted, IRP_MJ_FILE_SYSTEM_CONTROL, event, routine, apc_context, iosb, code,
+                                  input, in_len, output, out_len);
     IopCountDone();
     ObDereferenceObject(file);
     return status;
 }
+
+NTSTATUS NpfsCancelThread(PFILE_OBJECT file, PEPROCESS process, PETHREAD issuer);
 
 NTSTATUS NTAPI NtCancelIoFile(HANDLE handle, PIO_STATUS_BLOCK iosb)
 {
@@ -1333,7 +1370,7 @@ NTSTATUS NTAPI NtCancelIoFile(HANDLE handle, PIO_STATUS_BLOCK iosb)
     IopCountOperation(IO_COUNT_OTHER, FALSE);
     IopCancelUserControls(file, PsCurrentProcess(), PsCurrentThread(), nullptr, FALSE, FALSE);
     if (IopIsNamedPipe(file))
-        NpfsCancel(file, PsCurrentProcess(), FALSE, nullptr);
+        NpfsCancelThread(file, PsCurrentProcess(), PsCurrentThread());
     else if (IopIsAfd(file))
         AfdCancel(file, PsCurrentThread(), nullptr);
     else if (IopIsHttp(file))
