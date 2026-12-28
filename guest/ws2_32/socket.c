@@ -49,11 +49,11 @@ void WsSocketsInitialize(void)
 
 /* ------------------------------------------------------------------ the driver */
 
-static HANDLE afd_open(void)
+static HANDLE afd_open(BOOL inheritable)
 {
     UNICODE_STRING name = RTL_CONSTANT_STRING(MIME_AFD_DEVICE);
     OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &name, 0, nullptr, nullptr);
+    InitializeObjectAttributes(&oa, &name, inheritable ? OBJ_INHERIT : 0, nullptr, nullptr);
     IO_STATUS_BLOCK io;
     HANDLE h;
     if (!NT_SUCCESS(NtCreateFile(&h, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, nullptr, 0,
@@ -70,7 +70,7 @@ static HANDLE helper_handle(void)
         return h;
     EnterCriticalSection(&lock);
     if (!helper) {
-        HANDLE opened = afd_open();
+        HANDLE opened = afd_open(FALSE);
         __atomic_store_n(&helper, opened, __ATOMIC_RELEASE);
     }
     h = helper;
@@ -317,10 +317,16 @@ static int host_option(WS_SOCKET *sock, ULONG option, BOOL set, ULONG value, ULO
 {
     MIME_AFD_OPTION o = {option, set != 0, value};
     ULONG out = 0;
-    NTSTATUS status = afd_call_sync((HANDLE)sock->handle, IOCTL_AFD_OPTION, &o, sizeof(o), &out, sizeof(out), nullptr);
-    if (result)
+    ULONG_PTR bytes = 0;
+    NTSTATUS status = afd_call_sync((HANDLE)sock->handle, IOCTL_AFD_OPTION, &o, sizeof(o), &out, sizeof(out), &bytes);
+    if (status != STATUS_SUCCESS)
+        return MimeAfdError(status);
+    if (result) {
+        if (bytes != sizeof(out))
+            return WSAEFAULT;
         *result = out;
-    return MimeAfdError(status);
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ addresses */
@@ -380,9 +386,9 @@ static int resolve_kind(int *af, int *type, int *protocol)
     return WSAESOCKTNOSUPPORT;
 }
 
-static int open_socket(int af, int type, int protocol, HANDLE *out)
+static int open_socket(int af, int type, int protocol, BOOL inheritable, HANDLE *out)
 {
-    HANDLE h = afd_open();
+    HANDLE h = afd_open(inheritable);
     if (!h)
         return WSAENETDOWN;
     MIME_AFD_CREATE c = {(ULONG)af, (ULONG)type, (ULONG)protocol};
@@ -413,7 +419,7 @@ static SOCKET create_socket(int af, int type, int protocol, DWORD flags)
         error = resolve_kind(&af, &type, &protocol);
     HANDLE h = nullptr;
     if (!error)
-        error = open_socket(af, type, protocol, &h);
+        error = open_socket(af, type, protocol, !(flags & WSA_FLAG_NO_HANDLE_INHERIT), &h);
     if (error) {
         SetLastError(error);
         return INVALID_SOCKET;
@@ -661,7 +667,8 @@ SOCKET WSAAPI accept(SOCKET s, struct sockaddr *addr, int *addrlen)
         fail(sock, WSAEFAULT);
         return INVALID_SOCKET;
     }
-    HANDLE h = afd_open();
+    /* accept creates an inheritable handle. AcceptEx keeps the handle supplied by its caller. */
+    HANDLE h = afd_open(TRUE);
     if (!h) {
         fail(sock, WSAENETDOWN);
         return INVALID_SOCKET;
@@ -1671,7 +1678,7 @@ static int routing_query(const WS_SOCKET *sock, LPVOID in, DWORD in_size, LPVOID
     if (error)
         return error;
     HANDLE h;
-    if ((error = open_socket(sock->family, SOCK_DGRAM, IPPROTO_UDP, &h)))
+    if ((error = open_socket(sock->family, SOCK_DGRAM, IPPROTO_UDP, FALSE, &h)))
         return error;
     MIME_AFD_CONNECT c;
     memset(&c, 0, sizeof(c));
@@ -1999,14 +2006,22 @@ int WSAAPI WSAEnumProtocolsA(LPINT protocols, LPWSAPROTOCOL_INFOA buffer, LPDWOR
 
 /* ------------------------------------------------------------------ options */
 
-static int read_int(const char *value, int length, int *out)
+/* Only these switches support byte-sized values. NODELAY and KEEPALIVE
+ * always return a byte. TTL and IPv6 hop counts are numeric options. */
+static int option_width(int level, int name, int length, BOOL reading)
 {
-    if (!value || length < 1)
-        return WSAEFAULT;
+    if (length < 1)
+        return 0;
+    BOOL byte_result = (level == IPPROTO_TCP && name == TCP_NODELAY) ||
+                       (level == SOL_SOCKET && name == SO_KEEPALIVE);
+    if (reading && byte_result)
+        return 1;
     if (length >= (int)sizeof(int))
-        memcpy(out, value, sizeof(int));
-    else
-        *out = (UCHAR)value[0];
+        return sizeof(int);
+    if (byte_result || (level == SOL_SOCKET && (name == SO_OOBINLINE || name == SO_BROADCAST ||
+                                                name == SO_REUSEADDR || name == SO_EXCLUSIVEADDRUSE ||
+                                                name == SO_DONTLINGER)))
+        return 1;
     return 0;
 }
 
@@ -2223,16 +2238,19 @@ int WSAAPI setsockopt(SOCKET s, int level, int name, const char *value, int leng
         release(listener);
         return succeed(sock);
     }
-    if ((error = read_int(value, length, &v)))
-        return fail(sock, error);
+    int width = option_width(level, name, length, FALSE);
+    if (!value || !width)
+        return fail(sock, WSAEFAULT);
+    if (width == 1)
+        v = (UCHAR)value[0];
+    else
+        memcpy(&v, value, sizeof(v));
     ULONG option = host_option_id(sock, level, name, &error);
     if (error)
         return fail(sock, error);
     if (option) {
+        /* Duplicated and imported handles share AFD's effective buffer sizes and TTL. */
         error = host_option(sock, option, TRUE, (ULONG)v, nullptr);
-        /* windows takes buffer sizes the host refuses, such as 0. */
-        if (option == MIME_AFD_OPT_SNDBUF || option == MIME_AFD_OPT_RCVBUF)
-            error = 0;
         return error ? fail(sock, error) : succeed(sock);
     }
     switch (level == SOL_SOCKET ? name : -1) {
@@ -2280,15 +2298,6 @@ int WSAAPI setsockopt(SOCKET s, int level, int name, const char *value, int leng
     return succeed(sock);
 }
 
-static int write_int(char *value, int *length, int v)
-{
-    if (!value || !length || *length < (int)sizeof(int))
-        return WSAEFAULT;
-    memcpy(value, &v, sizeof(int));
-    *length = sizeof(int);
-    return 0;
-}
-
 int WSAAPI getsockopt(SOCKET s, int level, int name, char *value, int *length)
 {
     int error;
@@ -2301,6 +2310,13 @@ int WSAAPI getsockopt(SOCKET s, int level, int name, char *value, int *length)
     ULONG option = host_option_id(sock, level, name, &error);
     if (error)
         return fail(sock, error);
+    /* Validate before a read can consume SO_ERROR. Structured options have their own sizes below. */
+    int width = option_width(level, name, *length, TRUE);
+    if (!width && !(level == SOL_SOCKET && (name == SO_PROTOCOL_INFOA || name == SO_PROTOCOL_INFOW))) {
+        if (level == IPPROTO_IPV6 && name == IPV6_V6ONLY)
+            *length = 0;
+        return fail(sock, WSAEFAULT);
+    }
     if (option) {
         ULONG got = 0;
         if ((error = host_option(sock, option, FALSE, 0, &got)))
@@ -2342,7 +2358,8 @@ int WSAAPI getsockopt(SOCKET s, int level, int name, char *value, int *length)
             break;
         case SO_ERROR: {
             ULONG got = 0;
-            host_option(sock, MIME_AFD_OPT_ERROR, FALSE, 0, &got);
+            if ((error = host_option(sock, MIME_AFD_OPT_ERROR, FALSE, 0, &got)))
+                return fail(sock, error);
             v = (int)got;
             break;
         }
@@ -2394,7 +2411,10 @@ int WSAAPI getsockopt(SOCKET s, int level, int name, char *value, int *length)
                               ? WSAENOPROTOOPT
                               : WSAEINVAL);
     }
-    if ((error = write_int(value, length, v)))
-        return fail(sock, error);
+    if (width == 1)
+        value[0] = (char)v;
+    else
+        memcpy(value, &v, sizeof(v));
+    *length = width;
     return succeed(sock);
 }

@@ -765,19 +765,33 @@ static IPH_SNAPSHOT *allocate(ULONG links, ULONG addresses, ULONG routes)
   return s;
 }
 
-static const MIME_AFD_CONFIG *read_config(void **block)
+/* Check the entire packed layout before build() derives pointers or allocation
+ * counts. The request capacity also bounds the expanded snapshot on x86. */
+static BOOL valid_config(const MIME_AFD_CONFIG *c, ULONG_PTR got, ULONG capacity)
 {
-    *block = nullptr;
+    if (got < sizeof(*c) || got > capacity || c->Size < sizeof(*c) || c->Size > got ||
+        c->Servers > MIME_AFD_MAX_DNS)
+        return FALSE;
+    SIZE_T left = c->Size - sizeof(*c);
+    if (c->Links > left / sizeof(MIME_AFD_LINK))
+        return FALSE;
+    left -= c->Links * sizeof(MIME_AFD_LINK);
+    if (c->Addresses > left / sizeof(MIME_AFD_LINK_ADDRESS))
+        return FALSE;
+    left -= c->Addresses * sizeof(MIME_AFD_LINK_ADDRESS);
+    return c->Routes <= left / sizeof(MIME_AFD_ROUTE);
+}
+
+static MIME_AFD_CONFIG *read_config(void)
+{
     for (ULONG size = 65536; size <= 1u << 20; size *= 2) {
         MIME_AFD_CONFIG *c = IphAlloc(size);
         if (!c)
             return nullptr;
         ULONG_PTR got = 0;
         NTSTATUS status = IphDeviceControl(IOCTL_AFD_CONFIG, c, size, &got);
-        if (NT_SUCCESS(status) && got >= sizeof(*c) && c->Size <= got) {
-            *block = c;
+        if (status == STATUS_SUCCESS && valid_config(c, got, size))
             return c;
-        }
         IphFree(c);
         if (status != (NTSTATUS)0x80000005L)
             return nullptr;
@@ -942,14 +956,13 @@ static void adapter_multicasts(IPH_SNAPSHOT *s, const IPH_ADAPTER *a)
 
 static IPH_SNAPSHOT *build(void)
 {
-    void *block;
-    const MIME_AFD_CONFIG *c = read_config(&block);
+    MIME_AFD_CONFIG *c = read_config();
     const MIME_AFD_LINK *links = c ? (const MIME_AFD_LINK *)(c + 1) : nullptr;
     const MIME_AFD_LINK_ADDRESS *addresses = c ? (const MIME_AFD_LINK_ADDRESS *)(links + c->Links) : nullptr;
     const MIME_AFD_ROUTE *routes = c ? (const MIME_AFD_ROUTE *)(addresses + c->Addresses) : nullptr;
     IPH_SNAPSHOT *s = allocate(c ? c->Links : 0, c ? c->Addresses : 0, c ? c->Routes : 0);
     if (!s) {
-        IphFree(block);
+        IphFree(c);
         return nullptr;
     }
     s->from_host = c != nullptr;
@@ -1162,7 +1175,7 @@ static IPH_SNAPSHOT *build(void)
                 a->dns = TRUE;
         }
     }
-    IphFree(block);
+    IphFree(c);
     return s;
 }
 
