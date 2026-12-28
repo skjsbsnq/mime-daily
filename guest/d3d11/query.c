@@ -371,6 +371,8 @@ HRESULT D3dQueryGetData(D3dContext *c, D3dQuery *q, void *data, UINT size, UINT 
     if (q->desc.Query != D3D11_QUERY_TIMESTAMP_DISJOINT) {
         if (!q->ended)
             return DXGI_ERROR_INVALID_CALL;
+        if (device->removed != S_OK)
+            return device->removed;
         BOOL ready = TRUE;
         if (q->serial >= device->next_serial) {
             if (flags & D3D11_ASYNC_GETDATA_DONOTFLUSH)

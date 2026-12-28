@@ -62,7 +62,8 @@ static ULONG STDMETHODCALLTYPE view_add_ref(void *iface) { return InterlockedInc
 static void view_destroy(D3dView *view)
 {
     D3dDevice *device = view->child.device;
-    UINT64 serial = D3D_MAX(view->resource->last_use, device->next_serial);
+    UINT64 next = __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE);
+    UINT64 serial = D3D_MAX(view->resource->last_use, next);
     D3dResource *r = view->resource;
     D3dSwapchainView *swap = view->swapchain_view;
     if (swap) {
@@ -791,10 +792,15 @@ static HRESULT init_uav(D3dDevice *device, D3dView *view, const D3D11_UNORDERED_
             if (device->vk.vkCreateBufferView(device->vk.device, &info, nullptr, &view->counter_view) != VK_SUCCESS ||
                 !(view->counter_index = D3dHeapAlloc(device, D3D_HEAP_STORAGE_TEXEL)))
                 return E_OUTOFMEMORY;
-            D3dHeapWriteTexel(device, D3D_HEAP_STORAGE_TEXEL, view->counter_index, view->counter_view);
             VkCommandBuffer cmd = D3dInitCommands(device);
+            if (!cmd) {
+                HRESULT hr = (HRESULT)GetLastError();
+                D3dInitDone(device);
+                return FAILED(hr) ? hr : E_FAIL;
+            }
             device->vk.vkCmdFillBuffer(cmd, view->counter.buffer, view->counter.offset, 16, 0);
             D3dInitDone(device);
+            D3dHeapWriteTexel(device, D3D_HEAP_STORAGE_TEXEL, view->counter_index, view->counter_view);
         }
         return S_OK;
     }

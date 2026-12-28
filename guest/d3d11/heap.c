@@ -271,6 +271,11 @@ static HRESULT null_stand_ins(D3dDevice *device)
             return E_FAIL;
     }
     VkCommandBuffer cmd = D3dInitCommands(device);
+    if (!cmd) {
+        HRESULT hr = (HRESULT)GetLastError();
+        D3dInitDone(device);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
     VkImageMemoryBarrier2 to_clear = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     to_clear.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
     to_clear.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -407,8 +412,10 @@ HRESULT D3dHeapInit(D3dDevice *device)
         D3dHeapWriteTexel(device, D3D_HEAP_STORAGE_TEXEL, 0, VK_NULL_HANDLE);
         D3dHeapWriteBuffer(device, 0, VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
         D3dHeapWriteStorageBuffer(device, 0, VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
-    } else if (FAILED(null_stand_ins(device))) {
-        return E_FAIL;
+    } else {
+        HRESULT hr = null_stand_ins(device);
+        if (FAILED(hr))
+            return hr;
     }
     /* the null sampler is direct3d's default sampler state. */
     VkSamplerCreateInfo sampler = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};

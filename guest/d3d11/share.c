@@ -292,8 +292,6 @@ static HRESULT STDMETHODCALLTYPE keyed_get_device(IDXGIKeyedMutex *iface, REFIID
     return r->dxgi.lpVtbl->GetDevice(&r->dxgi, riid, device);
 }
 
-void D3dContextFlush(D3dContext *c);
-
 /* AcquireSync returns these WaitForSingleObject constants as they are, besides S_OK. */
 #define KEYED_WAIT_ABANDONED ((HRESULT)0x00000080L)
 #define KEYED_WAIT_TIMEOUT ((HRESULT)0x00000102L)
@@ -303,17 +301,27 @@ static HRESULT STDMETHODCALLTYPE keyed_acquire_sync(IDXGIKeyedMutex *iface, UINT
 {
     D3dResource *r = keyed_impl(iface);
     D3dDevice *device = r->child.device;
-    if (r->keyed_acquired)
-        return DXGI_ERROR_INVALID_CALL;
-    D3dContextFlush(device->immediate);
+    /* Do not hold the context lock while waiting for another owner. */
+    {
+        D3D_DEVICE_SYNC(device);
+        if (r->keyed_acquired)
+            return DXGI_ERROR_INVALID_CALL;
+        if (FAILED(device->removed))
+            return device->removed;
+        D3dContext *c = device->immediate;
+        if ((c->cmd || c->pending_clear_count) && !D3dContextSubmitChecked(c, nullptr, nullptr, TRUE))
+            return FAILED(device->removed) ? device->removed : E_FAIL;
+    }
     AcquireSRWLockExclusive(&r->share_lock);
     HRESULT hr = ensure(r, !(r->misc & D3D11_RESOURCE_MISC_SHARED_NTHANDLE), nullptr, nullptr);
     ReleaseSRWLockExclusive(&r->share_lock);
     if (FAILED(hr))
         return hr;
     NTSTATUS status = MimeShareAcquire(r->share.handle, key, milliseconds);
-    if (status == STATUS_SUCCESS)
+    if (status == STATUS_SUCCESS) {
+        D3D_DEVICE_SYNC(device);
         r->keyed_acquired = TRUE;
+    }
     /*
      * timeout and abandoned are the documented wait constants, not errors: 0x102 and 0x80 pass SUCCEEDED, yet
      * neither means the key was acquired.
@@ -333,13 +341,25 @@ static HRESULT STDMETHODCALLTYPE keyed_release_sync(IDXGIKeyedMutex *iface, UINT
 {
     D3dResource *r = keyed_impl(iface);
     D3dDevice *device = r->child.device;
+    D3D_DEVICE_SYNC(device);
     if (!r->keyed_acquired)
         return DXGI_ERROR_INVALID_CALL;
-    D3dContextFlush(device->immediate);
-    D3dWaitSerial(device, device->next_serial - 1);
+
+    /* A checked empty batch also orders pending init work and queued waits. Only
+     * the serial returned for this batch can authorize the ownership transfer. */
+    UINT64 serial = D3dContextSubmitChecked(device->immediate, nullptr, nullptr, TRUE);
+    if (!serial || FAILED(device->removed))
+        return FAILED(device->removed) ? device->removed : E_FAIL;
+    VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &device->timeline, &serial};
+    VkResult result = device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX);
+    if (result != VK_SUCCESS)
+        return result < 0 ? D3dCheckResult(device, result) : E_FAIL;
+    if (FAILED(device->removed))
+        return device->removed;
+
     NTSTATUS status = MimeShareRelease(r->share.handle, key);
-    if (!NT_SUCCESS(status))
-        return MimeShareHResult(status);
+    if (status != STATUS_SUCCESS)
+        return NT_SUCCESS(status) ? E_FAIL : MimeShareHResult(status);
     r->keyed_acquired = FALSE;
     return S_OK;
 }

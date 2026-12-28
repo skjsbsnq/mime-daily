@@ -547,7 +547,6 @@ static void reset_hazards(D3dContext *c)
     c->hazard_count = 0;
     c->hazard_write_count = 0;
     c->hazard_oldest_serial = 0;
-    c->touched_shared = FALSE;
     c->draw_hazards_clean = FALSE;
 }
 
@@ -800,10 +799,10 @@ void D3dContextEndRendering(D3dContext *c) { end_rendering(c); }
 static BOOL preserve_back_buffers(D3dContext *c, const D3dResource *overwrite);
 
 /* flushes queued whole-view clears as LOAD_OP_CLEAR passes outside rendering. */
-void D3dContextFlushClears(D3dContext *c)
+static BOOL flush_clears(D3dContext *c)
 {
     if (!c->pending_clear_count)
-        return;
+        return TRUE;
     if (c->rendering)
         end_rendering(c);
     struct D3dPendingClear list[D3D_PENDING_CLEARS];
@@ -812,9 +811,10 @@ void D3dContextFlushClears(D3dContext *c)
     c->pending_clear_count = 0;
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd) {
-        for (UINT i = 0; i < count; i++)
-            list[i].view->iface.rtv.lpVtbl->Release(&list[i].view->iface.rtv);
-        return;
+        /* A failed submission can retry with the original views and clear values. */
+        memcpy(c->pending_clears, list, count * sizeof(list[0]));
+        c->pending_clear_count = count;
+        return FALSE;
     }
     VkPipelineStageFlags2 src_s = 0, dst_s = 0;
     VkAccessFlags2 src_a = 0;
@@ -858,6 +858,19 @@ void D3dContextFlushClears(D3dContext *c)
         vk->vkCmdEndRendering(cmd);
         D3dContextCleared(c, view);
         D3dContextUse(c, view->resource);
+        view->iface.rtv.lpVtbl->Release(&view->iface.rtv);
+    }
+    return TRUE;
+}
+
+void D3dContextFlushClears(D3dContext *c)
+{
+    if (flush_clears(c))
+        return;
+    /* Recording callers cannot continue with a missing clear or a full pending list. */
+    D3dDeviceLost(c->child.device);
+    while (c->pending_clear_count) {
+        D3dView *view = c->pending_clears[--c->pending_clear_count].view;
         view->iface.rtv.lpVtbl->Release(&view->iface.rtv);
     }
 }
@@ -987,8 +1000,8 @@ UINT64 D3dContextSubmitChecked(D3dContext *c, const VkSemaphoreSubmitInfo *wait,
                                const VkSemaphoreSubmitInfo *signal, BOOL checked)
 {
     D3dDevice *device = c->child.device;
-    if (c->pending_clear_count)
-        D3dContextFlushClears(c);
+    if (FAILED(device->removed) || (c->pending_clear_count && !flush_clears(c)))
+        return 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     if (c->cmd) {
         end_rendering(c);
@@ -998,6 +1011,10 @@ UINT64 D3dContextSubmitChecked(D3dContext *c, const VkSemaphoreSubmitInfo *wait,
          * between two render pass instances keeps a tile based gpu from drawing them as one.
          */
         D3dQueriesCopy(c, c->cmd->buffer);
+        /* Intermediate barriers may reset hazards within this recording. Keep
+         * the shared-resource flag until the whole batch reaches the queue. */
+        if (c->touched_shared)
+            checked = TRUE;
         if (c->pending_barrier != D3D_BARRIER_NONE || c->touched_shared) {
             D3dBarrier(c->cmd->buffer, device);
             c->pending_barrier = D3D_BARRIER_NONE;
@@ -1030,6 +1047,7 @@ UINT64 D3dContextSubmitChecked(D3dContext *c, const VkSemaphoreSubmitInfo *wait,
     if (c->cmd) {
         c->cmd->serial = serial;
         c->cmd = nullptr;
+        c->touched_shared = FALSE;
     }
     return serial;
 }
@@ -1047,14 +1065,43 @@ void D3dContextFlush(D3dContext *c)
 
 /* ------------------------------------------------------------------ hazards */
 
-/* like direct3d, binding a resource for output unbinds it from shader inputs. */
-static void unbind_inputs(D3dContext *c, D3dResource *r)
+static VkImageAspectFlags written_aspects(const D3dView *view)
+{
+    VkImageAspectFlags aspects = view->range.aspectMask;
+    if (view->kind == D3D_VIEW_DSV) {
+        if (view->desc.dsv.Flags & D3D11_DSV_READ_ONLY_DEPTH)
+            aspects &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (view->desc.dsv.Flags & D3D11_DSV_READ_ONLY_STENCIL)
+            aspects &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    return aspects;
+}
+
+/* A buffer is one subresource. All depth slices of a volume mip share a subresource. */
+static BOOL views_overlap(const D3dView *output, const D3dView *input)
+{
+    if (output->resource != input->resource)
+        return FALSE;
+    if (output->resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        return TRUE;
+    const VkImageSubresourceRange *o = &output->range, *i = &input->range;
+    if (!(written_aspects(output) & i->aspectMask) || o->baseMipLevel >= i->baseMipLevel + i->levelCount ||
+        i->baseMipLevel >= o->baseMipLevel + o->levelCount)
+        return FALSE;
+    return output->resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D ||
+           (o->baseArrayLayer < i->baseArrayLayer + i->layerCount &&
+            i->baseArrayLayer < o->baseArrayLayer + o->layerCount);
+}
+
+/* A null output requests a whole-resource unbind, including stream output. */
+static void unbind_inputs(D3dContext *c, D3dResource *r, const D3dView *output)
 {
     if (!r)
         return;
     for (UINT s = 0; s < D3D_STAGES; s++)
         for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
-            if (c->stages[s].srv[i] && c->stages[s].srv[i]->resource == r) {
+            if (c->stages[s].srv[i] && c->stages[s].srv[i]->resource == r &&
+                (!output || views_overlap(output, c->stages[s].srv[i]))) {
                 ref_view(c, &c->stages[s].srv[i], nullptr);
                 c->stages[s].table_valid = FALSE;
                 c->draw_hazards_clean = FALSE;
@@ -1104,7 +1151,7 @@ static void gather_outputs(D3dContext *c)
     c->outputs_dirty = FALSE;
 }
 
-/* a resource bound for output is refused as a shader input. */
+/* Fast resource-level filter before comparing texture subresources. */
 static BOOL bound_as_output(D3dContext *c, D3dResource *r)
 {
     if (!r)
@@ -1114,6 +1161,26 @@ static BOOL bound_as_output(D3dContext *c, D3dResource *r)
     for (UINT i = 0; i < c->output_count; i++)
         if (c->outputs[i] == r)
             return TRUE;
+    return FALSE;
+}
+
+static BOOL written_by_output(D3dContext *c, const D3dView *input)
+{
+    if (!bound_as_output(c, input->resource))
+        return FALSE;
+    /* Includes stream output, which only binds buffers. */
+    if (input->resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        return TRUE;
+    for (UINT i = 0; i < c->rtv_count; i++)
+        if (c->rtv[i] && views_overlap(c->rtv[i], input))
+            return TRUE;
+    if (c->dsv && views_overlap(c->dsv, input))
+        return TRUE;
+    for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
+        const D3dView *pixel = c->om_uav[i], *compute = c->stages[D3D_CS].uav[i];
+        if ((pixel && views_overlap(pixel, input)) || (compute && views_overlap(compute, input)))
+            return TRUE;
+    }
     return FALSE;
 }
 
@@ -1160,7 +1227,7 @@ static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT 
     BOOL changed = FALSE;
     for (UINT i = 0; i < count; i++) {
         D3dView *v = views ? D3dViewFrom(views[i], D3D_VIEW_SRV) : nullptr;
-        if (v && bound_as_output(c, v->resource))
+        if (v && written_by_output(c, v))
             v = nullptr;
         if (s->srv[slot + i] != v) {
             ref_view(c, &s->srv[slot + i], v);
@@ -1589,12 +1656,12 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
     end_rendering(c);
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
         if (targets[i])
-            unbind_inputs(c, targets[i]->resource);
+            unbind_inputs(c, targets[i]->resource, targets[i]);
         ref_view(c, &c->rtv[i], targets[i]);
     }
     c->rtv_count = count;
     if (d)
-        unbind_inputs(c, d->resource);
+        unbind_inputs(c, d->resource, d);
     ref_view(c, &c->dsv, d);
     c->targets_dirty = TRUE;
     c->outputs_dirty = TRUE;
@@ -1612,7 +1679,7 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
     D3D_SYNC(c);
     if (c->rendering && bound_as_output(c, r))
         end_rendering(c);
-    unbind_inputs(c, r);
+    unbind_inputs(c, r, nullptr);
     BOOL outputs = FALSE;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
         if (c->rtv[i] && c->rtv[i]->resource == r) {
@@ -1621,6 +1688,7 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
         }
     if (c->dsv && c->dsv->resource == r) {
         ref_view(c, &c->dsv, nullptr);
+        c->om_dirty = TRUE;
         outputs = TRUE;
     }
     for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
@@ -1633,6 +1701,7 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
             if (c->stages[stage].uav[i] && c->stages[stage].uav[i]->resource == r) {
                 ref_view(c, &c->stages[stage].uav[i], nullptr);
                 c->stages[stage].table_valid = FALSE;
+                outputs = TRUE;
             }
     }
     if (outputs) {
@@ -1670,7 +1739,7 @@ static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAc
     for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
         D3dView *v = i >= start && i < start + count && views ? D3dViewFrom(views[i - start], D3D_VIEW_UAV) : nullptr;
         if (v)
-            unbind_inputs(c, v->resource);
+            unbind_inputs(c, v->resource, v);
         if (c->om_uav[i] != v) {
             if (c->rendering)
                 end_rendering(c);
@@ -1788,7 +1857,7 @@ static void STDMETHODCALLTYPE cs_set_unordered_access_views(ID3D11DeviceContext4
     for (UINT i = 0; i < count; i++) {
         D3dView *v = views ? D3dViewFrom(views[i], D3D_VIEW_UAV) : nullptr;
         if (v)
-            unbind_inputs(c, v->resource);
+            unbind_inputs(c, v->resource, v);
         ref_view(c, &c->stages[D3D_CS].uav[slot + i], v);
     }
     c->stages[D3D_CS].table_valid = FALSE;
@@ -1825,7 +1894,7 @@ static void STDMETHODCALLTYPE so_set_targets(ID3D11DeviceContext4 *iface, UINT c
         D3dResource *r = i < count && buffers ? D3dResourceFrom((ID3D11Resource *)buffers[i]) : nullptr;
         if (r && !r->buf.so_counter)
             r = nullptr;
-        unbind_inputs(c, r);
+        unbind_inputs(c, r, nullptr);
         ref_resource(&c->so[i], r);
         c->outputs_dirty = TRUE;
         c->so_offset[i] = i < count && offsets ? offsets[i] : 0;
@@ -2560,8 +2629,9 @@ static BOOL clear_matches_targets(const D3dContext *c, const D3dView *view, VkEx
 {
     if (view->extent.width != area.width || view->extent.height != area.height || view->range.layerCount != layers)
         return FALSE;
+    /* An input can read a read-only aspect during this pass. Complete its clear first. */
     if (c->dsv == view)
-        return TRUE;
+        return written_aspects(view) == view->range.aspectMask;
     for (UINT i = 0; i < c->rtv_count; i++)
         if (c->rtv[i] == view)
             return TRUE;
@@ -2848,21 +2918,12 @@ static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav,
 
 static BOOL dsv_read_only(const D3dContext *c)
 {
-  if (!c->dsv)
-    return FALSE;
-  VkImageAspectFlags aspect = c->dsv->range.aspectMask;
-  UINT flags = c->dsv->desc.dsv.Flags;
-  if ((aspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
-      !(flags & D3D11_DSV_READ_ONLY_DEPTH))
-    return FALSE;
-  if ((aspect & VK_IMAGE_ASPECT_STENCIL_BIT) &&
-      !(flags & D3D11_DSV_READ_ONLY_STENCIL))
-    return FALSE;
-  for (UINT i = 0; i < c->pending_clear_count; i++) {
-    if (c->pending_clears[i].view == c->dsv)
-      return FALSE;
-  }
-  return TRUE;
+    if (!c->dsv || written_aspects(c->dsv))
+        return FALSE;
+    for (UINT i = 0; i < c->pending_clear_count; i++)
+        if (c->pending_clears[i].view == c->dsv)
+            return FALSE;
+    return TRUE;
 }
 
 /* FALSE when the draw cannot happen. */
@@ -3633,7 +3694,10 @@ static UINT64 submit_list(D3dContext *c, D3dCommandList *list)
         if (importing)
             commands[count++] = list->cmd;
     }
-    serial = D3dSubmitBatch(device, commands, count, nullptr, nullptr, list->compositor);
+    BOOL checked = list->compositor;
+    for (UINT i = 0; !checked && i < list->resource_count; i++)
+        checked = (list->resources[i]->misc & D3D_SHARE_MISC) != 0;
+    serial = D3dSubmitBatch(device, commands, count, nullptr, nullptr, checked);
 retire:
     /* On failure no wrapper reached the queue. Reset its slot on the next use. */
     for (UINT i = 0; i < slot_count; i++)

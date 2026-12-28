@@ -73,36 +73,40 @@ UINT64 D3dCompleted(D3dDevice *device)
     return __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
 }
 
-static void wait_serial(D3dDevice *device, UINT64 serial, PFN_vkWaitSemaphores wait_semaphores)
+static HRESULT wait_serial(D3dDevice *device, UINT64 serial, PFN_vkWaitSemaphores wait_semaphores, BOOL exact)
 {
     UINT64 next = __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE);
-    if (serial >= next)
+    if (serial >= next) {
+        if (exact)
+            return E_FAIL;
         serial = next - 1;
+    }
     if (serial <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE))
-        return;
+        return S_OK;
     VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &device->timeline;
     wait.pValues = &serial;
     VkResult r = wait_semaphores(device->vk.device, &wait, UINT64_MAX);
-    if (r == VK_SUCCESS && serial > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
+    if (r != VK_SUCCESS)
+        return r < 0 ? D3dCheckResult(device, r) : E_FAIL;
+    if (serial > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&device->completed, serial, __ATOMIC_RELEASE);
         D3dCollectGarbage(device);
         D3dPipelinesCollect(device);
-    } else if (r != VK_SUCCESS) {
-        D3dCheckResult(device, r);
     }
+    return S_OK;
 }
 
 void D3dWaitSerial(D3dDevice *device, UINT64 serial)
 {
-    wait_serial(device, serial, device->vk.vkWaitSemaphores);
+    wait_serial(device, serial, device->vk.vkWaitSemaphores, FALSE);
 }
 
 void D3dWaitPresentSerial(D3dDevice *device, UINT64 serial)
 {
     PFN_vkWaitSemaphores wait = device->vk.wait_present_serial;
-    wait_serial(device, serial, wait ? wait : device->vk.vkWaitSemaphores);
+    wait_serial(device, serial, wait ? wait : device->vk.vkWaitSemaphores, FALSE);
 }
 
 /* One serial covers optional init, import, application commands and export. */
@@ -138,12 +142,11 @@ UINT64 D3dSubmitBatch(D3dDevice *device, const VkCommandBuffer *commands, UINT c
         waits[wait_count++] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
                                                       device->fence_waits[i].semaphore, device->fence_waits[i].value,
                                                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    device->fence_wait_count = 0;
-    if (device->video_value > device->video_waited) {
+    UINT64 video_value = device->video_value;
+    if (video_value > device->video_waited) {
         waits[wait_count++] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                                                      device->video_timeline, device->video_value,
+                                                      device->video_timeline, video_value,
                                                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-        device->video_waited = device->video_value;
     }
     VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     submit.waitSemaphoreInfoCount = wait_count;
@@ -153,22 +156,29 @@ UINT64 D3dSubmitBatch(D3dDevice *device, const VkCommandBuffer *commands, UINT c
     submit.signalSemaphoreInfoCount = signal ? 2 : 1;
     submit.pSignalSemaphoreInfos = signals;
     PFN_vkQueueSubmit2 send = device->vk.vkQueueSubmit2;
-    if (checked)
+    /* A rejected init batch would leave the slot waiting for an unsignalled serial. */
+    if (checked || init)
         send = (PFN_vkQueueSubmit2)device->vk.vkGetDeviceProcAddr(device->vk.device, MVK_CHECKED_SUBMIT2);
     VkResult submitted = send ? send(device->queue, 1, &submit, VK_NULL_HANDLE) : VK_ERROR_DEVICE_LOST;
     if (submitted != VK_SUCCESS) {
         D3dLog("d3d11: vkQueueSubmit2 failed (%d)", (int)submitted);
         D3dDeviceLost(device);
         ReleaseSRWLockExclusive(device->queue_lock);
-        if (init)
-            D3dInitDone(device);
+        D3dInitDone(device);
         return 0;
+    }
+    device->fence_wait_count = 0;
+    if (video_value > device->video_waited)
+        device->video_waited = video_value;
+    if (init) {
+        device->init_cmd[device->init_index].serial = serial;
+        if (++device->init_index == device->init_count)
+            device->init_index = 0;
     }
     __atomic_store_n(&device->next_serial, serial + 1, __ATOMIC_RELEASE);
     device->renames = 0;
     ReleaseSRWLockExclusive(device->queue_lock);
-    if (init)
-        D3dInitDone(device);
+    D3dInitDone(device);
     return serial;
 }
 
@@ -194,39 +204,60 @@ void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value)
     }
 }
 
-/* records the device's own work under the init lock, held until D3dInitDone. */
-VkCommandBuffer D3dInitCommands(D3dDevice *device)
+/* The slot stays unavailable until its original submission has completed. */
+static HRESULT begin_init(D3dDevice *device, D3dCommandBuffer *c)
 {
     D3dVk *vk = &device->vk;
+    HRESULT hr = wait_serial(device, c->serial, vk->vkWaitSemaphores, TRUE);
+    if (FAILED(hr))
+        return hr;
+    if (FAILED(device->removed))
+        return device->removed;
+    VkResult result = vk->vkResetCommandBuffer(c->buffer, 0);
+    if (result != VK_SUCCESS) {
+        D3dLog("d3d11: init reset failed (%d)", (int)result);
+        return result < 0 ? D3dCheckResult(device, result) : E_FAIL;
+    }
+    VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    result = vk->vkBeginCommandBuffer(c->buffer, &begin);
+    if (result != VK_SUCCESS) {
+        D3dLog("d3d11: init begin failed (%d)", (int)result);
+        return result < 0 ? D3dCheckResult(device, result) : E_FAIL;
+    }
+    device->init_recording = TRUE;
+    return S_OK;
+}
+
+/* The caller owns init_lock even on failure. Read the thread's HRESULT before InitDone. */
+VkCommandBuffer D3dInitCommands(D3dDevice *device)
+{
     EnterCriticalSection(&device->init_lock);
     D3dCommandBuffer *c = &device->init_cmd[device->init_index];
-    if (!device->init_recording) {
-        D3dWaitSerial(device, c->serial);
-        VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (FAILED(device->removed) || vk->vkResetCommandBuffer(c->buffer, 0) != VK_SUCCESS ||
-            vk->vkBeginCommandBuffer(c->buffer, &begin) != VK_SUCCESS) {
-            /* The caller pairs every acquisition with InitDone, including a null recording. */
-            D3dDeviceLost(device);
-            return VK_NULL_HANDLE;
-        }
-        device->init_recording = TRUE;
+    HRESULT hr = device->removed;
+    if (SUCCEEDED(hr) && !device->init_recording)
+        hr = begin_init(device, c);
+    if (FAILED(hr)) {
+        SetLastError((DWORD)hr);
+        return VK_NULL_HANDLE;
     }
     return c->buffer;
 }
 
 void D3dInitDone(D3dDevice *device) { LeaveCriticalSection(&device->init_lock); }
 
-/* Only a successfully ended recording transfers the init lock to D3dSubmit. */
+/* Even an empty take holds init_lock through serial assignment. Otherwise a concurrent
+ * upload could reserve ring bytes against the serial of a batch that omits its copies. */
 BOOL D3dTakeInitCommands(D3dDevice *device, VkCommandBuffer *out)
 {
     *out = VK_NULL_HANDLE;
     EnterCriticalSection(&device->init_lock);
-    BOOL ok = SUCCEEDED(device->removed);
-    if (!device->init_recording || !ok) {
+    if (FAILED(device->removed)) {
         D3dInitDone(device);
-        return ok;
+        return FALSE;
     }
+    if (!device->init_recording)
+        return TRUE;
     D3dCommandBuffer *c = &device->init_cmd[device->init_index];
     D3dBarrier(c->buffer, device);
     device->init_recording = FALSE;
@@ -235,9 +266,6 @@ BOOL D3dTakeInitCommands(D3dDevice *device, VkCommandBuffer *out)
         D3dInitDone(device);
         return FALSE;
     }
-    c->serial = __atomic_load_n(&device->next_serial, __ATOMIC_ACQUIRE);
-    if (++device->init_index == device->init_count)
-        device->init_index = 0;
     *out = c->buffer;
     return TRUE;
 }
