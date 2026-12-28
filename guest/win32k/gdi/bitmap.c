@@ -311,10 +311,20 @@ typedef struct DIB_DESC {
     ULONG HeaderSize; /* header plus color table or masks, in bytes. */
 } DIB_DESC;
 
+typedef struct MIME_BITMAPCOREHEADER {
+    DWORD bcSize;
+    WORD bcWidth;
+    WORD bcHeight;
+    WORD bcPlanes;
+    WORD bcBitCount;
+} MIME_BITMAPCOREHEADER;
+
 /* allow_rle accepts the run length formats, only valid for a source: 8 or 4 bits, bottom up, sized by biSizeImage. */
 static BOOLEAN describe_dib_rle(const BITMAPINFO *info, UINT usage, DIB_DESC *d, BOOLEAN allow_rle)
 {
     const BITMAPINFOHEADER *h = &info->bmiHeader;
+    if (usage > DIB_PAL_COLORS && usage != 2)
+        return FALSE;
     if (h->biSize < sizeof(BITMAPINFOHEADER) && h->biSize != 12)
         return FALSE;
     if (h->biSize == 12) /* BITMAPCOREHEADER is not supported. */
@@ -324,21 +334,27 @@ static BOOLEAN describe_dib_rle(const BITMAPINFO *info, UINT usage, DIB_DESC *d,
     d->Width = h->biWidth;
     d->TopDown = h->biHeight < 0;
     d->Height = d->TopDown ? -h->biHeight : h->biHeight;
-    d->Bpp = (UCHAR)h->biBitCount;
-    d->Compression = h->biCompression;
-    if (d->Bpp != 1 && d->Bpp != 4 && d->Bpp != 8 && d->Bpp != 16 && d->Bpp != 24 && d->Bpp != 32)
+    WORD bpp = h->biBitCount;
+    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)
         return FALSE;
-    if (allow_rle && d->Compression == BI_RLE8 && d->Bpp == 8 && !d->TopDown && h->biSizeImage) {
-        /* decoded as an 8 bit bitmap. */
-    } else if (allow_rle && d->Compression == BI_RLE4 && d->Bpp == 4 && !d->TopDown && h->biSizeImage) {
-        /* decoded as a 4 bit bitmap. */
-    } else if (d->Compression != BI_RGB && d->Compression != BI_BITFIELDS) {
-        return FALSE;
+    if (h->biCompression == BI_BITFIELDS) {
+        /* The masks follow a standard header or occupy its first 12 extension bytes. */
+        if ((bpp != 16 && bpp != 32) ||
+            (h->biSize != sizeof(*h) && h->biSize < sizeof(*h) + 3 * sizeof(DWORD)))
+            return FALSE;
+    } else if (h->biCompression != BI_RGB) {
+        if (!allow_rle || d->TopDown || !h->biSizeImage ||
+            !((h->biCompression == BI_RLE8 && bpp == 8) || (h->biCompression == BI_RLE4 && bpp == 4)))
+            return FALSE;
     }
+    d->Bpp = (UCHAR)bpp;
+    d->Compression = h->biCompression;
     d->Stride = dib_stride(d->Width, d->Bpp);
-    d->Colors = d->Bpp <= 8 ? (h->biClrUsed ? h->biClrUsed : 1u << d->Bpp) : 0;
-    if (d->Colors > 256)
-        return FALSE;
+    d->Colors = 0;
+    if (d->Bpp <= 8 && usage != 2) {
+        ULONG limit = 1u << d->Bpp;
+        d->Colors = h->biClrUsed && h->biClrUsed < limit ? h->biClrUsed : limit;
+    }
     d->HeaderSize = h->biSize + (d->Compression == BI_BITFIELDS && h->biSize == sizeof(BITMAPINFOHEADER) ? 12 : 0) +
                     d->Colors * (usage == DIB_PAL_COLORS ? 2 : 4);
     return TRUE;
@@ -352,13 +368,17 @@ static BOOLEAN describe_dib(const BITMAPINFO *info, UINT usage, DIB_DESC *d)
 static BITMAPINFO *capture_info(const BITMAPINFO *user, UINT usage, DIB_DESC *d, BOOLEAN allow_rle)
 {
     BITMAPINFOHEADER h;
-    if (!NT_SUCCESS(MimeCopyFromUser(&h, user, sizeof(h))))
+    ULONG size;
+    if (!user || !NT_SUCCESS(MimeCopyFromUser(&size, user, sizeof(size))) || size < sizeof(h) || size > 4096)
+        return nullptr;
+    if (!NT_SUCCESS(MimeCopyFromUser(&h, user, sizeof(h))) || h.biSize != size)
         return nullptr;
     BITMAPINFO *info = W32Alloc(sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD) + 16);
     if (!info)
         return nullptr;
     info->bmiHeader = h;
-    if (h.biSize > 4096 || !describe_dib_rle(info, usage, d, allow_rle)) {
+    if (!describe_dib_rle(info, usage, d, allow_rle) ||
+        d->HeaderSize < h.biSize || d->HeaderSize - h.biSize > 256 * sizeof(RGBQUAD)) {
         W32Free(info);
         return nullptr;
     }
@@ -367,6 +387,12 @@ static BITMAPINFO *capture_info(const BITMAPINFO *user, UINT usage, DIB_DESC *d,
         W32Free(info);
         return nullptr;
     }
+    if (d->Compression == BI_BITFIELDS && h.biSize >= 52 &&
+        !NT_SUCCESS(MimeCopyFromUser(info->bmiColors, (const UCHAR *)user + sizeof(BITMAPINFOHEADER), 12))) {
+        W32Free(info);
+        return nullptr;
+    }
+    info->bmiHeader.biClrUsed = d->Colors;
     if (usage == DIB_PAL_COLORS) {
         /* palette indices: map to the default palette, which starts with the static colors. */
         for (ULONG i = 0; i < d->Colors; i++)
@@ -750,82 +776,179 @@ static int get_rgb_bits(const SURFACE *s, const DIB_DESC *d, UINT start, UINT li
     return result;
 }
 
+static void default_dib_table(UCHAR bpp, RGBQUAD *out)
+{
+    static const ULONG low[10] = {0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+                                  0xc0dcc0, 0xa6caf0};
+    static const ULONG high[10] = {0xfffbf0, 0xa0a0a4, 0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff,
+                                   0x00ffff, 0xffffff};
+    static const ULONG vga[16] = {0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0x808080,
+                                  0xc0c0c0, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff};
+    ULONG n = 1u << bpp;
+    for (ULONG i = 0; i < n && i < 256; i++) {
+        ULONG v;
+        if (bpp == 1)
+            v = i ? 0xffffff : 0;
+        else if (bpp == 4)
+            v = vga[i];
+        else if (i < 10)
+            v = low[i];
+        else if (i >= 246)
+            v = high[i - 246];
+        else
+            v = (i % 8) * 0x20 << 16 | ((i / 8) % 8) * 0x20 << 8 | (i / 64) * 0x40;
+        out[i] = (RGBQUAD){(BYTE)v, (BYTE)(v >> 8), (BYTE)(v >> 16), 0};
+    }
+}
+
 int NTAPI NtGdiGetDIBitsInternal(HDC hdc, HBITMAP bitmap, UINT start, UINT lines, PVOID bits, BITMAPINFO *user_info,
                                  UINT usage, UINT max_bits, UINT max_info)
 {
-    BITMAPINFOHEADER h;
-    if (!user_info || !NT_SUCCESS(MimeCopyFromUser(&h, user_info, sizeof(h))))
+    UCHAR raw[124];
+    ULONG size;
+    /* Both limits are byte capacities. A header is always required, pixels only for a nonempty read. */
+    if (!user_info || max_info < sizeof(size) || !NT_SUCCESS(MimeCopyFromUser(&size, user_info, sizeof(size))))
         return 0;
+    BOOLEAN core = size == sizeof(MIME_BITMAPCOREHEADER);
+    if (size > max_info || (!core && (size < sizeof(BITMAPINFOHEADER) || size > sizeof(raw))))
+        return 0;
+    if (!NT_SUCCESS(MimeCopyFromUser(raw, user_info, size)))
+        return 0;
+    BITMAPINFOHEADER h;
+    if (core) {
+        const MIME_BITMAPCOREHEADER *c = (const MIME_BITMAPCOREHEADER *)raw;
+        if (c->bcSize != size)
+            return 0;
+        h = (BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER), c->bcWidth, c->bcHeight, c->bcPlanes, c->bcBitCount, BI_RGB};
+    } else {
+        memcpy(&h, raw, sizeof(h));
+        if (h.biSize != size)
+            return 0;
+    }
+    if (!lines)
+        bits = nullptr;
     UserEnter();
     SURFACE *s = SurfaceLookup(bitmap);
-    int result = 0;
-    if (!s) {
+    if (!s || usage > DIB_PAL_COLORS) {
         UserLeave();
         return 0;
     }
     if (h.biBitCount == 0) {
-        /* a query: fill in the header from the bitmap. */
-        BITMAPINFOHEADER out = {sizeof(BITMAPINFOHEADER), s->Width, s->Height, 1, s->Bpp, BI_RGB, 0, 0, 0, 0, 0};
-        out.biSizeImage = (DWORD)(dib_stride(s->Width, s->Bpp) * s->Height);
+        if (core) {
+            MIME_BITMAPCOREHEADER out = {sizeof(MIME_BITMAPCOREHEADER), (WORD)s->Width, (WORD)s->Height, 1,
+                                    s->Bpp >= 16 ? 24 : s->Bpp};
+            UserLeave();
+            return NT_SUCCESS(MimeCopyToUser(user_info, &out, sizeof(out))) ? 1 : 0;
+        }
+        memset(raw, 0, sizeof(BITMAPINFOHEADER));
+        BITMAPINFOHEADER *out = (BITMAPINFOHEADER *)raw;
+        *out = (BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER), s->Width, s->Height, 1, s->Bpp};
+        out->biCompression = s->Bpp == 16 || s->Bpp == 32 ? BI_BITFIELDS : BI_RGB;
+        out->biSizeImage = (DWORD)((SIZE_T)dib_stride(s->Width, s->Bpp) * s->Height);
+        out->biClrUsed = out->biClrImportant = s->Bpp <= 8 ? 1u << s->Bpp : 0;
         UserLeave();
-        return NT_SUCCESS(MimeCopyToUser(user_info, &out, sizeof(out))) ? 1 : 0;
+        return NT_SUCCESS(MimeCopyToUser(user_info, raw, sizeof(BITMAPINFOHEADER))) ? 1 : 0;
     }
     DIB_DESC d;
     BITMAPINFO tmp_info;
     tmp_info.bmiHeader = h;
-    if (!bits) {
-        /* the bitmap in the asked format, with the size of its bits for the caller to allocate. */
-        tmp_info.bmiHeader.biWidth = s->Width;
-        tmp_info.bmiHeader.biHeight = h.biHeight < 0 ? -s->Height : s->Height;
-    }
-    if (!describe_dib(&tmp_info, usage, &d) || (bits && d.Width != s->Width)) {
+    tmp_info.bmiHeader.biClrUsed = 0;
+    if (!describe_dib(&tmp_info, DIB_RGB_COLORS, &d)) {
         UserLeave();
         return 0;
     }
-    if (start >= (UINT)s->Height) {
-        UserLeave();
-        return 0;
-    }
-    if (lines > (UINT)s->Height - start)
-        lines = (UINT)s->Height - start;
-    if (!bits) {
-        h.biWidth = s->Width;
-        h.biHeight = tmp_info.bmiHeader.biHeight;
+    if (!core) {
+        memset(raw + sizeof(BITMAPINFOHEADER), 0, size - sizeof(BITMAPINFOHEADER));
+        h.biSize = sizeof(BITMAPINFOHEADER);
         h.biPlanes = 1;
-        h.biSizeImage = (DWORD)((SIZE_T)d.Stride * d.Height);
-        UserLeave();
-        return NT_SUCCESS(MimeCopyToUser(user_info, &h, sizeof(h))) ? (int)lines : 0;
+        if (h.biCompression == BI_RGB || h.biCompression == BI_BITFIELDS)
+            h.biSizeImage = (DWORD)((SIZE_T)d.Stride * d.Height);
+        h.biClrUsed = h.biClrImportant = 0;
+        memcpy(raw, &h, sizeof(h));
     }
-    if (lines && s->Bits && s->Bpp == d.Bpp && (d.Bpp == 32 || d.Bpp == 24) && d.Compression == BI_RGB &&
-        !(s->Flags & SURF_FOREIGN)) {
-        result = get_rgb_bits(s, &d, start, lines, bits);
-        UserLeave();
-        return result;
+    union {
+        DWORD Masks[3];
+        RGBQUAD Quads[256];
+        WORD Indices[256];
+        RGBTRIPLE Triples[256];
+    } table;
+    SIZE_T table_size = 0;
+    RGBQUAD out_colors[256];
+    if (d.Compression == BI_BITFIELDS) {
+        if (d.Bpp == 32)
+            table.Masks[0] = 0xFF0000, table.Masks[1] = 0xFF00, table.Masks[2] = 0xFF;
+        else if (s->Bpp == 16)
+            memcpy(table.Masks, s->Masks, sizeof(table.Masks));
+        else
+            table.Masks[0] = 0x7C00, table.Masks[1] = 0x3E0, table.Masks[2] = 0x1F;
+        table_size = sizeof(table.Masks);
+    } else if (d.Bpp <= 8) {
+        ULONG n = 1u << d.Bpp;
+        if (s->Bpp > 8 || s->Bpp != d.Bpp)
+            default_dib_table(d.Bpp, out_colors);
+        else
+            memcpy(out_colors, s->Colors, n * sizeof(RGBQUAD));
+        for (ULONG i = 0; i < n; i++) {
+            if (usage == DIB_PAL_COLORS)
+                table.Indices[i] = (WORD)i;
+            else if (core)
+                table.Triples[i] = (RGBTRIPLE){out_colors[i].rgbBlue, out_colors[i].rgbGreen, out_colors[i].rgbRed};
+            else
+                table.Quads[i] = out_colors[i];
+        }
+        table_size = n * (usage == DIB_PAL_COLORS ? sizeof(WORD) : core ? sizeof(RGBTRIPLE) : sizeof(RGBQUAD));
     }
-    PUCHAR buffer = W32Alloc((SIZE_T)d.Stride * lines);
-    if (buffer) {
-        SURFACE *dst = SurfaceWrap(d.Width, (LONG)lines, d.Bpp, buffer, d.Stride, nullptr);
+    /* The normalized table starts at 12 or 40, even for extended input headers. */
+    SIZE_T table_offset = core ? sizeof(MIME_BITMAPCOREHEADER) : sizeof(BITMAPINFOHEADER);
+    if (table_size > max_info - table_offset) {
+        UserLeave();
+        return 0;
+    }
+    int result = 0;
+    if (!bits) {
+        result = 1;
+    } else if (start < (UINT)s->Height) {
+        if (lines > (UINT)s->Height - start)
+            lines = (UINT)s->Height - start;
+        if (lines > (UINT)d.Height)
+            lines = (UINT)d.Height;
+        if ((ULONG64)d.Stride * lines > max_bits) {
+            UserLeave();
+            return 0;
+        }
+        if (lines && s->Bits && s->Bpp == d.Bpp && d.Width == s->Width && (d.Bpp == 32 || d.Bpp == 24) &&
+            d.Compression == BI_RGB && !(s->Flags & SURF_FOREIGN)) {
+            result = get_rgb_bits(s, &d, start, lines, bits);
+        } else {
+            LONG width = d.Width < s->Width ? d.Width : s->Width;
+            PUCHAR buffer = W32Alloc((SIZE_T)d.Stride * lines);
+            SURFACE *dst = buffer ? SurfaceWrap(d.Width, (LONG)lines, d.Bpp, buffer, d.Stride, nullptr) : nullptr;
         if (dst) {
             if (d.Bpp <= 8) {
-                memcpy(dst->Colors, s->Colors, sizeof(s->Colors));
-                dst->ColorCount = s->ColorCount ? s->ColorCount : (USHORT)(1u << d.Bpp);
+                memcpy(dst->Colors, out_colors, (SIZE_T)(1u << d.Bpp) * sizeof(RGBQUAD));
+                dst->ColorCount = (USHORT)(1u << d.Bpp);
+            } else if (h.biCompression == BI_BITFIELDS) {
+                memcpy(dst->Masks, table.Masks, sizeof(table.Masks));
             }
             /* scan `start` counts from the bottom; a bottom up buffer starts with it, a top down one ends with it. */
             for (UINT i = 0; i < lines; i++) {
                 LONG src_y = s->Height - 1 - (LONG)(start + i);
                 LONG dst_y = d.TopDown ? (LONG)(lines - 1 - i) : (LONG)i;
-                for (LONG x = 0; x < d.Width; x++)
+                for (LONG x = 0; x < width; x++)
                     SurfacePutPixel(dst, x, dst_y, SurfaceGetPixel(s, x, src_y));
             }
-            W32Free(dst);
             if (NT_SUCCESS(MimeCopyToUser(bits, buffer, (SIZE_T)d.Stride * lines)))
                 result = (int)lines;
-            if (d.Bpp <= 8 && result)
-                MimeCopyToUser((PUCHAR)user_info + h.biSize, s->Colors, d.Colors * sizeof(RGBQUAD));
         }
-        W32Free(buffer);
+            W32Free(dst);
+            W32Free(buffer);
+        }
     }
     UserLeave();
+    if (result && !core && !NT_SUCCESS(MimeCopyToUser(user_info, raw, size)))
+        return 0;
+    if (result && table_size && !NT_SUCCESS(MimeCopyToUser((PUCHAR)user_info + table_offset, &table, table_size)))
+        return 0;
     return result;
 }
 

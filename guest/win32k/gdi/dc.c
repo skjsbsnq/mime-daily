@@ -1204,7 +1204,6 @@ HFONT NTAPI NtGdiSelectFont(HDC hdc, HFONT font)
     if (dc && f) {
         old = (HFONT)dc->State.Font->Header.Handle;
         select_unref(&dc->State.Font->Header);
-        select_unref(dc->State.ColorSpace);
         dc->State.Font = f;
         dc->Realized = nullptr;
         dc->RealizedFor = nullptr;

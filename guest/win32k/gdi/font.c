@@ -1804,8 +1804,8 @@ LONG FontGlyphAdvance(FONT_INSTANCE *fi, USHORT index)
     return linear;
 }
 
-/* the levels of a glyph for ClearType, fine to leave out. */
-static void render_clear_type(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
+/* A successful empty bitmap needs no levels. Allocation failures must remain retryable. */
+static BOOLEAN render_clear_type(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
 {
     FONT_FACE *face = fi->Face;
     MimeTtfRenderParams params = {0};
@@ -1821,20 +1821,24 @@ static void render_clear_type(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
         mime_ttf_hinter_scan(params.hinter, &scan.control, &scan.type);
     MimeTtfBitmap bm;
     if (!mime_ttf_cleartype_bitmap(&face->Ttf, &FontAllocator, index, &params, fi->CtVertical ? 5 : 1, &scan, &bm))
-        return;
+        return FALSE;
     LONG w = bm.x1 - bm.x0, h = bm.y1 - bm.y0;
     if (bm.data && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
-        UCHAR *levels = W32Alloc((SIZE_T)w * (SIZE_T)h * 3);
-        if (levels) {
-            memcpy(levels, bm.data, (SIZE_T)w * (SIZE_T)h * 3);
-            g->Subpixel = levels;
-            g->SubLeft = (SHORT)bm.x0;
-            g->SubTop = (SHORT)bm.y0;
-            g->SubWidth = (USHORT)w;
-            g->SubHeight = (USHORT)h;
+        SIZE_T bytes = (SIZE_T)w * (SIZE_T)h * 3;
+        UCHAR *levels = W32Alloc(bytes);
+        if (!levels) {
+            mime_ttf_bitmap_free(&FontAllocator, &bm);
+            return FALSE;
         }
+        memcpy(levels, bm.data, bytes);
+        g->Subpixel = levels;
+        g->SubLeft = (SHORT)bm.x0;
+        g->SubTop = (SHORT)bm.y0;
+        g->SubWidth = (USHORT)w;
+        g->SubHeight = (USHORT)h;
     }
     mime_ttf_bitmap_free(&FontAllocator, &bm);
+    return TRUE;
 }
 
 /* text without smoothing: a sample is on or off. */
@@ -1880,52 +1884,52 @@ static BOOLEAN render_aliased(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
     return TRUE;
 }
 
-static BOOLEAN render_gray_coverage(FONT_INSTANCE *fi, USHORT index, GLYPH *g, BOOLEAN compute_box)
+/* Publish coverage only after the entire bitmap has been rendered. */
+static BOOLEAN render_coverage_pixels(GLYPH *g, const MimeTtfRenderParams *params)
+{
+    UCHAR *cov = W32Alloc((SIZE_T)g->Width * g->Height);
+    if (!cov)
+        return FALSE;
+    if (!mime_ttf_render_glyph_ex(&g->Owner->Face->Ttf, &FontAllocator, g->Index, params, cov,
+                                  g->Width, g->Height, g->Width)) {
+        W32Free(cov);
+        return FALSE;
+    }
+    g->Coverage = cov;
+    g->CoverageReady = 1;
+    return TRUE;
+}
+
+static BOOLEAN render_gray_coverage(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
 {
     FONT_FACE *face = fi->Face;
     MimeTtfRenderParams params = {fi->ScaleX * FontGlyphShrink(fi), fi->ScaleY * FontGlyphShrink(fi), 0, 0, fi->SimItalic ? 0.2f : 0.0f,
                                   fi->SimBold ? (float)W32Max(1, fi->EmPixels / 24) : 0.0f};
     FontBoldParams(fi,&params);
     params.hinter = FontHinter(fi);
-    if (compute_box) {
-        int x0, y0, x1, y1;
-        if (params.hinter && !mime_ttf_glyph_box_ex(&face->Ttf, index, &params, &x0, &y0, &x1, &y1))
-            params.hinter = nullptr;
-        if (!mime_ttf_glyph_box_ex(&face->Ttf, index, &params, &x0, &y0, &x1, &y1) || x1 <= x0 || y1 <= y0) {
-            g->Width = g->Height = 0;
-            g->CoverageReady = 1;
-            return TRUE;
-        }
-        LONG w = x1 - x0, h = y1 - y0;
-        if (w > 4096 || h > 4096)
-            return FALSE;
-        g->Left = (SHORT)x0;
-        g->Top = (SHORT)y0;
-        g->Width = (USHORT)w;
-        g->Height = (USHORT)h;
-    }
-    if (!g->Width || !g->Height) {
-        g->CoverageReady = 1;
-        return TRUE;
-    }
-    if (fi->Smooth >= FONT_SMOOTH_CLEARTYPE && g->Subpixel)
-        return TRUE;
     int x0, y0, x1, y1;
-    if (params.hinter && !mime_ttf_glyph_box_ex(&face->Ttf, index, &params, &x0, &y0, &x1, &y1))
+    if (!mime_ttf_glyph_box_ex(&face->Ttf, index, &params, &x0, &y0, &x1, &y1)) {
+        if (!params.hinter)
+            return FALSE;
         params.hinter = nullptr;
-    UCHAR *cov = W32Alloc((SIZE_T)g->Width * (SIZE_T)g->Height);
-    if (!cov)
-        return FALSE;
-    if (!mime_ttf_render_glyph_ex(&face->Ttf, &FontAllocator, index, &params, cov, (int)g->Width, (int)g->Height,
-                                  (int)g->Width)) {
-        W32Free(cov);
+        if (!mime_ttf_glyph_box_ex(&face->Ttf, index, &params, &x0, &y0, &x1, &y1))
+            return FALSE;
+    }
+    if (x1 <= x0 || y1 <= y0) {
         g->Width = g->Height = 0;
         g->CoverageReady = 1;
         return TRUE;
     }
-    g->Coverage = cov;
-    g->CoverageReady = 1;
-    return TRUE;
+    LONG w = x1 - x0, h = y1 - y0;
+    if (w > 4096 || h > 4096)
+        return FALSE;
+    g->Left = (SHORT)x0;
+    g->Top = (SHORT)y0;
+    g->Width = (USHORT)w;
+    g->Height = (USHORT)h;
+    if (g->Subpixel)
+        return TRUE;
+    return render_coverage_pixels(g, &params);
 }
 
 static BOOLEAN render_gray(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
@@ -2017,15 +2021,27 @@ static BOOLEAN render_glyph(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
     g->Owner = fi;
     g->Index = index;
     g->Advance = (SHORT)(FontGlyphAdvance(fi, index) + (fi->SimBold ? 1 : 0));
-    if (fi->Smooth >= FONT_SMOOTH_CLEARTYPE)
-        render_clear_type(fi, index, g);
     if (fi->Smooth == FONT_SMOOTH_ALIASED) {
-        BOOLEAN ok = render_aliased(fi, index, g);
-        g->CoverageReady = 1;
-        return ok;
+        g->CoverageReady = render_aliased(fi, index, g);
+        return g->CoverageReady;
     }
-    if (fi->Smooth == FONT_SMOOTH_GRAY && render_gray(fi,index,g)) return TRUE;
-    return render_gray_coverage(fi, index, g, TRUE);
+
+    /* Keep a usable fallback across retries. A successful subpixel bitmap also survives a failed box lookup. */
+    BOOLEAN ready = FALSE;
+    if (fi->Smooth == FONT_SMOOTH_GRAY) {
+        GLYPH gray = {.Index = index, .Advance = g->Advance, .Owner = fi};
+        if (render_gray(fi, index, &gray)) {
+            W32Free(g->Coverage);
+            *g = gray;
+            g->CoverageReady = 1;
+            return TRUE;
+        }
+    } else {
+        ready = g->Subpixel || render_clear_type(fi, index, g);
+    }
+    if (!g->CoverageReady && !render_gray_coverage(fi, index, g))
+        return FALSE;
+    return ready;
 }
 
 const UCHAR *FontGlyphCoverage(const GLYPH *glyph)
@@ -2042,15 +2058,8 @@ const UCHAR *FontGlyphCoverage(const GLYPH *glyph)
     int x0, y0, x1, y1;
     if (params.hinter && !mime_ttf_glyph_box_ex(&fi->Face->Ttf, g->Index, &params, &x0, &y0, &x1, &y1))
         params.hinter = nullptr;
-    UCHAR *cov = W32Alloc((SIZE_T)g->Width * (SIZE_T)g->Height);
-    if (cov) {
-        if (mime_ttf_render_glyph_ex(&fi->Face->Ttf, &FontAllocator, g->Index, &params, cov, (int)g->Width,
-                                     (int)g->Height, (int)g->Width))
-            g->Coverage = cov;
-        else
-            W32Free(cov);
-    }
-    g->CoverageReady = 1;
+    if (!render_coverage_pixels(g, &params))
+        return nullptr;
     return g->Coverage;
 }
 
@@ -2088,12 +2097,10 @@ const GLYPH *FontGetGlyphIndex(FONT_INSTANCE *fi, USHORT index)
     }
     GLYPH *g = &(*page)[index & 0xFF];
     if (!g->Ready) {
-        if (!render_glyph(fi, index, g)) {
+        g->Ready = render_glyph(fi, index, g);
+        /* Leave the advance and any completed fallback available for this draw. */
+        if (!g->Ready && !g->CoverageReady)
             g->Width = g->Height = 0;
-            g->Advance = 0;
-        }
-        g->Index = index;
-        g->Ready = 1;
     }
     return g;
 }
@@ -2131,10 +2138,15 @@ void FontGetFaceName(FONT_INSTANCE *fi, PCWSTR requested, PWSTR name, ULONG char
 
 LONG FontTextWidth(FONT_INSTANCE *fi, PCWSTR text, ULONG count, LONG extra)
 {
-    LONG w = 0;
-    for (ULONG i = 0; i < count; i++)
-        w += FontAdvanceChar(fi, text[i]) + extra;
-    return w;
+    LONG64 w = 0;
+    for (ULONG i = 0; i < count;) {
+        WCHAR first = text[i++];
+        ULONG codepoint = first;
+        if (first >= 0xD800 && first < 0xDC00 && i < count && text[i] >= 0xDC00 && text[i] < 0xE000)
+            codepoint = 0x10000 + (((ULONG)first - 0xD800) << 10) + (text[i++] - 0xDC00);
+        w += (LONG64)FontAdvanceChar(fi, codepoint) + extra;
+    }
+    return (LONG)w;
 }
 
 /* the non client metrics font: windows 11 uses Segoe UI 9 point throughout. */

@@ -10,6 +10,23 @@ static ULONG next_char(PCWSTR text, ULONG count, ULONG *i)
     return c;
 }
 
+/* Measure one logical character at a time while retaining a position for every UTF-16 code unit. */
+static LONG text_positions(DC *dc, FONT_INSTANCE *fi, PCWSTR text, ULONG count, BOOLEAN indices, LONG *pos)
+{
+    LONG64 at = 0;
+    ULONG i = 0;
+    while (i < count) {
+        ULONG start = i;
+        ULONG c = indices ? text[i++] : next_char(text, count, &i);
+        LONG advance = indices ? FontAdvanceIndex(fi, (USHORT)c) : FontAdvanceChar(fi, c);
+        at += ((LONG64)advance + dc->State.TextCharExtra) * 16;
+        LONG rounded = (LONG)(i == count ? at >> 4 : (at + 8) >> 4);
+        for (ULONG k = start; pos && k < i; k++)
+            pos[k] = rounded;
+    }
+    return (LONG)((at + 8) >> 4);
+}
+
 static void escapement_sincos(LONG tenths, float *out_cos, float *out_sin)
 {
     LONG a = tenths % 3600;
@@ -449,25 +466,22 @@ BOOL NTAPI NtGdiGetTextExtentExW(HDC hdc, LPCWSTR user_text, ULONG count, ULONG 
     if (count > MAX_TEXT)
         return FALSE;
     PWSTR text = W32Alloc((SIZE_T)count * sizeof(WCHAR) + 2);
-    ULONG *dx = user_dx ? W32Alloc((SIZE_T)count * sizeof(ULONG) + 4) : nullptr;
+    BOOLEAN need_dx = count && (user_dx || fit);
+    LONG *dx = need_dx ? W32Alloc((SIZE_T)count * sizeof(*dx)) : nullptr;
     BOOL ok = FALSE;
     SIZE sz = {0, 0};
     ULONG fitted = 0;
-    if (text && (!user_dx || dx) && NT_SUCCESS(MimeCopyFromUser(text, user_text, (SIZE_T)count * sizeof(WCHAR)))) {
+    if (text && (!need_dx || dx) && NT_SUCCESS(MimeCopyFromUser(text, user_text, (SIZE_T)count * sizeof(WCHAR)))) {
         UserEnter();
         DC *dc = DcLookup(hdc);
         FONT_INSTANCE *fi = dc ? DcGetFont(dc) : nullptr;
         if (fi) {
-            LONG w = 0;
-            for (ULONG i = 0; i < count; i++) {
-                LONG adv = (flags & MIME_GTEE_INDICES) ? FontAdvanceIndex(fi, text[i]) : FontAdvanceChar(fi, text[i]);
-                w += adv + dc->State.TextCharExtra;
-                if (dx)
-                    dx[i] = (ULONG)w;
-                if ((ULONG)w <= max_extent)
-                    fitted = i + 1;
+            sz.cx = text_positions(dc, fi, text, count, (flags & MIME_GTEE_INDICES) != 0, dx);
+            if (fit) {
+                fitted = 0;
+                while (fitted < count && dx[fitted] >= 0 && (ULONG)dx[fitted] <= max_extent)
+                    fitted++;
             }
-            sz.cx = w;
             sz.cy = fi->Metrics.tmHeight;
             ok = TRUE;
         }
@@ -478,8 +492,8 @@ BOOL NTAPI NtGdiGetTextExtentExW(HDC hdc, LPCWSTR user_text, ULONG count, ULONG 
             ok = NT_SUCCESS(MimeCopyToUser(size, &sz, sizeof(sz)));
         if (ok && fit)
             ok = NT_SUCCESS(MimeCopyToUser(fit, &fitted, sizeof(fitted)));
-        if (ok && dx)
-            ok = NT_SUCCESS(MimeCopyToUser(user_dx, dx, count * sizeof(ULONG)));
+        if (ok && user_dx && dx)
+            ok = NT_SUCCESS(MimeCopyToUser(user_dx, dx, count * sizeof(*dx)));
     }
     W32Free(text);
     W32Free(dx);
