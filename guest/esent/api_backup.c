@@ -36,10 +36,15 @@ static INSTANCE *backup_instance(JET_INSTANCE handle, JET_ERR *err)
     return inst;
 }
 
-static void file_name(const WCHAR *path, WCHAR *out)
+static const WCHAR *file_name(const WCHAR *path)
 {
-    const WCHAR *slash = wcsrchr(path, L'\\');
-    lstrcpyW(out, slash ? slash + 1 : path);
+    if (path[0] && path[1] == L':')
+        path += 2;
+    const WCHAR *name = path;
+    for (; *path; path++)
+        if (*path == L'\\' || *path == L'/')
+            name = path + 1;
+    return name;
 }
 
 /* every database of an instance is written out and copied into the directory. */
@@ -49,15 +54,20 @@ static JET_ERR backup_instance_files(INSTANCE *inst, LPCWSTR dir, JET_GRBIT grbi
         return JET_errBackupDirectoryNotEmpty;
     if (grbit & ~(0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x40))
         return JET_errInvalidGrbit;
+    ULONG n = (ULONG)lstrlenW(dir);
+    if (n >= MAX_PATH)
+        return JET_errInvalidPath;
     DWORD attributes = GetFileAttributesW(dir);
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
         return JET_errInvalidPath;
     /* a backup goes to an empty directory. */
-    WCHAR pattern[MAX_PATH];
-    lstrcpynW(pattern, dir, MAX_PATH - 3);
-    lstrcatW(pattern, L"\\*");
+    WCHAR target[MAX_PATH + 2];
+    lstrcpyW(target, dir);
+    if (target[n - 1] != L'\\' && target[n - 1] != L'/')
+        target[n++] = L'\\';
+    lstrcpyW(target + n, L"*");
     WIN32_FIND_DATAW find;
-    HANDLE listing = FindFirstFileW(pattern, &find);
+    HANDLE listing = FindFirstFileW(target, &find);
     if (listing != INVALID_HANDLE_VALUE) {
         BOOL empty = TRUE;
         do {
@@ -68,17 +78,28 @@ static JET_ERR backup_instance_files(INSTANCE *inst, LPCWSTR dir, JET_GRBIT grbi
         if (!empty)
             return JET_errBackupDirectoryNotEmpty;
     }
+    /* The backup directory is flat. Check all names before writing any files. */
     for (DB *db = inst->dbs; db; db = db->next) {
-        ese_save_db(db, FALSE);
-        WCHAR name[MAX_PATH], target[MAX_PATH];
-        file_name(db->path, name);
-        lstrcpyW(target, dir);
-        ULONG n = (ULONG)lstrlenW(target);
-        if (n && target[n - 1] != L'\\')
-            lstrcatW(target, L"\\");
-        lstrcatW(target, name);
-        if (!CopyFileW(db->path, target, FALSE))
+        const WCHAR *name = file_name(db->path);
+        if (!*name || n + (ULONG)lstrlenW(name) >= MAX_PATH)
+            return JET_errInvalidPath;
+        for (DB *other = db->next; other; other = other->next)
+            if (!lstrcmpiW(name, file_name(other->path)))
+                return JET_errBackupDirectoryNotEmpty;
+    }
+    for (DB *db = inst->dbs; db; db = db->next) {
+        JET_ERR err = ese_save_db(db, FALSE);
+        if (err < 0)
+            return err;
+    }
+    for (DB *db = inst->dbs; db; db = db->next) {
+        lstrcpyW(target + n, file_name(db->path));
+        if (!CopyFileW(db->path, target, TRUE)) {
+            DWORD error = GetLastError();
+            if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
+                return JET_errBackupDirectoryNotEmpty;
             return JET_errFileAccessDenied;
+        }
     }
     return JET_errSuccess;
 }
@@ -468,23 +489,26 @@ static JET_ERR open_file(JET_INSTANCE handle, LPCWSTR path, JET_HANDLE *out, ULO
             for (DB *db = inst->dbs; db; db = db->next)
                 if (!lstrcmpiW(db->path, path))
                     found = db;
-            if (!found) {
-                err = JET_errDatabaseNotFound;
-            } else {
-                ese_save_db(found, FALSE);
+            err = found ? ese_save_db(found, FALSE) : JET_errDatabaseNotFound;
+            if (err == JET_errSuccess) {
                 HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                LARGE_INTEGER size;
+                BFILE *f;
                 if (h == INVALID_HANDLE_VALUE) {
                     err = JET_errFileAccessDenied;
+                } else if (!GetFileSizeEx(h, &size)) {
+                    CloseHandle(h);
+                    err = JET_errDiskIO;
+                } else if (!(f = ese_alloc(sizeof(*f)))) {
+                    CloseHandle(h);
+                    err = JET_errOutOfMemory;
                 } else {
-                    BFILE *f = ese_alloc(sizeof(*f));
                     f->file = h;
                     f->inst = inst;
                     f->id = g_next_file_id++;
                     f->next = g_files;
                     g_files = f;
-                    LARGE_INTEGER size;
-                    GetFileSizeEx(h, &size);
                     if (low)
                         *low = size.LowPart;
                     if (high)

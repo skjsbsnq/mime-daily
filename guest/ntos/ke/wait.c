@@ -396,6 +396,13 @@ FORCEINLINE NTSTATUS wait_objects(ULONG count, PVOID objects[], WAIT_TYPE type, 
         KeBugCheckEx(0x0000000A, (ULONG_PTR)objects, irql, 0, 0);
     if (count > MAXIMUM_WAIT_OBJECTS)
         return STATUS_INVALID_PARAMETER;
+    if (type == WaitAll) {
+        /* distinct handles can resolve to the same object, which must not be acquired twice. */
+        for (ULONG i = 1; i < count; i++)
+            for (ULONG j = 0; j < i; j++)
+                if (objects[i] == objects[j])
+                    return STATUS_INVALID_PARAMETER_MIX;
+    }
     if (!blocks)
         blocks = thread->WaitBlock;
     /* an idle thread has nothing to give its processor to, so its wait would return as if satisfied. */

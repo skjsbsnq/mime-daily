@@ -346,7 +346,10 @@ JET_ERR ese_commit(SESSION *sess, JET_GRBIT grbit)
     }
     DB **touched = nullptr;
     if (sess->nundo && !(grbit & JET_bitCommitLazyFlush)) {
-        touched = ese_alloc(sess->nundo * sizeof(*touched));
+        ULONG64 bytes = (ULONG64)sess->nundo * sizeof(*touched);
+        if ((SIZE_T)bytes != bytes)
+            return JET_errOutOfMemory;
+        touched = ese_alloc((SIZE_T)bytes);
         if (!touched)
             return JET_errOutOfMemory;
     }

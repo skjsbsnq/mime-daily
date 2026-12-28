@@ -1,20 +1,36 @@
 /* the file of a database: a header page like the one of Windows' engine, then the contents of the database. */
 #include "ese.h"
 
+#define ESE_FILE_LIMIT 0x7fffffff
+
 typedef struct BUF {
     BYTE *data;
-    ULONG size, cap;
-    BOOL bad;
+    SIZE_T size, cap, limit;
+    JET_ERR err;
 } BUF;
 
-static void put(BUF *b, const void *p, ULONG n)
+static void put(BUF *b, const void *p, SIZE_T n)
 {
-    if (b->size + n > b->cap) {
-        b->cap = (b->size + n) * 2 + 4096;
-        b->data = ese_realloc(b->data, b->cap);
+    if (b->err || !n)
+        return;
+    if (n > b->limit - b->size) {
+        b->err = JET_errOutOfDatabaseSpace;
+        return;
+    }
+    SIZE_T needed = b->size + n;
+    if (needed > b->cap) {
+        ULONG64 growth = (ULONG64)needed * 2 + 4096;
+        SIZE_T cap = growth > b->limit ? b->limit : (SIZE_T)growth;
+        BYTE *data = ese_realloc(b->data, cap);
+        if (!data) {
+            b->err = JET_errOutOfMemory;
+            return;
+        }
+        b->data = data;
+        b->cap = cap;
     }
     memcpy(b->data + b->size, p, n);
-    b->size += n;
+    b->size = needed;
 }
 
 static void put32(BUF *b, ULONG v)
@@ -31,7 +47,7 @@ static void put_str(BUF *b, const WCHAR *s)
 {
     ULONG n = (ULONG)lstrlenW(s);
     put32(b, n);
-    put(b, s, n * 2);
+    put(b, s, n * sizeof(WCHAR));
 }
 
 typedef struct RD {
@@ -40,33 +56,9 @@ typedef struct RD {
     BOOL bad;
 } RD;
 
-static ULONG get32(RD *r)
-{
-    ULONG v = 0;
-    if (r->at + 4 > r->size) {
-        r->bad = TRUE;
-        return 0;
-    }
-    memcpy(&v, r->data + r->at, 4);
-    r->at += 4;
-    return v;
-}
-
-static ULONG64 get64(RD *r)
-{
-    ULONG64 v = 0;
-    if (r->at + 8 > r->size) {
-        r->bad = TRUE;
-        return 0;
-    }
-    memcpy(&v, r->data + r->at, 8);
-    r->at += 8;
-    return v;
-}
-
 static const BYTE *get_bytes(RD *r, ULONG n)
 {
-    if (r->bad || r->at + n > r->size || r->at + n < r->at) {
+    if (r->bad || n > r->size - r->at) {
         r->bad = TRUE;
         return nullptr;
     }
@@ -75,11 +67,29 @@ static const BYTE *get_bytes(RD *r, ULONG n)
     return p;
 }
 
+static ULONG get32(RD *r)
+{
+    ULONG v = 0;
+    const BYTE *p = get_bytes(r, sizeof(v));
+    if (p)
+        memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static ULONG64 get64(RD *r)
+{
+    ULONG64 v = 0;
+    const BYTE *p = get_bytes(r, sizeof(v));
+    if (p)
+        memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 static void get_str(RD *r, WCHAR *out, ULONG max)
 {
     ULONG n = get32(r);
-    const BYTE *p = get_bytes(r, n * 2);
-    if (!p || n >= max) {
+    const BYTE *p = n < max ? get_bytes(r, n * 2) : nullptr;
+    if (!p) {
         r->bad = TRUE;
         out[0] = 0;
         return;
@@ -105,7 +115,7 @@ static void serialize(DB *db, BUF *b)
             ntables++;
     put32(b, ntables);
     put64(b, db->next_objid);
-    for (TABLE *t = db->tables; t; t = t->next) {
+    for (TABLE *t = db->tables; t && !b->err; t = t->next) {
         if (t->deleted)
             continue;
         put_str(b, t->name);
@@ -123,7 +133,7 @@ static void serialize(DB *db, BUF *b)
         for (ULONG i = 0; i < t->ncols; i++)
             ncols++;
         put32(b, ncols);
-        for (ULONG i = 0; i < t->ncols; i++) {
+        for (ULONG i = 0; i < t->ncols && !b->err; i++) {
             COLUMN *c = t->cols[i];
             put32(b, c->id);
             put_str(b, c->name);
@@ -142,7 +152,7 @@ static void serialize(DB *db, BUF *b)
             if (!t->idx[i]->deleted && !t->idx[i]->sequential)
                 nidx++;
         put32(b, nidx);
-        for (ULONG i = 0; i < t->nidx; i++) {
+        for (ULONG i = 0; i < t->nidx && !b->err; i++) {
             INDEX *idx = t->idx[i];
             if (idx->deleted || idx->sequential)
                 continue;
@@ -168,21 +178,21 @@ static void serialize(DB *db, BUF *b)
         }
         ULONG nrec = 0;
         INDEX *primary = t->primary;
-        for (ULONG i = 0; i < primary->count; i++)
+        for (ULONG i = 0; i < primary->count && !b->err; i++)
             if (saved_version(primary->entries[i].rec))
                 nrec++;
         put32(b, nrec);
-        for (ULONG i = 0; i < primary->count; i++) {
+        for (ULONG i = 0; i < primary->count && !b->err; i++) {
             RECORD *rec = primary->entries[i].rec;
             VERSION *v = saved_version(rec);
             if (!v)
                 continue;
             put32(b, rec->pkcb);
             put(b, rec->pk, rec->pkcb);
-            for (ULONG s = 0; s < t->ncols; s++) {
+            for (ULONG s = 0; s < t->ncols && !b->err; s++) {
                 const CELL *cell = ese_cell(v, s);
                 put32(b, cell->count | (cell->set ? 0x80000000 : 0));
-                for (ULONG k = 0; k < cell->count; k++) {
+                for (ULONG k = 0; k < cell->count && !b->err; k++) {
                     put32(b, cell->vals[k].cb);
                     put(b, cell->vals[k].data, cell->vals[k].cb);
                 }
@@ -227,9 +237,10 @@ JET_ERR ese_index_record(TABLE *t, RECORD *rec, VERSION *v)
 
 static JET_ERR deserialize(DB *db, const BYTE *data, ULONG size)
 {
-    RD r = {data, size, 8, FALSE};
-    if (size < 8 || memcmp(data, "MIMEESE1", 8))
+    /* Signature, table count and next object ID precede all table data. */
+    if (size < 20 || memcmp(data, "MIMEESE1", 8))
         return JET_errDatabaseCorrupted;
+    RD r = {data, size, 8, FALSE};
     ULONG ntables = get32(&r);
     db->next_objid = get64(&r);
     for (ULONG ti = 0; ti < ntables && !r.bad; ti++) {
@@ -419,11 +430,24 @@ JET_ERR ese_save_db(DB *db, BOOL final)
 {
     if (db->readonly || !db->path[0])
         return JET_errSuccess;
-    BUF b = {};
-    serialize(db, &b);
     ULONG ps = db->pagesize;
-    ULONG total = 2 * ps + ((8 + b.size + ps - 1) / ps) * ps;
+    if (ps < 2048 || ps > 32768 || (ps & (ps - 1)))
+        return JET_errPageSizeMismatch;
+    /* Reserve both headers and the length within the last complete page boundary. */
+    BUF b = {};
+    b.limit = ESE_FILE_LIMIT - ESE_FILE_LIMIT % ps - 2 * ps - sizeof(ULONG64);
+    serialize(db, &b);
+    if (b.err) {
+        ese_free(b.data);
+        return b.err;
+    }
+    ULONG64 bytes = 2ULL * ps + sizeof(ULONG64) + b.size;
+    ULONG total = (ULONG)(((bytes + ps - 1) / ps) * ps);
     BYTE *file = ese_alloc(total);
+    if (!file) {
+        ese_free(b.data);
+        return JET_errOutOfMemory;
+    }
     fill_header(db, file, TRUE);
     memcpy(file + ps, file, ps);
     *(ULONG64 *)(file + 2 * ps) = b.size;
@@ -456,11 +480,15 @@ JET_ERR ese_load_db(DB *db, LPCWSTR path)
     if (h == INVALID_HANDLE_VALUE)
         return GetLastError() == ERROR_FILE_NOT_FOUND ? JET_errFileNotFound : JET_errFileAccessDenied;
     LARGE_INTEGER size;
-    if (!GetFileSizeEx(h, &size) || size.QuadPart < 4096 || size.QuadPart > 0x7fffffff) {
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 4096 || size.QuadPart > ESE_FILE_LIMIT) {
         CloseHandle(h);
         return JET_errDatabaseCorrupted;
     }
     BYTE *file = ese_alloc((SIZE_T)size.QuadPart);
+    if (!file) {
+        CloseHandle(h);
+        return JET_errOutOfMemory;
+    }
     DWORD got;
     BOOL ok = ReadFile(h, file, (DWORD)size.QuadPart, &got, nullptr) && got == size.QuadPart;
     CloseHandle(h);
@@ -471,15 +499,17 @@ JET_ERR ese_load_db(DB *db, LPCWSTR path)
     JET_ERR err = JET_errDatabaseCorrupted;
     ULONG ps = *(ULONG *)(file + 0xec);
     if (*(ULONG *)(file + 4) == 0x89abcdef && (ps == 4096 || ps == 8192 || ps == 16384 || ps == 32768) &&
-        size.QuadPart >= 2 * ps && *(ULONG *)file == header_checksum(file, ps)) {
+        size.QuadPart >= 2 * ps + 16 && *(ULONG *)file == header_checksum(file, ps)) {
         db->pagesize = ps;
         db->version = *(ULONG *)(file + 8);
         memcpy(&db->sign, file + 0x18, 28);
         db->dbtime = *(ULONG64 *)(file + 0x10);
-        if (size.QuadPart >= 2 * ps + 16 && !memcmp(file + 2 * ps + 8, "MIMEESE1", 8)) {
+        const BYTE *payload = file + 2 * ps + sizeof(ULONG64);
+        if (!memcmp(payload, "MIMEESE1", 8)) {
             ULONG64 length = *(ULONG64 *)(file + 2 * ps);
-            if (length + 8 + 2 * ps <= (ULONG64)size.QuadPart)
-                err = deserialize(db, file + 2 * ps + 8, (ULONG)length);
+            ULONG64 remaining = (ULONG64)size.QuadPart - 2 * ps - sizeof(ULONG64);
+            if (length <= remaining)
+                err = deserialize(db, payload, (ULONG)length);
         } else {
             err = ese_load_real(db, file, (ULONG)size.QuadPart);
         }

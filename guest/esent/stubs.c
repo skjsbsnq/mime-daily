@@ -344,11 +344,14 @@ JET_ERR WINAPI JetCompactW(
   EnterCriticalSection(&g_ese_lock);
   for (DB *db = sess->inst->dbs; db; db = db->next) {
     if (!lstrcmpiW(db->path, src_db)) {
-      ese_save_db(db, FALSE);
+      err = ese_save_db(db, FALSE);
       break;
     }
   }
   LeaveCriticalSection(&g_ese_lock);
+  if (err < 0) {
+    return err;
+  }
 
   if (GetFileAttributesW(src_db) == INVALID_FILE_ATTRIBUTES) {
     return JET_errFileNotFound;
@@ -433,8 +436,11 @@ JET_ERR WINAPI JetDefragment3W(
     return JET_errInvalidDatabaseId;
   }
 
-  ese_save_db(dbh->db, FALSE);
+  err = ese_save_db(dbh->db, FALSE);
   LeaveCriticalSection(&g_ese_lock);
+  if (err < 0) {
+    return err;
+  }
 
   if (passes) {
     *passes = 1;
@@ -916,10 +922,19 @@ JET_ERR WINAPI JetOSSnapshotPrepareInstance(
   return JET_errSuccess;
 }
 
-JET_ERR WINAPI JetOSSnapshotFreezeW(
-  ULONG_PTR snap_id, ULONG *cinst, void **info_out, JET_GRBIT grbit
-) {
-  (void)grbit;
+static JET_ERR save_snapshot_dbs(INSTANCE *in)
+{
+  for (DB *db = in->dbs; db; db = db->next) {
+    JET_ERR err = ese_save_db(db, FALSE);
+    if (err < 0) {
+      return err;
+    }
+  }
+  return JET_errSuccess;
+}
+
+static JET_ERR freeze_snapshot(ULONG_PTR snap_id, ULONG *cinst, void **info_out, BOOL wide)
+{
   if (!cinst || !info_out) {
     return JET_errInvalidParameter;
   }
@@ -931,45 +946,38 @@ JET_ERR WINAPI JetOSSnapshotFreezeW(
     return JET_errInvalidParameter;
   }
 
+  JET_ERR err = JET_errSuccess;
   for (INSTANCE *in = g_instances; in; in = in->next) {
     if (!s->Inst || s->Inst == in) {
-      for (DB *db = in->dbs; db; db = db->next) {
-        ese_save_db(db, FALSE);
+      err = save_snapshot_dbs(in);
+      if (err < 0) {
+        break;
       }
     }
   }
 
-  s->Frozen = TRUE;
+  if (err == JET_errSuccess) {
+    s->Frozen = TRUE;
+  }
   LeaveCriticalSection(&g_ese_lock);
-  return JetGetInstanceInfoW(cinst, info_out);
+  if (err < 0) {
+    return err;
+  }
+  return wide ? JetGetInstanceInfoW(cinst, info_out) : JetGetInstanceInfoA(cinst, info_out);
+}
+
+JET_ERR WINAPI JetOSSnapshotFreezeW(
+    ULONG_PTR snap_id, ULONG *cinst, void **info_out, JET_GRBIT grbit
+) {
+  (void)grbit;
+  return freeze_snapshot(snap_id, cinst, info_out, TRUE);
 }
 
 JET_ERR WINAPI JetOSSnapshotFreezeA(
   ULONG_PTR snap_id, ULONG *cinst, void **info_out, JET_GRBIT grbit
 ) {
   (void)grbit;
-  if (!cinst || !info_out) {
-    return JET_errInvalidParameter;
-  }
-
-  EnterCriticalSection(&g_ese_lock);
-  ESE_SNAP *s = find_snap(snap_id);
-  if (!s) {
-    LeaveCriticalSection(&g_ese_lock);
-    return JET_errInvalidParameter;
-  }
-
-  for (INSTANCE *in = g_instances; in; in = in->next) {
-    if (!s->Inst || s->Inst == in) {
-      for (DB *db = in->dbs; db; db = db->next) {
-        ese_save_db(db, FALSE);
-      }
-    }
-  }
-
-  s->Frozen = TRUE;
-  LeaveCriticalSection(&g_ese_lock);
-  return JetGetInstanceInfoA(cinst, info_out);
+  return freeze_snapshot(snap_id, cinst, info_out, FALSE);
 }
 
 JET_ERR WINAPI JetOSSnapshotFreeze(
@@ -1092,13 +1100,9 @@ JET_ERR WINAPI JetSnapshotStartW(
   (void)grbit;
   EnterCriticalSection(&g_ese_lock);
   INSTANCE *in = ese_instance(inst);
-  if (in) {
-    for (DB *db = in->dbs; db; db = db->next) {
-      ese_save_db(db, FALSE);
-    }
-  }
+  JET_ERR err = in ? save_snapshot_dbs(in) : JET_errInvalidInstance;
   LeaveCriticalSection(&g_ese_lock);
-  return in ? JET_errSuccess : JET_errInvalidInstance;
+  return err;
 }
 
 JET_ERR WINAPI JetSnapshotStartA(
@@ -1555,12 +1559,20 @@ JET_ERR WINAPI JetGetDatabasePages(
     return JET_errInvalidDatabaseId;
   }
 
-  ese_save_db(dbh->db, FALSE);
+  err = ese_save_db(dbh->db, FALSE);
+  if (err < 0) {
+    LeaveCriticalSection(&g_ese_lock);
+    return err;
+  }
   ps = dbh->db->pagesize ? dbh->db->pagesize : ESE_PAGE_SIZE_DEFAULT;
   lstrcpynW(path, dbh->db->path, MAX_PATH);
   LeaveCriticalSection(&g_ese_lock);
 
-  ULONG need = cpg * ps;
+  ULONG64 bytes = (ULONG64)cpg * ps;
+  if (bytes > 0xffffffffu) {
+    return JET_errInvalidParameter;
+  }
+  ULONG need = (ULONG)bytes;
   if (cb_actual) {
     *cb_actual = need;
   }
@@ -1578,7 +1590,7 @@ JET_ERR WINAPI JetGetDatabasePages(
   }
 
   LARGE_INTEGER off;
-  off.QuadPart = (LONGLONG)(pgno_first + 1) * (LONGLONG)ps;
+  off.QuadPart = ((LONGLONG)pgno_first + 1) * ps;
   if (!SetFilePointerEx(f, off, nullptr, FILE_BEGIN)) {
     CloseHandle(f);
     return JET_errInvalidParameter;

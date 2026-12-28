@@ -59,6 +59,33 @@ static void wide(char *out, size_t size, const uint8_t *p, size_t chars)
     mime_utf16_to_utf8(out, size, buffer, n);
 }
 
+/* Offsets are relative to LinkInfo. The selected string and its terminator must be in its data area. */
+static bool link_info_string(char *out, size_t size, const uint8_t *li, uint32_t info_size, uint32_t header,
+                             uint32_t offset, uint32_t unicode_offset)
+{
+    if (unicode_offset)
+        offset = unicode_offset;
+    if (!offset)
+        return true;
+    if (offset < header || offset >= info_size)
+        return false;
+    const uint8_t *p = li + offset;
+    size_t bytes = info_size - offset;
+    if (unicode_offset) {
+        size_t chars = 0;
+        while (chars < bytes / 2 && u16(p + chars * 2))
+            chars++;
+        if (chars == bytes / 2)
+            return false;
+        wide(out, size, p, chars);
+    } else {
+        if (!memchr(p, 0, bytes))
+            return false;
+        ansi(out, size, p, bytes);
+    }
+    return true;
+}
+
 /* reads a counted string and advances the offset; false for truncated data. */
 static bool string_data(const uint8_t *d, size_t size, size_t *at, bool unicode, char *out, size_t out_size)
 {
@@ -136,25 +163,22 @@ bool mime_lnk_parse(const void *data, size_t size, MimeLink *out)
         at += 2 + u16(d + at);
     }
     if (flags & FLAG_LINK_INFO) {
-        if (at + 4 > size)
+        if (at > size || size - at < 4)
             return false;
         uint32_t info_size = u32(d + at);
-        if (info_size < 28 || at + info_size > size)
+        if (info_size < 28 || info_size > size - at)
             return false;
         const uint8_t *li = d + at;
-        uint32_t header = u32(li + 4), info_flags = u32(li + 8);
-        uint32_t local = u32(li + 16), suffix = u32(li + 24);
-        uint32_t local_unicode = header >= 0x24 ? u32(li + 28) : 0, suffix_unicode = header >= 0x24 ? u32(li + 32) : 0;
-        if (info_flags & 1) {
+        uint32_t header = u32(li + 4);
+        if ((header != 0x1C && header < 0x24) || header > info_size)
+            return false;
+        if (u32(li + 8) & 1) {
+            uint32_t local_unicode = header >= 0x24 ? u32(li + 28) : 0;
+            uint32_t suffix_unicode = header >= 0x24 ? u32(li + 32) : 0;
             char base[1100] = "", tail[1100] = "";
-            if (local_unicode && local_unicode < info_size)
-                wide(base, sizeof(base), li + local_unicode, (info_size - local_unicode) / 2);
-            else if (local && local < info_size)
-                ansi(base, sizeof(base), li + local, info_size - local);
-            if (suffix_unicode && suffix_unicode < info_size)
-                wide(tail, sizeof(tail), li + suffix_unicode, (info_size - suffix_unicode) / 2);
-            else if (suffix && suffix < info_size)
-                ansi(tail, sizeof(tail), li + suffix, info_size - suffix);
+            if (!link_info_string(base, sizeof(base), li, info_size, header, u32(li + 16), local_unicode) ||
+                !link_info_string(tail, sizeof(tail), li, info_size, header, u32(li + 24), suffix_unicode))
+                return false;
             size_t n = strlen(base);
             snprintf(out->target, sizeof(out->target), "%s%s%s", base,
                      tail[0] && n && base[n - 1] != '\\' ? "\\" : "", tail);

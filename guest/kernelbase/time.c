@@ -417,6 +417,40 @@ DWORD WINAPI GetDynamicTimeZoneInformation(PDYNAMIC_TIME_ZONE_INFORMATION info)
     return zone_state(&tz);
 }
 
+#ifdef __i386__
+DWORD WINAPI EnumDynamicTimeZoneInformation(DWORD index, PDYNAMIC_TIME_ZONE_INFORMATION info)
+{
+    if (!info)
+        return ERROR_INVALID_PARAMETER;
+    HKEY zones, zone;
+    LSTATUS status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, TZ_ZONES, 0, KEY_ENUMERATE_SUB_KEYS, &zones);
+    if (status)
+        return status == ERROR_FILE_NOT_FOUND ? ERROR_NO_MORE_ITEMS : (DWORD)status;
+    DYNAMIC_TIME_ZONE_INFORMATION result = {};
+    DWORD chars = RTL_NUMBER_OF(result.TimeZoneKeyName);
+    status = RegEnumKeyExW(zones, index, result.TimeZoneKeyName, &chars, nullptr, nullptr, nullptr, nullptr);
+    if (!status)
+        status = RegOpenKeyExW(zones, result.TimeZoneKeyName, 0, KEY_QUERY_VALUE, &zone);
+    RegCloseKey(zones);
+    if (status)
+        return (DWORD)status;
+
+    TZI rules;
+    TIME_ZONE_INFORMATION tz = {};
+    if (!query_binary(zone, L"TZI", &rules, sizeof(rules))) {
+        RegCloseKey(zone);
+        return ERROR_INVALID_DATA;
+    }
+    zone_from_rules(&tz, &rules);
+    query_string(zone, L"Std", tz.StandardName, RTL_NUMBER_OF(tz.StandardName));
+    query_string(zone, L"Dlt", tz.DaylightName, RTL_NUMBER_OF(tz.DaylightName));
+    RegCloseKey(zone);
+    memcpy(&result, &tz, sizeof(tz));
+    *info = result;
+    return ERROR_SUCCESS;
+}
+#endif
+
 /*
  * the zone key holds the current rules, and its Dynamic DST subkey one value per year from FirstEntry to LastEntry for
  * years with other rules. years outside that range use the nearest entry.

@@ -22,6 +22,7 @@
 #include <sys/sysctl.h>
 #endif
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -41,9 +42,10 @@ extern char **environ;
  */
 typedef struct PendingRun {
     bool used;
-    bool finished; /* the exit or an error was sent. */
+    bool finished; /* terminal reply or disconnect. */
     uint64_t request_id;
     int fd;
+    unsigned next_write, serving; /* outstanding tickets keep the slot and fd alive. */
     uint32_t in_flight; /* console input sent and not read by the guest yet. */
 } PendingRun;
 
@@ -61,6 +63,7 @@ static uint64_t g_next_request = 1;
 static pthread_mutex_t g_runs_lock = PTHREAD_MUTEX_INITIALIZER;
 static PendingRun g_runs[MAX_RUNS];
 static pthread_cond_t g_credit = PTHREAD_COND_INITIALIZER; /* in_flight went down. */
+static pthread_cond_t g_writers = PTHREAD_COND_INITIALIZER;
 static int g_stop_fds[16];
 static int g_stop_count;
 
@@ -80,18 +83,50 @@ static PendingRun *find_run(uint64_t request_id)
     return nullptr;
 }
 
-/* sends to the client of a run; an exit or an error finishes it. */
-static void notify_run(uint64_t request_id, uint32_t type, const void *payload, uint32_t size)
+/* Only the socket buffer queues replies. A short frame requires disconnecting the stream. */
+static bool try_send_reply(int fd, uint32_t type, const void *payload, uint32_t size)
 {
-    pthread_mutex_lock(&g_runs_lock);
-    PendingRun *r = find_run(request_id);
-    if (r && !r->finished) {
-        mime_ipc_send(r->fd, type, payload, size);
-        if (type == MIME_IPC_EXIT || type == MIME_IPC_ERROR) {
+    if (size > MIME_IPC_MAX_PAYLOAD)
+        return false;
+    MimeIpcHeader h = {type, size};
+    struct iovec iov[] = {{&h, sizeof(h)}, {(void *)payload, size}};
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = size ? 2 : 1};
+    ssize_t n;
+    do {
+        n = sendmsg(fd, &msg, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    return n >= 0 && (size_t)n == sizeof(h) + size;
+}
+
+/* Called with g_runs_lock held. Only writers for this run wait for their turn. */
+static void send_run_locked(PendingRun *r, uint32_t type, const void *payload, uint32_t size)
+{
+    unsigned ticket = r->next_write++;
+    while (r->serving != ticket)
+        pthread_cond_wait(&g_writers, &g_runs_lock);
+    if (!r->finished) {
+        int fd = r->fd;
+        pthread_mutex_unlock(&g_runs_lock);
+        bool sent = try_send_reply(fd, type, payload, size);
+        if (!sent || type == MIME_IPC_ERROR)
+            shutdown(fd, SHUT_RDWR);
+        pthread_mutex_lock(&g_runs_lock);
+        if (!sent || type == MIME_IPC_EXIT || type == MIME_IPC_ERROR) {
             r->finished = true;
             pthread_cond_broadcast(&g_credit);
         }
     }
+    r->serving++;
+    if (r->serving != r->next_write || r->finished)
+        pthread_cond_broadcast(&g_writers);
+}
+
+static void notify_run(uint64_t request_id, uint32_t type, const void *payload, uint32_t size)
+{
+    pthread_mutex_lock(&g_runs_lock);
+    PendingRun *r = find_run(request_id);
+    if (r && !r->finished)
+        send_run_locked(r, type, payload, size);
     pthread_mutex_unlock(&g_runs_lock);
 }
 
@@ -220,21 +255,23 @@ void mime_daemon_guest_event(MimeVm *vm, const MimeCtrlHeader *msg)
     }
 }
 
-/* The caller holds g_runs_lock. */
 static void complete_stop_requests(uint32_t reply)
 {
-    for (int i = 0; i < g_stop_count; i++) {
-        mime_ipc_send(g_stop_fds[i], reply, nullptr, 0);
-        close(g_stop_fds[i]);
-    }
+    int fds[MIME_ARRAY_COUNT(g_stop_fds)];
+    pthread_mutex_lock(&g_runs_lock);
+    int count = g_stop_count;
+    memcpy(fds, g_stop_fds, (size_t)count * sizeof(*fds));
     g_stop_count = 0;
+    pthread_mutex_unlock(&g_runs_lock);
+    for (int i = 0; i < count; i++) {
+        try_send_reply(fds[i], reply, nullptr, 0);
+        close(fds[i]);
+    }
 }
 
 void mime_daemon_shutdown_failed(void)
 {
-    pthread_mutex_lock(&g_runs_lock);
     complete_stop_requests(MIME_IPC_STOP_FAILED);
-    pthread_mutex_unlock(&g_runs_lock);
 }
 
 void mime_daemon_guest_halted(MimeVm *vm, int exit_code)
@@ -242,16 +279,12 @@ void mime_daemon_guest_halted(MimeVm *vm, int exit_code)
     pthread_mutex_lock(&g_runs_lock);
     for (int i = 0; i < MAX_RUNS; i++) {
         if (g_runs[i].used && !g_runs[i].finished) {
-            const char *text = "the machine stopped";
-            mime_ipc_send(g_runs[i].fd, MIME_IPC_ERROR, text, (uint32_t)strlen(text) + 1);
-            g_runs[i].finished = true;
-            /* wakes the client thread, which closes the connection. */
-            shutdown(g_runs[i].fd, SHUT_RDWR);
+            static const char text[] = "the machine stopped";
+            send_run_locked(&g_runs[i], MIME_IPC_ERROR, text, sizeof(text));
         }
     }
-    pthread_cond_broadcast(&g_credit);
-    complete_stop_requests(exit_code ? MIME_IPC_STOP_FAILED : MIME_IPC_OK);
     pthread_mutex_unlock(&g_runs_lock);
+    complete_stop_requests(exit_code ? MIME_IPC_STOP_FAILED : MIME_IPC_OK);
     vm->halted = true;
     cleanup_files();
     mime_ui_stop();
@@ -442,8 +475,12 @@ static void serve_run(int fd, uint64_t request)
     queue_console(MIME_CTRL_CONSOLE_EVENT, request, 2 /* CTRL_CLOSE_EVENT */, nullptr, 0);
     pthread_mutex_lock(&g_runs_lock);
     PendingRun *r = find_run(request);
-    if (r)
+    if (r) {
+        r->finished = true;
+        while (r->serving != r->next_write)
+            pthread_cond_wait(&g_writers, &g_runs_lock);
         r->used = false;
+    }
     pthread_cond_broadcast(&g_credit);
     pthread_mutex_unlock(&g_runs_lock);
     close(fd);
@@ -591,11 +628,12 @@ static void *client_thread(void *arg)
             mime_boot_note(MIME_BOOT_FORCE_SNAPSHOT, snapshot == MIME_IPC_STOP_SNAPSHOT_COMPLETE ? 1 : 2);
         }
         pthread_mutex_lock(&g_runs_lock);
-        if (g_stop_count < (int)MIME_ARRAY_COUNT(g_stop_fds))
+        bool registered = g_stop_count < (int)MIME_ARRAY_COUNT(g_stop_fds);
+        if (registered)
             g_stop_fds[g_stop_count++] = fd;
-        else
-            close(fd);
         pthread_mutex_unlock(&g_runs_lock);
+        if (!registered)
+            close(fd);
         if (g_vm.guest_ready) {
             MimeCtrlShutdown msg = {{MIME_CTRL_SHUTDOWN, sizeof(MimeCtrlShutdown)}, 0, 0};
             if (payload && h.size >= sizeof(MimeIpcStop)) {
@@ -726,10 +764,11 @@ static void on_host_sample(int sig, siginfo_t *info, void *context)
     uint32_t i = __atomic_fetch_add(&g_host_count, 1, __ATOMIC_RELAXED);
     if (i >= HOST_PROFILE_MAX)
         return;
-    const ucontext_t *uc = context;
 #if defined(__x86_64__)
+    const ucontext_t *uc = context;
     g_host_ips[i] = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
 #elif defined(__aarch64__)
+    const ucontext_t *uc = context;
     g_host_ips[i] = (uint64_t)uc->uc_mcontext.pc;
 #endif
     uint32_t tid = (uint32_t)syscall(SYS_gettid);

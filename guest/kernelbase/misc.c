@@ -1,6 +1,13 @@
 /* atoms and application packages. */
 #include "kernelbase_private.h"
 
+#ifdef __i386__
+/* This build has no provider for these events. */
+LONG WINAPI CveEventWrite(PCWSTR id, PCWSTR details)
+{
+    return id && *id ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
+}
+#endif
 
 #define MAXINTATOM 0xC000
 #define MAX_ATOM_NAME 255

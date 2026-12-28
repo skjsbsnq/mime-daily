@@ -66,6 +66,7 @@ EXPORTS
     ClosePackageInfo=_ClosePackageInfo@4
     ClosePrivateNamespace=_ClosePrivateNamespace@8
     ClosePseudoConsole=_ClosePseudoConsole@4
+    CveEventWrite=_CveEventWrite@8
     CloseThreadpool=_CloseThreadpool@4
     CloseThreadpoolCleanupGroup=_CloseThreadpoolCleanupGroup@4
     CloseThreadpoolCleanupGroupMembers=_CloseThreadpoolCleanupGroupMembers@12
@@ -203,6 +204,7 @@ EXPORTS
     EnumCalendarInfoExEx=_EnumCalendarInfoExEx@24
     EnumCalendarInfoExW=_EnumCalendarInfoExW@16
     EnumCalendarInfoW=_EnumCalendarInfoW@16
+    EnumDynamicTimeZoneInformation=_EnumDynamicTimeZoneInformation@8
     EnumDateFormatsA=_EnumDateFormatsA@12
     EnumDateFormatsExA=_EnumDateFormatsExA@12
     EnumDateFormatsExEx=_EnumDateFormatsExEx@16
@@ -999,6 +1001,8 @@ EXPORTS
     QueryInterruptTimePrecise=_QueryInterruptTimePrecise@4
     QueryMemoryResourceNotification=_QueryMemoryResourceNotification@8
     QueryPerformanceCounter=_QueryPerformanceCounter@4
+    PerfQueryInstance=advapi32.PerfQueryInstance
+    PerfStartProvider=advapi32.PerfStartProvider
     QueryPerformanceFrequency=_QueryPerformanceFrequency@4
     QueryProcessCycleTime=_QueryProcessCycleTime@8
     QueryThreadCycleTime=_QueryThreadCycleTime@8

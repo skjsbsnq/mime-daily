@@ -76,6 +76,13 @@ bool mime_instance_running(const MimePaths *paths, MimeInstanceHolder *holder)
 
 pid_t mime_instance_launch(const MimePaths *paths, int lock_fd)
 {
+    char exe[MIME_PATH_MAX];
+    int n = snprintf(exe, sizeof(exe), "%s/mime", paths->exe_dir);
+    if (n < 0 || (size_t)n >= sizeof(exe)) {
+        mime_error("executable path too long");
+        return -1;
+    }
+
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
         mime_error("cannot create the launch socket: %s", strerror(errno));
@@ -87,8 +94,6 @@ pid_t mime_instance_launch(const MimePaths *paths, int lock_fd)
     close(pair[1]);
     fcntl(pair[0], F_SETFD, FD_CLOEXEC);
 
-    char exe[MIME_PATH_MAX];
-    snprintf(exe, sizeof(exe), "%s/mime", paths->exe_dir);
     /* the log of the last run stays beside the new one. */
     char previous[MIME_PATH_MAX];
     snprintf(previous, sizeof(previous), "%s.1", paths->logfile);

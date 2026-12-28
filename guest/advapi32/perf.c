@@ -54,6 +54,9 @@ typedef struct PERF_INSTANCE {
     volatile ULONGLONG Values[PERF_MAX_COUNTERS];
     struct PERF_INSTANCE *Next;
     WCHAR Name[128];
+#ifdef __i386__
+    HANDLE Provider;
+#endif
 } PERF_INSTANCE;
 
 static SRWLOCK g_perf_lock = SRWLOCK_INIT;
@@ -85,6 +88,14 @@ ADVAPI ULONG WINAPI PerfStartProviderEx(PGUID id, PVOID context, HANDLE *handle)
     return ERROR_SUCCESS;
 }
 
+#ifdef __i386__
+/* The local provider has no consumer to issue control callbacks. */
+ADVAPI ULONG WINAPI PerfStartProvider(PGUID id, PVOID callback, HANDLE *handle)
+{
+    return PerfStartProviderEx(id, nullptr, handle);
+}
+#endif
+
 ADVAPI ULONG WINAPI PerfStopProvider(HANDLE handle)
 {
     AcquireSRWLockExclusive(&g_perf_lock);
@@ -92,8 +103,15 @@ ADVAPI ULONG WINAPI PerfStopProvider(HANDLE handle)
     while (*link && *link != handle)
         link = &(*link)->Next;
     PERF_PROVIDER *provider = *link;
-    if (provider)
+    if (provider) {
         *link = provider->Next;
+#ifdef __i386__
+        /* A later provider may reuse this handle. */
+        for (PERF_INSTANCE *instance = g_perf_instances; instance; instance = instance->Next)
+            if (instance->Provider == handle)
+                instance->Provider = nullptr;
+#endif
+    }
     ReleaseSRWLockExclusive(&g_perf_lock);
     if (!provider)
         return ERROR_INVALID_HANDLE;
@@ -168,6 +186,9 @@ ADVAPI PVOID WINAPI PerfCreateInstance(HANDLE handle, const GUID *counter_set, P
     instance->InstanceNameSize = (ULONG)((name_len + 1) * sizeof(WCHAR));
     AcquireSRWLockExclusive(&g_perf_lock);
     PERF_PROVIDER *provider = provider_of(handle);
+#ifdef __i386__
+    instance->Provider = provider;
+#endif
     for (PERF_SET *set = provider ? provider->Sets : nullptr; set; set = set->Next) {
         if (memcmp(&set->Id, counter_set, sizeof(GUID)) != 0)
             continue;
@@ -182,6 +203,33 @@ ADVAPI PVOID WINAPI PerfCreateInstance(HANDLE handle, const GUID *counter_set, P
     SetLastError(ERROR_SUCCESS);
     return instance;
 }
+
+#ifdef __i386__
+ADVAPI PVOID WINAPI PerfQueryInstance(HANDLE handle, const GUID *counter_set, PCWSTR name, ULONG id)
+{
+    if (!counter_set || !name) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    AcquireSRWLockShared(&g_perf_lock);
+    PERF_INSTANCE *found = nullptr;
+    DWORD error = ERROR_INVALID_HANDLE;
+    if (provider_of(handle)) {
+        error = ERROR_NOT_FOUND;
+        for (PERF_INSTANCE *p = g_perf_instances; p; p = p->Next) {
+            if (p->Provider == handle && p->InstanceId == id && !memcmp(&p->CounterSet, counter_set, sizeof(GUID)) &&
+                !wcscmp(p->Name, name)) {
+                found = p;
+                error = ERROR_SUCCESS;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_perf_lock);
+    SetLastError(error);
+    return found;
+}
+#endif
 
 ADVAPI ULONG WINAPI PerfDeleteInstance(HANDLE handle, PVOID instance)
 {

@@ -1979,12 +1979,22 @@ static uint64_t rename_locked(MimeVm *vm, const uint64_t a[8], RenameSync *sync)
     JournalSyncError *error_slot = private_target ? malloc(sizeof(*error_slot)) : nullptr;
     if (private_target && !error_slot)
         return MIME_HC_STATUS_NO_MEMORY;
+    int parent_fd = -1;
+    if (private_target) {
+        parent_fd = open_parent(target);
+        if (parent_fd < 0) {
+            free(error_slot);
+            return errno_status(errno);
+        }
+    }
     mime_fswatch_self(src->host_path, MIME_FSWATCH_MOVE_FROM);
     mime_fswatch_self(target, MIME_FSWATCH_MOVE_TO);
     if (rename(src->host_path, target) != 0) {
         int error = errno;
         mime_fswatch_self(src->host_path, MIME_FSWATCH_UNDO_MOVE);
         mime_fswatch_self(target, MIME_FSWATCH_UNDO_MOVE);
+        if (parent_fd >= 0)
+            close(parent_fd);
         free(error_slot);
         return errno_status(error);
     }
@@ -2027,18 +2037,11 @@ static uint64_t rename_locked(MimeVm *vm, const uint64_t a[8], RenameSync *sync)
     pthread_mutex_unlock(&vm->fs_lock);
     free(old);
 
-    /* Pin the parent while its path is stable. The actual sync can wait
-     * until path readers and other namespace changes can proceed again. */
     if (private_target) {
         error_slot->file = src;
         sync->error = error_slot;
         sync->passport = !strcasecmp(leaf, "passport.wrap");
-        sync->parent_fd = open_parent(target);
-        if (sync->parent_fd < 0) {
-            free(error_slot);
-            sync->error = nullptr;
-            return errno_status(errno);
-        }
+        sync->parent_fd = parent_fd;
     }
     return MIME_HC_STATUS_OK;
 }

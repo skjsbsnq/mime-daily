@@ -80,22 +80,29 @@ bool mime_paths_init(MimePaths *paths)
     lock_path(paths->lockfile, sizeof(paths->lockfile));
     snprintf(paths->logfile, sizeof(paths->logfile), "%s/vmm.log", paths->state);
 
-    char exe[MIME_PATH_MAX];
-    char resolved[MIME_PATH_MAX];
 #ifdef __APPLE__
+    char exe[MIME_PATH_MAX];
     uint32_t exe_size = sizeof(exe);
-    bool found = _NSGetExecutablePath(exe, &exe_size) == 0;
+    if (_NSGetExecutablePath(exe, &exe_size) != 0) {
+        mime_error("executable path too long");
+        return false;
+    }
 #else
-    mime_strlcpy(exe, "/proc/self/exe", sizeof(exe));
-    bool found = true;
+    const char *exe = "/proc/self/exe";
 #endif
-    if (found && realpath(exe, resolved)) {
-        char *slash = strrchr(resolved, '/');
-        if (slash)
-            *slash = 0;
-        mime_strlcpy(paths->exe_dir, resolved, sizeof(paths->exe_dir));
-    } else {
-        mime_strlcpy(paths->exe_dir, ".", sizeof(paths->exe_dir));
+    char *resolved = realpath(exe, nullptr);
+    if (!resolved) {
+        mime_error("cannot resolve executable path: %s", strerror(errno));
+        return false;
+    }
+    char *slash = strrchr(resolved, '/');
+    if (slash)
+        *slash = 0;
+    size_t dir_len = mime_strlcpy(paths->exe_dir, resolved, sizeof(paths->exe_dir));
+    free(resolved);
+    if (dir_len >= sizeof(paths->exe_dir)) {
+        mime_error("executable directory too long");
+        return false;
     }
 
     if (strlen(paths->socket) >= 100) {

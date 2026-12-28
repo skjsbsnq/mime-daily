@@ -66,6 +66,7 @@ EXPORTS
     ClosePackageInfo@4
     ClosePrivateNamespace@8
     ClosePseudoConsole@4
+    CveEventWrite@8
     CloseThreadpool@4
     CloseThreadpoolCleanupGroup@4
     CloseThreadpoolCleanupGroupMembers@12
@@ -203,6 +204,7 @@ EXPORTS
     EnumCalendarInfoExEx@24
     EnumCalendarInfoExW@16
     EnumCalendarInfoW@16
+    EnumDynamicTimeZoneInformation@8
     EnumDateFormatsA@12
     EnumDateFormatsExA@12
     EnumDateFormatsExEx@16
@@ -999,6 +1001,8 @@ EXPORTS
     QueryInterruptTimePrecise@4
     QueryMemoryResourceNotification@8
     QueryPerformanceCounter@4
+    PerfQueryInstance@16
+    PerfStartProvider@12
     QueryPerformanceFrequency@4
     QueryProcessCycleTime@8
     QueryThreadCycleTime@8

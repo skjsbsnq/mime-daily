@@ -829,8 +829,8 @@ EXPORTS
     PerfQueryCounterData=_PerfQueryCounterData@16
     PerfQueryCounterInfo=_PerfQueryCounterInfo@16
     PerfQueryCounterSetRegistrationInfo=_PerfQueryCounterSetRegistrationInfo@28
-    PerfQueryInstance=kernelbase.PerfQueryInstance
-    PerfStartProvider=kernelbase.PerfStartProvider
+    PerfQueryInstance=_PerfQueryInstance@16
+    PerfStartProvider=_PerfStartProvider@12
     ProcessIdleTasksW=_ProcessIdleTasksW@16
     QueryRecoveryAgentsOnEncryptedFile=_QueryRecoveryAgentsOnEncryptedFile@8
     QueryUsersOnEncryptedFile=_QueryUsersOnEncryptedFile@8
