@@ -376,6 +376,8 @@ static void KiPhase1Initialization(PVOID context)
     NTSTATUS worker_status = ExpInitializeWorkQueues();
     if (!NT_SUCCESS(worker_status))
         KeBugCheckEx(0x32, worker_status, 0, 0, 0);
+    extern void ObpStartDeferredDeletes(void);
+    ObpStartDeferredDeletes();
     MiInitializeLoadedModules();
     IoInitialize();
     ExInitializeAlpc();

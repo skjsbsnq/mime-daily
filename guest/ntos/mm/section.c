@@ -2228,6 +2228,22 @@ static NTSTATUS unmap_view(PEPROCESS process, PVOID base, ULONG flags, ULONG64 v
     return status;
 }
 
+/* ALPC must be able to undo a failed copy even after the caller has
+ * unmapped the range and reused the same address for another view. */
+NTSTATUS MiMapAlpcView(PSECTION section, PVOID *base, SIZE_T *length, ULONG64 *id)
+{
+    PEPROCESS process = PsCurrentProcess();
+    NTSTATUS status = map_view(section, process, base, 0, length, PAGE_READWRITE, 0, 0, nullptr, 0, FALSE, id);
+    if (NT_SUCCESS(status) && (section->Flags & SEC_IMAGE) && PspImageNotifyRegistered())
+        PspNotifyImage(&section->FileName, process, *base, *length, section->File);
+    return status;
+}
+
+NTSTATUS MiUnmapAlpcView(PVOID base, ULONG64 id)
+{
+    return unmap_view(PsCurrentProcess(), base, 0, id);
+}
+
 NTSTATUS MiUnmapViewOfSectionEx(PEPROCESS process, PVOID base, ULONG flags)
 {
     return unmap_view(process, base, flags, 0);

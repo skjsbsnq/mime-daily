@@ -86,11 +86,15 @@ static KSEMAPHORE g_check_count;
 PVOID ExWorkerFactoryPacketQueued(PVOID object)
 {
     WORKER_FACTORY *factory = object;
-    if (!factory->BindingCount || factory->Waiting || factory->Shutdown ||
-        __atomic_exchange_n(&factory->CheckQueued, 1, __ATOMIC_ACQ_REL))
-        return nullptr;
-    ObReferenceObject(factory);
-    return factory;
+    /* The port already contains the new packet. Serialize the waiter
+     * observation with retirement, which reads depth without the port lock. */
+    ULONG64 state = KiAcquireRawLock(&factory->Lock);
+    BOOLEAN check = factory->BindingCount && !factory->Waiting && !factory->Shutdown &&
+                    !__atomic_exchange_n(&factory->CheckQueued, 1, __ATOMIC_ACQ_REL);
+    if (check)
+        ObReferenceObject(factory);
+    KiReleaseRawLock(&factory->Lock, state);
+    return check ? factory : nullptr;
 }
 
 void ExWorkerFactoryCheck(PVOID object)
@@ -543,13 +547,18 @@ NTSTATUS NTAPI NtWaitForWorkViaWorkerFactory(HANDLE handle, PVOID packets, ULONG
         state = KiAcquireRawLock(&factory->Lock);
         if (worker)
             factory->Waiting--;
-        BOOLEAN leave = status == STATUS_TIMEOUT && worker && thread->WorkerReady &&
+        BOOLEAN queued = worker && !factory->Shutdown && IopCompletionDepth(factory->Port) > 0;
+        BOOLEAN leave = status == STATUS_TIMEOUT && worker && thread->WorkerReady && !queued &&
                         factory->Total > factory->ThreadMinimum;
+        BOOLEAN check = queued && !factory->Waiting;
         if (leave)
             factory->Total--;
         KiReleaseRawLock(&factory->Lock, state);
-        if (status != STATUS_TIMEOUT || leave)
-            break;
+        if (status == STATUS_TIMEOUT && !leave)
+            continue;
+        if (check)
+            balance(factory);
+        break;
     }
     if (got) {
         status = KiCopyToUser(packets, taken, got * sizeof(*taken));

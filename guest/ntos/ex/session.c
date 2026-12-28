@@ -232,12 +232,17 @@ static void handle_shutdown(const MimeCtrlShutdown *request, ULONG size)
     if (flags & MIME_SHUTDOWN_FORCE) {
         NTSTATUS status = PsShutdownSystem(ShutdownPowerOff, TRUE);
         KiLogPrintf("forced shutdown request: %08x", status);
+        if (!NT_SUCCESS(status) && status != STATUS_SHUTDOWN_IN_PROGRESS)
+            HalHypercallUnlocked(MIME_HC_BOOT_DRIVER, 4, (ULONG)status, 0, 0, 0, 0, nullptr);
         return;
     }
     NTSTATUS status = MimeShutdownStart(EWX_SHUTDOWN | EWX_POWEROFF | EWX_FORCEIFHUNG, MX_SHUTDOWN_REASON_HOST, 0,
                                         MX_SHUTDOWN_RETRY_FORCED, timeout, FALSE, FALSE);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
         KiLogPrintf("shutdown request: %08x", status);
+        if (status != STATUS_SHUTDOWN_IN_PROGRESS)
+            HalHypercallUnlocked(MIME_HC_BOOT_DRIVER, 4, (ULONG)status, 0, 0, 0, 0, nullptr);
+    }
 }
 
 /*

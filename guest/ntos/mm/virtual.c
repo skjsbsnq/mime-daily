@@ -10,6 +10,7 @@
  * replaces it, and can turn back into one.
  */
 #include "../ntos.h"
+#include <mime/wow32.h>
 
 #define MM_LOWEST_USER_ADDRESS 0x10000ull
 #define MM_HIGHEST_USER_ADDRESS 0x7FFFFFFEFFFFull
@@ -731,11 +732,18 @@ NTSTATUS MmCreateAddressSpace(PMMADDRESS_SPACE as)
     as->Root = HalPhysmap(as->RootPhys);
     MiInitializeProcessRoot(as->Root);
     PMMVAD vad = vad_create(MIME_USER_KUSER_SHARED, MIME_USER_KUSER_SHARED + PAGE_SIZE, MiVadShared, PAGE_READONLY, 0);
-    if (!vad || !NT_SUCCESS(MiInsertVad(as, vad)))
+    if (!vad || !NT_SUCCESS(MiInsertVad(as, vad))) {
+        if (vad)
+            vad_destroy(vad);
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (g_kuser_page)
-        MiMapPage(as->Root, MIME_USER_KUSER_SHARED, g_kuser_page,
-                  MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED);
+    }
+    if (g_kuser_page && !MiMapPage(as->Root, MIME_USER_KUSER_SHARED, g_kuser_page,
+                                   MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED)) {
+        /* Process teardown owns the root and any intermediate tables. */
+        MiRemoveVad(as, vad);
+        vad_destroy(vad);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1747,55 +1755,102 @@ SIZE_T MmCopyToProcessFast(PEPROCESS process, PVOID dst, const void *src, SIZE_T
     return done;
 }
 
-/*
- * touching a guard page raises STATUS_GUARD_PAGE_VIOLATION, or STATUS_STACK_OVERFLOW for the thread's own
- * last stack guard. the guard is removed, so the access runs again if the exception is handled.
- */
-/* a guard of the thread's own stack above its last one: the stack grows instead of faulting, see MiGrowUserStack. */
-static BOOLEAN stack_growth_guard(ULONG_PTR page)
-{
-    PETHREAD thread = PsCurrentThread();
-    ULONG_PTR top = (ULONG_PTR)thread->UserStackAllocation + thread->UserStackSize;
-    return thread->UserStackGuard && page > thread->UserStackGuard && page < top &&
-           thread->Tcb.ApcStateProcess == thread->Tcb.Process;
-}
+/* Read the active TEB outside the address space lock. A fiber may use a
+ * different reservation from the one allocated at thread creation. */
+typedef struct ACTIVE_STACK {
+    ULONG_PTR Bottom, Top, Limit;
+    ULONG Guarantee;
+    BOOLEAN Wow;
+} ACTIVE_STACK;
 
-static void guard_fault(ULONG_PTR page)
+static BOOLEAN match_active_stack(PKTHREAD t, BOOLEAN wow, ULONG_PTR page, ULONG_PTR start, ULONG_PTR end,
+                                  ACTIVE_STACK *stack)
 {
-    PETHREAD thread = PsCurrentThread();
-    BOOLEAN own = page == thread->UserStackGuard && thread->Tcb.ApcStateProcess == thread->Tcb.Process;
-    thread->Tcb.FaultStatus = own ? STATUS_STACK_OVERFLOW : STATUS_GUARD_PAGE_VIOLATION;
-}
-
-/*
- * like MiCheckForUserStackOverflow: the guard page the thread touched is now plain committed memory, the three pages
- * below it are the guard down to the last guard, and the stack limit of the teb follows. the access
- * runs again without an exception.
- */
-static void grow_user_stack(ULONG_PTR page)
-{
-    PETHREAD thread = PsCurrentThread();
-    PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
-    ULONG_PTR next = page - MI_STACK_GUARD_SIZE;
-    if (next <= thread->UserStackGuard)
-        next = thread->UserStackGuard + PAGE_SIZE;
-    if (next < page) {
-        PVOID at = (PVOID)next;
-        SIZE_T size = page - next;
-        MiAllocateVirtual(process, &at, &size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
-    }
-    PUCHAR teb = (PUCHAR)thread->Tcb.Teb;
-    if (PspIsWow64Process(process)) {
-        ULONG limit = (ULONG)page;
-        KiCopyToUser(teb + MIME_TEB_SIZE + 8, &limit, sizeof(limit));
+    if (wow) {
+        PUCHAR teb32 = t->Teb32;
+        ULONG bounds[2], bottom;
+        /* GuaranteedStackBytes in the 32-bit TEB. */
+        if (!teb32 || !NT_SUCCESS(KiCopyFromUser(bounds, teb32 + MIME_TEB32_STACK_BASE, sizeof(bounds))) ||
+            !NT_SUCCESS(KiCopyFromUser(&bottom, teb32 + MIME_TEB32_DEALLOCATION_STACK, sizeof(bottom))) ||
+            !NT_SUCCESS(KiCopyFromUser(&stack->Guarantee, teb32 + 0xF78, sizeof(ULONG))))
+            return FALSE;
+        stack->Top = bounds[0];
+        stack->Limit = bounds[1];
+        stack->Bottom = bottom;
     } else {
-        PVOID limit = (PVOID)page;
-        KiCopyToUser(&((PTEB)teb)->NtTib.StackLimit, &limit, sizeof(limit));
+        PTEB teb = t->Teb;
+        if (!teb || !NT_SUCCESS(KiCopyFromUser(&stack->Top, &teb->NtTib.StackBase, sizeof(ULONG_PTR))) ||
+            !NT_SUCCESS(KiCopyFromUser(&stack->Limit, &teb->NtTib.StackLimit, sizeof(ULONG_PTR))) ||
+            !NT_SUCCESS(KiCopyFromUser(&stack->Bottom, &teb->DeallocationStack, sizeof(ULONG_PTR))) ||
+            !NT_SUCCESS(KiCopyFromUser(&stack->Guarantee, &teb->GuaranteedStackBytes, sizeof(ULONG))))
+            return FALSE;
     }
+    stack->Wow = wow;
+    if (!stack->Bottom)
+        stack->Bottom = start;
+    return stack->Bottom >= start && !(stack->Bottom & (PAGE_SIZE - 1)) && stack->Bottom < page &&
+           page < stack->Limit && stack->Limit <= stack->Top && stack->Top <= end;
+}
+
+static NTSTATUS handle_guard_fault(ULONG_PTR page, ULONG_PTR start, ULONG_PTR end)
+{
+    PKTHREAD t = KiCurrentThread();
+    PEPROCESS process = (PEPROCESS)t->Process;
+    ACTIVE_STACK stack;
+    if (t->ApcStateProcess != t->Process || !end ||
+        (!match_active_stack(t, TRUE, page, start, end, &stack) &&
+         !match_active_stack(t, FALSE, page, start, end, &stack)))
+        return STATUS_GUARD_PAGE_VIOLATION;
+
+    SIZE_T minimum = stack.Wow || process->Machine == IMAGE_FILE_MACHINE_I386 ? 2 * PAGE_SIZE : MI_STACK_GUARD_SIZE;
+    SIZE_T guard = ROUND_TO_PAGES((SIZE_T)stack.Guarantee) + PAGE_SIZE;
+    if (guard < minimum)
+        guard = minimum;
+    if (stack.Limit - page > guard)
+        return STATUS_GUARD_PAGE_VIOLATION;
+    BOOLEAN overflow = page - stack.Bottom <= guard;
+    ULONG_PTR limit = page;
+    if (!overflow) {
+        PVOID at = (PVOID)(page - guard);
+        SIZE_T size = guard;
+        NTSTATUS status = MiAllocateVirtual(process, &at, &size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+        if (!NT_SUCCESS(status)) {
+            /* Try a smaller writable range for the exception dispatcher. */
+            overflow = TRUE;
+            limit = page - (guard - PAGE_SIZE);
+        }
+    } else {
+        limit = stack.Bottom + PAGE_SIZE;
+    }
+    if (overflow) {
+        PVOID at = (PVOID)limit;
+        SIZE_T size = stack.Limit - limit;
+        NTSTATUS status = MiAllocateVirtual(process, &at, &size, MEM_COMMIT, PAGE_READWRITE);
+        if (!NT_SUCCESS(status))
+            return status;
+    } else if (stack.Limit - page > PAGE_SIZE) {
+        /* A probe can land below the top guard. Retire the skipped guards. */
+        PVOID at = (PVOID)page;
+        SIZE_T size = stack.Limit - page;
+        NTSTATUS status = MiAllocateVirtual(process, &at, &size, MEM_COMMIT, PAGE_READWRITE);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    NTSTATUS status;
+    if (stack.Wow) {
+        ULONG narrow = (ULONG)limit;
+        status = KiCopyToUser((PUCHAR)t->Teb32 + MIME_TEB32_STACK_LIMIT, &narrow, sizeof(narrow));
+    } else {
+        status = KiCopyToUser(&((PTEB)t->Teb)->NtTib.StackLimit, &limit, sizeof(limit));
+    }
+    if (!NT_SUCCESS(status))
+        return status;
+    return overflow ? STATUS_STACK_OVERFLOW : STATUS_SUCCESS;
 }
 
 static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCESSOR_MODE mode)
 {
+    KiCurrentThread()->FaultStatus = 0;
     if (va > MM_HIGHEST_USER_ADDRESS)
         return FALSE;
     PEPROCESS process = (PEPROCESS)KiCurrentThread()->ApcStateProcess;
@@ -1807,9 +1862,9 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
     if (MmFastFault(va, write, execute))
         return TRUE;
     MmFaultStats[KeGetCurrentPrcb()->Number].Slow++;
-    KiCurrentThread()->FaultStatus = 0;
     MiLockAddressSpace(as);
-    BOOLEAN handled = FALSE, grow = FALSE;
+    BOOLEAN handled = FALSE, guard = FALSE;
+    ULONG_PTR guard_start = 0, guard_end = 0;
     as->PageFaults++;
     PMMVAD vad = MiFindVad(as, page);
     ULONG64 *pte = vad && !(vad->Flags & MM_VAD_PLACEHOLDER) ? MiWalk(as->Root, page, FALSE, 3) : nullptr;
@@ -1825,13 +1880,7 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
                 handled = demand_zero(as, vad, page, pte, v, write);
             } else if (protect & PAGE_GUARD) {
                 *pte = sw_pte(protect & ~PAGE_GUARD) | (v & MM_SWPTE_SECTION);
-                if (stack_growth_guard(page)) {
-                    grow = TRUE;
-                    handled = TRUE;
-                } else {
-                    guard_fault(page);
-                    handled = FALSE;
-                }
+                guard = TRUE;
             }
         } else if ((v & MM_PTE_VALID) && write && (v & MM_PTE_SW_COW)) {
             ULONG64 pa = MmAllocatePageNoZero();
@@ -1864,22 +1913,23 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
         } else if ((v & MM_PTE_VALID) && mode == UserMode && !MI_PTE_IS_USER(v) && MI_PTE_IS_GUARD(v)) {
             /* like Windows, the first touch of a guard page faults and removes the guard. */
             MiWritePte(as->Root, page, MI_PTE_CLEAR_GUARD(v), as->Asid);
-            if (stack_growth_guard(page)) {
-                grow = TRUE;
-                handled = TRUE;
-            } else {
-                guard_fault(page);
-                handled = FALSE;
-            }
+            guard = TRUE;
         } else if ((v & MM_PTE_VALID) && (mode == KernelMode || MI_PTE_IS_USER(v)) &&
                    (!write || !MI_PTE_IS_RO(v)) && (!execute || MI_PTE_USER_EXEC(v))) {
             /* another thread fixed the page first. */
             handled = TRUE;
         }
     }
+    if (guard && vad->Type == MiVadPrivate) {
+        guard_start = vad->StartVa;
+        guard_end = vad->EndVa;
+    }
     MiUnlockAddressSpace(as);
-    if (grow)
-        grow_user_stack(page);
+    if (guard) {
+        NTSTATUS status = handle_guard_fault(page, guard_start, guard_end);
+        KiCurrentThread()->FaultStatus = status;
+        return status == STATUS_SUCCESS;
+    }
     return handled;
 }
 
@@ -1896,7 +1946,7 @@ BOOLEAN MmAccessFault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCESSOR_M
     for (ULONG tries = 0;; tries++) {
         if (access_fault(va, write, execute, mode))
             return TRUE;
-        if (mode != UserMode || MmGetAllocationFailures() == failures)
+        if (mode != UserMode || KiCurrentThread()->FaultStatus || MmGetAllocationFailures() == failures)
             return FALSE;
         if (tries == FAULT_MEMORY_TRIES) {
             KiCurrentThread()->FaultStatus = STATUS_NO_MEMORY;
@@ -2587,11 +2637,11 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base, MEMORY_IN
         } else {
             SIZE_T need = sizeof(UNICODE_STRING) + section->FileName.Length + sizeof(WCHAR);
             if (returned)
-                KiCopyToUser(returned, &need, sizeof(need));
-            if (length < need) {
+                status = KiCopyToUser(returned, &need, sizeof(need));
+            if (NT_SUCCESS(status) && length < need)
                 status = STATUS_BUFFER_OVERFLOW;
-            } else {
-                UNICODE_STRING us;
+            if (NT_SUCCESS(status)) {
+                UNICODE_STRING us = {};
                 us.Length = section->FileName.Length;
                 us.MaximumLength = (USHORT)(us.Length + sizeof(WCHAR));
                 us.Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
@@ -2660,7 +2710,12 @@ static NTSTATUS map_code_log(PMMADDRESS_SPACE as)
         MmFreePage(pa);
         return NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
     }
-    MiMapPage(as->Root, va, pa, MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED);
+    if (!MiMapPage(as->Root, va, pa, MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED)) {
+        MiRemoveVad(as, vad);
+        vad_destroy(vad);
+        MmFreePage(pa);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     as->CodeLogPage = pa;
     as->CodeLogVa = va;
     as->CodeLog = HalPhysmap(pa);

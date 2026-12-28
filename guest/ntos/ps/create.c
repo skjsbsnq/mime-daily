@@ -738,14 +738,14 @@ static NTSTATUS capture_handles(const PS_ATTRIBUTE *attribute, PHANDLE *list, UL
     return STATUS_SUCCESS;
 }
 
-/* sorted by the handle's low word, the order inheritance expects. */
+/* Compare complete values before checking the inheritance snapshot. */
 static void sort_handles(PHANDLE list, ULONG count)
 {
     for (ULONG gap = count / 2; gap; gap /= 2) {
         for (ULONG i = gap; i < count; i++) {
             HANDLE value = list[i];
             ULONG j = i;
-            for (; j >= gap && (ULONG)(ULONG_PTR)list[j - gap] > (ULONG)(ULONG_PTR)value; j -= gap)
+            for (; j >= gap && (ULONG_PTR)list[j - gap] > (ULONG_PTR)value; j -= gap)
                 list[j] = list[j - gap];
             list[j] = value;
         }
@@ -894,9 +894,14 @@ static NTSTATUS capture_attributes(const PS_ATTRIBUTE_LIST *user, PSP_ATTRIBUTES
     }
     if (NT_SUCCESS(status) && a->HasHandleList) {
         sort_handles(a->HandleList, a->HandleCount);
-        /* a negative handle, pseudo handles included, is not a handle of the creator. */
-        if ((LONG)(ULONG_PTR)a->HandleList[0] < 0)
-            status = STATUS_INVALID_PARAMETER;
+        for (ULONG i = 0; i < a->HandleCount; i++) {
+            ULONG_PTR value = (ULONG_PTR)a->HandleList[i];
+            if (!value || value > 0x7FFFFFFFu || (value & 3) ||
+                (i && value <= (ULONG_PTR)a->HandleList[i - 1])) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+        }
     }
     return status;
 }

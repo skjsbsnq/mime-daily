@@ -330,8 +330,7 @@ void PspInitializeJobs(void)
 
 /*
  * a process already in a job may only go into a job below its own, or into an empty job that then becomes a child of
- * its own. anything else, the same job included, is STATUS_ACCESS_DENIED. every job the process newly enters counts
- * it, so a job at its process limit refuses it.
+ * its own. Membership in the requested job or a descendant already satisfies the request.
  */
 static NTSTATUS join(EJOB *job, PEPROCESS process)
 {
@@ -343,52 +342,56 @@ static NTSTATUS join(EJOB *job, PEPROCESS process)
     KIRQL irql;
     KeAcquireSpinLock(&g_lock, &irql);
     EJOB *old = process->Job;
-    if (old == job) {
-        status = STATUS_ACCESS_DENIED;
-    } else {
-        ULONG all = chain_of(job, chain);
-        if (old) {
-            ULONG at = 0;
-            while (at < all && chain[at] != old)
-                at++;
-            if (at < all) {
-                entered = at;
-            } else if (!job->Parent && !job->Active && IsListEmpty(&job->Children) && all == 1) {
-                /* the job becomes a child of the process's job. */
-                entered = 1;
-                adopted = TRUE;
-            } else {
-                status = STATUS_ACCESS_DENIED;
-            }
+    ULONG depth = 0;
+    for (EJOB *member = old; member; member = member->Parent) {
+        if (member == job) {
+            KeReleaseSpinLock(&g_lock, irql);
+            return STATUS_SUCCESS;
+        }
+        depth++;
+    }
+    ULONG all = chain_of(job, chain);
+    if (old) {
+        ULONG at = 0;
+        while (at < all && chain[at] != old)
+            at++;
+        if (at < all) {
+            entered = at;
+        } else if (depth < JOB_CHAIN_MAX && !job->Parent && !job->Active && IsListEmpty(&job->Children)) {
+            /* All accounting walks must still reach the root after adoption. */
+            entered = 1;
+            adopted = TRUE;
         } else {
-            entered = all;
+            status = STATUS_ACCESS_DENIED;
         }
-        for (ULONG i = 0; NT_SUCCESS(status) && i < entered; i++) {
-            if ((chain[i]->Limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) &&
-                chain[i]->Active >= chain[i]->Limits.BasicLimitInformation.ActiveProcessLimit) {
-                status = STATUS_QUOTA_EXCEEDED;
-                refused = chain[i];
-            }
+    } else {
+        entered = all;
+    }
+    for (ULONG i = 0; NT_SUCCESS(status) && i < entered; i++) {
+        if ((chain[i]->Limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) &&
+            chain[i]->Active >= chain[i]->Limits.BasicLimitInformation.ActiveProcessLimit) {
+            status = STATUS_QUOTA_EXCEEDED;
+            refused = chain[i];
         }
-        if (NT_SUCCESS(status)) {
-            if (adopted) {
-                ObReferenceObject(old);
-                job->Parent = old;
-                InsertTailList(&old->Children, &job->Siblings);
-            }
-            for (ULONG i = 0; i < entered; i++) {
-                chain[i]->Active++;
-                chain[i]->Total++;
-                chain[i]->CommitPages += (LONG64)process->AddressSpace.CommitCharge;
-                if (chain[i]->CommitPages > chain[i]->PeakCommitPages)
-                    chain[i]->PeakCommitPages = chain[i]->CommitPages;
-            }
-            ObReferenceObject(job);
-            if (old)
-                RemoveEntryList(&process->JobLinks);
-            InsertTailList(&job->Processes, &process->JobLinks);
-            process->Job = job;
+    }
+    if (NT_SUCCESS(status)) {
+        if (adopted) {
+            ObReferenceObject(old);
+            job->Parent = old;
+            InsertTailList(&old->Children, &job->Siblings);
         }
+        for (ULONG i = 0; i < entered; i++) {
+            chain[i]->Active++;
+            chain[i]->Total++;
+            chain[i]->CommitPages += (LONG64)process->AddressSpace.CommitCharge;
+            if (chain[i]->CommitPages > chain[i]->PeakCommitPages)
+                chain[i]->PeakCommitPages = chain[i]->CommitPages;
+        }
+        ObReferenceObject(job);
+        if (old)
+            RemoveEntryList(&process->JobLinks);
+        InsertTailList(&job->Processes, &process->JobLinks);
+        process->Job = job;
     }
     KeReleaseSpinLock(&g_lock, irql);
     if (refused)

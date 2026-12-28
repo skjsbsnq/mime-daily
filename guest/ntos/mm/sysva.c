@@ -185,11 +185,13 @@ PVOID MmAllocateKernelStack(SIZE_T size, SIZE_T reserve, PVOID *limit, PVOID *to
     SIZE_T first = total - pages + 1;
     for (SIZE_T i = first; i <= total; i++) {
         ULONG64 pa = MmAllocatePage();
-        if (!pa) {
-            unmap_kernel_stack_pages(va, va + first * PAGE_SIZE, total * PAGE_SIZE);
+        if (!pa || !MiMapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, pa, MM_KERNEL_RW)) {
+            if (pa)
+                MmFreePage(pa);
+            MiUnmapSystemPages(va + first * PAGE_SIZE, i - first, TRUE);
+            MmFreeSystemVa(va, total + 1);
             return nullptr;
         }
-        MiMapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, pa, MM_KERNEL_RW);
     }
     if (limit)
         *limit = va + first * PAGE_SIZE;
@@ -209,12 +211,12 @@ BOOLEAN MmGrowKernelStack(PKTHREAD thread, SIZE_T bytes)
         return FALSE;
     for (SIZE_T i = 1; i <= pages; i++) {
         ULONG64 pa = MmAllocatePage();
-        if (!pa) {
-            for (SIZE_T j = 1; j < i; j++)
-                MmFreePage(MiUnmapPage(MiKernelRoot(), (ULONG_PTR)limit - j * PAGE_SIZE, 0) & MM_PTE_ADDR_MASK);
+        if (!pa || !MiMapPage(MiKernelRoot(), (ULONG_PTR)limit - i * PAGE_SIZE, pa, MM_KERNEL_RW)) {
+            if (pa)
+                MmFreePage(pa);
+            MiUnmapSystemPages(limit - (i - 1) * PAGE_SIZE, i - 1, TRUE);
             return FALSE;
         }
-        MiMapPage(MiKernelRoot(), (ULONG_PTR)limit - i * PAGE_SIZE, pa, MM_KERNEL_RW);
     }
     thread->StackLimit = limit - pages * PAGE_SIZE;
     return TRUE;

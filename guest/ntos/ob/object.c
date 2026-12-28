@@ -216,9 +216,60 @@ BOOLEAN ObDereferenceObjectFast(PVOID object)
     return FALSE;
 }
 
+/* One owner drains all last releases, including those made by a delete
+ * procedure. With no references left HandleCount is available as a link. */
+static OBJECT_HEADER *g_deferred;
+static BOOLEAN g_delete_ready, g_delete_queued;
+
+static void NTAPI drain_deferred(PVOID parameter)
+{
+    for (;;) {
+        ULONG64 state = KiAcquireDispatcherLock();
+        OBJECT_HEADER *h = g_deferred;
+        if (h)
+            g_deferred = (OBJECT_HEADER *)h->HandleCount;
+        else
+            g_delete_queued = FALSE;
+        KiReleaseDispatcherLock(state);
+        if (!h)
+            return;
+        h->HandleCount = 0;
+        delete_object(h);
+    }
+}
+
+static WORK_QUEUE_ITEM g_delete_work = {.Routine = drain_deferred};
+
+/* The dispatcher lock also serializes the transition to an idle worker. */
+static void schedule_deletes(void)
+{
+    if (g_delete_ready && g_deferred && !g_delete_queued) {
+        g_delete_queued = TRUE;
+        ExQueueWorkItem(&g_delete_work, 0);
+    }
+}
+
+void ObpStartDeferredDeletes(void)
+{
+    ULONG64 state = KiAcquireDispatcherLock();
+    g_delete_ready = TRUE;
+    schedule_deletes();
+    KiReleaseDispatcherLock(state);
+}
+
 void NTAPI ObDereferenceObjectDeferDelete(PVOID object)
 {
-    ObfDereferenceObject(object);
+    OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
+    LONG_PTR count = __atomic_sub_fetch(&h->PointerCount, 1, __ATOMIC_ACQ_REL);
+    if (count < 0)
+        KeBugCheckEx(0x00000018, 0, (ULONG_PTR)object, (ULONG_PTR)count, 0);
+    if (count)
+        return;
+    ULONG64 state = KiAcquireDispatcherLock();
+    h->HandleCount = (LONG_PTR)g_deferred;
+    g_deferred = h;
+    schedule_deletes();
+    KiReleaseDispatcherLock(state);
 }
 
 NTSTATUS NTAPI ObReferenceObjectByPointer(PVOID object, ACCESS_MASK access, POBJECT_TYPE type, KPROCESSOR_MODE mode)

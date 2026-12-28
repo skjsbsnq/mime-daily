@@ -11,8 +11,6 @@
  */
 #define KERNEL_STACK_RESERVE (4 * 1024 * 1024)
 #define MIME_DEFAULT_STACK_RESERVE (1024 * 1024)
-/* stack below the guard page kept for stack overflow handlers, a quarter of a small stack. */
-#define MIME_STACK_OVERFLOW_ZONE (32 * 1024)
 
 static LIST_ENTRY g_dead_threads;
 static KEVENT g_reap_event;
@@ -307,12 +305,27 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
     }
     if (!stack_commit)
         stack_commit = 0x4000;
-    if (stack_commit >= stack_reserve)
-        stack_reserve = (stack_commit + 0xFFFFF) & ~(SIZE_T)0xFFFFF;
-    stack_reserve = (stack_reserve + 0xFFFF) & ~(SIZE_T)0xFFFF;
-
     PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
     KiAttachProcess(&process->Pcb);
+    SIZE_T minimum = 0;
+    if (process->Peb && NT_SUCCESS(KiCopyFromUser(&minimum, &process->Peb->MinimumStackCommit, sizeof(minimum))) &&
+        minimum > stack_commit)
+        stack_commit = minimum;
+
+    SIZE_T guard = wow64 || process->Machine == IMAGE_FILE_MACHINE_I386 ? 2 * PAGE_SIZE : MI_STACK_GUARD_SIZE;
+    /* Allow for rounding, the bottom page and guards before rounding up
+     * the reservation. MiAllocateVirtual checks the process address limit. */
+    if (stack_commit > (SIZE_T)-1 - (PAGE_SIZE - 1) - guard - PAGE_SIZE - 0xFFFFF ||
+        stack_reserve > (SIZE_T)-1 - 0xFFFF) {
+        KiAttachProcess(saved);
+        return STATUS_INVALID_PARAMETER;
+    }
+    stack_commit = ROUND_TO_PAGES(stack_commit);
+    /* Keep a reserved bottom page even when the requested commit fills the stack. */
+    SIZE_T required = stack_commit + guard + PAGE_SIZE;
+    stack_reserve = (stack_reserve + 0xFFFF) & ~(SIZE_T)0xFFFF;
+    if (stack_reserve < required)
+        stack_reserve = (required + 0xFFFFF) & ~(SIZE_T)0xFFFFF;
 
     PVOID stack = nullptr, teb_va = nullptr;
     SIZE_T size = stack_reserve;
@@ -328,13 +341,21 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
     if (NT_SUCCESS(status) && translated)
         status = MiAllocateVirtual(process, &native_stack, &native_size, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
                                    PAGE_READWRITE);
-    if (!NT_SUCCESS(status)) {
-        KiAttachProcess(saved);
-        return status;
+    /* Complete both commitments before exposing a thread to the process. */
+    ULONG_PTR committed = (ULONG_PTR)stack + stack_reserve - stack_commit;
+    if (NT_SUCCESS(status)) {
+        PVOID at = (PVOID)committed;
+        SIZE_T length = stack_commit;
+        status = MiAllocateVirtual(process, &at, &length, MEM_COMMIT, PAGE_READWRITE);
     }
-
+    if (NT_SUCCESS(status)) {
+        PVOID at = (PVOID)(committed - guard);
+        SIZE_T length = guard;
+        status = MiAllocateVirtual(process, &at, &length, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+    }
     PETHREAD thread;
-    status = PspCreateThread(process, FALSE, user_thread_startup, nullptr, &thread);
+    if (NT_SUCCESS(status))
+        status = PspCreateThread(process, FALSE, user_thread_startup, nullptr, &thread);
     if (!NT_SUCCESS(status)) {
         PVOID regions[] = {stack, native_stack, teb_va};
         for (ULONG i = 0; i < RTL_NUMBER_OF(regions); i++) {
@@ -349,40 +370,7 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
     }
     thread->UserStackAllocation = stack;
     thread->UserStackSize = stack_reserve;
-    /*
-     * like RtlCreateUserStack and MiCheckForUserStackOverflow: the commit is at the top with a guard page below it,
-     * and touching the guard commits it and moves the guard one page down, see MiGrowUserStack. the bottom of the
-     * reservation stays committed under a last guard: hitting that one is a stack overflow, and the bytes below are
-     * where the exception is dispatched, as windows keeps a few pages for it. the stack limit is the committed top.
-     */
-    SIZE_T zone = stack_reserve >= 4 * MIME_STACK_OVERFLOW_ZONE ? MIME_STACK_OVERFLOW_ZONE : ROUND_TO_PAGES(stack_reserve / 4);
-    ULONG_PTR stack_top = (ULONG_PTR)stack + stack_reserve, last_guard = (ULONG_PTR)stack + zone;
-    SIZE_T commit = ROUND_TO_PAGES(stack_commit);
-    if (commit > stack_top - last_guard - PAGE_SIZE)
-        commit = stack_top - last_guard - PAGE_SIZE;
-    ULONG_PTR committed = stack_top - commit;
-    struct {
-        ULONG_PTR Start;
-        SIZE_T Size;
-        ULONG Protect;
-    } parts[] = {
-        {committed, commit, PAGE_READWRITE},
-        {(ULONG_PTR)stack, zone, PAGE_READWRITE},
-        {last_guard, PAGE_SIZE, PAGE_READWRITE | PAGE_GUARD},
-        {committed - MI_STACK_GUARD_SIZE, committed - MI_STACK_GUARD_SIZE > last_guard ? MI_STACK_GUARD_SIZE : 0,
-         PAGE_READWRITE | PAGE_GUARD},
-    };
-    for (ULONG i = 0; i < RTL_NUMBER_OF(parts) && NT_SUCCESS(status); i++) {
-        PVOID at = (PVOID)parts[i].Start;
-        SIZE_T part = parts[i].Size;
-        if (part)
-            status = MiAllocateVirtual(process, &at, &part, MEM_COMMIT, parts[i].Protect);
-    }
-    if (!NT_SUCCESS(status)) {
-        KiAttachProcess(saved);
-        return status;
-    }
-    thread->UserStackGuard = last_guard;
+    thread->UserStackGuard = (ULONG_PTR)stack + PAGE_SIZE;
     PVOID stack_limit = (PVOID)committed;
     thread->NativeStackAllocation = native_stack;
     thread->NativeStackSize = native_stack ? native_size : 0;
@@ -526,6 +514,32 @@ static void release_user_memory(PEPROCESS process, PETHREAD thread)
     thread->NativeStackAllocation = nullptr;
 }
 
+/* Detach both queues before invoking any owner. A rundown routine may
+ * release its containing object or cause another APC delivery attempt. */
+static void rundown_apcs(PKTHREAD thread)
+{
+    LIST_ENTRY pending;
+    InitializeListHead(&pending);
+    ULONG64 state = KiAcquireDispatcherLock();
+    thread->Terminating = TRUE;
+    thread->KernelApcPending = thread->UserApcPending = FALSE;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(thread->ApcListHead); i++) {
+        PLIST_ENTRY head = &thread->ApcListHead[i];
+        while (!IsListEmpty(head)) {
+            PKAPC apc = CONTAINING_RECORD(RemoveHeadList(head), KAPC, ApcListEntry);
+            InsertTailList(&pending, &apc->ApcListEntry);
+        }
+    }
+    KiReleaseDispatcherLock(state);
+    while (!IsListEmpty(&pending)) {
+        PKAPC apc = CONTAINING_RECORD(RemoveHeadList(&pending), KAPC, ApcListEntry);
+        PKRUNDOWN_ROUTINE rundown = apc->RundownRoutine;
+        apc->Inserted = FALSE;
+        if (rundown)
+            rundown(apc);
+    }
+}
+
 /* terminates the current thread; the last thread also ends its process. */
 void PspExitThread(NTSTATUS status)
 {
@@ -535,7 +549,7 @@ void PspExitThread(NTSTATUS status)
     KiEnableInterrupts();
 
     thread->ExitStatus = status;
-    thread->Tcb.Terminating = TRUE;
+    rundown_apcs(&thread->Tcb);
     FsLocksCancelThread(thread, nullptr, FALSE);
     IopCancelUserControls(nullptr, nullptr, thread, nullptr, FALSE, TRUE);
     PspNotifyThread(thread, FALSE);
@@ -1222,6 +1236,11 @@ NTSTATUS NTAPI NtWaitForAlertByThreadId(PVOID hint, PLARGE_INTEGER timeout)
     return status == STATUS_WAIT_0 ? STATUS_ALERTED : status;
 }
 
+static void NTAPI user_apc_rundown(PKAPC apc)
+{
+    ExFreePool(apc);
+}
+
 static void NTAPI user_apc_kernel_routine(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *context, PVOID *a1, PVOID *a2)
 {
     /* the apc object is freed once the user mode part is scheduled. */
@@ -1239,7 +1258,7 @@ NTSTATUS NTAPI NtQueueApcThread(HANDLE handle, PPS_APC_ROUTINE routine, PVOID ar
         ObDereferenceObject(thread);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    KeInitializeApc(apc, &thread->Tcb, OriginalApcEnvironment, user_apc_kernel_routine, nullptr,
+    KeInitializeApc(apc, &thread->Tcb, OriginalApcEnvironment, user_apc_kernel_routine, user_apc_rundown,
                     (PKNORMAL_ROUTINE)routine, UserMode, arg1);
     if (!KeInsertQueueApc(apc, arg2, arg3, 0)) {
         ExFreePool(apc);

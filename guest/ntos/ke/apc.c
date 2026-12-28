@@ -29,7 +29,7 @@ BOOLEAN KeInsertQueueApc(PKAPC apc, PVOID arg1, PVOID arg2, KPRIORITY increment)
 {
     PKTHREAD thread = apc->Thread;
     ULONG64 s = KiAcquireDispatcherLock();
-    if (apc->Inserted || thread->State == Terminated) {
+    if (apc->Inserted || thread->Terminating || thread->State == Terminated) {
         KiReleaseDispatcherLock(s);
         return FALSE;
     }
@@ -172,11 +172,26 @@ NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert)
 typedef struct CONTEXT_REQUEST {
     KAPC Apc;
     KEVENT Done;
-    CONTEXT *Context;
+    CONTEXT Context;
+    LONG References;
     ULONG Flags;
     BOOLEAN Set;
     NTSTATUS Status;
 } CONTEXT_REQUEST;
+
+static void release_context_request(CONTEXT_REQUEST *r)
+{
+    if (__atomic_sub_fetch(&r->References, 1, __ATOMIC_ACQ_REL) == 0)
+        ExFreePool(r);
+}
+
+static void NTAPI context_apc_rundown(PKAPC apc)
+{
+    CONTEXT_REQUEST *r = CONTAINING_RECORD(apc, CONTEXT_REQUEST, Apc);
+    r->Status = STATUS_THREAD_IS_TERMINATING;
+    KeSetEvent(&r->Done, 0, FALSE);
+    release_context_request(r);
+}
 
 static void NTAPI context_apc(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *context, PVOID *arg1, PVOID *arg2)
 {
@@ -188,37 +203,53 @@ static void NTAPI context_apc(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *contex
         r->Status = STATUS_SUCCESS;
         BOOLEAN debug = (r->Flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS;
         if (r->Set) {
-            KiContextToTrapFrame(r->Context, frame, r->Flags, UserMode);
+            KiContextToTrapFrame(&r->Context, frame, r->Flags, UserMode);
             if (debug)
-                KiSetThreadDebug(KiCurrentThread(), r->Context);
+                KiSetThreadDebug(KiCurrentThread(), &r->Context);
         } else {
-            KiTrapFrameToContext(frame, r->Context, r->Flags & CONTEXT_ALL);
+            KiTrapFrameToContext(frame, &r->Context, r->Flags & CONTEXT_ALL);
             if (debug)
-                KiGetThreadDebug(KiCurrentThread(), r->Context);
+                KiGetThreadDebug(KiCurrentThread(), &r->Context);
         }
     }
     KeSetEvent(&r->Done, 0, FALSE);
+    release_context_request(r);
 }
 
 static NTSTATUS context_by_apc(PETHREAD thread, CONTEXT *context, ULONG flags, BOOLEAN set)
 {
-    CONTEXT_REQUEST r;
-    KeInitializeEvent(&r.Done, NotificationEvent, FALSE);
-    r.Context = context;
-    r.Flags = flags;
-    r.Set = set;
-    r.Status = STATUS_UNSUCCESSFUL;
-    KeInitializeApc(&r.Apc, &thread->Tcb, OriginalApcEnvironment, context_apc, nullptr, nullptr, KernelMode, nullptr);
-    if (!KeInsertQueueApc(&r.Apc, nullptr, nullptr, 0))
-        return STATUS_UNSUCCESSFUL;
-    PVOID objects[2] = {&r.Done, thread};
-    NTSTATUS status = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr);
-    return status == STATUS_WAIT_0 ? r.Status : STATUS_THREAD_IS_TERMINATING;
+    CONTEXT_REQUEST *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('P', 's', 'C', 'x'));
+    if (!r)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    KeInitializeEvent(&r->Done, NotificationEvent, FALSE);
+    r->References = 2; /* caller and queued APC */
+    r->Flags = flags;
+    r->Set = set;
+    if (set)
+        r->Context = *context;
+    KeInitializeApc(&r->Apc, &thread->Tcb, OriginalApcEnvironment, context_apc, context_apc_rundown,
+                    nullptr, KernelMode, nullptr);
+    if (!KeInsertQueueApc(&r->Apc, nullptr, nullptr, 0)) {
+        ExFreePool(r);
+        return STATUS_THREAD_IS_TERMINATING;
+    }
+    NTSTATUS status = KeWaitForSingleObject(&r->Done, Executive, KernelMode, FALSE, nullptr);
+    if (status == STATUS_WAIT_0) {
+        status = r->Status;
+        if (!set && NT_SUCCESS(status))
+            *context = r->Context;
+    }
+    release_context_request(r);
+    return status;
 }
 
 /* the frame a thread that does not run left its user state in, or none when it runs and must be asked. */
 static PKTRAP_FRAME stopped_frame(PETHREAD thread, NTSTATUS *status)
 {
+    if (thread->Tcb.Terminating) {
+        *status = STATUS_THREAD_IS_TERMINATING;
+        return nullptr;
+    }
     PKTRAP_FRAME frame = thread->Tcb.TrapFrame;
     if (!frame)
         *status = STATUS_UNSUCCESSFUL;
@@ -233,7 +264,7 @@ NTSTATUS NTAPI NtGetContextThread(HANDLE handle, PCONTEXT context)
     if (!NT_SUCCESS(status))
         return status;
     /* like PspGetContext, only the parts the flags ask for are written, the rest of the caller's record stays. */
-    CONTEXT out;
+    CONTEXT out = {};
     status = KiCopyFromUser(&out, context, sizeof(out));
     ULONG flags = out.ContextFlags;
     if (NT_SUCCESS(status))
@@ -386,6 +417,8 @@ NTSTATUS NTAPI KeUserModeCallback(ULONG api, PVOID input, ULONG input_length, PV
     PPSP_SYSTEM_DLL dll = current_system_dll();
     if (!trap || !dll || !dll->KiUserCallbackDispatcher || ((PEPROCESS)thread->Process)->SystemProcess)
         return STATUS_NOT_SUPPORTED;
+    if (thread->Terminating)
+        return STATUS_THREAD_IS_TERMINATING;
     /*
      * every nested callback keeps its kernel frames. windows has no limit of depth, only the stacks end the nesting:
      * the stack gets more mapped room below it, as much as was reserved for it.

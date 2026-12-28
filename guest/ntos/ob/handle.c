@@ -31,21 +31,58 @@ static PHANDLE_TABLE table_for(HANDLE handle, KPROCESSOR_MODE mode, PEPROCESS *o
     return &(*owner)->HandleTable;
 }
 
-static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle);
+/* A callback can close and reopen the same object at the same index. Track
+ * just the slots involved in a duplicate or ALPC copy. Table lock precedes
+ * this list lock. Closing an entry invalidates all observers before reuse. */
+typedef struct SLOT_WATCH {
+    struct SLOT_WATCH *Next;
+    PEPROCESS Owner;
+    ULONG_PTR Index;
+    BOOLEAN Closed;
+} SLOT_WATCH;
+
+static SLOT_WATCH *g_watches;
+static volatile LONG g_watch_lock;
+
+static void watch_slot(SLOT_WATCH *watch, PEPROCESS owner, ULONG_PTR index)
+{
+    if (!watch)
+        return;
+    watch->Owner = owner;
+    watch->Index = index;
+    ULONG64 state = KiAcquireRawLock(&g_watch_lock);
+    watch->Next = g_watches;
+    __atomic_store_n(&g_watches, watch, __ATOMIC_RELEASE);
+    KiReleaseRawLock(&g_watch_lock, state);
+}
+
+static void invalidate_slot(PEPROCESS owner, ULONG_PTR index)
+{
+    if (!__atomic_load_n(&g_watches, __ATOMIC_ACQUIRE))
+        return;
+    ULONG64 state = KiAcquireRawLock(&g_watch_lock);
+    for (SLOT_WATCH *w = g_watches; w; w = w->Next)
+        if (w->Owner == owner && (w->Index == index || index == ~(ULONG_PTR)0))
+            w->Closed = TRUE;
+    KiReleaseRawLock(&g_watch_lock, state);
+}
+
+static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes,
+                              PHANDLE handle, SLOT_WATCH *watch);
 
 /* the object callbacks drivers registered see each handle to a process or a thread, before and after. */
 static NTSTATUS create_handle_seen(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle,
-                                   BOOLEAN duplicate, PEPROCESS source)
+                                   BOOLEAN duplicate, PEPROCESS source, SLOT_WATCH *watch)
 {
     if (!ObpObjectCallbacksPresent(object))
-        return create_handle(process, object, access, attributes, handle);
+        return create_handle(process, object, access, attributes, handle, watch);
     BOOLEAN kernel_handle = process == PsInitialSystemProcess && (attributes & OBJ_KERNEL_HANDLE);
     struct OB_CALLS *calls;
     NTSTATUS status = ObpCallPreCallbacks(object, &access, duplicate, kernel_handle, source, process, &calls);
     if (!NT_SUCCESS(status))
         return status;
     ObReferenceObject(object);
-    status = create_handle(process, object, access, attributes, handle);
+    status = create_handle(process, object, access, attributes, handle, watch);
     ObpCallPostCallbacks(calls, object, access, status, duplicate, kernel_handle);
     ObDereferenceObject(object);
     return status;
@@ -53,16 +90,17 @@ static NTSTATUS create_handle_seen(PEPROCESS process, PVOID object, ACCESS_MASK 
 
 NTSTATUS ObCreateHandle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
 {
-    return create_handle_seen(process, object, access, attributes, handle, FALSE, nullptr);
+    return create_handle_seen(process, object, access, attributes, handle, FALSE, nullptr, nullptr);
 }
 
 NTSTATUS ObpCreateDuplicateHandle(PEPROCESS source, PEPROCESS process, PVOID object, ACCESS_MASK access,
                                   ULONG attributes, PHANDLE handle)
 {
-    return create_handle_seen(process, object, access, attributes, handle, TRUE, source);
+    return create_handle_seen(process, object, access, attributes, handle, TRUE, source, nullptr);
 }
 
-static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
+static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes,
+                              PHANDLE handle, SLOT_WATCH *watch)
 {
     OBJECT_HEADER *header = OBJECT_TO_HEADER(object);
     if (header->Type->Init.ImplyAccess)
@@ -113,6 +151,7 @@ static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK acces
         table->Entries[index].Attributes = attributes & OBJ_INHERIT;
         table->Count++;
         table->FirstFree = index + 1;
+        watch_slot(watch, process, index);
         ObUnlockHandleTable(table, state);
         if (old)
             ExFreePool(old);
@@ -126,70 +165,90 @@ static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK acces
     }
 }
 
-static BOOLEAN handle_listed(const HANDLE *list, ULONG count, ULONG_PTR index)
-{
-    ULONG low = 0, high = count;
-    while (low < high) {
-        ULONG mid = (low + high) / 2;
-        ULONG_PTR at = HANDLE_TO_INDEX(list[mid]);
-        if (at == index)
-            return TRUE;
-        if (at < index)
-            low = mid + 1;
-        else
-            high = mid;
-    }
-    return FALSE;
-}
+static void close_object_handle(PEPROCESS process, PVOID object);
 
-/*
- * like Windows, the parent's inheritable handles land at the same values in the child's empty table. with a
- * list, only the listed handles, sorted, and each must be an inheritable handle of the parent.
- */
+/* Allocate outside the parent lock, then validate and copy a single snapshot.
+ * Publish only into an empty child table. */
 static NTSTATUS inherit_handles(PEPROCESS parent, PEPROCESS child, const HANDLE *list, ULONG list_count)
 {
+    if ((list && !list_count) || (!list && list_count) || list_count > 0x10000)
+        return STATUS_INVALID_PARAMETER;
     PHANDLE_TABLE from = &parent->HandleTable, to = &child->HandleTable;
-    ULONG64 state = ObLockHandleTable(from);
-    for (ULONG i = 0; i < list_count; i++) {
-        ULONG_PTR index = HANDLE_TO_INDEX(list[i]);
-        if (((ULONG_PTR)list[i] & 3) || index >= from->Capacity || !from->Entries[index].Object ||
-            !(from->Entries[index].Attributes & OBJ_INHERIT)) {
-            ObUnlockHandleTable(from, state);
-            return STATUS_INVALID_PARAMETER;
-        }
-    }
-    ULONG end = 0;
-    for (ULONG i = 0; i < from->Capacity; i++)
-        if (from->Entries[i].Object && (from->Entries[i].Attributes & OBJ_INHERIT) &&
-            (!list || handle_listed(list, list_count, i)))
-            end = i + 1;
-    ObUnlockHandleTable(from, state);
-    if (!end)
-        return STATUS_SUCCESS;
     ULONG capacity = to->Capacity;
-    while (capacity < end)
-        capacity *= 2;
-    PHANDLE_TABLE_ENTRY entries = ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity * sizeof(HANDLE_TABLE_ENTRY),
-                                                  KI_TAG('O', 'b', 'H', 't'));
-    if (!entries)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    memset(entries, 0, capacity * sizeof(HANDLE_TABLE_ENTRY));
+    if (!capacity)
+        return STATUS_PROCESS_IS_TERMINATING;
+    PHANDLE_TABLE_ENTRY entries = nullptr;
+    ULONG64 state;
+    for (;;) {
+        state = ObLockHandleTable(from);
+        if (!from->Entries) {
+            ObUnlockHandleTable(from, state);
+            if (entries)
+                ExFreePool(entries);
+            return STATUS_PROCESS_IS_TERMINATING;
+        }
+        ULONG end = 0;
+        if (list) {
+            for (ULONG i = 0; i < list_count; i++) {
+                ULONG_PTR value = (ULONG_PTR)list[i];
+                if (!value || (value & 3) || value / 4 > from->Capacity || value / 4 <= end ||
+                    !from->Entries[value / 4 - 1].Object ||
+                    !(from->Entries[value / 4 - 1].Attributes & OBJ_INHERIT)) {
+                    ObUnlockHandleTable(from, state);
+                    if (entries)
+                        ExFreePool(entries);
+                    return STATUS_INVALID_PARAMETER;
+                }
+                end = (ULONG)(value / 4);
+            }
+        } else {
+            for (ULONG i = from->Capacity; i; i--) {
+                if (from->Entries[i - 1].Object && (from->Entries[i - 1].Attributes & OBJ_INHERIT)) {
+                    end = i;
+                    break;
+                }
+            }
+        }
+        if (!end || (entries && end <= capacity))
+            break;
+        ObUnlockHandleTable(from, state);
+        if (entries)
+            ExFreePool(entries);
+        while (capacity < end)
+            capacity *= 2;
+        entries = ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity * sizeof(*entries), KI_TAG('O', 'b', 'H', 't'));
+        if (!entries)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!entries) {
+        ObUnlockHandleTable(from, state);
+        return STATUS_SUCCESS;
+    }
     ULONG count = 0;
-    state = ObLockHandleTable(from);
-    for (ULONG i = 0; i < from->Capacity && i < capacity; i++) {
-        HANDLE_TABLE_ENTRY *e = &from->Entries[i];
-        if (!e->Object || !(e->Attributes & OBJ_INHERIT) || (list && !handle_listed(list, list_count, i)))
+    ULONG limit = list ? list_count : (from->Capacity < capacity ? from->Capacity : capacity);
+    for (ULONG i = 0; i < limit; i++) {
+        ULONG index = list ? (ULONG)HANDLE_TO_INDEX(list[i]) : i;
+        HANDLE_TABLE_ENTRY *e = &from->Entries[index];
+        if (!e->Object || !(e->Attributes & OBJ_INHERIT))
             continue;
         OBJECT_HEADER *h = OBJECT_TO_HEADER(e->Object);
         ObReferenceObject(e->Object);
         __atomic_add_fetch(&h->HandleCount, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&h->Type->TotalHandles, 1, __ATOMIC_RELAXED);
-        entries[i] = *e;
+        entries[index] = *e;
         count++;
     }
     ObUnlockHandleTable(from, state);
     state = ObLockHandleTable(to);
     PHANDLE_TABLE_ENTRY old = to->Entries;
+    if (!old || to->Count) {
+        ObUnlockHandleTable(to, state);
+        for (ULONG i = 0; i < capacity; i++)
+            if (entries[i].Object)
+                close_object_handle(child, entries[i].Object);
+        ExFreePool(entries);
+        return old ? STATUS_INVALID_PARAMETER : STATUS_PROCESS_IS_TERMINATING;
+    }
     to->Entries = entries;
     to->Capacity = capacity;
     to->Count = count;
@@ -206,7 +265,7 @@ NTSTATUS ObInheritHandles(PEPROCESS parent, PEPROCESS child)
 
 NTSTATUS ObInheritHandleList(PEPROCESS parent, PEPROCESS child, const HANDLE *list, ULONG count)
 {
-    return inherit_handles(parent, child, list, count);
+    return list && count ? inherit_handles(parent, child, list, count) : STATUS_INVALID_PARAMETER;
 }
 
 #define GENERIC_RIGHTS (GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED)
@@ -230,7 +289,7 @@ static ACCESS_MASK own_rights(const OBJECT_TYPE *type, ACCESS_MASK access)
 }
 
 /* consumes the caller's pointer reference to object. */
-NTSTATUS ObInsertObject(PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
+static NTSTATUS insert_object(PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle, SLOT_WATCH *watch)
 {
     /* ACCESS_SYSTEM_SECURITY needs the security privilege, as when opening a file or key. */
     if ((access & ACCESS_SYSTEM_SECURITY) && KeGetPreviousMode() == UserMode &&
@@ -251,15 +310,21 @@ NTSTATUS ObInsertObject(PVOID object, ACCESS_MASK access, ULONG attributes, PHAN
     PEPROCESS process = PsCurrentProcess();
     if ((attributes & OBJ_KERNEL_HANDLE) || (OBJECT_TO_HEADER(object)->Flags & OB_FLAG_KERNEL))
         process = PsInitialSystemProcess, attributes |= OBJ_KERNEL_HANDLE;
-    NTSTATUS status = handle ? ObCreateHandle(process, object, access, attributes, handle) : STATUS_SUCCESS;
+    NTSTATUS status = handle ? create_handle_seen(process, object, access, attributes, handle, FALSE, nullptr, watch)
+                             : STATUS_SUCCESS;
     if (!NT_SUCCESS(status) || !handle)
         ObDereferenceObject(object);
     return status;
 }
 
+NTSTATUS ObInsertObject(PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
+{
+    return insert_object(object, access, attributes, handle, nullptr);
+}
+
 /* handles OBJ_OPENIF and name collisions. */
-NTSTATUS ObInsertObjectNamed(PVOID object, POBJECT_ATTRIBUTES attributes, ACCESS_MASK access, KPROCESSOR_MODE mode,
-                             PHANDLE handle)
+static NTSTATUS insert_object_named(PVOID object, POBJECT_ATTRIBUTES attributes, ACCESS_MASK access,
+                                    KPROCESSOR_MODE mode, PHANDLE handle, SLOT_WATCH *watch)
 {
     ULONG attrs = attributes ? attributes->Attributes : 0;
     if (mode == UserMode)
@@ -270,7 +335,7 @@ NTSTATUS ObInsertObjectNamed(PVOID object, POBJECT_ATTRIBUTES attributes, ACCESS
             ObDereferenceObject(object);
             return status;
         }
-        return ObInsertObject(object, access, attrs, handle);
+        return insert_object(object, access, attrs, handle, watch);
     }
 
     UNICODE_STRING name = *attributes->ObjectName;
@@ -346,7 +411,7 @@ NTSTATUS ObInsertObjectNamed(PVOID object, POBJECT_ATTRIBUTES attributes, ACCESS
             ObDereferenceObject(existing);
             return st;
         }
-        st = ObInsertObject(existing, granted, attrs, handle);
+        st = insert_object(existing, granted, attrs, handle, watch);
         return NT_SUCCESS(st) ? STATUS_OBJECT_NAME_EXISTS : st;
     }
     ObDereferenceObject(parent);
@@ -358,7 +423,13 @@ NTSTATUS ObInsertObjectNamed(PVOID object, POBJECT_ATTRIBUTES attributes, ACCESS
         OBJECT_TO_HEADER(object)->Flags |= OB_FLAG_PERMANENT;
         ObReferenceObject(object);
     }
-    return ObInsertObject(object, access, attrs, handle);
+    return insert_object(object, access, attrs, handle, watch);
+}
+
+NTSTATUS ObInsertObjectNamed(PVOID object, POBJECT_ATTRIBUTES attributes, ACCESS_MASK access, KPROCESSOR_MODE mode,
+                             PHANDLE handle)
+{
+    return insert_object_named(object, attributes, access, mode, handle, nullptr);
 }
 
 /*
@@ -604,6 +675,85 @@ static void close_object_handle(PEPROCESS process, PVOID object)
     ObDereferenceObject(object);
 }
 
+static PVOID detach_slot(PEPROCESS process, PHANDLE_TABLE table, ULONG_PTR index)
+{
+    invalidate_slot(process, index);
+    PVOID object = table->Entries[index].Object;
+    table->Entries[index].Object = nullptr;
+    table->Count--;
+    if (index < table->FirstFree)
+        table->FirstFree = (ULONG)index;
+    return object;
+}
+
+static BOOLEAN finish_watch(SLOT_WATCH *watch, BOOLEAN close)
+{
+    PEPROCESS owner = watch->Owner;
+    if (!owner)
+        return TRUE;
+    PHANDLE_TABLE table = &owner->HandleTable;
+    ULONG64 state = ObLockHandleTable(table);
+    ULONG64 lock = KiAcquireRawLock(&g_watch_lock);
+    SLOT_WATCH **link = &g_watches;
+    while (*link != watch)
+        link = &(*link)->Next;
+    __atomic_store_n(link, watch->Next, __ATOMIC_RELEASE);
+    KiReleaseRawLock(&g_watch_lock, lock);
+    PVOID object = close && !watch->Closed ? detach_slot(owner, table, watch->Index) : nullptr;
+    ObUnlockHandleTable(table, state);
+    if (object)
+        close_object_handle(owner, object);
+    return !watch->Closed;
+}
+
+/* An ALPC copy may block after a handle is inserted. Keep a private
+ * watch until the receiver has copied all attributes and their valid mask. */
+NTSTATUS ObpPrepareAlpcHandle(PVOID object, ACCESS_MASK access, PHANDLE handle, PVOID *cookie)
+{
+    SLOT_WATCH *watch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*watch), KI_TAG('O', 'b', 'A', 'h'));
+    if (!watch)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ObReferenceObject(object);
+    NTSTATUS status = create_handle_seen(PsCurrentProcess(), object, access, 0, handle, FALSE, nullptr, watch);
+    if (NT_SUCCESS(status)) {
+        *cookie = watch;
+    } else {
+        ObDereferenceObject(object);
+        ExFreePool(watch);
+    }
+    return status;
+}
+
+/* Connection ports use the full insertion path, including name resolution,
+ * security assignment and selection of the owning handle table. */
+NTSTATUS ObpPrepareAlpcPortHandle(PVOID port, POBJECT_ATTRIBUTES attributes, ACCESS_MASK access, PHANDLE handle,
+                                  PVOID *cookie)
+{
+    SLOT_WATCH *watch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*watch), KI_TAG('O', 'b', 'A', 'h'));
+    if (!watch)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ObReferenceObject(port);
+    NTSTATUS status;
+    if (attributes && attributes->ObjectName) {
+        status = insert_object_named(port, attributes, access, KernelMode, handle, watch);
+    } else {
+        ULONG attrs = KeGetPreviousMode() == KernelMode && attributes ? attributes->Attributes & OBJ_KERNEL_HANDLE : 0;
+        status = insert_object(port, access, attrs, handle, watch);
+    }
+    if (NT_SUCCESS(status))
+        *cookie = watch;
+    else
+        ExFreePool(watch);
+    return status;
+}
+
+NTSTATUS ObpFinishAlpcHandle(PVOID cookie, NTSTATUS status)
+{
+    BOOLEAN present = finish_watch(cookie, !NT_SUCCESS(status));
+    ExFreePool(cookie);
+    return !present && NT_SUCCESS(status) ? STATUS_INVALID_HANDLE : status;
+}
+
 static NTSTATUS close_in_table(PEPROCESS process, PHANDLE_TABLE table, ULONG_PTR index, BOOLEAN check_protect)
 {
     ULONG64 state = ObLockHandleTable(table);
@@ -615,11 +765,7 @@ static NTSTATUS close_in_table(PEPROCESS process, PHANDLE_TABLE table, ULONG_PTR
         ObUnlockHandleTable(table, state);
         return STATUS_HANDLE_NOT_CLOSABLE;
     }
-    PVOID obj = table->Entries[index].Object;
-    table->Entries[index].Object = nullptr;
-    table->Count--;
-    if (index < table->FirstFree)
-        table->FirstFree = (ULONG)index;
+    PVOID obj = detach_slot(process, table, index);
     ObUnlockHandleTable(table, state);
 
     close_object_handle(process, obj);
@@ -695,6 +841,7 @@ void ObKillProcessHandles(PEPROCESS process)
     ULONG64 state = ObLockHandleTable(table);
     PHANDLE_TABLE_ENTRY entries = table->Entries;
     ULONG capacity = table->Capacity;
+    invalidate_slot(process, ~(ULONG_PTR)0);
     table->Entries = nullptr;
     table->Capacity = 0;
     table->Count = 0;
@@ -807,10 +954,25 @@ NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes, PVOID acces
 #define DUPLICATE_CLOSE_SOURCE 0x00000001
 #define DUPLICATE_SAME_ACCESS 0x00000002
 
-NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS target_process, PHANDLE target,
-                           ACCESS_MASK access, ULONG attributes, ULONG options)
+#define DUPLICATE_SAME_ATTRIBUTES 0x00000004
+
+static NTSTATUS duplicate_handle(PEPROCESS source_process, HANDLE source, PEPROCESS target_process, PHANDLE target,
+                                 ACCESS_MASK access, ULONG attributes, ULONG options, SLOT_WATCH *destination)
 {
-    if (source_process == target_process && target && source &&
+    KPROCESSOR_MODE mode = KeGetPreviousMode();
+    BOOLEAN pseudo = source == NtCurrentProcess() || source == NtCurrentThread();
+    PEPROCESS owner = source_process;
+    if (!pseudo && ((ULONG_PTR)source & KERNEL_HANDLE_BIT)) {
+        if (mode == UserMode || ((ULONG_PTR)source & KERNEL_HANDLE_BIT) != KERNEL_HANDLE_BIT)
+            return STATUS_INVALID_HANDLE;
+        owner = PsInitialSystemProcess;
+    }
+    if (mode == KernelMode && (attributes & OBJ_KERNEL_HANDLE))
+        target_process = PsInitialSystemProcess;
+    else
+        attributes &= ~OBJ_KERNEL_HANDLE;
+
+    if (owner == source_process && source_process == target_process && target && source &&
         source != NtCurrentProcess() && source != NtCurrentThread() &&
         (options & DUPLICATE_SAME_ACCESS) && !(options & DUPLICATE_CLOSE_SOURCE)) {
         PHANDLE_TABLE table = &source_process->HandleTable;
@@ -833,7 +995,9 @@ NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS ta
                 __atomic_add_fetch(&header->Type->TotalHandles, 1, __ATOMIC_RELAXED);
                 table->Entries[dst_index].Object = obj;
                 table->Entries[dst_index].GrantedAccess = src_granted;
-                table->Entries[dst_index].Attributes = attributes & OBJ_INHERIT;
+                ULONG attrs = options & DUPLICATE_SAME_ATTRIBUTES ? table->Entries[src_index].Attributes : attributes;
+                table->Entries[dst_index].Attributes = attrs & OBJ_INHERIT;
+                watch_slot(destination, target_process, dst_index);
                 table->Count++;
                 table->FirstFree = dst_index + 1;
                 ObUnlockHandleTable(table, state);
@@ -847,27 +1011,35 @@ NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS ta
         ObUnlockHandleTable(table, state);
     }
     PVOID object;
-    ACCESS_MASK granted = access;
-    NTSTATUS status;
-    if (source == NtCurrentProcess() || source == NtCurrentThread()) {
-        status = ObReferenceHandle(source, nullptr, KernelMode, &object, &granted);
+    ACCESS_MASK granted;
+    ULONG source_attributes = 0;
+    SLOT_WATCH original = {};
+    if (pseudo) {
+        object = source == NtCurrentProcess() ? (PVOID)source_process : (PVOID)PsCurrentThread();
+        granted = source == NtCurrentProcess() ? PROCESS_ALL_ACCESS : THREAD_ALL_ACCESS;
+        ObReferenceObject(object);
     } else {
-        PHANDLE_TABLE table = &source_process->HandleTable;
+        PHANDLE_TABLE table = &owner->HandleTable;
         ULONG_PTR index = HANDLE_TO_INDEX(source);
         ULONG64 state = ObLockHandleTable(table);
-        if (!source || index >= table->Capacity || !table->Entries[index].Object) {
+        if (!table->Entries || index >= table->Capacity || !table->Entries[index].Object) {
             ObUnlockHandleTable(table, state);
             return STATUS_INVALID_HANDLE;
         }
         object = table->Entries[index].Object;
         granted = table->Entries[index].GrantedAccess;
+        source_attributes = table->Entries[index].Attributes;
         ObReferenceObject(object);
+        if ((options & DUPLICATE_CLOSE_SOURCE) && !(source_attributes & OBJ_PROTECT_CLOSE))
+            watch_slot(&original, owner, index);
         ObUnlockHandleTable(table, state);
-        status = STATUS_SUCCESS;
     }
-    if (!NT_SUCCESS(status))
-        return status;
-    if (!(options & DUPLICATE_SAME_ACCESS)) {
+    if (options & DUPLICATE_SAME_ATTRIBUTES)
+        attributes = (attributes & OBJ_KERNEL_HANDLE) | (source_attributes & OBJ_INHERIT);
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!target_process) {
+        status = options & DUPLICATE_CLOSE_SOURCE ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    } else if (!(options & DUPLICATE_SAME_ACCESS)) {
         ACCESS_MASK wanted = access;
         if (wanted & MAXIMUM_ALLOWED) {
             wanted = (wanted & ~MAXIMUM_ALLOWED) | granted;
@@ -894,27 +1066,25 @@ NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS ta
                 check = ObCheckOpenAccess(object, wanted & ~granted, UserMode, &more);
                 SeSdDereference(sd);
             }
-            if (!NT_SUCCESS(check)) {
-                ObDereferenceObject(object);
-                return STATUS_ACCESS_DENIED;
-            }
+            if (!NT_SUCCESS(check))
+                status = STATUS_ACCESS_DENIED;
         }
         granted = wanted;
     }
-    HANDLE h = nullptr;
-    if (target_process && target) {
-        status = ObpCreateDuplicateHandle(source_process, target_process, object, granted, attributes, &h);
-        if (!NT_SUCCESS(status)) {
-            ObDereferenceObject(object);
-            return status;
-        }
-        *target = h;
-    } else {
+    if (NT_SUCCESS(status) && target_process && target)
+        status = create_handle_seen(target_process, object, granted, attributes, target, TRUE, source_process,
+                                    destination);
+    if (!NT_SUCCESS(status) || !target_process || !target)
         ObDereferenceObject(object);
-    }
-    if (options & DUPLICATE_CLOSE_SOURCE)
-        close_in_table(source_process, &source_process->HandleTable, HANDLE_TO_INDEX(source), FALSE);
-    return STATUS_SUCCESS;
+    /* The close is consumed once even if access or insertion failed. */
+    finish_watch(&original, TRUE);
+    return status;
+}
+
+NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS target_process, PHANDLE target,
+                           ACCESS_MASK access, ULONG attributes, ULONG options)
+{
+    return duplicate_handle(source_process, source, target_process, target, access, attributes, options, nullptr);
 }
 
 NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HANDLE target_process_handle,
@@ -936,6 +1106,8 @@ NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HA
     } else if (target_process_handle) {
         status = PsReferenceProcessHandle(target_process_handle, PROCESS_DUP_HANDLE, &tp);
         if (!NT_SUCCESS(status)) {
+            if (options & DUPLICATE_CLOSE_SOURCE)
+                ObDuplicateHandle(sp, source, nullptr, nullptr, 0, 0, DUPLICATE_CLOSE_SOURCE);
             if (sp_ref)
                 ObDereferenceObject(sp);
             return status;
@@ -943,13 +1115,17 @@ NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HA
         tp_ref = TRUE;
     }
     HANDLE h = nullptr;
-    status = ObDuplicateHandle(sp, source, tp, target ? &h : nullptr, access, attributes, options);
+    SLOT_WATCH destination = {};
+    status = duplicate_handle(sp, source, tp, target ? &h : nullptr, access, attributes, options,
+                              KeGetPreviousMode() == UserMode ? &destination : nullptr);
     if (NT_SUCCESS(status) && target) {
         if (KeGetPreviousMode() == UserMode)
             status = KiCopyToUser(target, &h, sizeof(h));
         else
             *target = h;
     }
+    if (!finish_watch(&destination, !NT_SUCCESS(status)) && NT_SUCCESS(status))
+        status = STATUS_INVALID_HANDLE;
     if (sp_ref)
         ObDereferenceObject(sp);
     if (tp_ref)
