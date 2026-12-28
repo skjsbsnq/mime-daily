@@ -27,6 +27,7 @@ HRESULT D12DeviceFail(D12Device *device, HRESULT error)
     if (!__atomic_compare_exchange_n(&device->removed, &previous, error, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
         return previous;
     WakeAllConditionVariable(&device->released);
+    D12FenceWake(device);
     return error;
 }
 
@@ -162,9 +163,11 @@ static void init_refresh_completed(D12Device *device)
 {
     if (device->init_completed >= device->init_serial)
         return;
-    UINT64 done = device->init_completed;
-    if (device->vk.vkGetSemaphoreCounterValue(device->vk.device, device->init_timeline, &done) == VK_SUCCESS &&
-        done > device->init_completed)
+    UINT64 done;
+    VkResult result = device->vk.vkGetSemaphoreCounterValue(device->vk.device, device->init_timeline, &done);
+    if (result != VK_SUCCESS)
+        D12DeviceFail(device, D12VkError(result));
+    else if (done > device->init_completed)
         device->init_completed = done;
 }
 
@@ -267,6 +270,8 @@ VkCommandBuffer D12InitCommands(D12Device *device)
 
   if (!device->init_recording) {
     init_refresh_completed(device);
+    if (FAILED(__atomic_load_n(&device->removed, __ATOMIC_ACQUIRE)))
+      return VK_NULL_HANDLE;
     INT slot = -1;
     for (UINT i = 0; i < device->init_batch_count; i++) {
       if (device->init_batches[i].serial <= device->init_completed) {
@@ -1322,7 +1327,8 @@ static void STDMETHODCALLTYPE device_copy_descriptors_simple(ID3D12Device14 *ifa
 static D3D12_RESOURCE_DESC1 desc1_of(const D3D12_RESOURCE_DESC *desc)
 {
     D3D12_RESOURCE_DESC1 d1 = {};
-    memcpy(&d1, desc, sizeof(*desc));
+    /* The legacy descriptor can end with padding where DESC1 starts its region. */
+    memcpy(&d1, desc, offsetof(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion));
     return d1;
 }
 
@@ -1335,7 +1341,8 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(D12Device *device, UINT co
     for (UINT i = 0; i < count; i++) {
         D3D12_RESOURCE_DESC1 d = descs1 ? descs1[i] : desc1_of(&descs[i]);
         D3D12_RESOURCE_ALLOCATION_INFO info = D12AllocationInfo(device, &d);
-        if (info.SizeInBytes == ~0ull) {
+        if (info.SizeInBytes == UINT64_MAX || total.SizeInBytes > UINT64_MAX - (info.Alignment - 1) ||
+            info.SizeInBytes > UINT64_MAX - D12_ALIGN(total.SizeInBytes, info.Alignment)) {
             total.SizeInBytes = ~0ull;
             if (infos)
                 infos[i] = (D3D12_RESOURCE_ALLOCATION_INFO1){~0ull, info.Alignment, 0};
@@ -1344,8 +1351,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(D12Device *device, UINT co
         UINT64 offset = D12_ALIGN(total.SizeInBytes, info.Alignment);
         if (infos)
             infos[i] = (D3D12_RESOURCE_ALLOCATION_INFO1){offset, info.Alignment, info.SizeInBytes};
-        if (total.SizeInBytes != ~0ull)
-            total.SizeInBytes = offset + info.SizeInBytes;
+        total.SizeInBytes = offset + info.SizeInBytes;
         total.Alignment = D12_MAX(total.Alignment, info.Alignment);
     }
     return total;
@@ -1633,6 +1639,9 @@ static HRESULT STDMETHODCALLTYPE device_open_shared_handle(ID3D12Device14 *iface
                                                            void **out)
 {
     D12Device *device = impl(iface);
+    if (!out)
+        return E_INVALIDARG;
+    *out = nullptr;
     UINT kind = 0;
     /* legacy shared handles have bit 1 set, which no NT handle has, and name Direct3D 11 resources. */
     if ((ULONG_PTR)handle & MIME_LEGACY_HANDLE_BIT) {
@@ -1731,17 +1740,14 @@ void D12DeviceLost(D12Device *device, VkResult r)
         return;
     if (__atomic_load_n(&device->removed, __ATOMIC_ACQUIRE) != S_OK)
         return;
-    if (D12DeviceFail(device, DXGI_ERROR_DEVICE_REMOVED) == DXGI_ERROR_DEVICE_REMOVED) {
+    if (D12DeviceFail(device, DXGI_ERROR_DEVICE_REMOVED) == DXGI_ERROR_DEVICE_REMOVED)
         D12Log("d3d12: device lost");
-        D12FenceWake(device);
-    }
 }
 
 static void STDMETHODCALLTYPE device_remove_device(ID3D12Device14 *iface)
 {
     D12Device *device = impl(iface);
     D12DeviceFail(device, DXGI_ERROR_DEVICE_REMOVED);
-    D12FenceWake(device);
 }
 
 static void STDMETHODCALLTYPE device_get_copyable_footprints(ID3D12Device14 *iface, const D3D12_RESOURCE_DESC *desc,

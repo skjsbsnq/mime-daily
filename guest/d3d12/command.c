@@ -506,10 +506,7 @@ static void reset_state(D12CommandList *list)
     list->dyn_valid = FALSE;
     list->gfx_uav_dirty = list->type == D3D12_COMMAND_LIST_TYPE_DIRECT;
     list->cs_uav_needs_gfx = FALSE;
-    list->q_heap = nullptr;
-    list->q_base = 0;
-    list->q_mask = 0;
-    list->query_barrier_needed = TRUE;
+    list->q_window_count = 0;
     list->shading_rate = D3D12_SHADING_RATE_1X1;
     list->rate_combiners[0] = list->rate_combiners[1] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
     list->rate_image = nullptr;
@@ -546,6 +543,7 @@ static void set_root_signature(D12CommandList *list, BOOL compute, ID3D12RootSig
         return;
     s->root = root;
     memset(s->push, 0, sizeof(s->push));
+    s->push_lo = s->push_hi = 0;
     s->push_dirty = TRUE;
     s->sets_dirty = TRUE;
     if (list->pushed_compute == compute)
@@ -1295,7 +1293,7 @@ static BOOL prepare_draw(D12CommandList *list)
               list->so_active | p->stream_output),
             1)) {
         list->gfx_uav_dirty = TRUE;
-        if (list->graphics.push_dirty || list->pushed_compute)
+        if (list->graphics.push_dirty || list->pushed_compute != FALSE)
             push_root(list, FALSE);
         if (!p->mesh && (list->vb_dirty | list->ib_dirty))
             emit_buffers(list);
@@ -1380,7 +1378,7 @@ static BOOL prepare_dispatch(D12CommandList *list)
               list->pending_clear_count | list->heaps_dirty |
               list->compute.sets_dirty),
             1)) {
-        if (list->compute.push_dirty || !list->pushed_compute)
+        if (list->compute.push_dirty || list->pushed_compute != TRUE)
             push_root(list, TRUE);
         return TRUE;
     }
@@ -3266,26 +3264,26 @@ static void STDMETHODCALLTYPE list_resolve_query_data(
 {
   D12CommandList *list = impl(iface);
   D12Resource *d = D12ResourceFrom(dst);
-  if (!list->open || !heap || !d || !count)
+  if (!list->open || !heap || !d || !d->buffer || !count)
     return;
+  D12QueryHeap *q = D12QueryHeapFrom(heap);
+  if (start > q->desc.Count || count > q->desc.Count - start)
+    return;
+  UINT stride = 8;
+  if (type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS)
+    stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+  else if (type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
+           type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
+    stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
+  UINT64 bytes = (UINT64)count * stride;
+  if (offset > d->desc.Width || bytes > d->desc.Width - offset || d->offset > UINT64_MAX - offset - bytes)
+    return;
+
   end_rendering(list);
-  if (d->buffer) {
-    UINT stride = 8;
-    if (type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS)
-      stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
-    else if (type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
-             type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
-      stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
-    D12FlushBarriers(list);
-    track_buffer_copy_write(
-      list,
-      d->buffer,
-      d->offset + offset,
-      d->offset + offset + (VkDeviceSize)count * stride
-    );
-    list->copied = TRUE;
-  }
-  D12ResolveQueries(list, D12QueryHeapFrom(heap), type, start, count, d, offset);
+  D12FlushBarriers(list);
+  track_buffer_copy_write(list, d->buffer, d->offset + offset, d->offset + offset + bytes);
+  list->copied = TRUE;
+  D12ResolveQueries(list, q, type, start, count, d, offset);
 }
 
 /* uses vulkan conditional rendering, which reads the predicate's low 32 bits. */

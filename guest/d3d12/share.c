@@ -11,12 +11,12 @@
 #define BIND_DEPTH_STENCIL 0x40
 #define BIND_UNORDERED_ACCESS 0x80
 
-void D12ShareDescribe(D12Resource *r, const VkImageCreateInfo *info, UINT type_index, UINT64 memory_size)
+HRESULT D12ShareDescribe(D12Resource *r, const VkImageCreateInfo *info, UINT type_index, UINT64 memory_size)
 {
     D12Device *device = r->child.device;
     MimeShareBlob *b = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*b));
     if (!b)
-        return;
+        return E_OUTOFMEMORY;
     const D3D12_RESOURCE_DESC1 *d = &r->desc;
     UINT flags = d->Flags;
     b->magic = MIME_SHARE_MAGIC;
@@ -48,11 +48,13 @@ void D12ShareDescribe(D12Resource *r, const VkImageCreateInfo *info, UINT type_i
     b->memory_size = memory_size;
     b->adapter = device->adapter_luid;
     r->share_blob = b;
+    return S_OK;
 }
 
 void D12ShareDestroy(D12Resource *r)
 {
-    MimeShareClose(&r->share);
+    if (r->share.handle)
+        MimeShareClose(&r->share);
     HeapFree(GetProcessHeap(), 0, r->share_blob);
     r->share_blob = nullptr;
 }
@@ -61,7 +63,7 @@ void D12ShareDestroy(D12Resource *r)
 HRESULT D12ResourceShare(D12Resource *r, const SECURITY_ATTRIBUTES *attributes, LPCWSTR name, HANDLE *out)
 {
     D12Device *device = r->child.device;
-    if (!r->share_blob)
+    if (!r->share_blob || D12IsFeedback(r->desc.Format))
         return E_INVALIDARG;
     HRESULT hr = S_OK;
     AcquireSRWLockExclusive(&r->share_lock);
@@ -89,6 +91,7 @@ HRESULT D12ResourceShare(D12Resource *r, const SECURITY_ATTRIBUTES *attributes, 
  */
 HRESULT D12OpenSharedResource(D12Device *device, HANDLE handle, REFIID riid, void **out)
 {
+    *out = nullptr;
     MimeShareBlob blob = {};
     MimeShare share;
     UINT size = 0;
@@ -96,6 +99,7 @@ HRESULT D12OpenSharedResource(D12Device *device, HANDLE handle, REFIID riid, voi
     if (FAILED(hr))
         return hr;
     if (size != sizeof(blob) || blob.magic != MIME_SHARE_MAGIC || blob.kind != MIME_SHARE_TEXTURE ||
+        D12IsFeedback((DXGI_FORMAT)blob.format) ||
         blob.adapter.LowPart != device->adapter_luid.LowPart || blob.adapter.HighPart != device->adapter_luid.HighPart) {
         MimeShareClose(&share);
         return E_INVALIDARG;

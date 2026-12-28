@@ -724,6 +724,24 @@ static ULONG STDMETHODCALLTYPE sc_add_ref(IDXGISwapChain4 *iface) { return Inter
 
 static void leave_fullscreen(D12SwapChain *sc);
 
+/* These objects also exist during initial fullscreen entry. At that point
+ * no frame has been submitted and unrelated queue work must stay pending. */
+static void release_creation_resources(D12SwapChain *sc)
+{
+    D12Vk *vk = &sc->device->vk;
+    if (sc->pool)
+        vk->vkDestroyCommandPool(vk->device, sc->pool, nullptr);
+    if (sc->surface)
+        vk->vkDestroySurfaceKHR(vk->instance, sc->surface, nullptr);
+    release_buffers(sc->buffers);
+    if (sc->latency)
+        CloseHandle(sc->latency);
+    MimePrivateClear(&sc->data);
+    sc->factory->lpVtbl->Release(sc->factory);
+    sc->queue->iface.lpVtbl->Release(&sc->queue->iface);
+    HeapFree(GetProcessHeap(), 0, sc);
+}
+
 static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
 {
     D12SwapChain *sc = impl(iface);
@@ -739,18 +757,9 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
     for (UINT i = 0; i < SLOTS; i++)
         if (sc->acquire[i])
             vk->vkDestroySemaphore(vk->device, sc->acquire[i], nullptr);
-    vk->vkDestroyCommandPool(vk->device, sc->pool, nullptr);
-    if (sc->surface)
-        vk->vkDestroySurfaceKHR(vk->instance, sc->surface, nullptr);
-    release_buffers(sc->buffers);
-    if (sc->latency)
-        CloseHandle(sc->latency);
-    MimePrivateClear(&sc->data);
-    sc->factory->lpVtbl->Release(sc->factory);
-    sc->queue->iface.lpVtbl->Release(&sc->queue->iface);
     MimeStageProfileDestroy(sc->profile, "d3d12_present", sc, present_profile_stages, DP_STAGE_COUNT,
                             present_profile_counters, DP_COUNTER_COUNT, D12Log);
-    HeapFree(GetProcessHeap(), 0, sc);
+    release_creation_resources(sc);
     return 0;
 }
 
@@ -805,24 +814,46 @@ static BOOL fullscreen_style(LONG style, LONG ex_style)
     return !(style & 0x80CF0000) && (ex_style & 0x789) == WS_EX_TOPMOST;
 }
 
-static void enter_fullscreen(D12SwapChain *sc, IDXGIOutput *output)
+static HRESULT window_error(void)
 {
+    DWORD error = GetLastError();
+    return error ? HRESULT_FROM_WIN32(error) : DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+}
+
+static HRESULT enter_fullscreen(D12SwapChain *sc, IDXGIOutput *output)
+{
+    DXGI_OUTPUT_DESC desc;
+    HRESULT hr = output->lpVtbl->GetDesc(output, &desc);
+    if (FAILED(hr))
+        return hr;
+    BOOL entering = !sc->fullscreen_state;
     LONG style = GetWindowLongW(sc->window, GWL_STYLE), ex_style = GetWindowLongW(sc->window, GWL_EXSTYLE);
     if (!fullscreen_style(style, ex_style)) {
-        GetWindowRect(sc->window, &sc->windowed_rect);
+        if (!GetWindowRect(sc->window, &sc->windowed_rect))
+            return window_error();
         sc->windowed_style = style;
         sc->windowed_ex_style = ex_style;
         sc->windowed_saved = TRUE;
-        SetWindowLongW(sc->window, GWL_STYLE, style & 0x7F30FFFF);
-        SetWindowLongW(sc->window, GWL_EXSTYLE, ex_style & 0xFFFFF87E);
+        SetLastError(0);
+        if (!SetWindowLongW(sc->window, GWL_STYLE, style & 0x7F30FFFF) && GetLastError())
+            goto failed;
+        SetLastError(0);
+        if (!SetWindowLongW(sc->window, GWL_EXSTYLE, ex_style & 0xFFFFF87E) && GetLastError())
+            goto failed;
     }
-    DXGI_OUTPUT_DESC desc;
-    if (FAILED(output->lpVtbl->GetDesc(output, &desc)))
-        return;
     RECT r = desc.DesktopCoordinates;
-    SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    SetWindowPos(sc->window, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    SetLastError(0);
+    if (!SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                      SWP_NOACTIVATE | SWP_FRAMECHANGED) ||
+        !SetWindowPos(sc->window, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE))
+        goto failed;
+    return S_OK;
+
+failed:
+    hr = window_error();
+    if (entering)
+        leave_fullscreen(sc);
+    return hr;
 }
 
 /* an owned output knows when its swap chain lets go, and shows gdi's gamma again. */
@@ -878,12 +909,17 @@ static HRESULT STDMETHODCALLTYPE sc_set_fullscreen_state(IDXGISwapChain4 *iface,
         return DXGI_ERROR_INVALID_CALL;
     if (fullscreen) {
         IDXGIOutput *output = target;
+        HRESULT hr;
         if (output)
             output->lpVtbl->AddRef(output);
-        else if (FAILED(sc_get_containing_output(iface, &output)))
-            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+        else if (FAILED(hr = sc_get_containing_output(iface, &output)))
+            return hr;
+        hr = enter_fullscreen(sc, output);
+        if (FAILED(hr)) {
+            output->lpVtbl->Release(output);
+            return hr;
+        }
         disown(sc);
-        enter_fullscreen(sc, output);
         /* the output is the swap chain's until it leaves fullscreen. */
         own(output, TRUE);
         sc->owned = output;
@@ -1249,6 +1285,9 @@ static const IDXGISwapChain4Vtbl sc_vtbl = {
 HRESULT D12CreateSwapChain(D12Queue *queue, IDXGIFactory *factory, HWND window, const DXGI_SWAP_CHAIN_DESC1 *desc,
                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen, IDXGISwapChain1 **out)
 {
+    if (!out)
+        return DXGI_ERROR_INVALID_CALL;
+    *out = nullptr;
     D12Device *device = queue->child.device;
     BOOL flip = desc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || desc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
     if (!flip || desc->BufferCount < 2 || desc->BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS ||
@@ -1296,7 +1335,11 @@ HRESULT D12CreateSwapChain(D12Queue *queue, IDXGIFactory *factory, HWND window, 
     queue->iface.lpVtbl->AddRef(&queue->iface);
     if (sc->fullscreen_state) {
         sc->fullscreen_state = FALSE;
-        sc_set_fullscreen_state(&sc->iface, TRUE, nullptr);
+        hr = sc_set_fullscreen_state(&sc->iface, TRUE, nullptr);
+        if (FAILED(hr)) {
+            release_creation_resources(sc);
+            return hr;
+        }
     }
     sc->profile = MimeStageProfileCreate("MIME_D3D12_PROFILE");
     sc->gpu = gpu_profile_create(sc);

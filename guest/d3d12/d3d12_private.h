@@ -308,7 +308,7 @@ typedef struct D12SharedImage {
     struct D12SharedImage *next;
     struct D12Heap *heap;
     UINT64 offset;
-    UINT64 size;
+    VkMemoryRequirements requirements;
     D3D12_RESOURCE_DESC1 desc;
     VkImage image;
     LONG refs;
@@ -398,7 +398,7 @@ struct D12Resource {
     MimeShare share;
     SRWLOCK share_lock;
     const MimeShareBlob *import_blob;
-    MimeShare import_share;
+    UINT64 import_id; /* Borrowed during creation. The caller still owns the handle. */
 };
 
 /* where a reserved tile maps, heap is NULL when unmapped. */
@@ -431,11 +431,11 @@ D12Resource *D12ResourceFrom(ID3D12Resource *iface);
 /* share.c: shareable committed textures and their handles. */
 HRESULT D12ResourceShare(D12Resource *resource, const SECURITY_ATTRIBUTES *attributes, LPCWSTR name, HANDLE *out);
 HRESULT D12OpenSharedResource(D12Device *device, HANDLE handle, REFIID riid, void **out);
-void D12ShareDescribe(D12Resource *resource, const VkImageCreateInfo *info, UINT type_index, UINT64 memory_size);
+HRESULT D12ShareDescribe(D12Resource *resource, const VkImageCreateInfo *info, UINT type_index, UINT64 memory_size);
 void D12ShareDestroy(D12Resource *resource);
 /* a texture over a shared object's memory, with the description the object was made with. */
 HRESULT D12CreateResourceImported(D12Device *device, const D3D12_HEAP_PROPERTIES *props, D3D12_HEAP_FLAGS flags,
-                                  const D3D12_RESOURCE_DESC1 *desc, const MimeShareBlob *blob, const MimeShare *share,
+                                  const D3D12_RESOURCE_DESC1 *desc, const MimeShareBlob *blob, MimeShare *share,
                                   D12Resource **out);
 HRESULT D12CreateResource(D12Device *device, const D3D12_HEAP_PROPERTIES *props, D3D12_HEAP_FLAGS flags,
                           const D3D12_RESOURCE_DESC1 *desc, D12Heap *heap, UINT64 offset,
@@ -737,7 +737,6 @@ HRESULT D12CreateFence(D12Device *device, UINT64 value, D3D12_FENCE_FLAGS flags,
 HRESULT D12FenceShare(D12Fence *fence, const SECURITY_ATTRIBUTES *attributes, LPCWSTR name, HANDLE *out);
 HRESULT D12FenceOpen(D12Device *device, HANDLE handle, D12Fence **out);
 D12Fence *D12FenceFrom(ID3D12Fence *iface);
-UINT64 D12FenceValue(D12Fence *fence);
 void D12FenceWake(D12Device *device);
 
 typedef struct D12Queue {
@@ -864,6 +863,13 @@ typedef struct D12CopyRange {
   VkDeviceSize first, end;
 } D12CopyRange;
 
+#define D12_QUERY_WINDOWS 8
+typedef struct D12QueryWindow {
+    D12QueryHeap *heap;
+    UINT base;
+    UINT64 mask;
+} D12QueryWindow;
+
 typedef struct D12CommandList {
     ID3D12GraphicsCommandList10 iface;
     /* the ray tracing pipeline set, and the one bound. */
@@ -954,10 +960,8 @@ typedef struct D12CommandList {
     UINT written_count;
     BOOL gfx_uav_dirty;
     BOOL cs_uav_needs_gfx;
-    D12QueryHeap *q_heap;
-    UINT q_base;
-    UINT64 q_mask;
-    BOOL query_barrier_needed;
+    D12QueryWindow q_windows[D12_QUERY_WINDOWS];
+    UINT q_window_count;
     /* deferred memory and image-reinit barriers coalesced across consecutive barrier/discard calls. */
     VkMemoryBarrier2 pending_mem;
     BOOL has_pending_mem;
@@ -1156,6 +1160,9 @@ struct D12Device {
     /* memory: the heaps committed resources come from, and gpu virtual addresses by heap. */
     SRWLOCK memory_lock;
     D12Heap *internal_heaps;
+    SRWLOCK info_lock;
+    struct D12InfoEntry *infos;
+    UINT info_count, info_capacity;
     UINT buffer_types[D12_MEMORY_KINDS];
     D12UploadBudget *upload_budget;
     SRWLOCK address_lock;

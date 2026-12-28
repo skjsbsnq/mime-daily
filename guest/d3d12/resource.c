@@ -764,6 +764,9 @@ void D12MemoryDestroy(D12Device *device)
         HeapFree(GetProcessHeap(), 0, heap);
     }
     device->internal_heaps = nullptr;
+    HeapFree(GetProcessHeap(), 0, device->infos);
+    device->infos = nullptr;
+    device->info_count = device->info_capacity = 0;
 }
 
 /* ------------------------------------------------------------------ images */
@@ -793,7 +796,8 @@ VkExtent2D D12FeedbackExtent(const D3D12_RESOURCE_DESC1 *desc)
 {
     UINT rw = desc->SamplerFeedbackMipRegion.Width ? desc->SamplerFeedbackMipRegion.Width : 4;
     UINT rh = desc->SamplerFeedbackMipRegion.Height ? desc->SamplerFeedbackMipRegion.Height : 4;
-    return (VkExtent2D){(UINT)((desc->Width + rw - 1) / rw), (desc->Height + rh - 1) / rh};
+    return (VkExtent2D){(UINT)(desc->Width / rw + !!(desc->Width % rw)),
+                        desc->Height / rh + !!(desc->Height % rh)};
 }
 
 /*
@@ -802,7 +806,7 @@ VkExtent2D D12FeedbackExtent(const D3D12_RESOURCE_DESC1 *desc)
  */
 static BOOL feedback_info(const D3D12_RESOURCE_DESC1 *desc, VkImageCreateInfo *info)
 {
-    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !desc->Height)
         return FALSE;
     VkExtent2D e = D12FeedbackExtent(desc);
     memset(info, 0, sizeof(*info));
@@ -824,6 +828,8 @@ static BOOL feedback_info(const D3D12_RESOURCE_DESC1 *desc, VkImageCreateInfo *i
 static BOOL image_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, VkImageCreateInfo *info,
                        VkImageFormatListCreateInfo *fmt_list, VkFormat fmt_pair[2])
 {
+    if (!desc->Width || desc->Width > UINT32_MAX)
+        return FALSE;
     if (D12IsFeedback(desc->Format))
         return feedback_info(desc, info);
     const D3dFormat *f = D3dGetFormat(desc->Format);
@@ -858,7 +864,7 @@ static BOOL image_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, VkIm
         return FALSE;
     }
     UINT max_mips = 1, largest = D12_MAX(D12_MAX(info->extent.width, info->extent.height), info->extent.depth);
-    while (largest >> max_mips)
+    while (max_mips < 32 && (largest >> max_mips))
         max_mips++;
     info->mipLevels = desc->MipLevels ? D12_MIN(desc->MipLevels, max_mips) : max_mips;
     info->samples = desc->SampleDesc.Count > 1 ? desc->SampleDesc.Count : VK_SAMPLE_COUNT_1_BIT;
@@ -899,123 +905,121 @@ static BOOL image_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, VkIm
     return TRUE;
 }
 
-/* allocation infos cached by description, since each costs a host round trip. */
-typedef struct InfoEntry {
+/* Ignore structure padding. A feedback map retains the logical texture dimensions. */
+static BOOL same_desc(const D3D12_RESOURCE_DESC1 *a, const D3D12_RESOURCE_DESC1 *b)
+{
+    return a->Dimension == b->Dimension && a->Alignment == b->Alignment &&
+           a->Width == b->Width && a->Height == b->Height &&
+           a->DepthOrArraySize == b->DepthOrArraySize && a->MipLevels == b->MipLevels && a->Format == b->Format &&
+           a->SampleDesc.Count == b->SampleDesc.Count && a->SampleDesc.Quality == b->SampleDesc.Quality &&
+           a->Layout == b->Layout && a->Flags == b->Flags &&
+           a->SamplerFeedbackMipRegion.Width == b->SamplerFeedbackMipRegion.Width &&
+           a->SamplerFeedbackMipRegion.Height == b->SamplerFeedbackMipRegion.Height &&
+           a->SamplerFeedbackMipRegion.Depth == b->SamplerFeedbackMipRegion.Depth;
+}
+
+/* Cache only allocation queries. An actual placement uses the image's own requirements. */
+typedef struct D12InfoEntry {
     D3D12_RESOURCE_DESC1 desc;
     D3D12_RESOURCE_ALLOCATION_INFO info;
-    UINT type_bits;
-} InfoEntry;
+} D12InfoEntry;
 
-static SRWLOCK g_info_lock = SRWLOCK_INIT;
-static InfoEntry *g_infos;
-static UINT g_info_count, g_info_capacity;
-
-static UINT desc_hash(const D3D12_RESOURCE_DESC1 *d)
+static D12InfoEntry *info_slot(D12InfoEntry *table, UINT capacity, const D3D12_RESOURCE_DESC1 *d)
 {
-    const BYTE *p = (const BYTE *)d;
-    UINT h = 2166136261u;
-    for (UINT i = 0; i < offsetof(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion); i++)
-        h = (h ^ p[i]) * 16777619u;
-    return h;
+    const UINT64 fields[] = {d->Dimension, d->Alignment, d->Width, d->Height, d->DepthOrArraySize,
+                             d->MipLevels, d->Format, d->SampleDesc.Count, d->SampleDesc.Quality,
+                             d->Layout, d->Flags, d->SamplerFeedbackMipRegion.Width,
+                             d->SamplerFeedbackMipRegion.Height, d->SamplerFeedbackMipRegion.Depth};
+    UINT hash = 2166136261u;
+    for (UINT i = 0; i < RTL_NUMBER_OF(fields); i++)
+        hash = (hash ^ (UINT)fields[i] ^ (UINT)(fields[i] >> 32)) * 16777619u;
+    UINT slot = hash & (capacity - 1);
+    while (table[slot].desc.Dimension && !same_desc(&table[slot].desc, d))
+        slot = (slot + 1) & (capacity - 1);
+    return &table[slot];
 }
 
-static BOOL find_info(const D3D12_RESOURCE_DESC1 *key, D3D12_RESOURCE_ALLOCATION_INFO *info, UINT *type_bits)
+static void add_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_ALLOCATION_INFO info)
 {
-    BOOL found = FALSE;
-    AcquireSRWLockShared(&g_info_lock);
-    if (g_info_capacity)
-        for (UINT i = desc_hash(key) & (g_info_capacity - 1);; i = (i + 1) & (g_info_capacity - 1)) {
-            InfoEntry *e = &g_infos[i];
-            if (!e->desc.Dimension)
-                break;
-            if (!memcmp(&e->desc, key, sizeof(*key))) {
-                *info = e->info;
-                *type_bits = e->type_bits;
-                found = TRUE;
-                break;
-            }
-        }
-    ReleaseSRWLockShared(&g_info_lock);
-    return found;
-}
-
-static void insert_info(InfoEntry *table, UINT capacity, const InfoEntry *e)
-{
-    for (UINT i = desc_hash(&e->desc) & (capacity - 1);; i = (i + 1) & (capacity - 1))
-        if (!table[i].desc.Dimension) {
-            table[i] = *e;
-            return;
-        }
-}
-
-static void add_info(const D3D12_RESOURCE_DESC1 *key, D3D12_RESOURCE_ALLOCATION_INFO info, UINT type_bits)
-{
-    AcquireSRWLockExclusive(&g_info_lock);
-    if ((g_info_count + 1) * 2 > g_info_capacity) {
-        UINT capacity = g_info_capacity ? g_info_capacity * 2 : 256;
-        InfoEntry *table = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, capacity * sizeof(*table));
+    AcquireSRWLockExclusive(&device->info_lock);
+    if (device->info_count >= device->info_capacity / 2) {
+        UINT capacity = device->info_capacity ? device->info_capacity * 2 : 256;
+        D12InfoEntry *table = nullptr;
+        if (capacity && (UINT64)capacity * sizeof(*table) <= (SIZE_T)-1)
+            table = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, capacity * sizeof(*table));
         if (!table) {
-            ReleaseSRWLockExclusive(&g_info_lock);
+            ReleaseSRWLockExclusive(&device->info_lock);
             return;
         }
-        for (UINT i = 0; i < g_info_capacity; i++)
-            if (g_infos[i].desc.Dimension)
-                insert_info(table, capacity, &g_infos[i]);
-        HeapFree(GetProcessHeap(), 0, g_infos);
-        g_infos = table;
-        g_info_capacity = capacity;
+        for (UINT i = 0; i < device->info_capacity; i++) {
+            D12InfoEntry *old = &device->infos[i];
+            if (old->desc.Dimension)
+                *info_slot(table, capacity, &old->desc) = *old;
+        }
+        HeapFree(GetProcessHeap(), 0, device->infos);
+        device->infos = table;
+        device->info_capacity = capacity;
     }
-    InfoEntry e = {*key, info, type_bits};
-    insert_info(g_infos, g_info_capacity, &e);
-    g_info_count++;
-    ReleaseSRWLockExclusive(&g_info_lock);
+    D12InfoEntry *entry = info_slot(device->infos, device->info_capacity, desc);
+    if (!entry->desc.Dimension) {
+        *entry = (D12InfoEntry){*desc, info};
+        device->info_count++;
+    }
+    ReleaseSRWLockExclusive(&device->info_lock);
 }
 
-/* the size and alignment in a heap, and for textures the memory types they allow. */
-static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc,
-                                                      UINT *type_bits)
+static D3D12_RESOURCE_ALLOCATION_INFO image_allocation(const D3D12_RESOURCE_DESC1 *desc,
+                                                      const VkMemoryRequirements *req)
 {
-    D3D12_RESOURCE_ALLOCATION_INFO info = {~0ull, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
-    *type_bits = ~0u;
+    UINT64 align = desc->SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
+                                              : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (!req->size || !req->alignment || (req->alignment & (req->alignment - 1)) || !req->memoryTypeBits)
+        return (D3D12_RESOURCE_ALLOCATION_INFO){UINT64_MAX, align};
+    UINT64 small = desc->SampleDesc.Count > 1 ? D3D12_SMALL_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
+                                              : D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (desc->Alignment == small && req->alignment <= small &&
+        !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+        align = small;
+    align = D12_MAX(align, req->alignment);
+    if ((align & (align - 1)) || req->size > UINT64_MAX - (align - 1))
+        return (D3D12_RESOURCE_ALLOCATION_INFO){UINT64_MAX, align};
+    return (D3D12_RESOURCE_ALLOCATION_INFO){D12_ALIGN(req->size, align), align};
+}
+
+D3D12_RESOURCE_ALLOCATION_INFO D12AllocationInfo(D12Device *device, const D3D12_RESOURCE_DESC1 *desc)
+{
+    D3D12_RESOURCE_ALLOCATION_INFO info = {UINT64_MAX, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        if (!desc->Width || desc->Height != 1 || desc->DepthOrArraySize != 1 || desc->MipLevels != 1)
-            return info;
-        info.SizeInBytes = D12_ALIGN(desc->Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        if (desc->Width && desc->Height == 1 && desc->DepthOrArraySize == 1 && desc->MipLevels == 1 &&
+            desc->Width <= UINT64_MAX - (info.Alignment - 1))
+            info.SizeInBytes = D12_ALIGN(desc->Width, info.Alignment);
         return info;
     }
-    D3D12_RESOURCE_DESC1 key = *desc;
-    memset(&key.SamplerFeedbackMipRegion, 0, sizeof(key.SamplerFeedbackMipRegion));
-    if (find_info(&key, &info, type_bits))
+
+    AcquireSRWLockShared(&device->info_lock);
+    if (device->info_capacity) {
+        D12InfoEntry *entry = info_slot(device->infos, device->info_capacity, desc);
+        if (entry->desc.Dimension)
+            info = entry->info;
+    }
+    ReleaseSRWLockShared(&device->info_lock);
+    if (info.SizeInBytes != UINT64_MAX)
         return info;
+
     VkImageCreateInfo image;
     VkImageFormatListCreateInfo fmt_list;
     VkFormat fmt_pair[2];
     if (!image_info(device, desc, &image, &fmt_list, fmt_pair))
-        return (D3D12_RESOURCE_ALLOCATION_INFO){~0ull, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
-    /* sizes are asked for placed textures, which take the alias bit. */
+        return info;
     image.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
     VkDeviceImageMemoryRequirements req = {VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS};
     req.pCreateInfo = &image;
     VkMemoryRequirements2 out = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
     device->vk.vkGetDeviceImageMemoryRequirements(device->vk.device, &req, &out);
-    UINT64 align = desc->SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
-                                              : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    /* small alignment asked for and possible: small textures that are not targets. */
-    if (desc->Alignment && desc->Alignment < align && out.memoryRequirements.alignment <= desc->Alignment &&
-        !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
-        align = desc->Alignment;
-    align = D12_MAX(align, out.memoryRequirements.alignment);
-    info.Alignment = align;
-    info.SizeInBytes = D12_ALIGN(out.memoryRequirements.size, align);
-    *type_bits = out.memoryRequirements.memoryTypeBits;
-    add_info(&key, info, *type_bits);
+    info = image_allocation(desc, &out.memoryRequirements);
+    if (info.SizeInBytes != UINT64_MAX)
+        add_info(device, desc, info);
     return info;
-}
-
-D3D12_RESOURCE_ALLOCATION_INFO D12AllocationInfo(D12Device *device, const D3D12_RESOURCE_DESC1 *desc)
-{
-    UINT bits;
-    return allocation_info(device, desc, &bits);
 }
 
 /* ------------------------------------------------------------------ subresources */
@@ -1382,7 +1386,7 @@ static const struct ID3D12Resource2Vtbl g_resource_vtbl = {
 };
 
 /* moves a new image into the general layout, zeroed when it is a target. */
-static void init_image(D12Device *device, D12Resource *resource, BOOL clear)
+static HRESULT init_image(D12Device *device, D12Resource *resource, BOOL clear)
 {
     VkCommandBuffer cmd = D12InitCommands(device);
     if (cmd) {
@@ -1412,6 +1416,11 @@ static void init_image(D12Device *device, D12Resource *resource, BOOL clear)
         }
     }
     D12InitDone(device);
+    if (!cmd) {
+        HRESULT hr = D12DeviceStatus(device, FALSE);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return S_OK;
 }
 
 static VkImageAspectFlags format_aspect(VkFormat format)
@@ -1432,50 +1441,65 @@ static VkImageAspectFlags format_aspect(VkFormat format)
     }
 }
 
-static BOOL same_desc(const D3D12_RESOURCE_DESC1 *a, const D3D12_RESOURCE_DESC1 *b)
+static BOOL image_fits(const D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC1 *desc,
+                       const VkMemoryRequirements *req)
 {
-    return a->Dimension == b->Dimension && a->Width == b->Width && a->Height == b->Height &&
-           a->DepthOrArraySize == b->DepthOrArraySize && a->MipLevels == b->MipLevels && a->Format == b->Format &&
-           a->SampleDesc.Count == b->SampleDesc.Count && a->SampleDesc.Quality == b->SampleDesc.Quality &&
-           a->Layout == b->Layout && a->Flags == b->Flags;
+    D3D12_RESOURCE_ALLOCATION_INFO info = image_allocation(desc, req);
+    return info.SizeInBytes != UINT64_MAX && (!desc->Alignment || desc->Alignment == info.Alignment) &&
+           !(offset % info.Alignment) && heap->type < 32 && (req->memoryTypeBits & (1u << heap->type)) &&
+           offset <= heap->desc.SizeInBytes && info.SizeInBytes <= heap->desc.SizeInBytes - offset;
 }
 
-/* takes the image of a texture placed alike at the offset, if one lives there. */
-static BOOL share_image(D12Heap *heap, UINT64 offset, D12Resource *resource)
+/* Serialize lookup through initialization so a concurrent placement cannot
+ * see an uninitialized image or publish a second image for the same key. */
+static HRESULT place_image_locked(D12Device *device, D12Resource *resource, D12Heap *heap, UINT64 offset,
+                                  const VkImageCreateInfo *info)
 {
-    AcquireSRWLockExclusive(&heap->images_lock);
-    D12SharedImage *s = heap->images;
-    while (s && (s->offset != offset || !same_desc(&s->desc, &resource->desc)))
-        s = s->next;
-    if (s) {
+    for (D12SharedImage *s = heap->images; s; s = s->next) {
+        if (s->offset != offset || !same_desc(&s->desc, &resource->desc))
+            continue;
+        if (!image_fits(heap, offset, &resource->desc, &s->requirements))
+            return E_INVALIDARG;
         s->refs++;
         resource->image = s->image;
         resource->shared_image = s;
+        return S_OK;
     }
-    ReleaseSRWLockExclusive(&heap->images_lock);
-    return s != nullptr;
-}
 
-static void remember_image(D12Heap *heap, UINT64 offset, UINT64 size, D12Resource *resource)
-{
+    D12Vk *vk = &device->vk;
+    VkResult result = vk->vkCreateImage(vk->device, info, nullptr, &resource->image);
+    if (result != VK_SUCCESS)
+        return D12VkError(result);
+    VkMemoryRequirements req = {};
+    vk->vkGetImageMemoryRequirements(vk->device, resource->image, &req);
+    if (!image_fits(heap, offset, &resource->desc, &req))
+        return E_INVALIDARG;
+    result = vk->vkBindImageMemory(vk->device, resource->image, heap->memory, offset);
+    if (result != VK_SUCCESS)
+        return D12VkError(result);
+
     D12SharedImage *s = HeapAlloc(GetProcessHeap(), 0, sizeof(*s));
     if (!s)
-        return;
-    BOOL aliased = heap->buffer != VK_NULL_HANDLE;
+        return E_OUTOFMEMORY;
+    HRESULT hr = init_image(device, resource, FALSE);
+    if (FAILED(hr)) {
+        HeapFree(GetProcessHeap(), 0, s);
+        return hr;
+    }
     *s = (D12SharedImage){
-        nullptr, heap, offset, size, resource->desc, resource->image, 1, aliased, SRWLOCK_INIT, nullptr
+        heap->images, heap, offset, req, resource->desc, resource->image, 1, heap->buffer != VK_NULL_HANDLE,
+        SRWLOCK_INIT, nullptr
     };
-    AcquireSRWLockExclusive(&heap->images_lock);
     for (D12SharedImage *o = heap->images; o; o = o->next) {
-        if (offset < o->offset + o->size && o->offset < offset + size) {
-            __atomic_store_n(&s->aliased, TRUE, __ATOMIC_RELEASE);
+        BOOL overlap = offset < o->offset ? o->offset - offset < req.size : offset - o->offset < o->requirements.size;
+        if (overlap) {
+            s->aliased = TRUE;
             __atomic_store_n(&o->aliased, TRUE, __ATOMIC_RELEASE);
         }
     }
-    s->next = heap->images;
     heap->images = s;
-    ReleaseSRWLockExclusive(&heap->images_lock);
     resource->shared_image = s;
+    return S_OK;
 }
 
 /* the image goes with the last texture that shares it. */
@@ -1524,6 +1548,9 @@ static HRESULT create_texture(D12Device *device, D12Resource *resource, D12Heap 
     VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
                                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
     if (shared) {
+        /* MimeShareBlob has no feedback region or version to identify an implicit region. */
+        if (feedback)
+            return E_INVALIDARG;
         if (resource->import_blob) {
             info.format = (VkFormat)resource->import_blob->vk_format;
             info.usage = resource->import_blob->vk_usage;
@@ -1535,24 +1562,32 @@ static HRESULT create_texture(D12Device *device, D12Resource *resource, D12Heap 
         external.pNext = info.pNext;
         info.pNext = &external;
     }
-    /* The alias flag preserves texels across overlapping placements. */
-    if (heap)
-        info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
     resource->aspect = format_aspect(info.format);
-    /* Reuse the image to preserve its compression metadata too. */
-    if (heap && !shared && share_image(heap, offset, resource))
-        return S_OK;
+    if (heap) {
+        if (heap->child.device != device || offset >= heap->desc.SizeInBytes)
+            return E_INVALIDARG;
+        info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+        AcquireSRWLockExclusive(&heap->images_lock);
+        HRESULT hr = place_image_locked(device, resource, heap, offset, &info);
+        ReleaseSRWLockExclusive(&heap->images_lock);
+        return hr;
+    }
+
     if (vk->vkCreateImage(vk->device, &info, nullptr, &resource->image) != VK_SUCCESS)
         return E_OUTOFMEMORY;
-    VkMemoryRequirements req;
+    VkMemoryRequirements req = {};
     vk->vkGetImageMemoryRequirements(vk->device, resource->image, &req);
+    if (!req.size || !req.alignment || !req.memoryTypeBits)
+        return E_INVALIDARG;
     if (shared) {
         UINT type = 0;
         VkDeviceSize size = req.size;
         if (resource->import_blob) {
             type = resource->import_blob->type_index;
             size = resource->import_blob->memory_size;
-            if (vk->vkMxShareImportMemory(vk->device, resource->import_share.id, resource->image, size, type,
+            if (size < req.size || type >= 32 || !(req.memoryTypeBits & (1u << type)))
+                return E_INVALIDARG;
+            if (vk->vkMxShareImportMemory(vk->device, resource->import_id, resource->image, size, type,
                                             &resource->own_memory) != VK_SUCCESS)
                 return E_FAIL;
         } else {
@@ -1572,40 +1607,32 @@ static HRESULT create_texture(D12Device *device, D12Resource *resource, D12Heap 
         if (vk->vkBindImageMemory(vk->device, resource->image, resource->own_memory, 0) != VK_SUCCESS)
             return E_OUTOFMEMORY;
         if (resource->import_blob) {
-            resource->share = resource->import_share;
             resource->share_blob = HeapAlloc(GetProcessHeap(), 0, sizeof(*resource->share_blob));
             if (!resource->share_blob)
                 return E_OUTOFMEMORY;
             *resource->share_blob = *resource->import_blob;
         } else {
             info.pNext = nullptr;
-            D12ShareDescribe(resource, &info, type, size);
+            HRESULT hr = D12ShareDescribe(resource, &info, type, size);
+            if (FAILED(hr))
+                return hr;
         }
-        init_image(device, resource, !resource->import_blob && !(resource->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
-        return S_OK;
+        return init_image(device, resource,
+                          !resource->import_blob && !(resource->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
     }
-    if (heap) {
-        if (!(req.memoryTypeBits & (1u << heap->type)) || offset + req.size > heap->desc.SizeInBytes)
-            return E_INVALIDARG;
-        if (vk->vkBindImageMemory(vk->device, resource->image, heap->memory, offset) != VK_SUCCESS)
-            return E_OUTOFMEMORY;
-        remember_image(heap, offset, req.size, resource);
-    } else {
-        HRESULT hr = D12Alloc(device, D12HeapKind(device, &resource->heap_props), req.memoryTypeBits, req.size,
-                              req.alignment, TRUE, &resource->alloc);
-        if (FAILED(hr))
-            return hr;
-        resource->committed = TRUE;
-        if (vk->vkBindImageMemory(vk->device, resource->image, resource->alloc.heap->memory, resource->alloc.offset) !=
-            VK_SUCCESS)
-            return E_OUTOFMEMORY;
-    }
+
+    HRESULT hr = D12Alloc(device, D12HeapKind(device, &resource->heap_props), req.memoryTypeBits, req.size,
+                          req.alignment, TRUE, &resource->alloc);
+    if (FAILED(hr))
+        return hr;
+    resource->committed = TRUE;
+    if (vk->vkBindImageMemory(vk->device, resource->image, resource->alloc.heap->memory, resource->alloc.offset) != VK_SUCCESS)
+        return E_OUTOFMEMORY;
     /* committed targets start cleared even when the program says they need not: windows' drivers clear them too. */
-    BOOL clear = !heap &&
-                 (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) && !feedback;
-    init_image(device, resource, clear);
-    return S_OK;
+    BOOL clear = !feedback && (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                               D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    return init_image(device, resource, clear);
 }
 
 static HRESULT create_buffer(D12Device *device, D12Resource *resource, D12Heap *heap, UINT64 offset)
@@ -1626,7 +1653,7 @@ static HRESULT create_buffer(D12Device *device, D12Resource *resource, D12Heap *
                                                                       : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     D12MemoryKind kind = D12HeapKind(device, &resource->heap_props);
     BOOL allow_local = ordinary_upload(device, &resource->heap_props, resource->heap_flags) &&
-                       !resource->import_blob && !resource->import_share.id;
+                       !resource->import_blob && !resource->import_id;
     HRESULT hr = d12_alloc(device, kind, ~0u, size, align, FALSE, allow_local, &resource->alloc);
     if (FAILED(hr))
         return hr;
@@ -1671,8 +1698,9 @@ static D12Resource *new_resource(D12Device *device, const D3D12_RESOURCE_DESC1 *
 static HRESULT create_resource(D12Device *device, const D3D12_HEAP_PROPERTIES *props, D3D12_HEAP_FLAGS flags,
                                const D3D12_RESOURCE_DESC1 *desc, D12Heap *heap, UINT64 offset,
                                D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear,
-                               const MimeShareBlob *import_blob, const MimeShare *import_share, D12Resource **out)
+                               const MimeShareBlob *import_blob, MimeShare *import_share, D12Resource **out)
 {
+    *out = nullptr;
     if (desc->Dimension < D3D12_RESOURCE_DIMENSION_BUFFER || desc->Dimension > D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         return E_INVALIDARG;
     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -1696,7 +1724,7 @@ static HRESULT create_resource(D12Device *device, const D3D12_HEAP_PROPERTIES *p
     resource->heap_offset = offset;
     resource->import_blob = import_blob;
     if (import_share)
-        resource->import_share = *import_share;
+        resource->import_id = import_share->id;
     if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !resource->desc.Alignment)
         resource->desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     HRESULT hr = desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? create_buffer(device, resource, heap, offset)
@@ -1708,6 +1736,12 @@ static HRESULT create_resource(D12Device *device, const D3D12_HEAP_PROPERTIES *p
         return hr;
     }
     resource->import_blob = nullptr;
+    resource->import_id = 0;
+    if (import_share) {
+        /* Binding, metadata allocation and initialization have all succeeded. */
+        resource->share = *import_share;
+        *import_share = (MimeShare){};
+    }
     if (heap)
         heap->iface.lpVtbl->AddRef(&heap->iface);
     /* Direct3D puts acceleration structures in resources of their own, in their own state. */
@@ -1728,7 +1762,7 @@ HRESULT D12CreateResource(D12Device *device, const D3D12_HEAP_PROPERTIES *props,
 }
 
 HRESULT D12CreateResourceImported(D12Device *device, const D3D12_HEAP_PROPERTIES *props, D3D12_HEAP_FLAGS flags,
-                                  const D3D12_RESOURCE_DESC1 *desc, const MimeShareBlob *blob, const MimeShare *share,
+                                  const D3D12_RESOURCE_DESC1 *desc, const MimeShareBlob *blob, MimeShare *share,
                                   D12Resource **out)
 {
     return create_resource(device, props, flags, desc, nullptr, 0, D3D12_RESOURCE_STATE_COMMON, nullptr, blob, share,
@@ -2009,8 +2043,7 @@ static HRESULT create_reserved_texture(D12Device *device, D12Resource *r)
     r->tail_stride = s->imageMipTailStride;
     r->single_tail = (s->formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0;
     r->tile_count = layer_start(r, r->layers);
-    init_image(device, r, FALSE);
-    return S_OK;
+    return init_image(device, r, FALSE);
 }
 
 HRESULT D12CreateReservedResource(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES state,
