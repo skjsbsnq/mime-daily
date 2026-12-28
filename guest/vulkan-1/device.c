@@ -2571,36 +2571,44 @@ static void pool_track_clear(SetPool *p)
         HeapFree(GetProcessHeap(), 0, ids);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count,
-                                                   const VkDescriptorSet *sets);
-
-static VkResult release_pool_sets(VkDevice device, VkDescriptorPool pool, SetPool *p)
+/* Only destruction may release sets incrementally. Reset must remain a single driver operation. */
+static VkResult release_pool_sets_for_destroy(VkDescriptorPool pool, SetPool *p)
 {
     if (!p)
         return VK_SUCCESS;
-    AcquireSRWLockShared(&p->lock);
-    uint32_t count = p->set_count;
-    uint64_t *ids = count ? HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof(*ids)) : nullptr;
-    if (count && !ids) {
-        ReleaseSRWLockShared(&p->lock);
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!mvk_connect())
+        return VK_ERROR_DEVICE_LOST;
+
+    /* Pool ID, padded count and a bounded tail of the live ID list. No TLS scratch needed. */
+    enum { BATCH = 256 };
+    alignas(8) uint8_t data[sizeof(MvkCallHeader) + (2 + BATCH) * sizeof(uint64_t)];
+    static_assert(sizeof(data) <= MVK_MAX_CALL);
+
+    AcquireSRWLockExclusive(&p->lock);
+    while (p->set_count) {
+        uint32_t n = p->set_count < BATCH ? p->set_count : BATCH;
+        uint64_t *ids = p->set_ids + (p->set_count - n);
+        MvkEncoder e = object_call(data, sizeof(data), MVK_OP_FREE_DESCRIPTOR_SETS, (uint64_t)pool);
+        mvk_put_u32(&e, n);
+        for (uint32_t i = 0; i < n; i++)
+            mvk_put_u64(&e, ids[i]);
+        ReleaseSRWLockExclusive(&p->lock);
+
+        /* Pool destruction is externally synchronized. The tail stays stable during the call. */
+        VkResult result = mvk_call_result(&e);
+        if (result != VK_SUCCESS)
+            return result;
+
+        /* Commit only the acknowledged tail. The remaining indices do not move. */
+        AcquireSRWLockExclusive(&p->lock);
+        p->set_count -= n;
+        for (uint32_t i = 0; i < n; i++) {
+            map_take(&p->set_index, ids[i]);
+            mvk_free_id(ids[i]);
+        }
     }
-    if (count)
-        memcpy(ids, p->set_ids, (size_t)count * sizeof(*ids));
-    ReleaseSRWLockShared(&p->lock);
-    if (!count)
-        return VK_SUCCESS;
-    VkDescriptorSet *sets = HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof(*sets));
-    if (!sets) {
-        HeapFree(GetProcessHeap(), 0, ids);
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
-    for (uint32_t i = 0; i < count; i++)
-        sets[i] = (VkDescriptorSet)ids[i];
-    VkResult result = vkFreeDescriptorSets(device, pool, count, sets);
-    HeapFree(GetProcessHeap(), 0, sets);
-    HeapFree(GetProcessHeap(), 0, ids);
-    return result;
+    ReleaseSRWLockExclusive(&p->lock);
+    return VK_SUCCESS;
 }
 
 static void cleanup_descriptor_pools(VkDevice device)
@@ -2760,7 +2768,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorPool(VkDevice device, VkDescriptor
     if (!pool)
         return;
     SetPool *p = map_get(&g_set_pools, (uint64_t)pool);
-    VkResult result = release_pool_sets(device, pool, p);
+    VkResult result = release_pool_sets_for_destroy(pool, p);
     if (result != VK_SUCCESS && !mvk_lost())
         return;
     result = destroy_object(MVK_OP_DESTROY_DESCRIPTOR_POOL, (uint64_t)pool);
@@ -2776,9 +2784,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice device, VkDescript
                                                      VkDescriptorPoolResetFlags flags)
 {
     SetPool *p = map_get(&g_set_pools, (uint64_t)pool);
-    VkResult released = release_pool_sets(device, pool, p);
-    if (released != VK_SUCCESS)
-        return released;
+    /* A rejected reset leaves every set live. A successful one implicitly frees them all. */
     MvkEncoder *e = mvk_call_begin(MVK_OP_RESET_DESCRIPTOR_POOL);
     if (!e)
         return mvk_lost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
