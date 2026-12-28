@@ -486,11 +486,10 @@ static void drop_window_mappings(MimeVm *vm)
  * the stall figures lag, a burst of writeback shows in them, and a desktop that swaps a little always has some, so they
  * count only when MemAvailable is no longer plentiful and after they have been seen twice in a row.
  */
-static uint32_t classify(uint32_t level, const HostMemory *m, uint64_t low_mb, uint64_t critical_mb)
+static uint32_t classify(uint32_t level, const HostMemory *m, uint64_t low_mb, uint64_t critical_mb, uint32_t *stalled)
 {
-    static uint32_t stalled;
-    stalled = m->some > 10.0 || m->full > 2.0 ? stalled + 1 : 0;
-    bool stall = stalled >= 2;
+    *stalled = m->some > 10.0 || m->full > 2.0 ? *stalled + 1 : 0;
+    bool stall = *stalled >= 2;
     bool critical = m->available_mb < critical_mb || (stall && m->available_mb < m->total_mb / 5 && (m->full > 5.0 || m->some > 30.0));
     bool low = m->available_mb < low_mb || (stall && m->available_mb < m->total_mb * 3 / 10);
     if (level == MIME_MEMORY_NORMAL)
@@ -503,7 +502,31 @@ static uint32_t classify(uint32_t level, const HostMemory *m, uint64_t low_mb, u
     return still_low ? MIME_MEMORY_LOW : MIME_MEMORY_NORMAL;
 }
 
-static void *monitor_main(void *arg)
+/* The VM broadcasts vcpu_cond on stop. Other broadcasts must neither trigger
+ * an extra pressure sample nor postpone the current poll deadline. */
+static bool wait_for_poll(MimeVm *vm, uint64_t poll_ms)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += (time_t)(poll_ms / 1000);
+    deadline.tv_nsec += (long)(poll_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_nsec -= 1000000000L;
+        deadline.tv_sec++;
+    }
+
+    pthread_mutex_lock(&vm->lock);
+    int err = 0;
+    while (!vm->stopping && !err)
+        err = pthread_cond_clockwait(&vm->vcpu_cond, &vm->lock, CLOCK_MONOTONIC, &deadline);
+    bool poll = !vm->stopping && err == ETIMEDOUT;
+    pthread_mutex_unlock(&vm->lock);
+    if (err && err != ETIMEDOUT)
+        mime_warn("memory monitor wait failed: %s", strerror(err));
+    return poll;
+}
+
+void *mime_memory_monitor_main(void *arg)
 {
     MimeVm *vm = arg;
     mime_set_thread_name("mime-memory");
@@ -513,13 +536,10 @@ static void *monitor_main(void *arg)
         env_override = (uint64_t)atoi(env);
     const char *low_file = getenv("MIME_MEMORY_LOW_FILE");
     uint32_t level = MIME_MEMORY_NORMAL;
+    uint32_t stalled = 0;
     uint64_t asked_ms = 0;
     uint64_t poll_ms = POLL_MS;
-    for (;;) {
-        struct timespec nap = {(time_t)(poll_ms / 1000), (long)(poll_ms % 1000) * 1000000l};
-        nanosleep(&nap, nullptr);
-        if (vm->stopping)
-            return nullptr;
+    while (wait_for_poll(vm, poll_ms)) {
         HostMemory m;
         if (!read_host_and_publish(vm, &m))
             continue;
@@ -534,7 +554,7 @@ static void *monitor_main(void *arg)
         }
         uint64_t low_mb = low_override ? low_override : MIME_MAX(768, m.total_mb * 12 / 100);
         uint64_t critical_mb = low_override ? low_override / 2 : MIME_MAX(384, m.total_mb * 5 / 100);
-        uint32_t want = classify(level, &m, low_mb, critical_mb);
+        uint32_t want = classify(level, &m, low_mb, critical_mb, &stalled);
         poll_ms = (!low_file && want == MIME_MEMORY_NORMAL && level == MIME_MEMORY_NORMAL &&
                    m.available_mb > low_mb * 2 && m.some < 1.0)
                       ? QUIET_POLL_MS
@@ -558,11 +578,5 @@ static void *monitor_main(void *arg)
         __atomic_fetch_add(&vm->shared->memory_serial, 1, __ATOMIC_ACQ_REL);
         mime_vm_raise_irq(vm, MIME_IRQ_MEMORY);
     }
-}
-
-void mime_memory_monitor_start(MimeVm *vm)
-{
-    pthread_t thread;
-    if (pthread_create(&thread, nullptr, monitor_main, vm) == 0)
-        pthread_detach(thread);
+    return nullptr;
 }

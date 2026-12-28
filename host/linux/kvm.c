@@ -604,8 +604,80 @@ void mime_vm_raise_irq(MimeVm *vm, uint32_t bits)
         mime_error("cannot raise the guest interrupt: %s", strerror(errno));
 }
 
+void *mime_memory_monitor_main(void *arg); /* linux/memory.c */
+
+/* KVM owns one joinable monitor per VM. Only start and stop take this
+ * lock, so a second stop cannot pass a join still in progress. */
+typedef struct MemoryMonitor {
+    MimeVm *vm;
+    pthread_t thread;
+    struct MemoryMonitor *next;
+} MemoryMonitor;
+
+static pthread_mutex_t g_monitor_lock = PTHREAD_MUTEX_INITIALIZER;
+static MemoryMonitor *g_monitors;
+
+static MemoryMonitor **monitor_slot(MimeVm *vm)
+{
+    MemoryMonitor **slot = &g_monitors;
+    while (*slot && (*slot)->vm != vm)
+        slot = &(*slot)->next;
+    return slot;
+}
+
+void mime_memory_monitor_start(MimeVm *vm)
+{
+    pthread_mutex_lock(&g_monitor_lock);
+    pthread_mutex_lock(&vm->lock);
+    int err = 0;
+    if (!vm->stopping && !*monitor_slot(vm)) {
+        MemoryMonitor *monitor = malloc(sizeof(*monitor));
+        err = monitor ? pthread_create(&monitor->thread, nullptr, mime_memory_monitor_main, vm) : ENOMEM;
+        if (!err) {
+            monitor->vm = vm;
+            monitor->next = g_monitors;
+            g_monitors = monitor;
+        } else {
+            free(monitor);
+        }
+    }
+    pthread_mutex_unlock(&vm->lock);
+    pthread_mutex_unlock(&g_monitor_lock);
+    if (err)
+        mime_warn("cannot start memory monitor: %s", strerror(err));
+}
+
+static bool memory_monitor_stop(MimeVm *vm)
+{
+    pthread_mutex_lock(&g_monitor_lock);
+    pthread_mutex_lock(&vm->lock);
+    vm->stopping = true;
+    pthread_cond_broadcast(&vm->vcpu_cond);
+    pthread_mutex_unlock(&vm->lock);
+
+    /* A poll already in progress may still need the window, shared page
+     * and IRQ fd. Keep them live until the worker has finished. */
+    MemoryMonitor **slot = monitor_slot(vm);
+    MemoryMonitor *monitor = *slot;
+    int err = 0;
+    if (monitor) {
+        err = pthread_join(monitor->thread, nullptr);
+        if (!err) {
+            *slot = monitor->next;
+            free(monitor);
+        }
+    }
+    pthread_mutex_unlock(&g_monitor_lock);
+    if (err)
+        mime_error("cannot join memory monitor: %s", strerror(err));
+    return !err;
+}
+
 void mime_vm_shutdown(MimeVm *vm)
 {
+    if (!memory_monitor_stop(vm))
+        return;
+
     /*
      * closes channels left open at power-off before driver teardown; otherwise driver threads may remain blocked on
      * GPU work and crash during process destruction.
@@ -619,6 +691,10 @@ void mime_vm_shutdown(MimeVm *vm)
 
 void mime_vm_destroy(MimeVm *vm)
 {
+    if (!memory_monitor_stop(vm))
+        return;
+    if (!vm->vcpu_count && !vm->ram && !vm->pci && vm->irq_fd < 0 && vm->vm_fd < 0 && vm->kvm_fd < 0)
+        return;
     for (uint32_t i = 0; i < vm->vcpu_count; i++) {
         if (vm->vcpus[i].thread)
             pthread_join(vm->vcpus[i].thread, nullptr);
@@ -633,6 +709,7 @@ void mime_vm_destroy(MimeVm *vm)
         if (vm->vcpus[i].fd > 0)
             close(vm->vcpus[i].fd);
     }
+    vm->vcpu_count = 0;
     pthread_mutex_lock(&g_prefault_lock);
     if (g_prefault_fd >= 0) {
         close(g_prefault_fd);
@@ -646,8 +723,12 @@ void mime_vm_destroy(MimeVm *vm)
         close(vm->vm_fd);
     if (vm->kvm_fd >= 0)
         close(vm->kvm_fd);
+    vm->irq_fd = vm->vm_fd = vm->kvm_fd = -1;
     if (vm->ram)
         munmap(vm->ram, vm->ram_size);
+    vm->ram = nullptr;
+    vm->boot = nullptr;
+    vm->shared = nullptr;
     mime_pci_destroy(vm);
 }
 
