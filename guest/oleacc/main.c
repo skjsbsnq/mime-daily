@@ -583,34 +583,42 @@ static HRESULT STDMETHODCALLTYPE acc_prop_clear_hwnd(IAccPropServices *This, HWN
     return (!hwnd || (count > 0 && !props)) ? E_INVALIDARG : S_OK;
 }
 
+/* Keep the original record for 32-bit handles and append the upper 32 bits only when needed. */
+static HRESULT compose_identity(ULONG_PTR handle, DWORD *fields, DWORD count, BYTE **id_string, DWORD *id_len)
+{
+    if (!handle || !id_string || !id_len)
+        return E_INVALIDARG;
+    *id_len = 0;
+    fields[1] = (DWORD)handle;
+    fields[count - 1] = (DWORD)((ULONG64)handle >> 32);
+    if (!fields[count - 1])
+        count--;
+    DWORD size = count * sizeof(DWORD);
+    *id_string = CoTaskMemAlloc(size);
+    if (!*id_string)
+        return E_OUTOFMEMORY;
+    memcpy(*id_string, fields, size);
+    *id_len = size;
+    return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE acc_prop_compose_hwnd(IAccPropServices *This, HWND hwnd, DWORD id_object,
                                                        DWORD id_child, BYTE **id_string, DWORD *id_len)
 {
-    if (!hwnd || !id_string || !id_len)
-        return E_INVALIDARG;
-    *id_string = nullptr;
-    *id_len = 0;
-    DWORD *buf = CoTaskMemAlloc(16);
-    if (!buf)
-        return E_OUTOFMEMORY;
-    buf[0] = 1;
-    buf[1] = (DWORD)(ULONG_PTR)hwnd;
-    buf[2] = id_object;
-    buf[3] = id_child;
-    *id_string = (BYTE *)buf;
-    *id_len = 16;
-    return S_OK;
+    DWORD fields[] = {1, 0, id_object, id_child, 0};
+    return compose_identity((ULONG_PTR)hwnd, fields, RTL_NUMBER_OF(fields), id_string, id_len);
 }
 
 static HRESULT STDMETHODCALLTYPE acc_prop_decompose_hwnd(IAccPropServices *This, const BYTE *id_string, DWORD id_len,
                                                          HWND *hwnd, DWORD *id_object, DWORD *id_child)
 {
-    if (!id_string || id_len != 16 || !hwnd || !id_object || !id_child)
+    DWORD buf[5] = {0};
+    if (!id_string || (id_len != 16 && id_len != 12 + sizeof(ULONG_PTR)) || !hwnd || !id_object || !id_child)
         return E_INVALIDARG;
-    const DWORD *buf = (const DWORD *)id_string;
+    memcpy(buf, id_string, id_len);
     if (buf[0] != 1)
         return E_INVALIDARG;
-    *hwnd = (HWND)(ULONG_PTR)buf[1];
+    *hwnd = (HWND)(ULONG_PTR)(buf[1] | ((ULONG64)buf[4] << 32));
     *id_object = buf[2];
     *id_child = buf[3];
     return S_OK;
@@ -644,30 +652,20 @@ static HRESULT STDMETHODCALLTYPE acc_prop_clear_hmenu(IAccPropServices *This, HM
 static HRESULT STDMETHODCALLTYPE acc_prop_compose_hmenu(IAccPropServices *This, HMENU hmenu, DWORD id_child,
                                                         BYTE **id_string, DWORD *id_len)
 {
-    if (!hmenu || !id_string || !id_len)
-        return E_INVALIDARG;
-    *id_string = nullptr;
-    *id_len = 0;
-    DWORD *buf = CoTaskMemAlloc(12);
-    if (!buf)
-        return E_OUTOFMEMORY;
-    buf[0] = 2;
-    buf[1] = (DWORD)(ULONG_PTR)hmenu;
-    buf[2] = id_child;
-    *id_string = (BYTE *)buf;
-    *id_len = 12;
-    return S_OK;
+    DWORD fields[] = {2, 0, id_child, 0};
+    return compose_identity((ULONG_PTR)hmenu, fields, RTL_NUMBER_OF(fields), id_string, id_len);
 }
 
 static HRESULT STDMETHODCALLTYPE acc_prop_decompose_hmenu(IAccPropServices *This, const BYTE *id_string, DWORD id_len,
                                                           HMENU *hmenu, DWORD *id_child)
 {
-    if (!id_string || id_len != 12 || !hmenu || !id_child)
+    DWORD buf[4] = {0};
+    if (!id_string || (id_len != 12 && id_len != 8 + sizeof(ULONG_PTR)) || !hmenu || !id_child)
         return E_INVALIDARG;
-    const DWORD *buf = (const DWORD *)id_string;
+    memcpy(buf, id_string, id_len);
     if (buf[0] != 2)
         return E_INVALIDARG;
-    *hmenu = (HMENU)(ULONG_PTR)buf[1];
+    *hmenu = (HMENU)(ULONG_PTR)(buf[1] | ((ULONG64)buf[3] << 32));
     *id_child = buf[2];
     return S_OK;
 }

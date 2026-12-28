@@ -204,13 +204,16 @@ static void child_remove(NODE *storage, NODE *child)
 
 static HRESULT data_resize(NODE *node, ULONGLONG size)
 {
-    if (size > 0x7FFFFFFFull * 4)
+    if (size > 0x7FFFFFFFull * 4 || size > (SIZE_T)-1)
         return STG_E_MEDIUMFULL;
     if (size > node->Capacity_) {
-        ULONGLONG capacity = node->Capacity_ ? node->Capacity_ * 2 : 256;
-        while (capacity < size)
+        SIZE_T capacity = node->Capacity_ ? (SIZE_T)node->Capacity_ : 256;
+        while (capacity < size) {
+            if (capacity > (SIZE_T)-1 / 2)
+                return STG_E_MEDIUMFULL;
             capacity *= 2;
-        BYTE *bigger = OleAlloc((SIZE_T)capacity);
+        }
+        BYTE *bigger = OleAlloc(capacity);
         if (!bigger)
             return STG_E_MEDIUMFULL;
         if (node->Size)
@@ -714,6 +717,10 @@ static HRESULT build_image(NODE *root, BYTE **image_out, ULONGLONG *length_out)
     }
     ULONGLONG total = content + fat_sectors + difat_sectors;
     ULONGLONG length = 512 + total * 512;
+    if (length > (SIZE_T)-1) {
+        hr = STG_E_MEDIUMFULL;
+        goto done;
+    }
     image = OleAllocZero((SIZE_T)length);
     fat = OleAlloc((SIZE_T)(fat_sectors * 128ull) * sizeof(ULONG));
     mini = OleAllocZero((SIZE_T)(mini_stream_sectors ? mini_stream_sectors * 512ull : 1));
@@ -855,7 +862,63 @@ typedef struct {
     DWORD Mode;
     BOOL Dirty, Transacted, Writable, DeleteOnRelease;
     PWSTR Path;
+    BYTE *Recovery;
+    ULONGLONG RecoverySize;
 } DOC;
+
+static HRESULT read_image(ILockBytes *bytes, SIZE_T limit, BYTE **out, ULONGLONG *length)
+{
+    STATSTG stat;
+    HRESULT hr = bytes->lpVtbl->Stat(bytes, &stat, STATFLAG_NONAME);
+    if (FAILED(hr))
+        return hr;
+    if (stat.cbSize.QuadPart > limit)
+        return STG_E_MEDIUMFULL;
+    SIZE_T size = (SIZE_T)stat.cbSize.QuadPart;
+    BYTE *image = OleAlloc(size ? size : 1);
+    if (!image)
+        return STG_E_INSUFFICIENTMEMORY;
+    for (SIZE_T done = 0; done < size;) {
+        ULONG chunk = size - done > 0x100000 ? 0x100000 : (ULONG)(size - done), got = 0;
+        ULARGE_INTEGER at = {.QuadPart = done};
+        hr = bytes->lpVtbl->ReadAt(bytes, at, image + done, chunk, &got);
+        if (FAILED(hr) || !got || got > chunk) {
+            OleFree(image);
+            return FAILED(hr) ? hr : STG_E_READFAULT;
+        }
+        done += got;
+    }
+    *out = image;
+    *length = size;
+    return S_OK;
+}
+
+static HRESULT write_image(ILockBytes *bytes, const BYTE *image, ULONGLONG length)
+{
+    ULONGLONG done = 0;
+    while (done < length) {
+        ULONG chunk = length - done > 0x100000 ? 0x100000 : (ULONG)(length - done), written = 0;
+        ULARGE_INTEGER at = {.QuadPart = done};
+        HRESULT hr = bytes->lpVtbl->WriteAt(bytes, at, image + done, chunk, &written);
+        if (FAILED(hr) || written != chunk)
+            return FAILED(hr) ? hr : STG_E_WRITEFAULT;
+        done += chunk;
+    }
+    return S_OK;
+}
+
+static HRESULT restore_image(DOC *doc)
+{
+    ILockBytes *bytes = doc->Bytes;
+    ULARGE_INTEGER size = {.QuadPart = doc->RecoverySize};
+    /* Restore the prefix even if SetSize was the operation that failed. */
+    HRESULT hr = write_image(bytes, doc->Recovery, doc->RecoverySize);
+    if (SUCCEEDED(hr))
+        hr = bytes->lpVtbl->SetSize(bytes, size);
+    if (SUCCEEDED(hr))
+        hr = bytes->lpVtbl->Flush(bytes);
+    return hr;
+}
 
 static HRESULT doc_write(DOC *doc)
 {
@@ -864,21 +927,31 @@ static HRESULT doc_write(DOC *doc)
     HRESULT hr = build_image(doc->Root, &image, &length);
     if (FAILED(hr))
         return hr;
-    ULARGE_INTEGER size = {.QuadPart = length}, zero = {};
-    hr = doc->Bytes->lpVtbl->SetSize(doc->Bytes, size);
-    ULONGLONG done = 0;
-    while (SUCCEEDED(hr) && done < length) {
-        ULONG chunk = length - done > 0x100000 ? 0x100000 : (ULONG)(length - done), written = 0;
-        ULARGE_INTEGER at = {.QuadPart = done};
-        hr = doc->Bytes->lpVtbl->WriteAt(doc->Bytes, at, image + done, chunk, &written);
-        if (SUCCEEDED(hr) && written != chunk)
-            hr = STG_E_WRITEFAULT;
-        done += chunk;
-    }
-    (void)zero;
+    /* ILockBytes has no atomic replace. Keep the exact previous image through
+     * flush, including across retries if the backing store also fails rollback. */
+    ILockBytes *bytes = doc->Bytes;
+    if (doc->Transacted && !doc->Recovery)
+        hr = read_image(bytes, (SIZE_T)-1, &doc->Recovery, &doc->RecoverySize);
+    ULARGE_INTEGER size = {.QuadPart = length};
+    BOOL shrink = doc->Transacted && length < doc->RecoverySize;
+    if (SUCCEEDED(hr) && !shrink)
+        hr = bytes->lpVtbl->SetSize(bytes, size);
+    if (SUCCEEDED(hr))
+        hr = write_image(bytes, image, length);
     OleFree(image);
     if (SUCCEEDED(hr))
-        hr = doc->Bytes->lpVtbl->Flush(doc->Bytes);
+        hr = bytes->lpVtbl->Flush(bytes);
+    if (SUCCEEDED(hr) && shrink) {
+        hr = bytes->lpVtbl->SetSize(bytes, size);
+        if (SUCCEEDED(hr))
+            hr = bytes->lpVtbl->Flush(bytes);
+    }
+    if (doc->Recovery) {
+        if (FAILED(hr) && FAILED(restore_image(doc)))
+            return hr;
+        OleFree(doc->Recovery);
+        doc->Recovery = nullptr;
+    }
     if (SUCCEEDED(hr))
         doc->Dirty = FALSE;
     return hr;
@@ -895,6 +968,10 @@ static void doc_release(DOC *doc)
         return;
     if (doc->Dirty && doc->Writable && !doc->Transacted)
         doc_write(doc);
+    if (doc->Recovery) {
+        restore_image(doc);
+        OleFree(doc->Recovery);
+    }
     if (doc->Bytes)
         doc->Bytes->lpVtbl->Release(doc->Bytes);
     if (doc->DeleteOnRelease && doc->Path)
@@ -1703,27 +1780,20 @@ static HRESULT WINAPI df_storage_revert(IStorage *self)
             hr = STG_E_INSUFFICIENTMEMORY;
         }
     } else if (s->Root && s->Doc->Transacted) {
-        /* reread the file to get what it holds. */
-        ILockBytes *bytes = s->Doc->Bytes;
-        STATSTG stat;
-        hr = bytes->lpVtbl->Stat(bytes, &stat, STATFLAG_NONAME);
-        BYTE *image = nullptr;
-        if (SUCCEEDED(hr) && stat.cbSize.QuadPart && stat.cbSize.QuadPart < 0x7FFFFFFF)
-            image = OleAlloc((SIZE_T)stat.cbSize.QuadPart);
-        if (image) {
-            ULONG got = 0;
-            ULARGE_INTEGER zero = {};
-            hr = bytes->lpVtbl->ReadAt(bytes, zero, image, (ULONG)stat.cbSize.QuadPart, &got);
-            NODE *root = nullptr;
-            if (SUCCEEDED(hr))
-                hr = parse_image(image, got, &root);
-            if (SUCCEEDED(hr)) {
-                node_take(s->Node, root);
-                node_release(root);
-                s->Doc->Dirty = FALSE;
-            }
-            OleFree(image);
+        BYTE *image = s->Doc->Recovery;
+        ULONGLONG length = s->Doc->RecoverySize;
+        if (!image)
+            hr = read_image(s->Doc->Bytes, 0x7FFFFFFF, &image, &length);
+        NODE *root = nullptr;
+        if (SUCCEEDED(hr))
+            hr = parse_image(image, length, &root);
+        if (SUCCEEDED(hr)) {
+            node_take(s->Node, root);
+            node_release(root);
+            s->Doc->Dirty = FALSE;
         }
+        if (!s->Doc->Recovery)
+            OleFree(image);
     }
     ReleaseSRWLockExclusive(&s->Doc->Lock);
     return hr;
@@ -2087,7 +2157,7 @@ static PWSTR copy_text(PCWSTR text)
     return copy;
 }
 
-static HRESULT doc_start(ILockBytes *bytes, NODE *root, DWORD mode, BOOL writable, PCWSTR path, BOOL delete_on_release,
+static HRESULT doc_start(ILockBytes *bytes, NODE *root, DWORD mode, BOOL create, PCWSTR path, BOOL delete_on_release,
                          IStorage **out)
 {
     DOC *doc = OleAllocZero(sizeof(*doc));
@@ -2101,18 +2171,22 @@ static HRESULT doc_start(ILockBytes *bytes, NODE *root, DWORD mode, BOOL writabl
     bytes->lpVtbl->AddRef(bytes);
     doc->Root = root;
     doc->Mode = mode;
-    doc->Writable = writable;
+    doc->Writable = (mode & (STGM_WRITE | STGM_READWRITE)) != 0;
     doc->Transacted = (mode & STGM_TRANSACTED) != 0;
-    doc->DeleteOnRelease = delete_on_release;
-    if (path)
-        doc->Path = copy_text(path);
-    HRESULT hr = S_OK;
-    if (writable && !root->Count && !root->Size) {
-        /* a new file is written out as a compound file at once. */
+    if (path && !(doc->Path = copy_text(path))) {
+        doc_release(doc);
+        return STG_E_INSUFFICIENTMEMORY;
+    }
+    HRESULT hr = storage_open_object(doc, root, nullptr, mode, TRUE, out);
+    if (SUCCEEDED(hr) && create) {
         hr = doc_write(doc);
+        if (FAILED(hr)) {
+            (*out)->lpVtbl->Release(*out);
+            *out = nullptr;
+        }
     }
     if (SUCCEEDED(hr))
-        hr = storage_open_object(doc, root, nullptr, mode, TRUE, out);
+        doc->DeleteOnRelease = delete_on_release;
     doc_release(doc);
     return hr;
 }
@@ -2127,39 +2201,20 @@ static HRESULT create_on_bytes(ILockBytes *bytes, DWORD mode, PCWSTR path, BOOL 
 
 static HRESULT open_on_bytes(ILockBytes *bytes, DWORD mode, PCWSTR path, BOOL delete_on_release, IStorage **out)
 {
-    STATSTG stat;
-    HRESULT hr = bytes->lpVtbl->Stat(bytes, &stat, STATFLAG_NONAME);
+    BYTE *image;
+    ULONGLONG length;
+    HRESULT hr = read_image(bytes, 0x7FFFFFFF, &image, &length);
     if (FAILED(hr))
         return hr;
-    if (stat.cbSize.QuadPart < 8 || stat.cbSize.QuadPart > 0x7FFFFFFFull)
-        return stat.cbSize.QuadPart < 8 ? STG_E_FILEALREADYEXISTS : STG_E_MEDIUMFULL;
-    BYTE *image = OleAlloc((SIZE_T)stat.cbSize.QuadPart);
-    if (!image)
-        return STG_E_INSUFFICIENTMEMORY;
-    ULONGLONG done = 0;
-    ULONG got = 1;
-    while (done < stat.cbSize.QuadPart && got) {
-        ULONGLONG left = stat.cbSize.QuadPart - done;
-        ULONG chunk = left > 0x100000 ? 0x100000 : (ULONG)left;
-        ULARGE_INTEGER at = {.QuadPart = done};
-        got = 0;
-        hr = bytes->lpVtbl->ReadAt(bytes, at, image + done, chunk, &got);
-        if (FAILED(hr)) {
-            OleFree(image);
-            return hr;
-        }
-        done += got;
-    }
     NODE *root = nullptr;
-    if (memcmp(image, g_signature, 8))
+    if (length < 8 || memcmp(image, g_signature, 8))
         hr = STG_E_FILEALREADYEXISTS;
     else
-        hr = parse_image(image, done, &root);
+        hr = parse_image(image, length, &root);
     OleFree(image);
     if (FAILED(hr))
         return hr;
-    BOOL writable = (mode & (STGM_WRITE | STGM_READWRITE)) != 0;
-    return doc_start(bytes, root, mode, writable, path, delete_on_release, out);
+    return doc_start(bytes, root, mode, FALSE, path, delete_on_release, out);
 }
 
 static HRESULT file_bytes_open(PCWSTR name, DWORD access, DWORD share, DWORD disposition, BOOL delete_on_release,
@@ -2178,7 +2233,13 @@ static HRESULT file_bytes_open(PCWSTR name, DWORD access, DWORD share, DWORD dis
     InitializeSRWLock(&b->Lock);
     b->File = file;
     b->Path = copy_text(name);
-    b->Delete = delete_on_release;
+    if (!b->Path) {
+        CloseHandle(file);
+        OleFree(b);
+        return STG_E_INSUFFICIENTMEMORY;
+    }
+    /* Existing files only acquire delete-on-release after doc_start succeeds. */
+    b->Delete = delete_on_release && (disposition == CREATE_NEW || disposition == CREATE_ALWAYS);
     *out = &b->Interface;
     return S_OK;
 }
@@ -2202,11 +2263,17 @@ WINOLEAPI HRESULT WINAPI StgCreateDocfile(LPCOLESTR name, DWORD mode, DWORD rese
         mode |= STGM_CREATE;
     }
     ILockBytes *bytes = nullptr;
-    HRESULT hr = file_bytes_open(name, GENERIC_READ | GENERIC_WRITE, share_of(mode),
-                                 (mode & STGM_CREATE) ? CREATE_ALWAYS : CREATE_NEW, delete_on_release, &bytes);
-    if (FAILED(hr))
+    DWORD disposition = CREATE_NEW;
+    if (mode & STGM_CREATE)
+        disposition = (mode & STGM_TRANSACTED) && name != temporary ? OPEN_ALWAYS : CREATE_ALWAYS;
+    HRESULT hr = file_bytes_open(name, GENERIC_READ | GENERIC_WRITE, share_of(mode), disposition, delete_on_release,
+                                 &bytes);
+    if (FAILED(hr)) {
+        if (name == temporary)
+            DeleteFileW(temporary);
         return hr;
-    hr = create_on_bytes(bytes, mode, name, delete_on_release, storage);
+    }
+    hr = create_on_bytes(bytes, mode, name, delete_on_release && disposition == OPEN_ALWAYS, storage);
     bytes->lpVtbl->Release(bytes);
     return hr;
 }

@@ -81,7 +81,9 @@ HRESULT RequestCopy(REQUEST *to, const REQUEST *from)
 HRESULT RequestFromStruct(const UiaCacheRequest *in, REQUEST *out)
 {
     RequestInit(out);
-    if (!in)
+    if (!in || in->cProperties < 0 || in->cPatterns < 0 ||
+        (in->cProperties && !in->pProperties) || (in->cPatterns && !in->pPatterns) ||
+        (SIZE_T)in->cProperties > (SIZE_T)-1 / sizeof(int) || (SIZE_T)in->cPatterns > (SIZE_T)-1 / sizeof(int))
         return E_INVALIDARG;
     out->scope = in->Scope;
     out->mode = in->automationElementMode;
@@ -92,15 +94,19 @@ HRESULT RequestFromStruct(const UiaCacheRequest *in, REQUEST *out)
     }
     if (in->cProperties > 0) {
         out->props = UiaAlloc((SIZE_T)in->cProperties * sizeof(int));
-        if (!out->props)
+        if (!out->props) {
+            RequestClear(out);
             return E_OUTOFMEMORY;
+        }
         memcpy(out->props, in->pProperties, (SIZE_T)in->cProperties * sizeof(int));
         out->nprops = in->cProperties;
     }
     if (in->cPatterns > 0) {
         out->patterns = UiaAlloc((SIZE_T)in->cPatterns * sizeof(int));
-        if (!out->patterns)
+        if (!out->patterns) {
+            RequestClear(out);
             return E_OUTOFMEMORY;
+        }
         memcpy(out->patterns, in->pPatterns, (SIZE_T)in->cPatterns * sizeof(int));
         out->npatterns = in->cPatterns;
     }

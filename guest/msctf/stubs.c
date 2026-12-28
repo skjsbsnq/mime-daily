@@ -136,32 +136,55 @@ static CTF_HIMC_NODE *ime_ensure_locked(HANDLE himc)
   return n;
 }
 
+/* TmCurrent is borrowed. Only a manager created by the IME belongs to this pair. */
+static volatile LONG g_ime_tls = -1;
+
 TFAPI HRESULT WINAPI CtfImeCreateThreadMgr(BOOL is_console, BOOL is_uac)
 {
-  ITfThreadMgr *tm = nullptr;
-  if (SUCCEEDED(TF_GetThreadMgr(&tm)) && tm) {
-    tm->lpVtbl->Release(tm);
+  if (TmCurrent())
     return S_OK;
+  DWORD index = (DWORD)InterlockedCompareExchange(&g_ime_tls, -1, -1);
+  if (index == TLS_OUT_OF_INDEXES) {
+    index = TlsAlloc();
+    if (index == TLS_OUT_OF_INDEXES)
+      return E_OUTOFMEMORY;
+    LONG prev = InterlockedCompareExchange(&g_ime_tls, (LONG)index, -1);
+    if (prev != -1) {
+      TlsFree(index);
+      index = (DWORD)prev;
+    }
   }
+  ITfThreadMgr *tm = nullptr;
   HRESULT hr = TF_CreateThreadMgr(&tm);
-  if (FAILED(hr)) {
+  if (FAILED(hr))
     return hr;
+  if (!TmCurrent()) {
+    tm->lpVtbl->Release(tm);
+    return E_OUTOFMEMORY;
   }
   TfClientId cid = 0;
-  tm->lpVtbl->Activate(tm, &cid);
-  return S_OK;
+  hr = tm->lpVtbl->Activate(tm, &cid);
+  if (SUCCEEDED(hr)) {
+    if (TlsSetValue(index, tm))
+      return hr;
+    tm->lpVtbl->Deactivate(tm);
+    hr = E_OUTOFMEMORY;
+  }
+  tm->lpVtbl->Release(tm);
+  return hr;
 }
 
 TFAPI HRESULT WINAPI CtfImeDestroyThreadMgr(void)
 {
-  ITfThreadMgr *tm = nullptr;
-  if (FAILED(TF_GetThreadMgr(&tm)) || !tm) {
+  DWORD index = (DWORD)InterlockedCompareExchange(&g_ime_tls, -1, -1);
+  ITfThreadMgr *tm = index != TLS_OUT_OF_INDEXES ? TlsGetValue(index) : nullptr;
+  if (!tm)
+    return TmCurrent() ? S_OK : E_UNEXPECTED;
+  if (!TlsSetValue(index, nullptr))
     return E_UNEXPECTED;
-  }
-  tm->lpVtbl->Deactivate(tm);
+  HRESULT hr = tm->lpVtbl->Deactivate(tm);
   tm->lpVtbl->Release(tm);
-  tm->lpVtbl->Release(tm);
-  return S_OK;
+  return hr;
 }
 
 TFAPI BOOL WINAPI CtfImeInquireExW(

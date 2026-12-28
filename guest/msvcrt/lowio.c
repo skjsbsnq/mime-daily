@@ -14,6 +14,10 @@ int MsvcrtAppType(void);
 
 /* ------------------------------------------------------------------ descriptor table */
 
+/* Count the UTF-8 bytes in pipech/pipech2 without changing the public __pioinfo layout.
+ * A byte following a malformed prefix can itself be the usual empty marker (LF). */
+static unsigned char utf8_pending[MSVCRT_MAX_FILES];
+
 static int grow_table(void)
 {
     int block = MsvcrtNhandle >> IOINFO_L2E;
@@ -74,6 +78,8 @@ void MsvcrtSetOsfhnd(int fd, intptr_t handle)
         SetStdHandle(std[fd], (HANDLE)handle);
     }
     io->osfhnd = handle;
+    io->pipech = io->pipech2[0] = io->pipech2[1] = LF;
+    utf8_pending[fd] = 0;
 }
 
 void MsvcrtFreeFd(int fd)
@@ -689,11 +695,29 @@ int __cdecl _dup2(int fd, int fd2)
 
 /* ------------------------------------------------------------------ read */
 
-/* raw read of up to count bytes, with the peeked characters of pipes and devices first. */
+static void save_lookahead(int fd, const char *p, unsigned n)
+{
+    MSVCRT_IOINFO *io = MsvcrtFd(fd);
+    utf8_pending[fd] = (unsigned char)n;
+    io->pipech = n ? p[0] : LF;
+    io->pipech2[0] = n > 1 ? p[1] : LF;
+    io->pipech2[1] = n > 2 ? p[2] : LF;
+}
+
+/* raw read of up to count bytes, with the descriptor's lookahead first. */
 static int raw_read(int fd, char *buf, unsigned count, DWORD *got)
 {
     MSVCRT_IOINFO *io = MsvcrtFd(fd);
     *got = 0;
+    while (utf8_pending[fd] && count) {
+        *buf++ = io->pipech;
+        io->pipech = io->pipech2[0];
+        io->pipech2[0] = io->pipech2[1];
+        io->pipech2[1] = LF;
+        utf8_pending[fd]--;
+        (*got)++;
+        count--;
+    }
     if ((io->osfile & (FPIPE | FDEV)) && io->pipech != LF && count) {
         *buf++ = io->pipech;
         io->pipech = LF;
@@ -719,6 +743,27 @@ static int raw_read(int fd, char *buf, unsigned count, DWORD *got)
     return 1;
 }
 
+/* Only the first continuation byte has lead-specific bounds. */
+static int utf8_continuation(unsigned char prev, unsigned char c)
+{
+    return (c & 0xc0) == 0x80 && !(prev == 0xe0 && c < 0xa0) && !(prev == 0xed && c >= 0xa0) &&
+           !(prev == 0xf0 && c < 0x90) && !(prev == 0xf4 && c >= 0x90);
+}
+
+static unsigned utf8_tail(const char *s, unsigned n)
+{
+    unsigned i = n;
+    while (i && n - i < 3 && (s[i - 1] & 0xc0) == 0x80)
+        i--;
+    if (!i)
+        return 0;
+    unsigned char lead = s[--i];
+    if (lead < 0xc2 || lead > 0xf4 || (n - i > 1 && !utf8_continuation(lead, s[i + 1])))
+        return 0;
+    unsigned need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
+    return n - i < need ? n - i : 0;
+}
+
 int MsvcrtReadNolock(int fd, void *buffer, unsigned count)
 {
     MSVCRT_IOINFO *io = MsvcrtFd(fd);
@@ -731,32 +776,57 @@ int MsvcrtReadNolock(int fd, void *buffer, unsigned count)
             MSVCRT_INVALID(EINVAL);
             return -1;
         }
-        char *tmp = malloc(room);
+        char *tmp = malloc(room < 4 ? 4 : room);
         if (!tmp) {
             MsvcrtSetErrno(ENOMEM);
             return -1;
         }
+        unsigned pending = utf8_pending[fd];
         DWORD got;
-        if (!raw_read(fd, tmp, room, &got)) {
+        if (!raw_read(fd, tmp, room < pending ? pending : room, &got)) {
             free(tmp);
             return -1;
         }
-        /* keeps incomplete sequences for the next read. */
-        DWORD keep = 0;
-        if (got) {
-            DWORD i = got;
-            while (i > 0 && got - i < 4 && ((unsigned char)tmp[i - 1] & 0xc0) == 0x80)
-                i--;
-            if (i > 0 && ((unsigned char)tmp[i - 1] & 0xc0) == 0xc0) {
-                unsigned char lead = tmp[i - 1];
-                DWORD need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
-                if (got - (i - 1) < need)
-                    keep = got - (i - 1);
-            }
+        if (!got) {
+            free(tmp);
+            return 0;
         }
-        if (keep && !(io->osfile & (FPIPE | FDEV)))
-            SetFilePointerEx(fd_handle(fd), (LARGE_INTEGER){.QuadPart = -(LONGLONG)keep}, nullptr, FILE_CURRENT);
+        /* If there is no complete character yet, finish just the first one. */
+        unsigned keep = utf8_tail(tmp, got);
+        while (keep == got) {
+            DWORD more;
+            if (room == 1 && (unsigned char)tmp[0] >= 0xf0) {
+                /* A surrogate pair needs two UTF-16 code units. */
+                save_lookahead(fd, tmp, got);
+                free(tmp);
+                MsvcrtSetErrno(ERANGE);
+                return -1;
+            }
+            if (!raw_read(fd, tmp + got, 1, &more)) {
+                save_lookahead(fd, tmp, got);
+                free(tmp);
+                return -1;
+            }
+            if (!more) {
+                /* At EOF let the converter replace the truncated sequence. */
+                keep = 0;
+                break;
+            }
+            got += more;
+            if (!utf8_continuation(tmp[got - 2], tmp[got - 1])) {
+                /* Convert the invalid prefix alone. The next byte belongs to the next read. */
+                keep = 1;
+                break;
+            }
+            keep = utf8_tail(tmp, got);
+        }
+        save_lookahead(fd, tmp + got - keep, keep);
         int n = MultiByteToWideChar(CP_UTF8, 0, tmp, (int)(got - keep), buffer, (int)room);
+        if (!n) {
+            MsvcrtDosMapError(GetLastError());
+            free(tmp);
+            return -1;
+        }
         free(tmp);
         wchar_t *w = buffer, *q = buffer;
         for (int i = 0; i < n; i++) {
@@ -914,6 +984,8 @@ int MsvcrtWriteNolock(int fd, const void *buffer, unsigned count)
         return 0;
     if (io->osfile & FAPPEND)
         MsvcrtLseekNolock(fd, 0, SEEK_END);
+    else if (utf8_pending[fd] && !(io->osfile & (FPIPE | FDEV)) && MsvcrtLseekNolock(fd, 0, SEEK_CUR) < 0)
+        return -1;
     DWORD written;
     if (!(io->osfile & FTEXT)) {
         if (!write_all(fd, buffer, count, &written))
@@ -972,9 +1044,15 @@ int MsvcrtWriteNolock(int fd, const void *buffer, unsigned count)
                 MsvcrtDosMapError(GetLastError());
                 return done ? (int)done : -1;
             }
+            if (!chars)
+                return done ? (int)done : nothing_written(fd, buffer);
         } else if (io->textmode == TM_UTF8) {
             char utf8[512 * 3];
             int len = WideCharToMultiByte(CP_UTF8, 0, tmp, (int)n, utf8, sizeof(utf8), nullptr, nullptr);
+            if (!len) {
+                MsvcrtDosMapError(GetLastError());
+                return done ? (int)done : -1;
+            }
             if (!write_all(fd, utf8, (DWORD)len, &written))
                 return done ? (int)done : -1;
             if ((int)written < len)
@@ -994,7 +1072,7 @@ int __cdecl _write(int fd, const void *buf, unsigned int count)
 {
     if (!check_fd(fd))
         return -1;
-    if (!buf && count) {
+    if (count > INT_MAX || (!buf && count)) {
         *__doserrno() = 0;
         MSVCRT_INVALID(EINVAL);
         return -1;
@@ -1015,11 +1093,21 @@ long long MsvcrtLseekNolock(int fd, long long offset, int origin)
         MSVCRT_INVALID(EINVAL);
         return -1;
     }
+    MSVCRT_IOINFO *io = MsvcrtFd(fd);
+    if (origin == SEEK_CUR) {
+        unsigned pending = utf8_pending[fd];
+        if (offset < INT64_MIN + pending) {
+            MsvcrtSetErrno(EINVAL);
+            return -1;
+        }
+        offset -= pending;
+    }
     if (!SetFilePointerEx(fd_handle(fd), (LARGE_INTEGER){.QuadPart = offset}, &pos, origin)) {
         MsvcrtDosMapError(GetLastError());
         return -1;
     }
-    MsvcrtFd(fd)->osfile &= ~FEOFLAG;
+    save_lookahead(fd, nullptr, 0);
+    io->osfile &= ~FEOFLAG;
     return pos.QuadPart;
 }
 

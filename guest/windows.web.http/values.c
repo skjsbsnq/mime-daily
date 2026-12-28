@@ -56,19 +56,22 @@ static void changed(VALUE *v)
     VALUE_WATCHER *copy = stack;
     UINT32 count = 0;
     AcquireSRWLockShared(&v->Lock);
-    if (v->WatcherCount) {
-        count = v->WatcherCount;
-        if (count > RTL_NUMBER_OF(stack))
-            copy = HeapAlloc(GetProcessHeap(), 0, count * sizeof(*copy));
-        if (copy)
-            memcpy(copy, v->Watchers, count * sizeof(*copy));
-        else
-            count = 0;
+    if (v->WatcherCount > RTL_NUMBER_OF(stack))
+        copy = HeapAlloc(GetProcessHeap(), 0, v->WatcherCount * sizeof(*copy));
+    if (!copy) {
+        ReleaseSRWLockShared(&v->Lock);
+        return;
     }
+    /* bound.c registers vectors with WRT_AGILE first. Unwatch needs this
+     * lock, so we can pin live vectors here without reviving a dying one. */
+    for (UINT32 i = 0; i < v->WatcherCount; i++)
+        if (WrtAgileTryAddRef(v->Watchers[i].Context))
+            copy[count++] = v->Watchers[i];
     ReleaseSRWLockShared(&v->Lock);
-    for (UINT32 i = 0; i < count; i++)
-        if (copy[i].Callback)
-            copy[i].Callback(copy[i].Context);
+    for (UINT32 i = 0; i < count; i++) {
+        copy[i].Callback(copy[i].Context);
+        WrtAgileRelease((WRT_IFACE *)WrtAgileIface(copy[i].Context));
+    }
     if (copy != stack)
         HeapFree(GetProcessHeap(), 0, copy);
 }
@@ -87,6 +90,10 @@ void HttpValueWatch(VALUE *v, void (*callback)(void *context), void *context)
     }
     if (v->WatcherCount == v->WatcherCapacity) {
         UINT32 cap = v->WatcherCapacity ? v->WatcherCapacity * 2 : 4;
+        if (cap <= v->WatcherCapacity || (SIZE_T)cap > (SIZE_T)-1 / sizeof(*v->Watchers)) {
+            ReleaseSRWLockExclusive(&v->Lock);
+            return;
+        }
         VALUE_WATCHER *grown = v->Watchers ? HeapReAlloc(GetProcessHeap(), 0, v->Watchers, cap * sizeof(*grown))
                                            : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*grown));
         if (!grown) {

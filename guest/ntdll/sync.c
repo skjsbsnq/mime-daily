@@ -16,14 +16,21 @@ BOOLEAN NTAPI RtlDllShutdownInProgress(void);
  * trip.
  */
 #define DEFAULT_SPIN 4000
+static void drop_cs_reference(PRTL_CRITICAL_SECTION cs, BOOLEAN cancel);
+
 static HANDLE get_event(PRTL_CRITICAL_SECTION cs)
 {
     HANDLE ev = __atomic_load_n(&cs->LockSemaphore, __ATOMIC_ACQUIRE);
     if (ev)
         return ev;
     HANDLE fresh;
-    if (!NT_SUCCESS(NtCreateEvent(&fresh, EVENT_ALL_ACCESS, nullptr, SynchronizationEvent, FALSE)))
-        RtlRaiseStatus(STATUS_NO_MEMORY);
+    NTSTATUS status = NtCreateEvent(&fresh, EVENT_ALL_ACCESS, nullptr, SynchronizationEvent, FALSE);
+    if (!NT_SUCCESS(status)) {
+        ev = __atomic_load_n(&cs->LockSemaphore, __ATOMIC_ACQUIRE);
+        if (ev)
+            return ev;
+        RtlRaiseStatus(status);
+    }
     HANDLE expected = nullptr;
     if (!__atomic_compare_exchange_n(&cs->LockSemaphore, &expected, fresh, FALSE, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
@@ -178,21 +185,29 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlEnterCriticalSection(PRTL_CRITICAL_SECTION cs)
             goto owned;
         YieldProcessor();
     }
-    if (__atomic_add_fetch(&cs->LockCount, 1, __ATOMIC_ACQUIRE) != 0) {
+    LONG expected = -1;
+    if (!__atomic_compare_exchange_n(&cs->LockCount, &expected, 0, FALSE, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         /* A contended lock during process detach must not hold ExitProcess open. The loader is already
          * detaching, so RtlExitUserProcess skips callbacks; the kernel retains the original process exit status. */
         if (RtlDllShutdownInProgress())
             RtlExitUserProcess(STATUS_SUCCESS);
+        /* Publish the event before counting a waiter. Creation can raise. */
         HANDLE event = get_event(cs);
+        if (__atomic_add_fetch(&cs->LockCount, 1, __ATOMIC_ACQ_REL) == 0)
+            goto owned;
 #ifndef _WIN64
         ULONG64 *slot = wait_slot(self);
         ULONG64 wait = ((ULONG64)(ULONG_PTR)cs << 32) | (ULONG_PTR)self;
         __atomic_store_n(slot, wait, __ATOMIC_RELEASE);
 #endif
-        NtWaitForSingleObject(event, FALSE, nullptr);
+        NTSTATUS status = NtWaitForSingleObject(event, FALSE, nullptr);
 #ifndef _WIN64
         __atomic_compare_exchange_n(slot, &wait, 0, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 #endif
+        if (status != STATUS_WAIT_0) {
+            drop_cs_reference(cs, TRUE);
+            RtlRaiseStatus(NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status);
+        }
     }
 owned:
     cs->OwningThread = self;
@@ -226,8 +241,10 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION cs)
     if (--cs->RecursionCount > 0)
         return STATUS_SUCCESS;
     cs->OwningThread = nullptr;
-    if (__atomic_sub_fetch(&cs->LockCount, 1, __ATOMIC_RELEASE) >= 0)
-        NtSetEvent(get_event(cs), nullptr);
+    LONG expected = 0;
+    /* On contention, acquire the event published before the waiter increment. */
+    if (!__atomic_compare_exchange_n(&cs->LockCount, &expected, -1, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        drop_cs_reference(cs, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -262,6 +279,7 @@ typedef struct ADDRESS_WAITER {
 
 static struct {
     volatile LONG Lock;
+    volatile LONG HandoffLock;
     BOOLEAN Ready;
     ADDRESS_WAITER *Head;
     ADDRESS_WAITER *Free;
@@ -300,15 +318,13 @@ static ADDRESS_WAITER *take_overflow_node(void)
 
 static void give_overflow_node(ADDRESS_WAITER *node)
 {
-    if (node < g_overflow_nodes || node >= g_overflow_nodes + OVERFLOW_WAIT_NODES)
-        return;
     bucket_lock(&g_overflow_lock);
     node->Next = g_free_overflow;
     g_free_overflow = node;
     bucket_unlock(&g_overflow_lock);
 }
 
-static ADDRESS_WAITER *take_bucket_node_locked(ULONG b)
+static ADDRESS_WAITER *take_bucket_node_locked(ULONG b, BOOLEAN *owned)
 {
     if (!g_wait_buckets[b].Ready) {
         for (ULONG i = 0; i < BUCKET_WAIT_NODES; i++) {
@@ -318,16 +334,12 @@ static ADDRESS_WAITER *take_bucket_node_locked(ULONG b)
         g_wait_buckets[b].Ready = TRUE;
     }
     ADDRESS_WAITER *node = g_wait_buckets[b].Free;
+    *owned = node != nullptr;
     if (node) {
         g_wait_buckets[b].Free = node->Next;
         return node;
     }
     return take_overflow_node();
-}
-
-static BOOLEAN is_bucket_node(ULONG b, ADDRESS_WAITER *node)
-{
-    return node >= g_bucket_nodes[b] && node < g_bucket_nodes[b] + BUCKET_WAIT_NODES;
 }
 
 static ULONG bucket_of(const volatile void *address)
@@ -356,6 +368,24 @@ static void bucket_unlock(volatile LONG *lock)
     __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
 }
 
+/* Serialize a contended release with cancellation of the last waiter. If the
+ * owner already signaled, consume that grant or pass it to a new waiter. */
+static void drop_cs_reference(PRTL_CRITICAL_SECTION cs, BOOLEAN cancel)
+{
+    volatile LONG *lock = &g_wait_buckets[bucket_of(cs)].HandoffLock;
+    bucket_lock(lock);
+    HANDLE event = __atomic_load_n(&cs->LockSemaphore, __ATOMIC_ACQUIRE);
+    NTSTATUS status = STATUS_SUCCESS;
+    LONG signal = !cancel;
+    if (cancel && !__atomic_load_n(&cs->LockCount, __ATOMIC_ACQUIRE))
+        status = NtResetEvent(event, &signal);
+    if (__atomic_sub_fetch(&cs->LockCount, 1, __ATOMIC_RELEASE) >= 0 && signal)
+        status = NtSetEvent(event, nullptr);
+    bucket_unlock(lock);
+    if (!NT_SUCCESS(status))
+        RtlRaiseStatus(status);
+}
+
 static BOOLEAN same_value(const volatile void *address, const void *compare, SIZE_T size)
 {
     switch (size) {
@@ -375,25 +405,29 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlWaitOnAddress(const void *address, const void *co
 {
     if (size != 1 && size != 2 && size != 4 && size != 8)
         return STATUS_INVALID_PARAMETER;
-    ADDRESS_WAITER local;
+    BOOLEAN owned;
     ULONG b = bucket_of(address);
     bucket_lock(&g_wait_buckets[b].Lock);
-    ADDRESS_WAITER *node = take_bucket_node_locked(b);
-    ADDRESS_WAITER *w = node ? node : &local;
+    ADDRESS_WAITER *w = take_bucket_node_locked(b, &owned);
+    if (!w) {
+        bucket_unlock(&g_wait_buckets[b].Lock);
+        if (!same_value(address, compare, size))
+            return STATUS_SUCCESS;
+        return timeout && !timeout->QuadPart ? STATUS_TIMEOUT : STATUS_NO_MEMORY;
+    }
     *w = (ADDRESS_WAITER){g_wait_buckets[b].Head, address, NtCurrentThreadId(), 1};
     /* queue before comparing: a waker stores the value, then looks for waiters. */
     g_wait_buckets[b].Head = w;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!same_value(address, compare, size)) {
         g_wait_buckets[b].Head = w->Next;
-        BOOLEAN owned = is_bucket_node(b, node);
         if (owned) {
-            node->Next = g_wait_buckets[b].Free;
-            g_wait_buckets[b].Free = node;
+            w->Next = g_wait_buckets[b].Free;
+            g_wait_buckets[b].Free = w;
         }
         bucket_unlock(&g_wait_buckets[b].Lock);
-        if (node && !owned)
-            give_overflow_node(node);
+        if (!owned)
+            give_overflow_node(w);
         return STATUS_SUCCESS;
     }
     bucket_unlock(&g_wait_buckets[b].Lock);
@@ -401,7 +435,6 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlWaitOnAddress(const void *address, const void *co
     NTSTATUS status = STATUS_TIMEOUT;
     if (!timeout || timeout->QuadPart)
         status = NtWaitForAlertByThreadId((PVOID)address, (PLARGE_INTEGER)timeout);
-    BOOLEAN owned = is_bucket_node(b, node);
     if (__atomic_load_n(&w->Queued, __ATOMIC_ACQUIRE) || owned) {
         bucket_lock(&g_wait_buckets[b].Lock);
         if (__atomic_load_n(&w->Queued, __ATOMIC_RELAXED)) {
@@ -413,14 +446,14 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlWaitOnAddress(const void *address, const void *co
             }
         }
         if (owned) {
-            node->Next = g_wait_buckets[b].Free;
-            g_wait_buckets[b].Free = node;
+            w->Next = g_wait_buckets[b].Free;
+            g_wait_buckets[b].Free = w;
         }
         bucket_unlock(&g_wait_buckets[b].Lock);
     }
-    if (node && !owned)
-        give_overflow_node(node);
-    return status == STATUS_TIMEOUT ? STATUS_TIMEOUT : STATUS_SUCCESS;
+    if (!owned)
+        give_overflow_node(w);
+    return status == STATUS_ALERTED ? STATUS_SUCCESS : status;
 }
 
 static void wake_address(const void *address, BOOLEAN all)
@@ -442,7 +475,7 @@ static void wake_address(const void *address, BOOLEAN all)
             }
             *p = w->Next;
             threads[count++] = w->Thread;
-            /* the waiter's stack may go as soon as it sees this. */
+            /* The waiter may recycle its node as soon as it sees this. */
             __atomic_store_n(&w->Queued, 0, __ATOMIC_RELEASE);
             if (!all)
                 break;
@@ -498,7 +531,8 @@ static void srw_sleep(PRTL_SRWLOCK lock, ULONG_PTR busy, ULONG_PTR wait_bits)
         __atomic_compare_exchange_n((ULONG_PTR *)&lock->Ptr, &v, v | wait_bits, FALSE, __ATOMIC_RELAXED,
                                     __ATOMIC_RELAXED)) {
         v |= wait_bits;
-        RtlWaitOnAddress(&lock->Ptr, &v, sizeof(v), nullptr);
+        if (RtlWaitOnAddress(&lock->Ptr, &v, sizeof(v), nullptr) == STATUS_NO_MEMORY)
+            NtYieldExecution();
     }
 }
 
@@ -527,7 +561,7 @@ static void srw_wake(PRTL_SRWLOCK lock, BOOLEAN all)
             if (count < (all ? RTL_NUMBER_OF(threads) : 1u)) {
                 *p = w->Next;
                 threads[count++] = w->Thread;
-                /* the waiter's stack may go as soon as it sees this. */
+                /* The waiter may recycle its node as soon as it sees this. */
                 __atomic_store_n(&w->Queued, 0, __ATOMIC_RELEASE);
             } else {
                 more = TRUE;
@@ -709,8 +743,8 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlRunOnceBeginInitialize(PRTL_RUN_ONCE once, ULONG 
         }
         if (++spins < SRW_SPINS)
             YieldProcessor();
-        else
-            RtlWaitOnAddress(&once->Ptr, &v, sizeof(v), nullptr);
+        else if (RtlWaitOnAddress(&once->Ptr, &v, sizeof(v), nullptr) == STATUS_NO_MEMORY)
+            NtYieldExecution();
     }
 }
 

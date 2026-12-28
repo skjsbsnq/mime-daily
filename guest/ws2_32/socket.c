@@ -1866,13 +1866,8 @@ int WSAAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in, DWORD in_size, LPVOID out, 
         break;
     case SIO_ADDRESS_LIST_CHANGE:
     case SIO_ROUTING_INTERFACE_CHANGE:
-        /* Winsock does not watch the host's addresses yet, iphlpapi does: an overlapped watch never completes. */
-        if (overlapped) {
-            overlapped->Internal = (ULONG_PTR)STATUS_PENDING;
-            release(sock);
-            return WsFail(WSA_IO_PENDING);
-        }
-        error = WSAEWOULDBLOCK;
+        /* No AFD request owns a change notification or its cancellation yet. */
+        error = WSAEOPNOTSUPP;
         break;
     case SIO_ROUTING_INTERFACE_QUERY:
         error = in && out ? routing_query(sock, in, in_size, out, out_size, &size) : WSAEFAULT;

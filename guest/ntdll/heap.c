@@ -12,6 +12,7 @@
 #define HEAP_GRANULE 16
 #define HEAP_SEGMENT_SIZE (1u << 20)
 #define HEAP_LARGE_THRESHOLD (HEAP_SEGMENT_SIZE / 2)
+#define HEAP_MAX_ALLOCATION (sizeof(SIZE_T) == 4 ? 0x7FFFFFFFull : 1ull << 46)
 #define HEAP_SMALL_BINS 64 /* 16 .. 1024 bytes */
 #define HEAP_BINS (HEAP_SMALL_BINS + 24)
 
@@ -600,7 +601,7 @@ NTDLL_EXPORT PVOID NTAPI RtlAllocateHeap(PVOID handle, ULONG flags, SIZE_T size)
     PHEAP heap = handle;
     if (!heap || heap->Signature != HEAP_SIGNATURE)
         return nullptr;
-    if (size > (sizeof(SIZE_T) == 4 ? 0x7FFFFFFFull : 1ull << 46)) {
+    if (size > HEAP_MAX_ALLOCATION) {
         heap_failure(flags | heap->Flags, STATUS_NO_MEMORY);
         return nullptr;
     }
@@ -726,7 +727,7 @@ NTDLL_EXPORT PVOID NTAPI RtlReAllocateHeap(PVOID handle, ULONG flags, PVOID p, S
         }
     }
     BOOLEAN already_zero = FALSE;
-    if (!result && !(flags & HEAP_REALLOC_IN_PLACE_ONLY)) {
+    if (!result && !(flags & HEAP_REALLOC_IN_PLACE_ONLY) && size <= HEAP_MAX_ALLOCATION) {
         result = allocate_locked(heap, size, &already_zero);
         if (result) {
             memcpy(result, p, old < size ? old : size);

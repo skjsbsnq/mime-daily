@@ -83,15 +83,14 @@ static BOOLEAN verbatim_prefix(PCWSTR name)
 
 static NTSTATUS full_path(PCWSTR name, PWSTR out, SIZE_T out_chars, SIZE_T *length, BOOLEAN for_file_api)
 {
-    PRTL_USER_PROCESS_PARAMETERS pp = NtCurrentPeb()->ProcessParameters;
-    PCUNICODE_STRING cwd = &pp->CurrentDirectory.DosPath;
     WCHAR buf[MAX_PATH * 4];
     SIZE_T root = 0, n = 0;
     SIZE_T name_len = wcslen(name);
-    if (name_len + MAX_PATH >= RTL_NUMBER_OF(buf))
+    if (name_len >= RTL_NUMBER_OF(buf))
         return STATUS_NAME_TOO_LONG;
 
-    switch (RtlDetermineDosPathNameType_U(name)) {
+    RTL_PATH_TYPE type = RtlDetermineDosPathNameType_U(name);
+    switch (type) {
     case RtlPathTypeLocalDevice:
         if (name[2] == '?' && for_file_api && verbatim_prefix(name)) {
             memcpy(buf, name, (name_len + 1) * sizeof(WCHAR));
@@ -121,47 +120,52 @@ static NTSTATUS full_path(PCWSTR name, PWSTR out, SIZE_T out_chars, SIZE_T *leng
         memcpy(buf, name, (name_len + 1) * sizeof(WCHAR));
         root = 3;
         break;
-    case RtlPathTypeDriveRelative: {
-        WCHAR drive = (WCHAR)towupper(name[0]);
-        WCHAR variable[4] = {'=', drive, ':', 0};
-        WCHAR kept[MAX_PATH];
-        SIZE_T kept_chars = 0;
-        if (cwd->Length >= 2 * sizeof(WCHAR) && towupper(cwd->Buffer[0]) == drive) {
-            memcpy(buf, cwd->Buffer, cwd->Length);
-            n = cwd->Length / sizeof(WCHAR);
-        } else if (NT_SUCCESS(RtlQueryEnvironmentVariable(nullptr, variable, 3, kept, RTL_NUMBER_OF(kept) - 1, &kept_chars)) &&
-                   kept_chars >= 2 && kept_chars < RTL_NUMBER_OF(kept) && towupper(kept[0]) == drive && kept[1] == ':') {
-            /* the interpreter keeps the directory of each drive in a variable of that drive's name. */
-            memcpy(buf, kept, kept_chars * sizeof(WCHAR));
-            n = kept_chars;
-        } else {
-            buf[0] = drive;
-            buf[1] = ':';
-            n = 2;
+    case RtlPathTypeDriveRelative:
+    case RtlPathTypeRooted:
+    default: {
+        WCHAR drive = type == RtlPathTypeDriveRelative ? (WCHAR)towupper(name[0]) : 0;
+        RtlAcquirePebLock();
+        PCUNICODE_STRING cwd = &NtCurrentPeb()->ProcessParameters->CurrentDirectory.DosPath;
+        n = cwd->Length / sizeof(WCHAR);
+        if (type == RtlPathTypeRooted)
+            n = n >= 2 && cwd->Buffer[1] == ':' ? 2 : 0;
+        else if (drive && (n < 2 || towupper(cwd->Buffer[0]) != drive))
+            n = 0;
+        if (n && n < RTL_NUMBER_OF(buf))
+            memcpy(buf, cwd->Buffer, n * sizeof(WCHAR));
+        RtlReleasePebLock();
+        if (n >= RTL_NUMBER_OF(buf))
+            return STATUS_NAME_TOO_LONG;
+
+        if (drive) {
+            name += 2;
+            name_len -= 2;
         }
-        if (!n || buf[n - 1] != '\\')
-            buf[n++] = '\\';
-        memcpy(buf + n, name + 2, (name_len - 1) * sizeof(WCHAR));
-        root = 3;
+        if (drive && !n) {
+            /* the interpreter keeps the directory of each drive in a variable of that drive's name. */
+            WCHAR variable[4] = {'=', drive, ':', 0};
+            NTSTATUS status = RtlQueryEnvironmentVariable(nullptr, variable, 3, buf, RTL_NUMBER_OF(buf), &n);
+            if (status == STATUS_BUFFER_TOO_SMALL)
+                return STATUS_NAME_TOO_LONG;
+            if (!NT_SUCCESS(status) || n < 2 || towupper(buf[0]) != drive || buf[1] != ':') {
+                buf[0] = drive;
+                buf[1] = ':';
+                n = 2;
+            }
+        }
+        BOOLEAN separator = type != RtlPathTypeRooted && (!n || buf[n - 1] != '\\');
+        if (name_len + separator >= RTL_NUMBER_OF(buf) - n)
+            return STATUS_NAME_TOO_LONG;
+        if (type == RtlPathTypeRooted) {
+            root = n + 1;
+        } else {
+            if (separator)
+                buf[n++] = '\\';
+            root = (n >= 3 && buf[1] == ':') ? 3 : 1;
+        }
+        memcpy(buf + n, name, (name_len + 1) * sizeof(WCHAR));
         break;
     }
-    case RtlPathTypeRooted:
-        if (cwd->Length >= 2 * sizeof(WCHAR) && cwd->Buffer[1] == ':') {
-            buf[0] = cwd->Buffer[0];
-            buf[1] = ':';
-            n = 2;
-        }
-        memcpy(buf + n, name, (name_len + 1) * sizeof(WCHAR));
-        root = n + 1;
-        break;
-    default:
-        memcpy(buf, cwd->Buffer, cwd->Length);
-        n = cwd->Length / sizeof(WCHAR);
-        if (!n || buf[n - 1] != '\\')
-            buf[n++] = '\\';
-        memcpy(buf + n, name, (name_len + 1) * sizeof(WCHAR));
-        root = (n >= 3 && buf[1] == ':') ? 3 : 1;
-        break;
     }
     for (PWSTR p = buf; *p; p++)
         if (*p == '/')

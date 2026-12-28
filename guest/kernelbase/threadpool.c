@@ -639,8 +639,14 @@ DECLSPEC_EXPORT void WINAPI CloseThreadpoolCleanupGroupMembers(TP_GROUP *group, 
     enter();
     /* drop every queued callback before waiting on any, or a freed worker would pick them up. */
     if (cancel) {
-        for (PLIST_ENTRY e = group->Members.Flink; e != &group->Members; e = e->Flink)
-            cancel_pending(CONTAINING_RECORD(e, TP_OBJECT, GroupLink));
+        for (PLIST_ENTRY e = group->Members.Flink; e != &group->Members;) {
+            TP_OBJECT *object = CONTAINING_RECORD(e, TP_OBJECT, GroupLink);
+            e = e->Flink;
+            /* a queued one-shot may hold the last reference to this member. */
+            object->Refs++;
+            cancel_pending(object);
+            unref(object);
+        }
     }
     while (!IsListEmpty(&group->Members)) {
         TP_OBJECT *object = CONTAINING_RECORD(group->Members.Flink, TP_OBJECT, GroupLink);

@@ -591,9 +591,11 @@ static DWORD HandleControlFrame(INET_OBJECT *request, INET_CONN *conn, const H2_
             if (id == H2_SETTING_MAX_FRAME_SIZE && val >= 16384 && val <= 0xFFFFFF) {
                 conn->H2PeerMaxFrameSize = val;
             } else if (id == H2_SETTING_INITIAL_WINDOW_SIZE && val <= 0x7FFFFFFF) {
-                LONG delta = (LONG)val - (LONG)conn->H2PeerInitialWindow;
+                LONGLONG window = (LONGLONG)conn->H2SendStreamWindow + val - conn->H2PeerInitialWindow;
+                if (window < -0x7FFFFFFF || window > 0x7FFFFFFF)
+                    return ERROR_HTTP_INVALID_SERVER_RESPONSE;
                 conn->H2PeerInitialWindow = val;
-                conn->H2SendStreamWindow += delta;
+                conn->H2SendStreamWindow = (LONG)window;
             }
         }
         return WriteFrame(conn, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, nullptr, 0, timeout);
@@ -608,10 +610,12 @@ static DWORD HandleControlFrame(INET_OBJECT *request, INET_CONN *conn, const H2_
                     ((DWORD)f->Payload[2] << 8) | f->Payload[3];
         if (!inc)
             return ERROR_HTTP_INVALID_SERVER_RESPONSE;
-        if (f->StreamId == 0)
-            conn->H2SendConnWindow += (LONG)inc;
-        else if (request && f->StreamId == request->H2StreamId)
-            conn->H2SendStreamWindow += (LONG)inc;
+        if (f->StreamId && (!request || f->StreamId != request->H2StreamId))
+            return ERROR_SUCCESS;
+        LONG *window = f->StreamId ? &conn->H2SendStreamWindow : &conn->H2SendConnWindow;
+        if (*window > 0x7FFFFFFF - (LONG)inc)
+            return ERROR_HTTP_INVALID_SERVER_RESPONSE;
+        *window += (LONG)inc;
         return ERROR_SUCCESS;
     }
     if (f->Type == H2_FRAME_GOAWAY && f->Length >= 8) {
@@ -711,11 +715,21 @@ static DWORD BuildRequestHeaderBlock(INET_OBJECT *request, H2_BUF *block)
     return (block->Failed || path_buf.Failed) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_SUCCESS;
 }
 
+static DWORD ReadResponseFrame(INET_OBJECT *request, DWORD timeout, BOOL sending);
+
+/* Hand large early responses to the normal streaming reader instead of buffering without bound. */
+static BOOL UploadStopped(const INET_OBJECT *request)
+{
+    return request->H2EndStream || request->H2DataEnd >= H2_CLIENT_WINDOW;
+}
+
 DWORD InetH2WriteData(INET_OBJECT *request, const void *data, DWORD size, BOOL end_stream, DWORD timeout)
 {
     INET_CONN *conn = request->Conn;
     if (!conn || !request->H2StreamId)
         return ERROR_INTERNET_CONNECTION_ABORTED;
+    if (UploadStopped(request))
+        return size ? ERROR_INTERNET_INCORRECT_HANDLE_STATE : ERROR_SUCCESS;
     const BYTE *p = data;
     DWORD left = size;
     if (!left)
@@ -723,14 +737,14 @@ DWORD InetH2WriteData(INET_OBJECT *request, const void *data, DWORD size, BOOL e
                           : ERROR_SUCCESS;
     while (left) {
         while (conn->H2SendConnWindow <= 0 || conn->H2SendStreamWindow <= 0) {
-            H2_FRAME f;
-            DWORD error = ReadFrame(conn, &f, timeout);
+            DWORD error = ReadResponseFrame(request, timeout, TRUE);
             if (error)
                 return error;
-            error = HandleControlFrame(request, conn, &f, timeout);
-            InetFree(f.Payload);
-            if (error)
-                return error;
+            if (UploadStopped(request)) {
+                /* The request body is incomplete. Drain the response without pooling this connection. */
+                conn->H2GoAway = TRUE;
+                return ERROR_SUCCESS;
+            }
         }
         DWORD chunk = left;
         DWORD max_frame = conn->H2PeerMaxFrameSize ? conn->H2PeerMaxFrameSize : 16384;
@@ -746,6 +760,7 @@ DWORD InetH2WriteData(INET_OBJECT *request, const void *data, DWORD size, BOOL e
             return error;
         conn->H2SendConnWindow -= (LONG)chunk;
         conn->H2SendStreamWindow -= (LONG)chunk;
+        request->Written += chunk;
         p += chunk;
         left -= chunk;
     }
@@ -763,8 +778,9 @@ DWORD InetH2SendRequest(INET_OBJECT *request, DWORD timeout)
     DWORD stream_id = conn->H2NextStreamId;
     conn->H2NextStreamId += 2;
     request->H2StreamId = stream_id;
+    request->Written = 0;
     request->ProtocolUsed = HTTP_PROTOCOL_FLAG_HTTP2;
-    conn->H2SendStreamWindow = (LONG)(conn->H2PeerInitialWindow ? conn->H2PeerInitialWindow : 65535);
+    conn->H2SendStreamWindow = (LONG)conn->H2PeerInitialWindow;
     conn->H2RecvStreamConsumed = 0;
 
     H2_BUF block = {0};
@@ -926,15 +942,22 @@ static DWORD DecodeHeaderBlock(INET_OBJECT *request, INET_CONN *conn, const BYTE
             return ERROR_HTTP_INVALID_SERVER_RESPONSE;
         char line[32];
         wsprintfA(line, "HTTP/2.0 %u", status_code);
+        char *text = InetDuplicateA("", 0);
+        char *version = InetDuplicateA("HTTP/2.0", 8);
+        char *status = InetDuplicateA(line, (DWORD)strlen(line));
+        if (!text || !version || !status) {
+            InetFree(text);
+            InetFree(version);
+            InetFree(status);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         AcquireSRWLockExclusive(&request->Lock);
         request->StatusCode = status_code;
-        request->StatusText = InetDuplicateA("", 0);
-        request->VersionText = InetDuplicateA("HTTP/2.0", 8);
-        request->StatusLine = InetDuplicateA(line, (DWORD)strlen(line));
+        request->StatusText = text;
+        request->VersionText = version;
+        request->StatusLine = status;
         request->ProtocolUsed = HTTP_PROTOCOL_FLAG_HTTP2;
         ReleaseSRWLockExclusive(&request->Lock);
-        if (!request->StatusText || !request->VersionText || !request->StatusLine)
-            return ERROR_NOT_ENOUGH_MEMORY;
     }
     return ERROR_SUCCESS;
 }
@@ -954,23 +977,24 @@ static DWORD ExtractHeaderBlockPayload(const H2_FRAME *f, const BYTE **out, DWOR
     }
     if (off + pad > f->Length)
         return ERROR_HTTP_INVALID_SERVER_RESPONSE;
-    *out = f->Payload + off;
+    *out = f->Length ? f->Payload + off : nullptr;
     *out_len = f->Length - off - pad;
     return ERROR_SUCCESS;
 }
 
-DWORD InetH2ReadHead(INET_OBJECT *request, DWORD timeout)
+/* A window wait and a response read share stream state, including the HPACK decoder. */
+static DWORD ReadResponseFrame(INET_OBJECT *request, DWORD timeout, BOOL sending)
 {
     INET_CONN *conn = request->Conn;
-    if (!conn || !request->H2StreamId)
-        return ERROR_INTERNET_CONNECTION_ABORTED;
-    InetNotify(request, INTERNET_STATUS_RECEIVING_RESPONSE, nullptr, 0);
-    while (TRUE) {
-        H2_FRAME f;
-        DWORD error = ReadFrame(conn, &f, timeout);
-        if (error)
-            return error;
-        if (f.Type == H2_FRAME_HEADERS && f.StreamId == request->H2StreamId) {
+    H2_FRAME f;
+    DWORD error = ReadFrame(conn, &f, timeout);
+    if (error)
+        return error;
+    if (f.StreamId == request->H2StreamId) {
+        if (f.Type == H2_FRAME_HEADERS) {
+            BOOL trailer = request->StatusLine != nullptr;
+            if (sending && !trailer)
+                InetNotify(request, INTERNET_STATUS_RECEIVING_RESPONSE, nullptr, 0);
             H2_BUF hblock = {0};
             const BYTE *frag = nullptr;
             DWORD frag_len = 0;
@@ -998,22 +1022,102 @@ DWORD InetH2ReadHead(INET_OBJECT *request, DWORD timeout)
             if (!error && hblock.Failed)
                 error = ERROR_NOT_ENOUGH_MEMORY;
             if (!error)
-                error = DecodeHeaderBlock(request, conn, hblock.Data, hblock.Len, FALSE);
+                error = DecodeHeaderBlock(request, conn, hblock.Data, hblock.Len, trailer);
             DWORD total = hblock.Len;
             InetFree(hblock.Data);
             if (error)
                 return error;
             if (end_stream)
                 request->H2EndStream = TRUE;
+            if (trailer)
+                return ERROR_SUCCESS;
             InetNotify(request, INTERNET_STATUS_RESPONSE_RECEIVED, &total, sizeof(total));
             InetEtwResponseReceived(request);
+            DWORD code = request->StatusCode;
+            if (sending && code >= 100 && code < 200 && code != 101) {
+                if (end_stream)
+                    return ERROR_HTTP_INVALID_SERVER_RESPONSE;
+                InetNotify(request, INTERNET_STATUS_INTERMEDIATE_RESPONSE, &code, sizeof(code));
+                AcquireSRWLockExclusive(&request->Lock);
+                InetHeadersClear(&request->Response);
+                InetFree(request->StatusLine);
+                InetFree(request->StatusText);
+                InetFree(request->VersionText);
+                request->StatusLine = request->StatusText = request->VersionText = nullptr;
+                request->StatusCode = 0;
+                ReleaseSRWLockExclusive(&request->Lock);
+            }
             return ERROR_SUCCESS;
         }
-        error = HandleControlFrame(request, conn, &f, timeout);
-        InetFree(f.Payload);
+        if (f.Type == H2_FRAME_DATA) {
+            if (!request->StatusLine) {
+                InetFree(f.Payload);
+                return ERROR_HTTP_INVALID_SERVER_RESPONSE;
+            }
+            DWORD off = 0, pad = 0;
+            if (f.Flags & H2_FLAG_PADDED) {
+                if (f.Length < 1) {
+                    InetFree(f.Payload);
+                    return ERROR_HTTP_INVALID_SERVER_RESPONSE;
+                }
+                pad = f.Payload[off++];
+            }
+            if (off + pad > f.Length) {
+                InetFree(f.Payload);
+                return ERROR_HTTP_INVALID_SERVER_RESPONSE;
+            }
+            DWORD data_len = f.Length - off - pad;
+            BOOL ok = !data_len || AppendH2Data(request, f.Payload + off, data_len);
+            DWORD wire_len = f.Length;
+            BOOL end_stream = (f.Flags & H2_FLAG_END_STREAM) != 0;
+            InetFree(f.Payload);
+            if (!ok)
+                return ERROR_NOT_ENOUGH_MEMORY;
+            if (end_stream) {
+                request->H2EndStream = TRUE;
+                /* An unfinished upload retires this connection. No more credit is needed. */
+                if (sending)
+                    return ERROR_SUCCESS;
+            }
+            if (wire_len) {
+                conn->H2RecvConnConsumed += wire_len;
+                if (conn->H2RecvConnConsumed >= H2_WINDOW_UPDATE_THRESHOLD) {
+                    DWORD inc = conn->H2RecvConnConsumed;
+                    conn->H2RecvConnConsumed = 0;
+                    if ((error = SendWindowUpdate(conn, 0, inc, timeout)))
+                        return error;
+                }
+                if (!end_stream) {
+                    conn->H2RecvStreamConsumed += wire_len;
+                    if (conn->H2RecvStreamConsumed >= H2_WINDOW_UPDATE_THRESHOLD) {
+                        DWORD inc = conn->H2RecvStreamConsumed;
+                        conn->H2RecvStreamConsumed = 0;
+                        if ((error = SendWindowUpdate(conn, request->H2StreamId, inc, timeout)))
+                            return error;
+                    }
+                }
+            }
+            return ERROR_SUCCESS;
+        }
+    }
+    error = HandleControlFrame(request, conn, &f, timeout);
+    InetFree(f.Payload);
+    return error;
+}
+
+DWORD InetH2ReadHead(INET_OBJECT *request, DWORD timeout)
+{
+    if (!request->Conn || !request->H2StreamId)
+        return ERROR_INTERNET_CONNECTION_ABORTED;
+    if (request->StatusLine)
+        return ERROR_SUCCESS;
+    InetNotify(request, INTERNET_STATUS_RECEIVING_RESPONSE, nullptr, 0);
+    while (!request->StatusLine) {
+        DWORD error = ReadResponseFrame(request, timeout, FALSE);
         if (error)
             return error;
     }
+    return ERROR_SUCCESS;
 }
 
 DWORD InetH2Available(INET_OBJECT *request, BOOL wait, DWORD *available, DWORD timeout)
@@ -1034,89 +1138,7 @@ DWORD InetH2Available(INET_OBJECT *request, BOOL wait, DWORD *available, DWORD t
             return ERROR_INTERNET_CONNECTION_ABORTED;
         if (!wait && !InetConnBuffered(conn))
             return ERROR_SUCCESS;
-        H2_FRAME f;
-        DWORD error = ReadFrame(conn, &f, timeout);
-        if (error)
-            return error;
-        if (f.Type == H2_FRAME_DATA && f.StreamId == request->H2StreamId) {
-            DWORD off = 0, pad = 0;
-            if (f.Flags & H2_FLAG_PADDED) {
-                if (f.Length < 1) {
-                    InetFree(f.Payload);
-                    return ERROR_HTTP_INVALID_SERVER_RESPONSE;
-                }
-                pad = f.Payload[off++];
-            }
-            if (off + pad > f.Length) {
-                InetFree(f.Payload);
-                return ERROR_HTTP_INVALID_SERVER_RESPONSE;
-            }
-            DWORD data_len = f.Length - off - pad;
-            BOOL ok = AppendH2Data(request, f.Payload + off, data_len);
-            DWORD wire_len = f.Length;
-            BOOL end_stream = (f.Flags & H2_FLAG_END_STREAM) != 0;
-            InetFree(f.Payload);
-            if (!ok)
-                return ERROR_NOT_ENOUGH_MEMORY;
-            if (wire_len) {
-                conn->H2RecvConnConsumed += wire_len;
-                if (conn->H2RecvConnConsumed >= H2_WINDOW_UPDATE_THRESHOLD) {
-                    DWORD inc = conn->H2RecvConnConsumed;
-                    conn->H2RecvConnConsumed = 0;
-                    if ((error = SendWindowUpdate(conn, 0, inc, timeout)))
-                        return error;
-                }
-                if (!end_stream) {
-                    conn->H2RecvStreamConsumed += wire_len;
-                    if (conn->H2RecvStreamConsumed >= H2_WINDOW_UPDATE_THRESHOLD) {
-                        DWORD inc = conn->H2RecvStreamConsumed;
-                        conn->H2RecvStreamConsumed = 0;
-                        if ((error = SendWindowUpdate(conn, request->H2StreamId, inc, timeout)))
-                            return error;
-                    }
-                }
-            }
-            if (end_stream)
-                request->H2EndStream = TRUE;
-            continue;
-        }
-        if (f.Type == H2_FRAME_HEADERS && f.StreamId == request->H2StreamId) {
-            /* trailers */
-            H2_BUF hblock = {0};
-            const BYTE *frag = nullptr;
-            DWORD frag_len = 0;
-            error = ExtractHeaderBlockPayload(&f, &frag, &frag_len);
-            if (!error)
-                H2BufPut(&hblock, frag, frag_len);
-            BOOL end_headers = (f.Flags & H2_FLAG_END_HEADERS) != 0;
-            BOOL end_stream = (f.Flags & H2_FLAG_END_STREAM) != 0;
-            InetFree(f.Payload);
-            while (!error && !end_headers) {
-                H2_FRAME cont;
-                error = ReadFrame(conn, &cont, timeout);
-                if (error)
-                    break;
-                if (cont.Type != H2_FRAME_CONTINUATION || cont.StreamId != request->H2StreamId ||
-                    hblock.Len + cont.Length > H2_MAX_HEADER_BLOCK) {
-                    InetFree(cont.Payload);
-                    error = ERROR_HTTP_INVALID_SERVER_RESPONSE;
-                    break;
-                }
-                H2BufPut(&hblock, cont.Payload, cont.Length);
-                end_headers = (cont.Flags & H2_FLAG_END_HEADERS) != 0;
-                InetFree(cont.Payload);
-            }
-            if (!error && !hblock.Failed)
-                error = DecodeHeaderBlock(request, conn, hblock.Data, hblock.Len, TRUE);
-            InetFree(hblock.Data);
-            if (error)
-                return error;
-            if (end_stream)
-                request->H2EndStream = TRUE;
-            continue;
-        }
-        error = HandleControlFrame(request, conn, &f, timeout);
-        InetFree(f.Payload);
+        DWORD error = ReadResponseFrame(request, timeout, FALSE);
         if (error)
             return error;
     }

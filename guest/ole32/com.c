@@ -555,6 +555,7 @@ static HRESULT get_inproc_class_object(REFCLSID clsid, REFIID riid, void **objec
 
 typedef struct _CLASS_ENTRY {
     struct _CLASS_ENTRY *Next;
+    LONG Refs;
     CLSID Clsid;
     IUnknown *Object;
     DWORD Context;
@@ -569,6 +570,18 @@ typedef struct _CLASS_ENTRY {
 static SRWLOCK g_class_lock = SRWLOCK_INIT;
 static CLASS_ENTRY *g_classes;
 static DWORD g_next_cookie;
+
+/* The table and any in-flight publication each hold a reference. A racing
+ * revoke unlinks immediately, but must withdraw the offer after publication. */
+static void class_entry_release(CLASS_ENTRY *entry)
+{
+    if (InterlockedDecrement(&entry->Refs))
+        return;
+    if (entry->Published)
+        OrpcClassRevoke(entry->Cookie);
+    entry->Object->lpVtbl->Release(entry->Object);
+    OleFree(entry);
+}
 
 WINOLEAPI HRESULT WINAPI CoRegisterClassObject(REFCLSID clsid, IUnknown *object, DWORD context, DWORD flags,
                                                DWORD *cookie)
@@ -602,6 +615,7 @@ WINOLEAPI HRESULT WINAPI CoRegisterClassObject(REFCLSID clsid, IUnknown *object,
     g_classes = entry;
     *cookie = entry->Cookie;
     BOOL publish = local && !(flags & REGCLS_SUSPENDED);
+    entry->Refs = publish ? 2 : 1;
     entry->Published = publish;
     ReleaseSRWLockExclusive(&g_class_lock);
     if (publish) {
@@ -611,14 +625,17 @@ WINOLEAPI HRESULT WINAPI CoRegisterClassObject(REFCLSID clsid, IUnknown *object,
             CLASS_ENTRY **link = &g_classes;
             while (*link && *link != entry)
                 link = &(*link)->Next;
-            if (*link == entry)
+            BOOL linked = *link == entry;
+            if (linked)
                 *link = entry->Next;
+            entry->Published = FALSE;
             ReleaseSRWLockExclusive(&g_class_lock);
             *cookie = 0;
-            object->lpVtbl->Release(object);
-            OleFree(entry);
-            return hr;
+            if (linked)
+                class_entry_release(entry);
         }
+        class_entry_release(entry);
+        return hr;
     }
     return S_OK;
 }
@@ -637,10 +654,7 @@ WINOLEAPI HRESULT WINAPI CoRevokeClassObject(DWORD cookie)
     ReleaseSRWLockExclusive(&g_class_lock);
     if (!entry)
         return E_INVALIDARG;
-    if (entry->Published)
-        OrpcClassRevoke(entry->Cookie);
-    entry->Object->lpVtbl->Release(entry->Object);
-    OleFree(entry);
+    class_entry_release(entry);
     return S_OK;
 }
 
@@ -845,19 +859,28 @@ WINOLEAPI HRESULT WINAPI CoGetClassObject(REFCLSID clsid, DWORD context, void *s
 
 void OleLocalServersResume(void)
 {
+    DWORD failed = 0;
     for (;;) {
         CLASS_ENTRY *pending = nullptr;
         AcquireSRWLockExclusive(&g_class_lock);
         for (CLASS_ENTRY *e = g_classes; e; e = e->Next)
-            if (e->Local && !e->Published) {
+            if (e->Local && !e->Published && (!failed || e->Cookie < failed)) {
                 e->Published = TRUE;
+                InterlockedIncrement(&e->Refs);
                 pending = e;
                 break;
             }
         ReleaseSRWLockExclusive(&g_class_lock);
         if (!pending)
             return;
-        OrpcClassPublish(&pending->Clsid, pending->Object, pending->Flags, pending->Cookie);
+        if (FAILED(OrpcClassPublish(&pending->Clsid, pending->Object, pending->Flags, pending->Cookie))) {
+            /* Entries are newest first. Leave this one for a later resume. */
+            failed = pending->Cookie;
+            AcquireSRWLockExclusive(&g_class_lock);
+            pending->Published = FALSE;
+            ReleaseSRWLockExclusive(&g_class_lock);
+        }
+        class_entry_release(pending);
     }
 }
 

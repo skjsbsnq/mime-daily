@@ -536,7 +536,24 @@ static ULONG dib_colors(const BITMAPINFOHEADER *h)
 static HBITMAP make_bitmap(const BITMAPINFO *info, const void *bits, SIZE_T have, int cx, int cy, BOOL dib)
 {
     LONG w = info->bmiHeader.biWidth;
-    LONG h = info->bmiHeader.biHeight < 0 ? -info->bmiHeader.biHeight : info->bmiHeader.biHeight;
+    LONG h = info->bmiHeader.biHeight;
+    if (w <= 0 || !h || (ULONG)h == 0x80000000u || !info->bmiHeader.biBitCount) {
+        SetLastError(ERROR_INVALID_DATA);
+        return nullptr;
+    }
+    if (h < 0)
+        h = -h;
+    ULONG64 stride = ((ULONG64)w * info->bmiHeader.biBitCount + 31) / 32 * 4;
+    if (stride > (SIZE_T)-1 / (SIZE_T)h) {
+        SetLastError(ERROR_INVALID_DATA);
+        return nullptr;
+    }
+    SIZE_T bytes = (SIZE_T)stride * (SIZE_T)h;
+    BOOL rle = info->bmiHeader.biCompression == BI_RLE4 || info->bmiHeader.biCompression == BI_RLE8;
+    if (rle ? (dib || !info->bmiHeader.biSizeImage || info->bmiHeader.biSizeImage > have) : bytes > have) {
+        SetLastError(ERROR_INVALID_DATA);
+        return nullptr;
+    }
     if (cx <= 0)
         cx = w;
     if (cy <= 0)
@@ -547,10 +564,8 @@ static HBITMAP make_bitmap(const BITMAPINFO *info, const void *bits, SIZE_T have
         if (dib) {
             void *dib_bits;
             bitmap = CreateDIBSection(nullptr, info, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
-            if (bitmap) {
-                SIZE_T stride = (SIZE_T)((w * info->bmiHeader.biBitCount + 31) / 32 * 4);
-                memcpy(dib_bits, bits, stride * (SIZE_T)h < have ? stride * (SIZE_T)h : have);
-            }
+            if (bitmap)
+                memcpy(dib_bits, bits, bytes);
         } else {
             bitmap = CreateDIBitmap(screen, &info->bmiHeader, CBM_INIT, bits, info, DIB_RGB_COLORS);
         }
@@ -600,7 +615,8 @@ static HBITMAP load_bitmap_file(LPCWSTR path, int cx, int cy, UINT flags)
     }
     const BITMAPINFO *info = (const BITMAPINFO *)(data + sizeof(BITMAPFILEHEADER));
     if (info->bmiHeader.biSize < sizeof(BITMAPINFOHEADER) || info->bmiHeader.biSize > 124 ||
-        info->bmiHeader.biCompression > BI_BITFIELDS) {
+        info->bmiHeader.biCompression > BI_BITFIELDS || file->bfOffBits < sizeof(*file) + info->bmiHeader.biSize ||
+        dib_colors(&info->bmiHeader) > (file->bfOffBits - sizeof(*file) - info->bmiHeader.biSize) / sizeof(RGBQUAD)) {
         SetLastError(ERROR_INVALID_DATA);
         goto done;
     }
@@ -636,9 +652,14 @@ WINUSERAPI HANDLE WINAPI LoadImageW(HINSTANCE instance, LPCWSTR name, UINT type,
         const BITMAPINFO *bi = res ? LockResource(LoadResource(instance, res)) : nullptr;
         if (!bi)
             return nullptr;
-        const void *bits = (const UCHAR *)bi + bi->bmiHeader.biSize + dib_colors(&bi->bmiHeader) * sizeof(RGBQUAD);
-        SIZE_T have = SizeofResource(instance, res) - (SIZE_T)((const UCHAR *)bits - (const UCHAR *)bi);
-        return make_bitmap(bi, bits, have, cx, cy, TRUE);
+        SIZE_T size = SizeofResource(instance, res);
+        if (size < sizeof(BITMAPINFOHEADER) || bi->bmiHeader.biSize < sizeof(BITMAPINFOHEADER) ||
+            bi->bmiHeader.biSize > size || dib_colors(&bi->bmiHeader) > (size - bi->bmiHeader.biSize) / sizeof(RGBQUAD)) {
+            SetLastError(ERROR_INVALID_DATA);
+            return nullptr;
+        }
+        SIZE_T offset = bi->bmiHeader.biSize + dib_colors(&bi->bmiHeader) * sizeof(RGBQUAD);
+        return make_bitmap(bi, (const UCHAR *)bi + offset, size - offset, cx, cy, TRUE);
     }
     BOOL icon = type == IMAGE_ICON;
     UINT dpi = GetDpiForSystem();

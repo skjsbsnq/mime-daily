@@ -103,7 +103,7 @@ static ULONG outline_metrics32(const ULONG *a)
 {
     const ULONG names = offsetof(OUTLINETEXTMETRICW, otmsUnderscorePosition) + sizeof(int), size32 = names + 16;
     const ULONG delta = sizeof(OUTLINETEXTMETRICW) - size32;
-    ULONG64 v[4] = {a[0], 0, 0, a[3]};
+    ULONG64 v[16] = {a[0], 0, 0, a[3]};
     ULONG need = (ULONG)MxCallService(MIME_SVC_NtGdiGetOutlineTextMetricsInternalW, v);
     if (need < sizeof(OUTLINETEXTMETRICW))
         return 0;
@@ -140,7 +140,7 @@ static ULONG handle_list32(ULONG number, const ULONG *a)
     PVOID list = max ? allocate(max * item) : nullptr;
     if (max && !list)
         return (ULONG)STATUS_NO_MEMORY;
-    ULONG64 v[8];
+    ULONG64 v[16] = {};
     if (props) {
         v[0] = a[0];
         v[1] = max;
@@ -196,7 +196,7 @@ static ULONG send_input32(const ULONG *a)
             else
                 input->hi = (HARDWAREINPUT){p[1], (WORD)p[2], (WORD)(p[2] >> 16)};
         }
-        ULONG64 v[3] = {n, (ULONG_PTR)batch, sizeof(INPUT)};
+        ULONG64 v[16] = {n, (ULONG_PTR)batch, sizeof(INPUT)};
         ULONG done = (ULONG)MxCallService(MIME_SVC_NtUserSendInput, v);
         sent += done;
         if (done < n)
@@ -290,13 +290,13 @@ static ULONG register_raw32(const ULONG *a)
     const RAWINPUTDEVICE32 *in = ptr32(a[0]);
     UINT count = a[1];
     if (a[2] != sizeof(RAWINPUTDEVICE32) || !in || !count || count > 64) {
-        ULONG64 v[3] = {a[0], a[1], sizeof(RAWINPUTDEVICE) + 1};
+        ULONG64 v[16] = {a[0], a[1], sizeof(RAWINPUTDEVICE) + 1};
         return (ULONG)MxCallService(MIME_SVC_NtUserRegisterRawInputDevices, v);
     }
     RAWINPUTDEVICE devices[64];
     for (UINT i = 0; i < count; i++)
         devices[i] = (RAWINPUTDEVICE){in[i].Page, in[i].Usage, in[i].Flags, ptr32(in[i].Target)};
-    ULONG64 v[3] = {(ULONG_PTR)devices, count, sizeof(RAWINPUTDEVICE)};
+    ULONG64 v[16] = {(ULONG_PTR)devices, count, sizeof(RAWINPUTDEVICE)};
     return (ULONG)MxCallService(MIME_SVC_NtUserRegisterRawInputDevices, v);
 }
 
@@ -308,7 +308,7 @@ static ULONG registered_raw32(const ULONG *a)
     UINT have = count ? *count : 0;
     if (have > 64)
         have = 64;
-    ULONG64 v[3] = {a[0] ? (ULONG_PTR)devices : 0, a[1], size_ok ? sizeof(RAWINPUTDEVICE) : 0};
+    ULONG64 v[16] = {a[0] ? (ULONG_PTR)devices : 0, a[1], size_ok ? sizeof(RAWINPUTDEVICE) : 0};
     UINT inner = have;
     if (count && a[0])
         v[1] = (ULONG_PTR)&inner;
@@ -332,7 +332,7 @@ static ULONG raw_data32(const ULONG *a)
     /* room for a hid packet's reports too. */
     BYTE buffer[256];
     UINT inner = sizeof(buffer);
-    ULONG64 v[5] = {a[0], a[1], (ULONG_PTR)buffer, (ULONG_PTR)&inner, a[4] == 16 ? sizeof(RAWINPUTHEADER) : 0};
+    ULONG64 v[16] = {a[0], a[1], (ULONG_PTR)buffer, (ULONG_PTR)&inner, a[4] == 16 ? sizeof(RAWINPUTHEADER) : 0};
     ULONG result = (ULONG)MxCallService(MIME_SVC_NtUserGetRawInputData, v);
     if (result == (ULONG)-1)
         return result;
@@ -362,7 +362,7 @@ static ULONG raw_data32(const ULONG *a)
 /* windows gives x86 programs this buffer with 64-bit headers, the data 8 bytes later. */
 static ULONG raw_buffer32(const ULONG *a)
 {
-    ULONG64 v[3] = {a[0], a[1], a[2] == 16 ? sizeof(RAWINPUTHEADER) : 0};
+    ULONG64 v[16] = {a[0], a[1], a[2] == 16 ? sizeof(RAWINPUTHEADER) : 0};
     return (ULONG)MxCallService(MIME_SVC_NtUserGetRawInputBuffer, v);
 }
 
@@ -371,7 +371,7 @@ static ULONG raw_devices32(const ULONG *a)
     RAWINPUTDEVICELIST list[64];
     UINT *count = ptr32(a[1]);
     UINT inner = count ? (*count > 64 ? 64 : *count) : 0;
-    ULONG64 v[3] = {a[0] ? (ULONG_PTR)list : 0, count ? (ULONG_PTR)&inner : 0,
+    ULONG64 v[16] = {a[0] ? (ULONG_PTR)list : 0, count ? (ULONG_PTR)&inner : 0,
                     a[2] == 8 ? sizeof(RAWINPUTDEVICELIST) : 0};
     ULONG result = (ULONG)MxCallService(MIME_SVC_NtUserGetRawInputDeviceList, v);
     if (count)
@@ -391,7 +391,7 @@ static ULONG raw_devices32(const ULONG *a)
  * request. Drop all new opens if either result buffer is inaccessible. */
 static NTSTATUS kmt_call(ULONG number, void *packet)
 {
-    ULONG64 args[] = {(ULONG_PTR)packet};
+    ULONG64 args[16] = {(ULONG_PTR)packet};
     return (NTSTATUS)MxCallService(number, args);
 }
 

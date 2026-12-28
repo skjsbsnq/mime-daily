@@ -27,7 +27,8 @@ typedef struct MimeUText {
 
 typedef struct MimeUBreakIterator {
   int32_t type;
-  MimeUText *text;
+  const unsigned char *bytes;
+  int64_t length;
   int64_t current;
   int32_t status;
   int started;
@@ -213,10 +214,10 @@ static BOOLEAN breakable(int32_t prev, enum break_class pc, int32_t next, enum b
 /* returns the next line boundary after from, or -1 at the end. */
 static int64_t next_boundary(MimeUBreakIterator *bi, int32_t *out_status)
 {
-  if (!bi->text || !bi->text->bytes)
+  if (!bi->bytes)
     return -1;
-  const unsigned char *s = bi->text->bytes;
-  int64_t length = bi->text->length;
+  const unsigned char *s = bi->bytes;
+  int64_t length = bi->length;
   int64_t pos = bi->current;
   if (pos < 0)
     pos = 0;
@@ -338,7 +339,9 @@ void __cdecl ubrk_setUText(MimeUBreakIterator *bi, MimeUText *text, int32_t *sta
     set_status(status, ICU_U_ILLEGAL_ARGUMENT_ERROR);
     return;
   }
-  bi->text = text;
+  /* Only the UTF-8 bytes must outlive the iterator's use of the text. */
+  bi->bytes = text->bytes;
+  bi->length = text->length;
   bi->current = 0;
   bi->status = UBRK_LINE_SOFT;
   bi->started = 0;
@@ -361,9 +364,7 @@ int32_t __cdecl ubrk_next(MimeUBreakIterator *bi)
     return UBRK_DONE;
   if (!bi->started)
     return ubrk_first(bi);
-  if (!bi->text || !bi->text->bytes)
-    return UBRK_DONE;
-  if (bi->current >= bi->text->length)
+  if (!bi->bytes || bi->current >= bi->length)
     return UBRK_DONE;
   int32_t status = UBRK_LINE_SOFT;
   int64_t next = next_boundary(bi, &status);
@@ -371,8 +372,8 @@ int32_t __cdecl ubrk_next(MimeUBreakIterator *bi)
     return UBRK_DONE;
   bi->current = next;
   bi->status = status;
-  if (next >= bi->text->length)
-    bi->current = bi->text->length;
+  if (next >= bi->length)
+    bi->current = bi->length;
   return (int32_t)next;
 }
 

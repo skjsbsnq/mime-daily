@@ -405,11 +405,15 @@ static DWORD BuildRequest(INET_OBJECT *request, BOOL via_proxy, INET_OUT *out)
     return out->Failed ? ERROR_NOT_ENOUGH_MEMORY : ERROR_SUCCESS;
 }
 
+static void ResetResponse(INET_OBJECT *request);
+
 /* connect and send headers and retained body; retry failed pooled connections. */
 static DWORD Transmit(INET_OBJECT *request)
 {
     for (DWORD attempt = 0; attempt < 2; attempt++) {
         DropConnection(request);
+        /* An HTTP/2 upload can decode part or all of this attempt's response. */
+        ResetResponse(request);
         DWORD error = Connect(request, attempt == 0);
         if (error)
             return Cancelled(request, error);
@@ -434,16 +438,19 @@ static DWORD Transmit(INET_OBJECT *request)
         if (request->Conn->Http2) {
             InetFree(out.Data);
             error = InetH2SendRequest(request, SendTimeout(request));
+            if (!error)
+                sent = head_length + (DWORD)request->Written;
         } else {
             error = InetConnSend(request->Conn, out.Data, out.Length, SendTimeout(request));
             InetFree(out.Data);
+            if (!error)
+                request->Written = request->OptionalLength;
         }
         if (error && request->ConnReused && !request->Closed)
             continue;
         if (error)
             return Cancelled(request, error);
         InetNotify(request, INTERNET_STATUS_REQUEST_SENT, &sent, sizeof(sent));
-        request->Written = request->OptionalLength;
         request->Sent = TRUE;
         return ERROR_SUCCESS;
     }
@@ -1194,7 +1201,6 @@ static DWORD Redirect(INET_OBJECT *request, BOOL *followed)
         request->TotalLength = 0;
         request->SendEx = FALSE;
     }
-    ResetResponse(request);
     if ((error = Transmit(request)))
         return error;
     *followed = TRUE;
@@ -1226,7 +1232,6 @@ static DWORD Authenticate(INET_OBJECT *request, BOOL *retried)
         request->AuthTried = TRUE;
     Drain(request);
     request->State = INET_SENDING;
-    ResetResponse(request);
     DWORD error = Transmit(request);
     if (!error)
         *retried = TRUE;
@@ -1257,7 +1262,6 @@ static DWORD ReceiveResponse(INET_OBJECT *request)
 {
     DWORD error;
     while (TRUE) {
-        ResetResponse(request);
         error = ReadHead(request);
         /* retry once if the server closed the pooled connection. */
         if ((error == ERROR_INTERNET_CONNECTION_RESET || error == ERROR_INTERNET_CONNECTION_ABORTED) &&
@@ -1271,6 +1275,7 @@ static DWORD ReceiveResponse(INET_OBJECT *request)
         if (request->StatusCode >= 100 && request->StatusCode < 200 && request->StatusCode != 101) {
             DWORD code = request->StatusCode;
             InetNotify(request, INTERNET_STATUS_INTERMEDIATE_RESPONSE, &code, sizeof(code));
+            ResetResponse(request);
             continue;
         }
         SetupBody(request);
@@ -1423,12 +1428,14 @@ DWORD InetWrite(INET_OBJECT *request, const void *buffer, DWORD size, DWORD *wri
     if (request->State != INET_SENDING || !request->SendEx || !request->Conn)
         return ERROR_INTERNET_INCORRECT_HANDLE_STATE;
     DWORD timeout = INET_TIMEOUT(request, INTERNET_OPTION_DATA_SEND_TIMEOUT);
+    ULONGLONG before = request->Written;
     DWORD error = request->Conn->Http2 ? InetH2WriteData(request, buffer, size, FALSE, timeout)
                                        : InetConnSend(request->Conn, buffer, size, timeout);
     if (error)
         return Cancelled(request, error);
-    request->Written += size;
-    *written = size;
+    if (!request->Conn->Http2)
+        request->Written += size;
+    *written = (DWORD)(request->Written - before);
     return ERROR_SUCCESS;
 }
 

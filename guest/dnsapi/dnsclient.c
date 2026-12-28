@@ -36,6 +36,7 @@ static BOOL start_winsock(void)
 /* ------------------------------------------------------------------ the configuration */
 
 typedef struct {
+    ULONGLONG generation;
     DNS_SERVER servers[DNS_MAX_SERVERS];
     int server_count;
     char suffixes[MAX_SUFFIXES][256];
@@ -198,47 +199,53 @@ static uint64_t config_fingerprint(const DNS_CONFIG *c)
     return h ? h : 1;
 }
 
-static SRWLOCK net_cfg_lock = SRWLOCK_INIT;
+/* Publish a configuration and invalidate its predecessor's records under the same lock. */
+static SRWLOCK cache_lock = SRWLOCK_INIT;
 static DNS_CONFIG cached_net_cfg;
 static ULONGLONG cached_net_cfg_tick;
 static uint64_t last_net_fingerprint;
+static void advance_generation_locked(const char *name, BOOL flush);
 
 void DnsCacheInvalidateConfig(BOOL flush_cache)
 {
-    AcquireSRWLockExclusive(&net_cfg_lock);
+    AcquireSRWLockExclusive(&cache_lock);
     cached_net_cfg_tick = 0;
-    last_net_fingerprint = 0;
-    ReleaseSRWLockExclusive(&net_cfg_lock);
     if (flush_cache)
-        DnsCacheFlush(nullptr);
+        last_net_fingerprint = 0;
+    advance_generation_locked(nullptr, flush_cache);
+    ReleaseSRWLockExclusive(&cache_lock);
 }
 
 static void load_config(DNS_CONFIG *c)
 {
-    ULONGLONG now = GetTickCount64();
-    BOOL hit = FALSE;
-    AcquireSRWLockShared(&net_cfg_lock);
-    if (cached_net_cfg_tick && (now - cached_net_cfg_tick) < 500) {
-        *c = cached_net_cfg;
-        hit = TRUE;
-    }
-    ReleaseSRWLockShared(&net_cfg_lock);
-    if (hit)
+    for (;;) {
+        AcquireSRWLockShared(&cache_lock);
+        ULONGLONG tick = cached_net_cfg_tick;
+        ULONGLONG generation = cached_net_cfg.generation;
+        if (tick && GetTickCount64() - tick < 500) {
+            *c = cached_net_cfg;
+            ReleaseSRWLockShared(&cache_lock);
+            return;
+        }
+        ReleaseSRWLockShared(&cache_lock);
+
+        load_config_raw(c);
+        uint64_t fp = config_fingerprint(c);
+        AcquireSRWLockExclusive(&cache_lock);
+        /* A flush or a competing refresh may have overtaken adapter discovery. */
+        if (generation != cached_net_cfg.generation || tick != cached_net_cfg_tick) {
+            ReleaseSRWLockExclusive(&cache_lock);
+            continue;
+        }
+        if (last_net_fingerprint && last_net_fingerprint != fp)
+            advance_generation_locked(nullptr, TRUE);
+        c->generation = cached_net_cfg.generation;
+        cached_net_cfg = *c;
+        cached_net_cfg_tick = GetTickCount64();
+        last_net_fingerprint = fp;
+        ReleaseSRWLockExclusive(&cache_lock);
         return;
-
-    load_config_raw(c);
-    uint64_t fp = config_fingerprint(c);
-    BOOL changed = FALSE;
-    AcquireSRWLockExclusive(&net_cfg_lock);
-    cached_net_cfg = *c;
-    cached_net_cfg_tick = GetTickCount64();
-    if (last_net_fingerprint && last_net_fingerprint != fp)
-        changed = TRUE;
-    last_net_fingerprint = fp;
-    ReleaseSRWLockExclusive(&net_cfg_lock);
-
-    if (changed && DnsCacheEnabled)
-        DnsCacheFlush(nullptr);
+    }
 }
 
 void DnsCacheCheckNetworkChange(void)
@@ -605,11 +612,11 @@ typedef struct {
     char *name;
     WORD type;
     DNS_STATUS status;
+    ULONGLONG generation;
     ULONGLONG expires;
     DNS_RR *records;
 } CACHE_ENTRY;
 
-static SRWLOCK cache_lock = SRWLOCK_INIT;
 static CACHE_ENTRY cache[CACHE_ENTRIES];
 static int cache_next;
 
@@ -636,7 +643,7 @@ static BOOL entry_matches(const CACHE_ENTRY *e, const char *name, WORD type)
 BOOL DnsCacheEnabled;
 
 /* a copy of what the cache holds for a name, every ttl the time that is left. */
-static BOOL cache_get(const char *name, WORD type, DNS_ANSWER *answer)
+static BOOL cache_get(const char *name, WORD type, ULONGLONG generation, DNS_ANSWER *answer)
 {
     if (!DnsCacheEnabled)
         return FALSE;
@@ -645,7 +652,7 @@ static BOOL cache_get(const char *name, WORD type, DNS_ANSWER *answer)
     AcquireSRWLockExclusive(&cache_lock);
     for (int i = 0; i < CACHE_ENTRIES && !found; i++) {
         CACHE_ENTRY *e = &cache[i];
-        if (!entry_matches(e, name, type))
+        if (e->generation != generation || !entry_matches(e, name, type))
             continue;
         if (e->expires <= now) {
             entry_clear(e);
@@ -665,7 +672,7 @@ static BOOL cache_get(const char *name, WORD type, DNS_ANSWER *answer)
 }
 
 /* keeps what a lookup found. the answers that say there is nothing are kept for MaxNegativeCacheTtl. */
-static void cache_put(const char *name, WORD type, const DNS_ANSWER *answer)
+static void cache_put(const char *name, WORD type, ULONGLONG generation, const DNS_ANSWER *answer)
 {
     if (!DnsCacheEnabled)
         return;
@@ -707,6 +714,12 @@ static void cache_put(const char *name, WORD type, const DNS_ANSWER *answer)
     }
     ULONGLONG now = seconds();
     AcquireSRWLockExclusive(&cache_lock);
+    if (generation != cached_net_cfg.generation) {
+        ReleaseSRWLockExclusive(&cache_lock);
+        DnsRelease(key);
+        DnsRrFree(copy);
+        return;
+    }
     CACHE_ENTRY *slot = nullptr;
     for (int i = 0; i < CACHE_ENTRIES; i++) {
         CACHE_ENTRY *e = &cache[i];
@@ -725,18 +738,31 @@ static void cache_put(const char *name, WORD type, const DNS_ANSWER *answer)
     slot->name = key;
     slot->type = type;
     slot->status = status;
+    slot->generation = generation;
     slot->expires = now + ttl;
     slot->records = copy;
     ReleaseSRWLockExclusive(&cache_lock);
 }
 
-/* forgets one name, or every name. */
+/* Keep other names across a single-name flush, but retire all older wire queries. */
+static void advance_generation_locked(const char *name, BOOL flush)
+{
+    ULONGLONG generation = ++cached_net_cfg.generation;
+    for (int i = 0; i < CACHE_ENTRIES; i++) {
+        CACHE_ENTRY *e = &cache[i];
+        if (!e->name)
+            continue;
+        if (flush && (!name || DnsNameEqual(e->name, name)))
+            entry_clear(e);
+        else
+            e->generation = generation;
+    }
+}
+
 void DnsCacheFlush(const char *name)
 {
     AcquireSRWLockExclusive(&cache_lock);
-    for (int i = 0; i < CACHE_ENTRIES; i++)
-        if (cache[i].name && (!name || DnsNameEqual(cache[i].name, name)))
-            entry_clear(&cache[i]);
+    advance_generation_locked(name, TRUE);
     ReleaseSRWLockExclusive(&cache_lock);
 }
 
@@ -746,7 +772,7 @@ void DnsCacheList(void (*each)(const char *name, WORD type, void *context), void
     ULONGLONG now = seconds();
     AcquireSRWLockExclusive(&cache_lock);
     for (int i = 0; i < CACHE_ENTRIES; i++)
-        if (cache[i].name && cache[i].expires > now)
+        if (cache[i].name && cache[i].generation == cached_net_cfg.generation && cache[i].expires > now)
             each(cache[i].name, cache[i].type, context);
     ReleaseSRWLockExclusive(&cache_lock);
 }
@@ -755,6 +781,7 @@ void DnsCacheList(void (*each)(const char *name, WORD type, void *context), void
 
 typedef struct INFLIGHT {
     struct INFLIGHT *next;
+    ULONGLONG generation;
     char *name;
     WORD type;
     BOOL done;
@@ -787,7 +814,7 @@ static DNS_STATUS dedup_wire_query(const DNS_CONFIG *config, const char *name, W
     INFLIGHT *found = nullptr;
     AcquireSRWLockExclusive(&inflight_lock);
     for (INFLIGHT *it = inflight_head; it; it = it->next) {
-        if (!it->done && it->type == type && DnsNameEqual(it->name, name)) {
+        if (!it->done && it->generation == config->generation && it->type == type && DnsNameEqual(it->name, name)) {
             found = it;
             found->refs++;
             break;
@@ -823,6 +850,7 @@ static DNS_STATUS dedup_wire_query(const DNS_CONFIG *config, const char *name, W
         }
     }
     if (mine) {
+        mine->generation = config->generation;
         mine->type = type;
         mine->refs = 1;
         mine->next = inflight_head;
@@ -832,7 +860,7 @@ static DNS_STATUS dedup_wire_query(const DNS_CONFIG *config, const char *name, W
 
     DNS_STATUS status = wire_query(config, name, type, options, cancelled, answer);
     answer->status = status;
-    cache_put(name, type, answer);
+    cache_put(name, type, config->generation, answer);
 
     if (mine) {
         DNS_RR *shared_copy = (status == ERROR_SUCCESS && answer->records) ? DnsRrClone(answer->records) : nullptr;
@@ -1186,7 +1214,7 @@ static DNS_STATUS lookup_candidate(const DNS_CONFIG *config, const char *name, W
         }
     }
     if (!own_servers && !(options & DNS_QUERY_BYPASS_CACHE) &&
-        cache_get(name, type, answer))
+        cache_get(name, type, config->generation, answer))
         return answer->status;
     if (options & DNS_QUERY_NO_WIRE_QUERY)
         return DNS_ERROR_RECORD_DOES_NOT_EXIST;
@@ -1198,7 +1226,7 @@ static DNS_STATUS lookup_candidate(const DNS_CONFIG *config, const char *name, W
     answer->status = status;
     /* servers a program names are not the machine's, and wire-only bypasses the cache. */
     if (!own_servers && !(options & DNS_QUERY_WIRE_ONLY))
-        cache_put(name, type, answer);
+        cache_put(name, type, config->generation, answer);
     return status;
 }
 

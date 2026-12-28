@@ -1149,6 +1149,14 @@ int __cdecl _putws(const wchar_t *s)
 
 /* ------------------------------------------------------------------ blocks */
 
+static unsigned transfer_size(size_t left, unsigned bufsize)
+{
+    size_t n = left > INT_MAX ? INT_MAX : left;
+    if (bufsize && bufsize <= n)
+        n -= n % bufsize;
+    return (unsigned)n;
+}
+
 size_t __cdecl _fread_nolock(void *buf, size_t size, size_t count, FILE *f)
 {
     if (!size || !count)
@@ -1170,9 +1178,7 @@ size_t __cdecl _fread_nolock(void *buf, size_t size, size_t count, FILE *f)
             p += n;
         } else if (left >= bufsize) {
             /* whole buffers go straight into the caller's memory. */
-            unsigned n = bufsize ? (unsigned)(left - left % bufsize) : (unsigned)left;
-            if (n > INT_MAX)
-                n = INT_MAX - INT_MAX % (bufsize ? bufsize : 1);
+            unsigned n = transfer_size(left, bufsize);
             int got = _read(f->_file, p, n);
             if (got == 0) {
                 f->_flag |= _IOEOF;
@@ -1241,11 +1247,9 @@ size_t __cdecl _fwrite_nolock(const void *buf, size_t size, size_t count, FILE *
         } else if (left >= bufsize) {
             if (bigbuf(f) && MsvcrtFflushNolock(f))
                 return (total - left) / size;
-            unsigned n = bufsize ? (unsigned)(left - left % bufsize) : (unsigned)left;
-            if (n > INT_MAX)
-                n = INT_MAX - INT_MAX % (bufsize ? bufsize : 1);
+            unsigned n = transfer_size(left, bufsize);
             int written = _write(f->_file, p, n);
-            if (written < 0) {
+            if (written <= 0) {
                 f->_flag |= _IOERR;
                 return (total - left) / size;
             }

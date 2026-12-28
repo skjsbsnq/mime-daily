@@ -584,31 +584,60 @@ WINOLEAUTAPI HRESULT WINAPI SafeArrayCopy(SAFEARRAY *array, SAFEARRAY **out)
  */
 WINOLEAUTAPI HRESULT WINAPI SafeArrayRedim(SAFEARRAY *array, SAFEARRAYBOUND *bound)
 {
-    if (!array || !bound)
+    if (!array || !bound || !array->cDims || !array->cbElements)
         return E_INVALIDARG;
     if (array->cLocks)
         return DISP_E_ARRAYISLOCKED;
     if (array->fFeatures & FADF_FIXEDSIZE)
         return E_INVALIDARG;
     ULONG64 slice = 1;
-    for (USHORT i = 1; i < array->cDims; i++)
+    for (USHORT i = 1; i < array->cDims; i++) {
         slice *= array->rgsabound[i].cElements;
-    ULONG64 old_count = slice * array->rgsabound[0].cElements, new_count = slice * bound->cElements;
-    if (new_count * array->cbElements > 0x7FFFFFFFull)
-        return E_OUTOFMEMORY;
-    if (new_count != old_count) {
-        if (array->fFeatures & FADF_NOT_OWNED)
-            return E_INVALIDARG;
-        for (ULONG64 i = new_count; i < old_count && array->pvData; i++)
-            free_element(array, (BYTE *)array->pvData + i * array->cbElements);
-        SIZE_T bytes = (SIZE_T)(new_count * array->cbElements);
-        void *data = array->pvData ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, array->pvData, bytes ? bytes : 1)
-                                   : AutAllocZero(bytes ? bytes : 1);
-        if (!data)
+        if (slice > 0xFFFFFFFFull)
             return E_OUTOFMEMORY;
-        array->pvData = data;
     }
-    array->rgsabound[0] = *bound;
+    ULONG64 old_count = slice * array->rgsabound[0].cElements, new_count = slice * bound->cElements;
+    ULONG limit = 0x7FFFFFFFu / array->cbElements;
+    if (old_count > limit || new_count > limit)
+        return E_OUTOFMEMORY;
+    if (new_count == old_count) {
+        array->rgsabound[0] = *bound;
+        return S_OK;
+    }
+    if (array->fFeatures & FADF_NOT_OWNED)
+        return E_INVALIDARG;
+    SIZE_T bytes = (SIZE_T)(new_count * array->cbElements);
+    SAFEARRAYBOUND replacement = *bound;
+    /* SafeArrayAddRef may have handed out the old buffer independently of cLocks. */
+    AcquireSRWLockExclusive(&g_ref_lock);
+    BYTE *old = array->pvData;
+    REFENTRY *entry = ref_find(&g_data, old);
+    if (entry && entry->Refs > 1) {
+        ReleaseSRWLockExclusive(&g_ref_lock);
+        return DISP_E_ARRAYISLOCKED;
+    }
+    BOOL shrink = old && new_count < old_count;
+    void *data = old && !shrink ? HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, old, bytes ? bytes : 1)
+                               : AutAllocZero(bytes ? bytes : 1);
+    if (!data) {
+        ReleaseSRWLockExclusive(&g_ref_lock);
+        return E_OUTOFMEMORY;
+    }
+    if (shrink)
+        memcpy(data, old, bytes);
+    if (entry) {
+        entry->Key = data;
+        entry->Elements = (ULONG)new_count;
+    }
+    array->pvData = data;
+    array->rgsabound[0] = replacement;
+    ReleaseSRWLockExclusive(&g_ref_lock);
+    /* The retained elements moved. Only the tail still belongs to the old buffer. */
+    if (shrink) {
+        clear_block(array->fFeatures, old + bytes, (SIZE_T)(old_count - new_count), array->cbElements,
+                    (array->fFeatures & FADF_RECORD) ? *record_slot(array) : nullptr);
+        AutFree(old);
+    }
     return S_OK;
 }
 

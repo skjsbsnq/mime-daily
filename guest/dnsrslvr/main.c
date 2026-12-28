@@ -765,6 +765,7 @@ static int hook_read_cache_records(PRPC_MESSAGE m)
   }
 
   CACHE_KEYS keys = {};
+  DnsCacheCheckNetworkChange();
   DnsCacheList(collect_cache_key, &keys);
 
   DNS_RR *head = nullptr;

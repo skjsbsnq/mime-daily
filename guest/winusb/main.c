@@ -107,6 +107,7 @@ typedef struct WINUSB_DEVICE {
 struct WINUSB_INTERFACE {
   WINUSB_INTERFACE *Next;
   DWORD Magic;
+  volatile LONG RefCount;
   WINUSB_DEVICE *Device;
   PUSB_INTERFACE_DESCRIPTOR Descriptor;
   UCHAR InterfaceIndex;
@@ -121,6 +122,8 @@ typedef struct WINUSB_ISOCH_BUFFER {
   PUCHAR Buffer;
   ULONG Length;
   OVERLAPPED RegOverlapped;
+  ULONG Active;
+  CONDITION_VARIABLE Idle;
 } WINUSB_ISOCH_BUFFER;
 
 static SRWLOCK g_winusb_lock = SRWLOCK_INIT;
@@ -202,6 +205,26 @@ static BOOL winusb_ioctl(
   );
 }
 
+/* The list owns one reference. Each lookup holds another until the call returns. */
+static void winusb_release_iface(WINUSB_INTERFACE **held)
+{
+  WINUSB_INTERFACE *iface = *held;
+  if (!iface || InterlockedDecrement(&iface->RefCount)) {
+    return;
+  }
+
+  DWORD err = GetLastError();
+  WINUSB_DEVICE *dev = iface->Device;
+  if (InterlockedDecrement(&dev->RefCount) == 0) {
+    if (dev->ConfigDesc) {
+      HeapFree(GetProcessHeap(), 0, dev->ConfigDesc);
+    }
+    HeapFree(GetProcessHeap(), 0, dev);
+  }
+  HeapFree(GetProcessHeap(), 0, iface);
+  SetLastError(err);
+}
+
 static WINUSB_INTERFACE *winusb_lookup_iface(WINUSB_INTERFACE_HANDLE handle)
 {
   if (!handle) {
@@ -212,6 +235,7 @@ static WINUSB_INTERFACE *winusb_lookup_iface(WINUSB_INTERFACE_HANDLE handle)
   WINUSB_INTERFACE *found = nullptr;
   for (WINUSB_INTERFACE *it = g_ifaces; it; it = it->Next) {
     if (it == handle && it->Magic == WINUSB_IFACE_MAGIC) {
+      InterlockedIncrement(&it->RefCount);
       found = it;
       break;
     }
@@ -226,24 +250,50 @@ static WINUSB_ISOCH_BUFFER *winusb_lookup_isoch(PVOID handle)
     return nullptr;
   }
 
-  AcquireSRWLockShared(&g_winusb_lock);
+  AcquireSRWLockExclusive(&g_winusb_lock);
   WINUSB_ISOCH_BUFFER *found = nullptr;
   for (WINUSB_ISOCH_BUFFER *it = g_isochs; it; it = it->Next) {
     if (it == handle && it->Magic == WINUSB_ISOCH_MAGIC) {
+      it->Active++;
       found = it;
       break;
     }
   }
-  ReleaseSRWLockShared(&g_winusb_lock);
+  ReleaseSRWLockExclusive(&g_winusb_lock);
   return found;
 }
 
-static void winusb_register_iface(WINUSB_INTERFACE *iface)
+static void winusb_release_isoch(WINUSB_ISOCH_BUFFER **held)
 {
+  WINUSB_ISOCH_BUFFER *buf = *held;
+  if (!buf) {
+    return;
+  }
+
+  DWORD err = GetLastError();
   AcquireSRWLockExclusive(&g_winusb_lock);
+  if (!--buf->Active && !buf->Magic) {
+    WakeConditionVariable(&buf->Idle);
+  }
+  ReleaseSRWLockExclusive(&g_winusb_lock);
+  SetLastError(err);
+}
+
+static BOOL winusb_register_iface(WINUSB_INTERFACE *iface)
+{
+  WINUSB_DEVICE *dev = iface->Device;
+  AcquireSRWLockExclusive(&g_winusb_lock);
+  if (dev->Interfaces[iface->InterfaceIndex]) {
+    ReleaseSRWLockExclusive(&g_winusb_lock);
+    return FALSE;
+  }
+  InterlockedIncrement(&dev->RefCount);
+  dev->Interfaces[iface->InterfaceIndex] = iface;
+  iface->RefCount = 1;
   iface->Next = g_ifaces;
   g_ifaces = iface;
   ReleaseSRWLockExclusive(&g_winusb_lock);
+  return TRUE;
 }
 
 PUSB_COMMON_DESCRIPTOR WINAPI WinUsb_ParseDescriptors(
@@ -387,7 +437,6 @@ BOOL WINAPI WinUsb_Initialize(HANDLE device, PWINUSB_INTERFACE_HANDLE handle)
   }
 
   dev->DeviceHandle = device;
-  dev->RefCount = 1;
 
   WINUSB_DESC_REQ desc_req = {};
   desc_req.DescriptorType = USB_CONFIGURATION_DESCRIPTOR_TYPE;
@@ -434,7 +483,6 @@ BOOL WINAPI WinUsb_Initialize(HANDLE device, PWINUSB_INTERFACE_HANDLE handle)
     );
   }
 
-  dev->Interfaces[0] = iface;
   winusb_register_iface(iface);
   *handle = iface;
   return TRUE;
@@ -453,6 +501,7 @@ BOOL WINAPI WinUsb_Free(WINUSB_INTERFACE_HANDLE handle)
       victim = *pp;
       *pp = victim->Next;
       victim->Magic = 0;
+      victim->Device->Interfaces[victim->InterfaceIndex] = nullptr;
       break;
     }
   }
@@ -463,22 +512,7 @@ BOOL WINAPI WinUsb_Free(WINUSB_INTERFACE_HANDLE handle)
     return FALSE;
   }
 
-  WINUSB_DEVICE *dev = victim->Device;
-  if (dev) {
-    if (victim->InterfaceIndex < WINUSB_MAX_INTERFACES) {
-      dev->Interfaces[victim->InterfaceIndex] = nullptr;
-    }
-
-    if (InterlockedDecrement(&dev->RefCount) == 0) {
-      if (dev->ConfigDesc) {
-        HeapFree(GetProcessHeap(), 0, dev->ConfigDesc);
-      }
-
-      HeapFree(GetProcessHeap(), 0, dev);
-    }
-  }
-
-  HeapFree(GetProcessHeap(), 0, victim);
+  winusb_release_iface(&victim);
   return TRUE;
 }
 
@@ -494,7 +528,7 @@ BOOL WINAPI WinUsb_ControlTransfer(
     *transferred = 0;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -518,7 +552,7 @@ BOOL WINAPI WinUsb_ControlTransfer(
 BOOL WINAPI WinUsb_AbortPipeAsync(
   WINUSB_INTERFACE_HANDLE handle, UCHAR pipe, LPOVERLAPPED overlapped
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -544,7 +578,7 @@ BOOL WINAPI WinUsb_AbortPipe(WINUSB_INTERFACE_HANDLE handle, UCHAR pipe)
 
 BOOL WINAPI WinUsb_FlushPipe(WINUSB_INTERFACE_HANDLE handle, UCHAR pipe)
 {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -565,7 +599,7 @@ BOOL WINAPI WinUsb_FlushPipe(WINUSB_INTERFACE_HANDLE handle, UCHAR pipe)
 BOOL WINAPI WinUsb_ResetPipeAsync(
   WINUSB_INTERFACE_HANDLE handle, UCHAR pipe, LPOVERLAPPED overlapped
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -626,7 +660,7 @@ BOOL WINAPI WinUsb_GetAssociatedInterface(
   }
 
   *associated = nullptr;
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface || iface->InterfaceIndex != 0) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -637,11 +671,6 @@ BOOL WINAPI WinUsb_GetAssociatedInterface(
   if (!dev->ConfigDesc || slot >= dev->ConfigDesc->bNumInterfaces ||
       slot >= WINUSB_MAX_INTERFACES) {
     SetLastError(ERROR_NO_MORE_ITEMS);
-    return FALSE;
-  }
-
-  if (dev->Interfaces[slot]) {
-    SetLastError(ERROR_ALREADY_EXISTS);
     return FALSE;
   }
 
@@ -671,9 +700,11 @@ BOOL WINAPI WinUsb_GetAssociatedInterface(
   child->Device = dev;
   child->Descriptor = desc;
   child->InterfaceIndex = (UCHAR)slot;
-  InterlockedIncrement(&dev->RefCount);
-  dev->Interfaces[slot] = child;
-  winusb_register_iface(child);
+  if (!winusb_register_iface(child)) {
+    HeapFree(GetProcessHeap(), 0, child);
+    SetLastError(ERROR_ALREADY_EXISTS);
+    return FALSE;
+  }
   *associated = child;
   return TRUE;
 }
@@ -686,7 +717,7 @@ BOOL WINAPI WinUsb_GetCurrentAlternateSetting(
     return FALSE;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -715,7 +746,7 @@ BOOL WINAPI WinUsb_GetCurrentAlternateSetting(
 BOOL WINAPI WinUsb_SetCurrentAlternateSettingAsync(
   WINUSB_INTERFACE_HANDLE handle, UCHAR setting, LPOVERLAPPED overlapped
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -753,7 +784,7 @@ BOOL WINAPI WinUsb_GetCurrentFrameNumber(
     return FALSE;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -789,7 +820,7 @@ BOOL WINAPI WinUsb_GetCurrentFrameNumberAndQpc(
     return FALSE;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -814,7 +845,7 @@ BOOL WINAPI WinUsb_StartTrackingForTimeSync(
     return FALSE;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -839,7 +870,7 @@ BOOL WINAPI WinUsb_StopTrackingForTimeSync(
     return FALSE;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -869,7 +900,7 @@ BOOL WINAPI WinUsb_GetDescriptor(
     *transferred = 0;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -897,7 +928,7 @@ BOOL WINAPI WinUsb_GetOverlappedResult(
   LPDWORD transferred,
   BOOL wait
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -915,7 +946,7 @@ BOOL WINAPI WinUsb_GetPipePolicy(
   PULONG length,
   PVOID value
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -954,13 +985,13 @@ BOOL WINAPI WinUsb_SetPipePolicy(
   ULONG length,
   PVOID value
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
   }
 
-  if (length > 0 && !value) {
+  if ((length && !value) || length > 0xFFFFFFFFu - sizeof(WINUSB_PIPE_POLICY_REQ)) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
@@ -1008,7 +1039,7 @@ BOOL WINAPI WinUsb_SetPipePolicy(
 BOOL WINAPI WinUsb_GetPowerPolicy(
   WINUSB_INTERFACE_HANDLE handle, ULONG policy, PULONG length, PVOID value
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1039,13 +1070,13 @@ BOOL WINAPI WinUsb_GetPowerPolicy(
 BOOL WINAPI WinUsb_SetPowerPolicy(
   WINUSB_INTERFACE_HANDLE handle, ULONG policy, ULONG length, PVOID value
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
   }
 
-  if (length > 0 && !value) {
+  if ((length && !value) || length > 0xFFFFFFFFu - sizeof(ULONG)) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
@@ -1089,7 +1120,7 @@ BOOL WINAPI WinUsb_SetPowerPolicy(
 BOOL WINAPI WinUsb_QueryDeviceInformation(
   WINUSB_INTERFACE_HANDLE handle, ULONG type, PULONG length, PVOID buffer
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1122,7 +1153,7 @@ BOOL WINAPI WinUsb_QueryInterfaceSettings(
   UCHAR alternate,
   PUSB_INTERFACE_DESCRIPTOR descriptor
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1210,7 +1241,7 @@ BOOL WINAPI WinUsb_QueryPipe(
   UCHAR index,
   PIPE_INFORMATION *info
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1240,7 +1271,7 @@ BOOL WINAPI WinUsb_QueryPipeEx(
   UCHAR index,
   PIPE_INFORMATION_EX *info
 ) {
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1277,7 +1308,7 @@ BOOL WINAPI WinUsb_ReadPipe(
     *transferred = 0;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1308,7 +1339,7 @@ BOOL WINAPI WinUsb_WritePipe(
     *transferred = 0;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1345,7 +1376,7 @@ BOOL WINAPI WinUsb_RegisterIsochBuffer(
     return FALSE;
   }
 
-  WINUSB_INTERFACE *iface = winusb_lookup_iface(handle);
+  WINUSB_INTERFACE *iface __attribute__((cleanup(winusb_release_iface))) = winusb_lookup_iface(handle);
   if (!iface) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1361,7 +1392,9 @@ BOOL WINAPI WinUsb_RegisterIsochBuffer(
 
   buf->RegOverlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!buf->RegOverlapped.hEvent) {
+    DWORD err = GetLastError();
     HeapFree(GetProcessHeap(), 0, buf);
+    SetLastError(err);
     return FALSE;
   }
 
@@ -1387,6 +1420,7 @@ BOOL WINAPI WinUsb_RegisterIsochBuffer(
 
   buf->Magic = WINUSB_ISOCH_MAGIC;
   buf->Interface = iface;
+  iface = nullptr; /* Transfer the lookup reference to the registration. */
   buf->PipeId = pipe;
   buf->Buffer = buffer;
   buf->Length = length;
@@ -1412,6 +1446,10 @@ BOOL WINAPI WinUsb_UnregisterIsochBuffer(PVOID isoch)
       victim = *pp;
       *pp = victim->Next;
       victim->Magic = 0;
+      /* Drain submissions before cancelling the registration. */
+      while (victim->Active) {
+        SleepConditionVariableSRW(&victim->Idle, &g_winusb_lock, INFINITE, 0);
+      }
       break;
     }
   }
@@ -1422,22 +1460,18 @@ BOOL WINAPI WinUsb_UnregisterIsochBuffer(PVOID isoch)
     return FALSE;
   }
 
-  BOOL ok = TRUE;
-  if (victim->Interface && victim->Interface->Device) {
-    ok = CancelIoEx(
-      victim->Interface->Device->DeviceHandle, &victim->RegOverlapped
-    );
-    if (!ok && GetLastError() == ERROR_NOT_FOUND) {
-      ok = TRUE;
-    }
+  BOOL ok = CancelIoEx(victim->Interface->Device->DeviceHandle, &victim->RegOverlapped);
+  DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+  if (err == ERROR_NOT_FOUND) {
+    ok = TRUE;
   }
-
-  if (victim->RegOverlapped.hEvent) {
-    WaitForSingleObject(victim->RegOverlapped.hEvent, INFINITE);
-    CloseHandle(victim->RegOverlapped.hEvent);
-  }
-
+  WaitForSingleObject(victim->RegOverlapped.hEvent, INFINITE);
+  CloseHandle(victim->RegOverlapped.hEvent);
+  winusb_release_iface(&victim->Interface);
   HeapFree(GetProcessHeap(), 0, victim);
+  if (!ok) {
+    SetLastError(err);
+  }
   return ok;
 }
 
@@ -1452,12 +1486,12 @@ static BOOL winusb_read_isoch_impl(
   PVOID descriptors,
   LPOVERLAPPED overlapped
 ) {
-  if (!packets || !descriptors || (!asap && !frame)) {
+  if (!packets || packets > 0xFFFFFFFFu / 12u || !descriptors || (!asap && !frame)) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
 
-  WINUSB_ISOCH_BUFFER *buf = winusb_lookup_isoch(isoch);
+  WINUSB_ISOCH_BUFFER *buf __attribute__((cleanup(winusb_release_isoch))) = winusb_lookup_isoch(isoch);
   if (!buf) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1544,7 +1578,7 @@ static BOOL winusb_write_isoch_impl(
     return FALSE;
   }
 
-  WINUSB_ISOCH_BUFFER *buf = winusb_lookup_isoch(isoch);
+  WINUSB_ISOCH_BUFFER *buf __attribute__((cleanup(winusb_release_isoch))) = winusb_lookup_isoch(isoch);
   if (!buf) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;

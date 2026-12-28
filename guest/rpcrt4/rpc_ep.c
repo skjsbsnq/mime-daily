@@ -139,22 +139,29 @@ static void table_unlock(void)
     ReleaseMutex(g_mutex);
 }
 
-static ULONGLONG process_creation_time(DWORD pid)
+/* Only a missing PID or a confirmed exit rules out a live owner.
+ * An unavailable creation time cannot establish PID reuse. */
+static BOOL process_alive(DWORD pid, ULONGLONG *created)
 {
-    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    *created = 0;
+    BOOL local = pid == GetCurrentProcessId();
+    HANDLE p = local ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!p)
-        return 0;
+        return GetLastError() != ERROR_INVALID_PARAMETER;
     FILETIME create, exit, kernel, user;
-    ULONGLONG t = 0;
-    if (GetProcessTimes(p, &create, &exit, &kernel, &user) && exit.dwHighDateTime == 0 && exit.dwLowDateTime == 0)
-        t = ((ULONGLONG)create.dwHighDateTime << 32) | create.dwLowDateTime;
-    CloseHandle(p);
-    return t;
+    BOOL known = GetProcessTimes(p, &create, &exit, &kernel, &user);
+    if (!local)
+        CloseHandle(p);
+    if (!known)
+        return TRUE;
+    *created = ((ULONGLONG)create.dwHighDateTime << 32) | create.dwLowDateTime;
+    return !exit.dwHighDateTime && !exit.dwLowDateTime;
 }
 
 static BOOL entry_alive(const EP_ENTRY *e)
 {
-    return e->Pid == GetCurrentProcessId() || process_creation_time(e->Pid) == e->CreationTime;
+    ULONGLONG created;
+    return process_alive(e->Pid, &created) && (!created || !e->CreationTime || created == e->CreationTime);
 }
 
 static BOOL same_if(const EP_ENTRY *e, const RPC_SYNTAX_IDENTIFIER *id, ULONG vers_option)
@@ -243,7 +250,8 @@ static RPC_STATUS ep_register(RPC_IF_HANDLE interface_spec, RPC_BINDING_VECTOR *
         return status;
     static const UUID nil;
     ULONG object_count = objects && objects->Count ? objects->Count : 1;
-    ULONGLONG created = process_creation_time(GetCurrentProcessId());
+    ULONGLONG created;
+    process_alive(GetCurrentProcessId(), &created);
     table_lock();
     for (ULONG bi = 0; bi < bindings->Count && !status; bi++) {
         BINDING *b = RpcpBindingLookup(bindings->BindingH[bi]);

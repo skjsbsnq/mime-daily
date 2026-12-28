@@ -168,12 +168,16 @@ WINOLEAUTAPI HRESULT WINAPI VariantCopyInd(VARIANT *dst, const VARIANTARG *src)
 {
     if (!dst || !src)
         return E_INVALIDARG;
+    /* As in deref_variant, allow only one indirect VARIANT. */
+    if (src->vt == (VT_VARIANT | VT_BYREF)) {
+        src = src->pvarVal;
+        if (!src || src->vt == (VT_VARIANT | VT_BYREF))
+            return E_INVALIDARG;
+    }
     if (!(src->vt & VT_BYREF))
         return VariantCopy(dst, src);
     VARTYPE vt = src->vt & ~VT_BYREF;
     VARIANT value;
-    if (vt == VT_VARIANT)
-        return src->pvarVal ? VariantCopyInd(dst, src->pvarVal) : E_INVALIDARG;
     if ((vt & VT_TYPEMASK) == VT_RECORD) {
         if (!valid_type(vt) || !src->pvRecord || !src->pRecInfo)
             return E_INVALIDARG;

@@ -800,6 +800,7 @@ static const IID IID_IGlobalInterfaceTable_ = {0x00000146, 0, 0, {0xC0, 0, 0, 0,
 
 typedef struct GIT_ENTRY {
     struct GIT_ENTRY *Next;
+    LONG Refs;
     DWORD Cookie;
     IStream *Stream;
 } GIT_ENTRY;
@@ -850,13 +851,25 @@ static HRESULT STDMETHODCALLTYPE git_register(IGlobalInterfaceTable *self, IUnkn
         OleFree(e);
         return hr;
     }
+    e->Refs = 1;
     AcquireSRWLockExclusive(&g_git_lock);
     e->Cookie = g_git_next++;
     e->Next = g_git_entries;
     g_git_entries = e;
-    ReleaseSRWLockExclusive(&g_git_lock);
     *cookie = e->Cookie;
+    ReleaseSRWLockExclusive(&g_git_lock);
     return S_OK;
+}
+
+static void git_entry_release(GIT_ENTRY *e)
+{
+    if (InterlockedDecrement(&e->Refs))
+        return;
+    LARGE_INTEGER zero = {};
+    e->Stream->lpVtbl->Seek(e->Stream, zero, STREAM_SEEK_SET, nullptr);
+    CoReleaseMarshalData(e->Stream);
+    e->Stream->lpVtbl->Release(e->Stream);
+    OleFree(e);
 }
 
 static HRESULT STDMETHODCALLTYPE git_revoke(IGlobalInterfaceTable *self, DWORD cookie)
@@ -871,11 +884,7 @@ static HRESULT STDMETHODCALLTYPE git_revoke(IGlobalInterfaceTable *self, DWORD c
     ReleaseSRWLockExclusive(&g_git_lock);
     if (!e)
         return E_INVALIDARG;
-    LARGE_INTEGER zero = {};
-    e->Stream->lpVtbl->Seek(e->Stream, zero, STREAM_SEEK_SET, nullptr);
-    CoReleaseMarshalData(e->Stream);
-    e->Stream->lpVtbl->Release(e->Stream);
-    OleFree(e);
+    git_entry_release(e);
     return S_OK;
 }
 
@@ -886,22 +895,26 @@ static HRESULT STDMETHODCALLTYPE git_get(IGlobalInterfaceTable *self, DWORD cook
     *out = nullptr;
     if (!iid)
         return E_INVALIDARG;
-    /* a clone has its own seek pointer over the same data, so gets in parallel do not race. */
-    IStream *clone = nullptr;
-    HRESULT hr = E_INVALIDARG;
+    /* A clone retains the bytes. Pin the table marshal as well until unmarshal returns. */
     AcquireSRWLockShared(&g_git_lock);
-    for (GIT_ENTRY *e = g_git_entries; e; e = e->Next)
-        if (e->Cookie == cookie) {
-            hr = e->Stream->lpVtbl->Clone(e->Stream, &clone);
-            break;
-        }
+    GIT_ENTRY *e = g_git_entries;
+    while (e && e->Cookie != cookie)
+        e = e->Next;
+    if (e)
+        InterlockedIncrement(&e->Refs);
     ReleaseSRWLockShared(&g_git_lock);
-    if (FAILED(hr))
-        return hr;
-    LARGE_INTEGER zero = {};
-    clone->lpVtbl->Seek(clone, zero, STREAM_SEEK_SET, nullptr);
-    hr = CoUnmarshalInterface(clone, iid, out);
-    clone->lpVtbl->Release(clone);
+    if (!e)
+        return E_INVALIDARG;
+    IStream *clone;
+    HRESULT hr = e->Stream->lpVtbl->Clone(e->Stream, &clone);
+    if (SUCCEEDED(hr)) {
+        LARGE_INTEGER zero = {};
+        hr = clone->lpVtbl->Seek(clone, zero, STREAM_SEEK_SET, nullptr);
+        if (SUCCEEDED(hr))
+            hr = CoUnmarshalInterface(clone, iid, out);
+        clone->lpVtbl->Release(clone);
+    }
+    git_entry_release(e);
     return hr;
 }
 

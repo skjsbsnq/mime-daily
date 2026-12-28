@@ -663,23 +663,28 @@ static BOOL create_environment(HOST *host)
 #else
     lstrcatW(path, L"\\EBWebView\\x86\\EmbeddedBrowserWebView.dll");
 #endif
-    HMODULE runtime = LoadLibraryW(path);
-    if (!runtime)
-        return FALSE;
-    CREATE_ENVIRONMENT create = (CREATE_ENVIRONMENT)(void *)GetProcAddress(runtime, "CreateWebViewEnvironmentWithOptionsInternal");
-    if (!create)
-        return FALSE;
-
     /* a folder for the pages' cache, one for each program. */
     WCHAR program[MAX_PATH], data[MAX_PATH + 64];
     DWORD n = GetModuleFileNameW(nullptr, program, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return FALSE;
     LPCWSTR name = program;
     for (DWORD i = 0; i < n; i++)
         if (program[i] == L'\\')
             name = program + i + 1;
     DWORD root = GetEnvironmentVariableW(L"LOCALAPPDATA", data, MAX_PATH);
-    if (!root || root >= MAX_PATH)
+    if (!root || root >= MAX_PATH || !*name ||
+        root + (SIZE_T)(program + n - name) + RTL_NUMBER_OF(L"\\Microsoft\\IEFrame\\") > RTL_NUMBER_OF(data))
         return FALSE;
+
+    HMODULE runtime = LoadLibraryW(path);
+    if (!runtime)
+        return FALSE;
+    CREATE_ENVIRONMENT create = (CREATE_ENVIRONMENT)(void *)GetProcAddress(runtime, "CreateWebViewEnvironmentWithOptionsInternal");
+    if (!create) {
+        FreeLibrary(runtime);
+        return FALSE;
+    }
     lstrcatW(data, L"\\Microsoft");
     CreateDirectoryW(data, nullptr);
     lstrcatW(data, L"\\IEFrame");
@@ -694,6 +699,7 @@ static BOOL create_environment(HOST *host)
         HeapFree(GetProcessHeap(), 0, options);
         if (handler)
             handler_release(handler);
+        FreeLibrary(runtime);
         return FALSE;
     }
     options->Vtbl = &g_options_vtbl;
@@ -704,6 +710,7 @@ static BOOL create_environment(HOST *host)
     handler_release(handler);
     if (FAILED(hr)) {
         host->State = HOST_FAILED;
+        FreeLibrary(runtime);
         return FALSE;
     }
     return TRUE;
