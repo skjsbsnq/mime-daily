@@ -11,7 +11,7 @@ BOOL g_database_ready;
 
 /* ------------------------------------------------------------------ registry */
 
-HKEY DbOpenKey(const WCHAR *name, REGSAM access, BOOL create)
+static HKEY open_key(const WCHAR *name, REGSAM access, BOOL create, DWORD *disposition)
 {
     WCHAR path[sizeof(g_root) / sizeof(WCHAR) + SVC_NAME_MAX + 2];
     _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%ls\\%ls", g_root, name);
@@ -19,11 +19,16 @@ HKEY DbOpenKey(const WCHAR *name, REGSAM access, BOOL create)
     HKEY key = nullptr;
     LSTATUS status;
     if (create)
-        status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, 0, access, nullptr, &key, nullptr);
+        status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, 0, access, nullptr, &key, disposition);
     else
         status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, access, &key);
     SetLastError((DWORD)status);
     return status == ERROR_SUCCESS ? key : nullptr;
+}
+
+HKEY DbOpenKey(const WCHAR *name, REGSAM access, BOOL create)
+{
+    return open_key(name, access, create, nullptr);
 }
 
 /* expands REG_EXPAND_SZ; the caller frees the result. */
@@ -131,6 +136,16 @@ static void insert(SERVICE *s)
         link = &(*link)->Next;
     s->Next = *link;
     *link = s;
+}
+
+static void unlink_record(SERVICE *s)
+{
+    for (SERVICE **link = &g_services; *link; link = &(*link)->Next) {
+        if (*link == s) {
+            *link = s->Next;
+            break;
+        }
+    }
 }
 
 const WCHAR *SvcDisplayName(const SERVICE *s)
@@ -272,17 +287,22 @@ BOOL DbDependsOn(SERVICE *s, SERVICE *other, DWORD depth)
     if (depth > 64)
         return TRUE;
     for (const WCHAR *d = s->DepServices; d && *d; d += wcslen(d) + 1) {
+        /* A create checks the proposed service before publishing it in g_services. */
+        if (!_wcsicmp(d, other->Name))
+            return TRUE;
         SERVICE *dep = DbFind(d);
         if (!dep || !DbLoadRecord(dep))
             continue;
-        if (dep == other || DbDependsOn(dep, other, depth + 1))
+        if (DbDependsOn(dep, other, depth + 1))
             return TRUE;
     }
     for (const WCHAR *g = s->DepGroups; g && *g; g += wcslen(g) + 1) {
+        if (DbGroupMember(other, g))
+            return TRUE;
         for (SERVICE *m = g_services; m; m = m->Next) {
             if (!DbLoadRecord(m) || !DbGroupMember(m, g))
                 continue;
-            if (m == other || (m != s && DbDependsOn(m, other, depth + 1)))
+            if (m != s && DbDependsOn(m, other, depth + 1))
                 return TRUE;
         }
     }
@@ -445,6 +465,8 @@ DWORD DbCheckParameters(BOOL creating, const WCHAR *name, DWORD type, DWORD star
         return ERROR_INVALID_PARAMETER;
     if (path && !*path)
         return ERROR_INVALID_PARAMETER;
+    if (!dependencies && dependencies_chars)
+        return ERROR_INVALID_PARAMETER;
     if (dependencies && dependencies_chars) {
         if (!SvcValidMultiSz(dependencies, dependencies_chars))
             return ERROR_INVALID_PARAMETER;
@@ -461,47 +483,52 @@ DWORD DbCheckParameters(BOOL creating, const WCHAR *name, DWORD type, DWORD star
 }
 
 /* splits CreateService dependencies into services and groups; a plus sign marks a group. */
-static void split_dependencies(const WCHAR *dependencies, DWORD chars, WCHAR **services, WCHAR **groups)
+static DWORD split_dependencies(const WCHAR *dependencies, DWORD chars, WCHAR **services, WCHAR **groups)
 {
     *services = *groups = nullptr;
-    if (!dependencies || !chars)
-        return;
-    WCHAR *s = SvcAllocZero((chars + 2) * sizeof(WCHAR));
-    WCHAR *g = SvcAllocZero((chars + 2) * sizeof(WCHAR));
-    DWORD sn = 0, gn = 0;
-    for (const WCHAR *d = dependencies; s && g && *d; d += wcslen(d) + 1) {
+    if (!dependencies || !chars || !*dependencies)
+        return ERROR_SUCCESS;
+    SIZE_T lengths[2] = {};
+    for (const WCHAR *d = dependencies; *d; d += wcslen(d) + 1) {
         BOOL group = *d == L'+';
-        size_t n = wcslen(d + group);
-        memcpy(group ? g + gn : s + sn, d + group, (n + 1) * sizeof(WCHAR));
-        if (group)
-            gn += (DWORD)n + 1;
-        else
-            sn += (DWORD)n + 1;
+        lengths[group] += wcslen(d + group) + 1;
     }
-    if (sn) {
-        *services = s;
-    } else {
-        SvcFree(s);
+    WCHAR *parts[2] = {};
+    for (int i = 0; i < 2; i++) {
+        if (lengths[i]) {
+            parts[i] = SvcAllocZero((lengths[i] + 1) * sizeof(WCHAR));
+            if (!parts[i]) {
+                SvcFree(parts[0]);
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
+        }
     }
-    if (gn) {
-        *groups = g;
-    } else {
-        SvcFree(g);
+    SIZE_T used[2] = {};
+    for (const WCHAR *d = dependencies; *d; d += wcslen(d) + 1) {
+        BOOL group = *d == L'+';
+        SIZE_T n = wcslen(d + group) + 1;
+        memcpy(parts[group] + used[group], d + group, n * sizeof(WCHAR));
+        used[group] += n;
     }
+    *services = parts[0];
+    *groups = parts[1];
+    return ERROR_SUCCESS;
+}
+
+static DWORD delete_value(HKEY key, const WCHAR *name)
+{
+    DWORD error = (DWORD)RegDeleteValueW(key, name);
+    return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
 }
 
 static DWORD write_dependencies(HKEY key, const WCHAR *services, const WCHAR *groups)
 {
-    DWORD error = ERROR_SUCCESS;
-    if (services)
-        error = DbWriteString(key, L"DependOnService", services, REG_MULTI_SZ);
-    else
-        RegDeleteValueW(key, L"DependOnService");
-    if (!error && groups)
-        error = DbWriteString(key, L"DependOnGroup", groups, REG_MULTI_SZ);
-    else if (!groups)
-        RegDeleteValueW(key, L"DependOnGroup");
-    return error;
+    DWORD error = services ? DbWriteString(key, L"DependOnService", services, REG_MULTI_SZ)
+                           : delete_value(key, L"DependOnService");
+    if (error)
+        return error;
+    return groups ? DbWriteString(key, L"DependOnGroup", groups, REG_MULTI_SZ)
+                  : delete_value(key, L"DependOnGroup");
 }
 
 /* LocalSystem or a built in service account; an empty account means LocalSystem. */
@@ -564,11 +591,135 @@ static const WCHAR *driver_image_path(DWORD type, const WCHAR *path, WCHAR *buff
     return buffer;
 }
 
+/* A null name skips an optional field. A null data pointer removes a dependency list. */
+typedef struct {
+    const WCHAR *Name;
+    DWORD Type;
+    const void *Data;
+} CREATE_VALUE;
+
+typedef struct {
+    BYTE *Data;
+    DWORD Type, Size;
+} SAVED_VALUE;
+
+static DWORD save_value(HKEY key, const WCHAR *name, SAVED_VALUE *saved)
+{
+    DWORD error = (DWORD)RegQueryValueExW(key, name, nullptr, &saved->Type, nullptr, &saved->Size);
+    if (error == ERROR_FILE_NOT_FOUND)
+        return ERROR_SUCCESS;
+    if (error)
+        return error;
+    /* Even a zero-byte value must be distinguished from an absent one. */
+    saved->Data = SvcAlloc(saved->Size ? saved->Size : 1);
+    if (!saved->Data)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    return (DWORD)RegQueryValueExW(key, name, nullptr, &saved->Type, saved->Data, &saved->Size);
+}
+
+static DWORD restore_value(HKEY key, const WCHAR *name, const SAVED_VALUE *saved)
+{
+    if (!saved->Data)
+        return delete_value(key, name);
+    /* RegSetValueExW can add a terminator. Restore the exact bytes we read. */
+    UNICODE_STRING value;
+    RtlInitUnicodeString(&value, name);
+    NTSTATUS status = NtSetValueKey((HANDLE)key, &value, 0, saved->Type, saved->Data, saved->Size);
+    return NT_SUCCESS(status) ? ERROR_SUCCESS : RtlNtStatusToDosError(status);
+}
+
+static DWORD create_key_values(const SERVICE *s, const WCHAR *display, const WCHAR *path, const WCHAR *account)
+{
+    WCHAR nt_path[MAX_PATH + 8];
+    const CREATE_VALUE values[] = {
+        {L"Start", REG_DWORD, &s->Start},
+        {L"ErrorControl", REG_DWORD, &s->ErrorControl},
+        {L"ImagePath", REG_EXPAND_SZ, driver_image_path(s->Type, path, nt_path, RTL_NUMBER_OF(nt_path))},
+        {display && *display ? L"DisplayName" : nullptr, REG_SZ, display},
+        {s->Group ? L"Group" : nullptr, REG_SZ, s->Group},
+        {s->Tag ? L"Tag" : nullptr, REG_DWORD, &s->Tag},
+        {L"DependOnService", REG_MULTI_SZ, s->DepServices},
+        {L"DependOnGroup", REG_MULTI_SZ, s->DepGroups},
+        {account && *account ? L"ObjectName" : nullptr, REG_SZ, account},
+        /* DbLoadRecord recognizes the service once Type is present. */
+        {L"Type", REG_DWORD, &s->Type},
+    };
+    SAVED_VALUE saved[RTL_NUMBER_OF(values)] = {};
+    DWORD disposition = 0;
+    HKEY key = open_key(s->Name, KEY_ALL_ACCESS, TRUE, &disposition);
+    if (!key)
+        return GetLastError();
+
+    DWORD error = ERROR_SUCCESS;
+    SIZE_T done = 0;
+    if (disposition == REG_OPENED_EXISTING_KEY) {
+        for (SIZE_T i = 0; i < RTL_NUMBER_OF(values); i++) {
+            if (!values[i].Name)
+                continue;
+            error = save_value(key, values[i].Name, &saved[i]);
+            if (error)
+                goto finish;
+            /* The key may have been populated since the lazy list was built. */
+            if (values[i].Data == &s->Type && saved[i].Type == REG_DWORD && saved[i].Size == sizeof(DWORD) &&
+                saved[i].Data && *(const DWORD *)saved[i].Data) {
+                error = ERROR_SERVICE_EXISTS;
+                goto finish;
+            }
+        }
+    } else if (disposition != REG_CREATED_NEW_KEY) {
+        error = ERROR_INVALID_DATA;
+        goto finish;
+    }
+
+    for (; done < RTL_NUMBER_OF(values); done++) {
+        const CREATE_VALUE *v = &values[done];
+        if (!v->Name)
+            continue;
+        if (!v->Data) {
+            if (saved[done].Data)
+                error = delete_value(key, v->Name);
+        } else if (v->Type == REG_DWORD) {
+            error = DbWriteDword(key, v->Name, *(const DWORD *)v->Data);
+        } else {
+            error = DbWriteString(key, v->Name, v->Data, v->Type);
+        }
+        if (error)
+            break;
+    }
+    if (error && disposition == REG_CREATED_NEW_KEY) {
+        /* Use the open handle so a replacement key or a subtree is never removed. */
+        NTSTATUS status = NtDeleteKey((HANDLE)key);
+        if (NT_SUCCESS(status))
+            goto finish;
+        SvcLog("DbCreate %ls failed (%lu), key removal failed (%lu)", s->Name, error, RtlNtStatusToDosError(status));
+    }
+    while (error && done) {
+        --done;
+        const CREATE_VALUE *v = &values[done];
+        if (!v->Name || (!v->Data && !saved[done].Data))
+            continue;
+        DWORD cleanup = restore_value(key, v->Name, &saved[done]);
+        if (cleanup)
+            SvcLog("DbCreate %ls failed (%lu), restoring %ls failed (%lu)", s->Name, error, v->Name, cleanup);
+    }
+finish:
+    for (SIZE_T i = 0; i < RTL_NUMBER_OF(saved); i++)
+        SvcFree(saved[i].Data);
+    DWORD close_error = (DWORD)RegCloseKey(key);
+    if (close_error)
+        SvcLog("DbCreate %ls result %lu, key close failed (%lu)", s->Name, error, close_error);
+    return error;
+}
+
 DWORD DbCreate(const WCHAR *name, const WCHAR *display, DWORD type, DWORD start, DWORD error_control, const WCHAR *path,
                const WCHAR *group, DWORD *tag, const WCHAR *dependencies, DWORD dependencies_chars,
                const WCHAR *account, const WCHAR *password, SERVICE **out)
 {
     (void)password;
+    if (!out)
+        return ERROR_INVALID_PARAMETER;
+    if (!name || !*name || wcsnlen(name, SVC_NAME_MAX + 1) > SVC_NAME_MAX || wcschr(name, L'\\') || wcschr(name, L'/'))
+        return ERROR_INVALID_NAME;
     DWORD error = DbCheckParameters(TRUE, name, type, start, error_control, path, group, dependencies,
                                     dependencies_chars, account);
     if (error)
@@ -586,25 +737,43 @@ DWORD DbCreate(const WCHAR *name, const WCHAR *display, DWORD type, DWORD start,
         return ERROR_INVALID_PARAMETER;
     }
     SERVICE *existing = DbFind(name);
-    if (existing && !DbLoadRecord(existing)) {
-        /* an empty key left by an interrupted create or delete: OpenService does not find it, so it is no service. */
-        DbRemove(existing);
-        existing = nullptr;
-    }
-    if (existing)
+    if (existing && (existing->MarkedForDelete || existing->OpenHandles || DbLoadRecord(existing)))
         return existing->MarkedForDelete ? ERROR_SERVICE_MARKED_FOR_DELETE : ERROR_SERVICE_EXISTS;
     if (display && *display) {
         if (wcsnlen(display, SVC_NAME_MAX + 1) > SVC_NAME_MAX)
             return ERROR_INVALID_NAME;
         SERVICE *clash = DbFind(display);
-        if (clash)
+        if (clash && clash != existing)
             return ERROR_DUPLICATE_SERVICE_NAME;
     }
-    HKEY key = DbOpenKey(name, KEY_ALL_ACCESS, TRUE);
-    if (!key)
-        return GetLastError();
-    WCHAR *dep_services, *dep_groups;
-    split_dependencies(dependencies, dependencies_chars, &dep_services, &dep_groups);
+
+    SERVICE *s = SvcAllocZero(sizeof(*s));
+    if (!s)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    wcscpy(s->Name, name);
+    s->Loaded = TRUE;
+    s->Type = type;
+    s->Start = start;
+    s->ErrorControl = error_control;
+    s->Status.dwServiceType = type;
+    s->Status.dwCurrentState = SERVICE_STOPPED;
+    s->Status.dwWin32ExitCode = ERROR_SERVICE_NEVER_STARTED;
+    error = ERROR_NOT_ENOUGH_MEMORY;
+    if (display && *display && _wcsicmp(display, name) && !(s->DisplayName = SvcDup(display)))
+        goto fail;
+    if (group && *group && !(s->Group = SvcDup(group)))
+        goto fail;
+    error = split_dependencies(dependencies, dependencies_chars, &s->DepServices, &s->DepGroups);
+    if (error)
+        goto fail;
+    if (DbDependsOn(s, s, 0)) {
+        error = ERROR_CIRCULAR_DEPENDENCY;
+        goto fail;
+    }
+    error = AccessReadSd(s);
+    if (error)
+        goto fail;
+
     DWORD new_tag = 0;
     if (tag) {
         /* tags are unique within a group: take the next one after the highest. */
@@ -614,68 +783,25 @@ DWORD DbCreate(const WCHAR *name, const WCHAR *display, DWORD type, DWORD start,
         if (!new_tag)
             new_tag = 1;
     }
-    error = DbWriteDword(key, L"Type", type);
-    if (!error)
-        error = DbWriteDword(key, L"Start", start);
-    if (!error)
-        error = DbWriteDword(key, L"ErrorControl", error_control);
-    WCHAR nt_path[MAX_PATH + 8];
-    if (!error)
-        error = DbWriteString(key, L"ImagePath", driver_image_path(type, path, nt_path, RTL_NUMBER_OF(nt_path)),
-                              REG_EXPAND_SZ);
-    if (!error && display && *display)
-        error = DbWriteString(key, L"DisplayName", display, REG_SZ);
-    if (!error && group && *group)
-        error = DbWriteString(key, L"Group", group, REG_SZ);
-    if (!error && tag)
-        error = DbWriteDword(key, L"Tag", new_tag);
-    if (!error)
-        error = write_dependencies(key, dep_services, dep_groups);
-    if (!error && win32)
-        error = DbWriteString(key, L"ObjectName", account && *account ? account : L"LocalSystem", REG_SZ);
-    else if (!error && account && *account)
-        error = DbWriteString(key, L"ObjectName", account, REG_SZ);
-    RegCloseKey(key);
-    if (error) {
-        SvcFree(dep_services);
-        SvcFree(dep_groups);
-        HKEY root;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_root, 0, KEY_ALL_ACCESS, &root) == ERROR_SUCCESS) {
-            RegDeleteTreeW(root, name);
-            RegCloseKey(root);
-        }
-        return error;
-    }
-    SERVICE *s = SvcAllocZero(sizeof(*s));
-    if (!s) {
-        SvcFree(dep_services);
-        SvcFree(dep_groups);
-        return ERROR_NOT_ENOUGH_MEMORY;
-    }
-    memcpy(s->Name, name, wcsnlen(name, SVC_NAME_MAX) * sizeof(WCHAR));
-    s->Loaded = TRUE;
-    s->Type = type;
-    s->Start = start;
-    s->ErrorControl = error_control;
     s->Tag = new_tag;
-    s->DisplayName = display && *display && _wcsicmp(display, name) ? SvcDup(display) : nullptr;
-    s->Group = group && *group ? SvcDup(group) : nullptr;
-    s->DepServices = dep_services;
-    s->DepGroups = dep_groups;
-    s->Status.dwServiceType = type;
-    s->Status.dwCurrentState = SERVICE_STOPPED;
-    s->Status.dwWin32ExitCode = ERROR_SERVICE_NEVER_STARTED;
+    error = create_key_values(s, display, path, win32 && (!account || !*account) ? L"LocalSystem" : account);
+    if (error)
+        goto fail;
+
+    /* Only now retire the placeholder left by a key without a service. */
+    if (existing) {
+        unlink_record(existing);
+        free_record(existing);
+    }
     s->Stamp = ++g_stamp;
     insert(s);
-    /* refuse a cycle through the existing dependencies. */
-    if (DbDependsOn(s, s, 0)) {
-        DbRemove(s);
-        return ERROR_CIRCULAR_DEPENDENCY;
-    }
     if (tag)
         *tag = new_tag;
     *out = s;
     return ERROR_SUCCESS;
+fail:
+    free_record(s);
+    return error;
 }
 
 DWORD DbChange(SERVICE *s, DWORD type, DWORD start, DWORD error_control, const WCHAR *path, const WCHAR *group,
@@ -718,9 +844,13 @@ DWORD DbChange(SERVICE *s, DWORD type, DWORD start, DWORD error_control, const W
         return GetLastError();
     WCHAR *dep_services = nullptr, *dep_groups = nullptr;
     BOOL deps = dependencies != nullptr;
-    if (deps)
-        split_dependencies(dependencies, dependencies_chars, &dep_services, &dep_groups);
-    error = ERROR_SUCCESS;
+    if (deps) {
+        error = split_dependencies(dependencies, dependencies_chars, &dep_services, &dep_groups);
+        if (error) {
+            RegCloseKey(key);
+            return error;
+        }
+    }
     if (type != SERVICE_NO_CHANGE)
         error = DbWriteDword(key, L"Type", type);
     if (!error && start != SERVICE_NO_CHANGE) {
@@ -814,12 +944,7 @@ DWORD DbChange(SERVICE *s, DWORD type, DWORD start, DWORD error_control, const W
 
 void DbRemove(SERVICE *s)
 {
-    for (SERVICE **link = &g_services; *link; link = &(*link)->Next) {
-        if (*link == s) {
-            *link = s->Next;
-            break;
-        }
-    }
+    unlink_record(s);
     HKEY root;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_root, 0, KEY_ALL_ACCESS, &root) == ERROR_SUCCESS) {
         RegDeleteTreeW(root, s->Name);

@@ -134,11 +134,20 @@ static void loopback_advance(CLIENT *c)
   __atomic_store_n(&c->lb_hdr.written, target, __ATOMIC_RELEASE);
 }
 
-static UINT32 padding(CLIENT *c)
+static UINT32 queued_frames(CLIENT *c, UINT32 limit)
 {
     loopback_advance(c);
-    UINT64 queued = c->hdr->written - __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
-    return queued > c->buffer_frames ? c->buffer_frames : (UINT32)queued;
+    UINT64 written = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE);
+    UINT64 played = __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
+    if (written <= played)
+        return 0;
+    UINT64 queued = written - played;
+    return queued > limit ? limit : (UINT32)queued;
+}
+
+static UINT32 padding(CLIENT *c)
+{
+    return queued_frames(c, c->buffer_frames);
 }
 
 /* the host lost the device the stream stays on. the ring keeps its pace, so nothing waits forever. */
@@ -368,12 +377,16 @@ static HRESULT STDMETHODCALLTYPE client_padding(void *This, UINT32 *frames)
     CLIENT *c = FROM(client, This);
     if (!frames)
         return E_POINTER;
+    HRESULT hr = S_OK;
+    AcquireSRWLockExclusive(&c->lock);
     if (!c->initialized)
-        return AUDCLNT_E_NOT_INITIALIZED;
-    if (lost(c))
-        return AUDCLNT_E_DEVICE_INVALIDATED;
-    *frames = padding(c);
-    return S_OK;
+        hr = AUDCLNT_E_NOT_INITIALIZED;
+    else if (lost(c))
+        hr = AUDCLNT_E_DEVICE_INVALIDATED;
+    else
+        *frames = padding(c);
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE client_is_supported(void *This, AUDCLNT_SHAREMODE mode, const WAVEFORMATEX *format,
@@ -617,12 +630,12 @@ static void ring_write(CLIENT *c, UINT64 at, const BYTE *src, UINT32 frames)
     }
 }
 
-static HRESULT STDMETHODCALLTYPE render_get_buffer(void *This, UINT32 frames, BYTE **data)
+/* GetBuffer and ReleaseBuffer each hold the reset lock. The pending count
+ * protects the outstanding region while the caller writes without the lock. */
+static HRESULT render_get_locked(CLIENT *c, UINT32 frames, BYTE **data)
 {
-    CLIENT *c = FROM(render, This);
-    if (!data)
-        return E_POINTER;
-    *data = nullptr;
+    if (!c->initialized)
+        return AUDCLNT_E_NOT_INITIALIZED;
     if (c->pending)
         return AUDCLNT_E_OUT_OF_ORDER;
     if (lost(c))
@@ -631,9 +644,10 @@ static HRESULT STDMETHODCALLTYPE render_get_buffer(void *This, UINT32 frames, BY
         return S_OK;
     if (frames > c->buffer_frames - padding(c))
         return AUDCLNT_E_BUFFER_TOO_LARGE;
-    UINT32 start = (UINT32)(c->hdr->written % c->ring_frames);
-    c->bounced = start + frames > c->ring_frames;
-    if (c->bounced) {
+    UINT64 written = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE);
+    UINT32 start = (UINT32)(written % c->ring_frames);
+    BOOL bounced = frames > c->ring_frames - start;
+    if (bounced) {
         if (!c->scratch)
             c->scratch = HeapAlloc(heap(), 0, (SIZE_T)c->buffer_frames * c->frame_bytes);
         if (!c->scratch)
@@ -642,25 +656,50 @@ static HRESULT STDMETHODCALLTYPE render_get_buffer(void *This, UINT32 frames, BY
     } else {
         *data = c->ring + (SIZE_T)start * c->frame_bytes;
     }
+    c->bounced = bounced;
     c->pending = frames;
     return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE render_get_buffer(void *This, UINT32 frames, BYTE **data)
+{
+    CLIENT *c = FROM(render, This);
+    if (!data)
+        return E_POINTER;
+    *data = nullptr;
+    AcquireSRWLockExclusive(&c->lock);
+    HRESULT hr = render_get_locked(c, frames, data);
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE render_release_buffer(void *This, UINT32 frames, DWORD flags)
 {
     CLIENT *c = FROM(render, This);
-    if (frames > c->pending)
-        return AUDCLNT_E_INVALID_SIZE;
-    if (!c->pending)
-        return frames ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
-    UINT64 written = c->hdr->written;
-    if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
-        ring_write(c, written, nullptr, frames);
-    else if (c->bounced)
-        ring_write(c, written, c->scratch, frames);
-    c->pending = 0;
-    __atomic_store_n(&c->hdr->written, written + frames, __ATOMIC_RELEASE);
-    return S_OK;
+    HRESULT hr = S_OK;
+    AcquireSRWLockExclusive(&c->lock);
+    if (!c->initialized)
+        hr = AUDCLNT_E_NOT_INITIALIZED;
+    else if (!c->pending)
+        hr = frames ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
+    else if (frames > c->pending)
+        hr = AUDCLNT_E_INVALID_SIZE;
+    else {
+        if (lost(c)) {
+            hr = AUDCLNT_E_DEVICE_INVALIDATED;
+        } else if (frames) {
+            UINT64 written = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE);
+            if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
+                ring_write(c, written, nullptr, frames);
+            else if (c->bounced)
+                ring_write(c, written, c->scratch, frames);
+            __atomic_store_n(&c->hdr->written, written + frames, __ATOMIC_RELEASE);
+        }
+        c->pending = 0;
+        c->bounced = FALSE;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
 }
 
 static const IAudioRenderClientVtbl render_vtbl = {
@@ -691,9 +730,7 @@ static UINT32 packet_frames(CLIENT *c)
 
 static UINT32 waiting(CLIENT *c)
 {
-    loopback_advance(c);
-    UINT64 queued = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE) - c->hdr->played;
-    return queued > c->ring_frames ? c->ring_frames : (UINT32)queued;
+    return queued_frames(c, c->ring_frames);
 }
 
 static HRESULT STDMETHODCALLTYPE capture_get_buffer(void *This, BYTE **data, UINT32 *frames, DWORD *flags,
@@ -712,7 +749,7 @@ static HRESULT STDMETHODCALLTYPE capture_get_buffer(void *This, BYTE **data, UIN
     UINT32 packet = packet_frames(c);
     if (waiting(c) < packet)
         return AUDCLNT_S_BUFFER_EMPTY;
-    UINT64 played = c->hdr->played;
+    UINT64 played = __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
     UINT32 start = (UINT32)(played % c->ring_frames);
     c->bounced = start + packet > c->ring_frames;
     if (c->bounced) {
@@ -755,8 +792,10 @@ static HRESULT STDMETHODCALLTYPE capture_release_buffer(void *This, UINT32 frame
         return frames ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
     if (frames && frames != c->pending)
         return AUDCLNT_E_INVALID_SIZE;
-    if (frames)
-        __atomic_store_n(&c->hdr->played, c->hdr->played + frames, __ATOMIC_RELEASE);
+    if (frames) {
+        UINT64 played = __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&c->hdr->played, played + frames, __ATOMIC_RELEASE);
+    }
     c->pending = 0;
     return S_OK;
 }

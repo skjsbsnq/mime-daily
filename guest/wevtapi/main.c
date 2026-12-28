@@ -170,7 +170,7 @@ typedef struct {
   BOOL reverse;
   DWORD count;
   DWORD pos;
-  UINT indices[64];
+  UINT indices[RTL_NUMBER_OF(g_boot_events)];
 } QUERY_STATE;
 
 typedef struct {
@@ -1415,16 +1415,19 @@ static BOOL known_channel(LPCWSTR path)
 }
 
 /* the path of a query is kept for the questions about it. */
-static void keep_path(EVT_HANDLE handle, LPCWSTR path, BOOL file)
+static DWORD keep_path(OBJECT *object, LPCWSTR path, BOOL file)
 {
-    OBJECT *object = EvtLookupObject(handle, OBJ_FREE);
-    if (!object || !path)
-        return;
+  if (!object)
+    return ERROR_INVALID_HANDLE;
+  if (path) {
     SIZE_T size = (wcslen(path) + 1) * sizeof(WCHAR);
     object->path = HeapAlloc(GetProcessHeap(), 0, size);
-    if (object->path)
-        memcpy(object->path, path, size);
-    object->file = file;
+    if (!object->path)
+      return ERROR_OUTOFMEMORY;
+    memcpy(object->path, path, size);
+  }
+  object->file = file;
+  return ERROR_SUCCESS;
 }
 
 /* null is the local session; a remote one has nothing to talk to. */
@@ -1471,7 +1474,7 @@ static void append_matching_events(QUERY_STATE *qs, LPCWSTR chan, LPCWSTR xpath)
         break;
       }
     }
-    if (!dup && qs->count < RTL_NUMBER_OF(qs->indices))
+    if (!dup)
       qs->indices[qs->count++] = i;
   }
 }
@@ -1582,15 +1585,16 @@ EVT_HANDLE WINAPI EvtQuery(
   }
 
   EVT_HANDLE handle = EvtCreateObject(OBJ_RESULTS, FALSE);
-  if (!handle) {
-    HeapFree(GetProcessHeap(), 0, qs);
-    return nullptr;
-  }
-  keep_path(handle, path ? path : (qlist_chan[0] ? qlist_chan : nullptr),
-            is_file);
   OBJECT *obj = EvtLookupObject(handle, OBJ_RESULTS);
-  if (obj)
-    obj->data = qs;
+  error = handle ? keep_path(obj, path ? path : (qlist_chan[0] ? qlist_chan : nullptr), is_file)
+                 : GetLastError();
+  if (error) {
+    if (handle)
+      EvtClose(handle);
+    HeapFree(GetProcessHeap(), 0, qs);
+    return EvtFailHandle(error);
+  }
+  obj->data = qs;
   SetLastError(ERROR_SUCCESS);
   return handle;
 }
@@ -1617,29 +1621,32 @@ BOOL WINAPI EvtNext(
     return EvtFail(ERROR_NO_MORE_ITEMS);
   }
   DWORD out = 0;
+  DWORD error = ERROR_NO_MORE_ITEMS;
   while (out < size && qs->pos < qs->count) {
     EVT_HANDLE eh = EvtCreateObject(OBJ_EVENT, FALSE);
     if (!eh) {
+      error = GetLastError();
       break;
     }
     OBJECT *eo = EvtLookupObject(eh, OBJ_EVENT);
-    EVENT_STATE *es =
-      HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*es));
+    EVENT_STATE *es = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*es));
     if (!eo || !es) {
+      error = eo ? ERROR_OUTOFMEMORY : ERROR_INVALID_HANDLE;
       HeapFree(GetProcessHeap(), 0, es);
       EvtClose(eh);
       break;
     }
-    UINT gidx = qs->indices[qs->pos++];
+    UINT gidx = qs->indices[qs->pos];
     es->global_index = gidx;
     es->record_id = record_id_for(gidx);
     eo->data = es;
     events[out++] = eh;
+    qs->pos++;
   }
+  /* A short batch is valid. The next call retries the first unreturned record. */
   *returned = out;
-  if (!out) {
-    return EvtFail(ERROR_NO_MORE_ITEMS);
-  }
+  if (!out)
+    return EvtFail(error);
   SetLastError(ERROR_SUCCESS);
   return TRUE;
 }
@@ -1922,7 +1929,11 @@ EVT_HANDLE WINAPI EvtSubscribe(
   }
   EVT_HANDLE handle = EvtCreateObject(OBJ_SUBSCRIPTION, FALSE);
   if (handle) {
-    keep_path(handle, path, FALSE);
+    error = keep_path(EvtLookupObject(handle, OBJ_SUBSCRIPTION), path, FALSE);
+    if (error) {
+      EvtClose(handle);
+      return EvtFailHandle(error);
+    }
   }
   return handle;
 }
@@ -1942,9 +1953,13 @@ EVT_HANDLE WINAPI EvtOpenLog(EVT_HANDLE session, LPCWSTR path, DWORD flags)
   }
   EVT_HANDLE handle = EvtCreateObject(OBJ_LOG, FALSE);
   if (handle) {
-    keep_path(handle, path, flags == EvtQueryFilePath);
     OBJECT *obj = EvtLookupObject(handle, OBJ_LOG);
-    if (obj && flags == EvtQueryChannelPath) {
+    error = keep_path(obj, path, flags == EvtQueryFilePath);
+    if (error) {
+      EvtClose(handle);
+      return EvtFailHandle(error);
+    }
+    if (flags == EvtQueryChannelPath) {
       obj->channel = EvtFindChannel(path);
     }
   }

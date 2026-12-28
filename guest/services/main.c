@@ -88,19 +88,32 @@ static SCHANDLE *handle_any(CLIENT *cl, UINT64 id)
     return nullptr;
 }
 
-static SCHANDLE *handle_new(CLIENT *cl, DWORD kind, DWORD access, SERVICE *s)
+/* A reservation is private until it receives an ID under g_lock. */
+static SCHANDLE *handle_reserve(DWORD kind, DWORD access)
 {
     SCHANDLE *h = SvcAllocZero(sizeof(*h));
-    if (!h)
-        return nullptr;
+    if (h) {
+        h->Kind = kind;
+        h->Access = access;
+    }
+    return h;
+}
+
+static void handle_insert(CLIENT *cl, SCHANDLE *h, SERVICE *s)
+{
     h->Id = SvcNewId();
-    h->Kind = kind;
-    h->Access = access;
     h->Service = s;
     h->Next = cl->Handles;
     cl->Handles = h;
     if (s)
         s->OpenHandles++;
+}
+
+static SCHANDLE *handle_new(CLIENT *cl, DWORD kind, DWORD access, SERVICE *s)
+{
+    SCHANDLE *h = handle_reserve(kind, access);
+    if (h)
+        handle_insert(cl, h, s);
     return h;
 }
 
@@ -351,8 +364,8 @@ static DWORD op_create(CONN *c, CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
 {
     (void)c;
     UINT64 manager = ScmGetU64(r);
-    WCHAR *name = get_string(r, nullptr);
-    BOOL has_display, has_path, has_group, has_account, has_password;
+    BOOL has_name, has_display, has_path, has_group, has_account, has_password;
+    WCHAR *name = get_string(r, &has_name);
     WCHAR *display = get_string(r, &has_display);
     DWORD access = ScmGetU32(r);
     DWORD type = ScmGetU32(r), start = ScmGetU32(r), error_control = ScmGetU32(r);
@@ -380,26 +393,40 @@ static DWORD op_create(CONN *c, CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
         error = ERROR_ACCESS_DENIED;
         goto done;
     }
+    if ((has_name && !name) || (has_display && !display) || (has_path && !path) || (has_group && !group) ||
+        (deps && !dependencies) || (has_account && !account) || (has_password && !password)) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
+    }
     if (!valid_service_name(name)) {
         error = ERROR_INVALID_NAME;
         goto done;
     }
-    SERVICE *s;
-    DWORD tag = 0;
-    error = DbCreate(name, display, type, start, error_control, path, group, want_tag ? &tag : nullptr, dependencies,
-                     dep_chars, account, password, &s);
-    if (error)
-        goto done;
-    s->Sd = nullptr;
-    /* the creator gets the access it asked for, the descriptor is the default. */
-    AccessReadSd(s);
-    SCHANDLE *h = handle_new(cl, SCH_SERVICE, access, s);
+    SCHANDLE *h = handle_reserve(SCH_SERVICE, access);
     if (!h) {
         error = ERROR_NOT_ENOUGH_MEMORY;
         goto done;
     }
-    ScmPutU64(w, h->Id);
-    ScmPutU32(w, tag);
+    SERVICE *s;
+    DWORD tag = 0;
+    UINT32 reply_start = w->Size;
+    UCHAR *reply = ScmWriterReserve(w, sizeof(h->Id) + sizeof(tag));
+    if (!reply) {
+        SvcFree(h);
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
+    }
+    error = DbCreate(name, display, type, start, error_control, path, group, want_tag ? &tag : nullptr, dependencies,
+                     dep_chars, account, password, &s);
+    if (error) {
+        w->Size = reply_start;
+        SvcFree(h);
+        goto done;
+    }
+    /* The creator receives the requested access. The reply cannot grow here. */
+    handle_insert(cl, h, s);
+    memcpy(reply, &h->Id, sizeof(h->Id));
+    memcpy(reply + sizeof(h->Id), &tag, sizeof(tag));
     NotifyCreatedDeleted(s->Name, TRUE);
     WakeAllConditionVariable(&g_changed);
 done:
@@ -459,6 +486,11 @@ static DWORD op_change_config(CLIENT *cl, SCM_READER *r, SCM_WRITER *w)
     }
     if (!need(h, SERVICE_CHANGE_CONFIG)) {
         error = ERROR_ACCESS_DENIED;
+        goto done;
+    }
+    if ((has_display && !display) || (has_path && !path) || (has_group && !group) ||
+        (deps && !dependencies) || (has_account && !account) || (has_password && !password)) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
         goto done;
     }
     SERVICE *s = h->Service;
