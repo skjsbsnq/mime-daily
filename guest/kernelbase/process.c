@@ -1822,17 +1822,46 @@ BOOL WINAPI SetThreadStackGuarantee(PULONG size)
         return FALSE;
     }
     PTEB teb = NtCurrentTeb();
+    ULONG requested = *size;
     ULONG previous = teb->GuaranteedStackBytes;
-    if (*size) {
-        ULONG_PTR stack = (ULONG_PTR)teb->NtTib.StackBase - (ULONG_PTR)teb->DeallocationStack;
-        if (*size > stack / 2) {
+    *size = previous;
+    if (requested <= previous)
+        return TRUE;
+
+    /* One extra guard page beyond the guarantee, with the native or WOW minimum. */
+    const SIZE_T page = 0x1000;
+    const SIZE_T minimum = (sizeof(void *) == 8 ? 3 : 2) * page;
+    SIZE_T guard = ((SIZE_T)requested + 2 * page - 1) & ~(page - 1);
+    ULONG_PTR bottom = (ULONG_PTR)teb->DeallocationStack;
+    ULONG_PTR limit = (ULONG_PTR)teb->NtTib.StackLimit;
+    ULONG_PTR top = (ULONG_PTR)teb->NtTib.StackBase;
+    if (guard < requested || requested > 0xFFFFFFFFu - (page - 1) || !bottom || limit < bottom || limit >= top) {
+        KbSetError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (guard < minimum)
+        guard = minimum;
+
+    /* A fully committed fiber starts with its limit at the allocation base. Keep the bottom
+     * page and the live stack outside the guard when moving the limit up. */
+    if (limit - bottom <= guard) {
+        ULONG_PTR sp = (ULONG_PTR)&requested & ~(page - 1);
+        if (sp <= bottom || sp >= top || guard >= sp - bottom) {
             KbSetError(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (*size > previous)
-            teb->GuaranteedStackBytes = (*size + 0xFFF) & ~0xFFFu;
+        limit = bottom + page + guard;
     }
-    *size = previous;
+
+    PVOID base = (PVOID)(limit - guard);
+    SIZE_T region = guard;
+    NTSTATUS status = NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &region, MEM_COMMIT,
+                                              PAGE_READWRITE | PAGE_GUARD);
+    if (!NT_SUCCESS(status)) {
+        return KbSetStatus(status);
+    }
+    teb->GuaranteedStackBytes = (ULONG)(guard - page);
+    teb->NtTib.StackLimit = (PVOID)limit;
     return TRUE;
 }
 
@@ -2174,6 +2203,7 @@ typedef struct FIBER {
     PVOID StackLimit;
     PVOID DeallocationStack;
     PVOID FlsData;
+    ULONG GuaranteedStackBytes;
     LPFIBER_START_ROUTINE Start;
     BOOL ConvertedThread;
     volatile LONG Resumed;
@@ -2181,6 +2211,25 @@ typedef struct FIBER {
 } FIBER;
 
 #define HAS_FIBER_DATA 0x0004 /* TEB SameTebFlags. */
+
+static void save_fiber_stack(FIBER *f, PTEB teb)
+{
+    f->StackBase = teb->NtTib.StackBase;
+    f->StackLimit = teb->NtTib.StackLimit;
+    f->DeallocationStack = teb->DeallocationStack;
+    f->GuaranteedStackBytes = teb->GuaranteedStackBytes;
+    f->FlsData = teb->FlsData;
+}
+
+static void activate_fiber(PTEB teb, FIBER *f)
+{
+    teb->NtTib.FiberData = f;
+    teb->NtTib.StackBase = f->StackBase;
+    teb->NtTib.StackLimit = f->StackLimit;
+    teb->DeallocationStack = f->DeallocationStack;
+    teb->GuaranteedStackBytes = f->GuaranteedStackBytes;
+    teb->FlsData = f->FlsData;
+}
 
 LPVOID WINAPI ConvertThreadToFiberEx(LPVOID parameter, DWORD flags)
 {
@@ -2195,10 +2244,7 @@ LPVOID WINAPI ConvertThreadToFiberEx(LPVOID parameter, DWORD flags)
         return nullptr;
     }
     f->Parameter = parameter;
-    f->StackBase = teb->NtTib.StackBase;
-    f->StackLimit = teb->NtTib.StackLimit;
-    f->DeallocationStack = teb->DeallocationStack;
-    f->FlsData = teb->FlsData;
+    save_fiber_stack(f, teb);
     f->ConvertedThread = TRUE;
     teb->NtTib.FiberData = f;
     teb->SameTebFlags |= HAS_FIBER_DATA;
@@ -2257,6 +2303,7 @@ LPVOID WINAPI CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_
     f->DeallocationStack = stack;
     f->StackLimit = stack;
     f->StackBase = (PUCHAR)stack + reserve;
+    f->GuaranteedStackBytes = 0;
     f->Context.ContextFlags = CONTEXT_FULL;
 #ifdef __i386__
     f->Context.Esp = ((ULONG_PTR)f->StackBase - 64) & ~(ULONG_PTR)15;
@@ -2311,23 +2358,21 @@ void WINAPI SwitchToFiber(LPVOID fiber)
     if (!current || current == target)
         return;
     current->Resumed = 0;
-    current->FlsData = teb->FlsData;
-    current->StackBase = teb->NtTib.StackBase;
-    current->StackLimit = teb->NtTib.StackLimit;
-    current->DeallocationStack = teb->DeallocationStack;
+    save_fiber_stack(current, teb);
     RtlCaptureContext(&current->Context);
     if (((FIBER *)NtCurrentTeb()->NtTib.FiberData)->Resumed)
         return;
     current->Resumed = 1;
-    teb->NtTib.FiberData = target;
-    teb->NtTib.StackBase = target->StackBase;
-    teb->NtTib.StackLimit = target->StackLimit;
-    teb->DeallocationStack = target->DeallocationStack;
-    teb->FlsData = target->FlsData;
+    activate_fiber(teb, target);
 #ifdef __aarch64__
     target->Context.X18 = (ULONG64)teb;
 #endif
-    NtContinue(&target->Context, FALSE);
+    NTSTATUS status = NtContinue(&target->Context, FALSE);
+    if (!NT_SUCCESS(status)) {
+        activate_fiber(teb, current);
+        current->Resumed = 0;
+        KbSetStatus(status);
+    }
 }
 
 BOOL WINAPI IsThreadAFiber(void)

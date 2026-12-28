@@ -16,6 +16,7 @@ DECLSPEC_EXPORT PVOID WINAPI DelayLoadFailureHook(LPCSTR dll, LPCSTR procedure)
     char text[200];
     if (!IsBadReadPtr(dll, 1) && !IsBadReadPtr(procedure, 1)) {
         _snprintf(text, sizeof(text), "kernelbase: the delay load of %s from %s failed\n", procedure, dll);
+        text[sizeof(text) - 1] = '\0';
         OutputDebugStringA(text);
     }
     RaiseException(DELAY_LOAD_FAILURE_EXCEPTION, EXCEPTION_NONCONTINUABLE, 2, arguments);

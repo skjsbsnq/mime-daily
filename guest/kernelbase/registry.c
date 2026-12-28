@@ -67,8 +67,24 @@ static const PCWSTR g_predefined_paths[PREDEFINED_COUNT] = {
 };
 
 static HANDLE g_predefined[PREDEFINED_COUNT];
-static HANDLE g_overrides[PREDEFINED_COUNT];
-static BOOL g_overridden[PREDEFINED_COUNT];
+
+/* The slot and each active reader own one reference. Never hold the slot lock across a key operation. */
+typedef struct KEY_OVERRIDE {
+    HKEY Key;
+    ULONG References;
+} KEY_OVERRIDE;
+
+static RTL_SRWLOCK g_override_lock;
+static KEY_OVERRIDE *g_overrides[PREDEFINED_COUNT];
+
+static void release_override(KEY_OVERRIDE **held)
+{
+    KEY_OVERRIDE *entry = *held;
+    if (entry && !__atomic_sub_fetch(&entry->References, 1, __ATOMIC_ACQ_REL)) {
+        NtClose((HANDLE)entry->Key);
+        KbFree(entry);
+    }
+}
 
 static LONG to_error(NTSTATUS status)
 {
@@ -91,8 +107,8 @@ static LONG open_path(PCWSTR path, ACCESS_MASK access, HANDLE *out)
     return to_error(NtOpenKey(out, access, &oa));
 }
 
-/* predefined keys are opened once and cached. */
-static LONG resolve_key(HKEY key, HANDLE *out)
+/* Cached defaults live for the process. Pin a replaceable override until the caller leaves scope. */
+static LONG resolve_key(HKEY key, HANDLE *out, KEY_OVERRIDE **held)
 {
     if (!key)
         return ERROR_INVALID_HANDLE;
@@ -101,12 +117,19 @@ static LONG resolve_key(HKEY key, HANDLE *out)
         return ERROR_SUCCESS;
     }
     ULONG index = (ULONG)(ULONG_PTR)key - PREDEFINED_FIRST;
-    if (g_overridden[index]) {
-        *out = g_overrides[index];
+    RtlAcquireSRWLockShared(&g_override_lock);
+    KEY_OVERRIDE *entry = g_overrides[index];
+    if (entry)
+        __atomic_add_fetch(&entry->References, 1, __ATOMIC_RELAXED);
+    RtlReleaseSRWLockShared(&g_override_lock);
+    if (entry) {
+        *held = entry;
+        *out = (HANDLE)entry->Key;
         return ERROR_SUCCESS;
     }
-    if (g_predefined[index]) {
-        *out = g_predefined[index];
+    HANDLE cached = __atomic_load_n(&g_predefined[index], __ATOMIC_ACQUIRE);
+    if (cached) {
+        *out = cached;
         return ERROR_SUCCESS;
     }
     HANDLE h;
@@ -119,13 +142,11 @@ static LONG resolve_key(HKEY key, HANDLE *out)
         error = open_path(g_predefined_paths[index], MAXIMUM_ALLOWED, &h);
     if (error)
         return error;
-    if (__atomic_compare_exchange_n(&g_predefined[index], &(HANDLE){nullptr}, h, FALSE, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_ACQUIRE)) {
-        *out = h;
-    } else {
+    if (!__atomic_compare_exchange_n(&g_predefined[index], &cached, h, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         NtClose(h);
-        *out = g_predefined[index];
+        h = cached;
     }
+    *out = h;
     return ERROR_SUCCESS;
 }
 
@@ -156,13 +177,15 @@ LSTATUS WINAPI RegOpenKeyExW(HKEY key, LPCWSTR subkey, DWORD options, REGSAM acc
     *result = nullptr;
     if ((!subkey || !*subkey) && is_predefined(key) && !(access & KEY_WOW64_RES)) {
         HANDLE h;
-        LONG error = resolve_key(key, &h);
+        KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+        LONG error = resolve_key(key, &h, &held);
         if (!error)
             *result = key;
         return error;
     }
     HANDLE root;
-    LONG error = resolve_key(key, &root);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &root, &held);
     if (error)
         return error;
     UNICODE_STRING us;
@@ -191,7 +214,8 @@ LSTATUS WINAPI RegDuplicateHKey(HKEY key, HKEY *result)
         return ERROR_INVALID_PARAMETER;
     *result = nullptr;
     HANDLE source, copy;
-    LONG error = resolve_key(key, &source);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &source, &held);
     if (error)
         return error;
     NTSTATUS status = NtDuplicateObject(NtCurrentProcess(), source, NtCurrentProcess(), &copy, 0, 0, DUPLICATE_SAME_ACCESS);
@@ -287,7 +311,8 @@ LSTATUS WINAPI RegCreateKeyExW(HKEY key, LPCWSTR subkey, DWORD reserved, LPWSTR 
     if (subkey[0] == '\\')
         return ERROR_BAD_PATHNAME;
     HANDLE root;
-    LONG error = resolve_key(key, &root);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &root, &held);
     if (error)
         return error;
     UNICODE_STRING name, class_name;
@@ -370,23 +395,24 @@ LSTATUS WINAPI RegOverridePredefKey(HKEY key, HKEY new_key)
     if (!is_predefined(key))
         return ERROR_INVALID_HANDLE;
     ULONG index = (ULONG)(ULONG_PTR)key - PREDEFINED_FIRST;
-    if (!new_key) {
-        g_overridden[index] = FALSE;
-        return ERROR_SUCCESS;
+    KEY_OVERRIDE *replacement = nullptr;
+    if (new_key) {
+        replacement = KbAlloc(sizeof(*replacement));
+        if (!replacement)
+            return ERROR_NOT_ENOUGH_MEMORY;
+        LONG error = RegDuplicateHKey(new_key, &replacement->Key);
+        if (error) {
+            KbFree(replacement);
+            return error;
+        }
+        replacement->References = 1;
     }
-    HANDLE source;
-    LONG error = resolve_key(new_key, &source);
-    if (error)
-        return error;
-    HANDLE copy;
-    NTSTATUS status = NtDuplicateObject(NtCurrentProcess(), source, NtCurrentProcess(), &copy, 0, 0,
-                                        DUPLICATE_SAME_ACCESS);
-    if (!NT_SUCCESS(status))
-        return to_error(status);
-    if (g_overridden[index])
-        NtClose(g_overrides[index]);
-    g_overrides[index] = copy;
-    g_overridden[index] = TRUE;
+
+    RtlAcquireSRWLockExclusive(&g_override_lock);
+    KEY_OVERRIDE *old = g_overrides[index];
+    g_overrides[index] = replacement;
+    RtlReleaseSRWLockExclusive(&g_override_lock);
+    release_override(&old);
     return ERROR_SUCCESS;
 }
 
@@ -436,7 +462,8 @@ LSTATUS WINAPI RegQueryValueExW(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWOR
     if (key == HKEY_PERFORMANCE_DATA)
         return KbQueryPerformanceData(name, type, data, size);
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     KB_KEY_VALUE_PARTIAL *info;
@@ -475,7 +502,8 @@ LSTATUS WINAPI RegQueryValueExA(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD
         return status;
     }
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     PWSTR wname = KbAnsiToWideCp(CP_ACP, name);
@@ -515,7 +543,8 @@ LSTATUS WINAPI RegSetValueExW(HKEY key, LPCWSTR name, DWORD reserved, DWORD type
     if (!data && size)
         return ERROR_NOACCESS;
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     UNICODE_STRING us;
@@ -603,7 +632,8 @@ LSTATUS WINAPI RegGetValueW(HKEY key, LPCWSTR subkey, LPCWSTR value, DWORD flags
         key = opened;
     }
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     KB_KEY_VALUE_PARTIAL *info = nullptr;
     if (!error)
         error = query_value(h, value, &info);
@@ -732,7 +762,8 @@ LSTATUS WINAPI RegSetKeyValueA(HKEY key, LPCSTR subkey, LPCSTR value, DWORD type
 LSTATUS WINAPI RegDeleteValueW(HKEY key, LPCWSTR name)
 {
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     UNICODE_STRING us;
@@ -822,7 +853,8 @@ LSTATUS WINAPI RegEnumKeyExW(HKEY key, DWORD index, LPWSTR name, LPDWORD name_si
     if (!name || !name_size || reserved || (klass && !class_size))
         return ERROR_INVALID_PARAMETER;
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     KB_KEY_NODE *info;
@@ -891,7 +923,8 @@ LSTATUS WINAPI RegEnumValueW(HKEY key, DWORD index, LPWSTR name, LPDWORD name_si
     if (!name || !name_size || reserved || (data && !data_size))
         return ERROR_INVALID_PARAMETER;
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     KB_KEY_VALUE_FULL *info;
@@ -968,7 +1001,8 @@ LSTATUS WINAPI RegQueryInfoKeyW(HKEY key, LPWSTR klass, LPDWORD class_size, LPDW
     if (reserved || (klass && !class_size))
         return ERROR_INVALID_PARAMETER;
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     KB_KEY_FULL *info;
@@ -1120,7 +1154,8 @@ LSTATUS WINAPI RegDeleteTreeA(HKEY key, LPCSTR subkey)
 LSTATUS WINAPI RegFlushKey(HKEY key)
 {
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     return to_error(NtFlushKey(h));
@@ -1133,7 +1168,8 @@ LSTATUS WINAPI RegNotifyChangeKeyValue(HKEY key, BOOL subtree, DWORD filter, HAN
     if (async && !event)
         return ERROR_INVALID_PARAMETER;
     HANDLE h;
-    LONG error = resolve_key(key, &h);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &h, &held);
     if (error)
         return error;
     /* every request shares one status block, as on Windows, since the call returns before the answer comes. */
@@ -1148,7 +1184,8 @@ DECLSPEC_EXPORT LSTATUS WINAPI RegLoadKeyW(HKEY key, LPCWSTR subkey, LPCWSTR fil
     if (key == HKEY_PERFORMANCE_DATA)
         return ERROR_INVALID_HANDLE;
     HANDLE root;
-    LONG error = resolve_key(key, &root);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &root, &held);
     if (error)
         return error;
     UNICODE_STRING name, path;
@@ -1182,7 +1219,8 @@ DECLSPEC_EXPORT LSTATUS WINAPI RegUnLoadKeyW(HKEY key, LPCWSTR subkey)
     if (key == HKEY_PERFORMANCE_DATA)
         return ERROR_INVALID_HANDLE;
     HANDLE root;
-    LONG error = resolve_key(key, &root);
+    KEY_OVERRIDE *held __attribute__((cleanup(release_override))) = nullptr;
+    LONG error = resolve_key(key, &root, &held);
     if (error)
         return error;
     UNICODE_STRING name;

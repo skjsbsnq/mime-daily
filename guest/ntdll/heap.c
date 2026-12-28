@@ -940,13 +940,16 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlQueryHeapInformation(PVOID heap, ULONG klass, PVO
                                                     PSIZE_T returned)
 {
     /* HeapCompatibilityInformation: report the low fragmentation heap. */
-    if (klass == 0 && length >= sizeof(ULONG)) {
-        *(PULONG)info = 2;
-        if (returned)
-            *returned = sizeof(ULONG);
-        return STATUS_SUCCESS;
-    }
-    return STATUS_INVALID_PARAMETER;
+    if (klass != 0)
+        return STATUS_INVALID_PARAMETER;
+    if (returned)
+        *returned = sizeof(ULONG);
+    if (length < sizeof(ULONG))
+        return STATUS_BUFFER_TOO_SMALL;
+    if (!info)
+        return STATUS_INVALID_PARAMETER;
+    *(PULONG)info = 2;
+    return STATUS_SUCCESS;
 }
 
 /* Called once by the loader, after normalizing the image path and environment. */
