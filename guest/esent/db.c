@@ -86,6 +86,9 @@ JET_ERR ese_create_db(SESSION *sess, LPCWSTR path, ULONG pagesize, JET_GRBIT grb
     JET_ERR err = path_error(path);
     if (err)
         return err;
+    err = ese_recover_db(path);
+    if (err)
+        return err;
     DWORD attributes = GetFileAttributesW(path);
     if (attributes != INVALID_FILE_ATTRIBUTES) {
         if (!(grbit & JET_bitDbOverwriteExisting))
@@ -108,8 +111,7 @@ JET_ERR ese_create_db(SESSION *sess, LPCWSTR path, ULONG pagesize, JET_GRBIT grb
     db->sign.ulRandom = (ULONG)(((ULONG64)now.dwHighDateTime << 32 | now.dwLowDateTime) / 7);
     db->next = inst->dbs;
     inst->dbs = db;
-    ESE_FILE file = {};
-    err = ese_store_db(db, (grbit & JET_bitDbOverwriteExisting) != 0, &file);
+    err = ese_store_db(db, nullptr, (grbit & JET_bitDbOverwriteExisting) != 0);
     if (err) {
         inst->dbs = db->next;
         ese_free_db(db);
@@ -132,7 +134,6 @@ JET_ERR ese_attach_db(SESSION *sess, LPCWSTR path, JET_GRBIT grbit, ULONG max_pa
     path = full;
     if (find_db(inst, path))
         return JET_wrnDatabaseAttached;
-    JET_ERR err;
     DWORD attributes = GetFileAttributesW(path);
     if (attributes == INVALID_FILE_ATTRIBUTES)
         return JET_errFileNotFound;
@@ -144,7 +145,7 @@ JET_ERR ese_attach_db(SESSION *sess, LPCWSTR path, JET_GRBIT grbit, ULONG max_pa
     db->ifmp = ++inst->next_ifmp;
     db->attached = TRUE;
     db->max_pages = max_pages;
-    err = ese_load_db(db, path);
+    JET_ERR err = ese_load_db(db, path);
     if (err) {
         ese_free_db(db);
         return err;

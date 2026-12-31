@@ -464,7 +464,7 @@ static BOOL record_leaf(void *context, const BYTE *key, ULONG key_cb, const BYTE
     LOADING *loading = context;
     TABLE *table = loading->table;
     VERSION *v = ese_new_version(table);
-    v->commit = 1;
+    v->commit = ESE_INITIAL_STAMP;
     loading->err = decode_record(table, loading->lvs, data, cb, v);
     if (loading->err) {
         ese_free_cells(table, v);

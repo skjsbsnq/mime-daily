@@ -106,19 +106,57 @@ static VERSION *saved_version(RECORD *rec)
     return nullptr;
 }
 
-static void serialize(DB *db, BUF *b)
+/* Schema edits change the catalog in place. Project other sessions' undo
+ * entries in reverse without changing their cursors, locks or live schema.
+ * A backup has no writer. A committing session includes its own edits. */
+static LPCWSTR saved_name(TABLE *t, COLUMN *col, INDEX *idx, SESSION *writer)
+{
+    LPCWSTR name = col ? col->name : idx ? idx->name : t->name;
+    BOOL deleted = col ? col->deleted : idx ? idx->deleted : t->deleted;
+    for (SESSION *s = t->db->inst->sessions; s; s = s->next) {
+        if (s == writer || !s->level)
+            continue;
+        for (ULONG i = s->nundo; i; i--) {
+            UNDO *u = &s->undo[i - 1];
+            if (u->table != t)
+                continue;
+            if (col) {
+                if (u->col != col->id)
+                    continue;
+                if (u->kind == U_ADD_COLUMN)
+                    deleted = TRUE;
+                else if (u->kind == U_DELETE_COLUMN)
+                    deleted = FALSE;
+                else if (u->kind == U_RENAME_COLUMN)
+                    name = u->name;
+            } else if (idx) {
+                if (u->data == idx && (u->kind == U_CREATE_INDEX || u->kind == U_DELETE_INDEX))
+                    deleted = u->kind == U_CREATE_INDEX;
+            } else if (u->kind == U_CREATE_TABLE) {
+                deleted = TRUE;
+            } else if (u->kind == U_DELETE_TABLE) {
+                deleted = FALSE;
+            } else if (u->kind == U_RENAME_TABLE) {
+                name = u->name;
+            }
+        }
+    }
+    return deleted ? nullptr : name;
+}
+
+static void serialize(DB *db, BUF *b, SESSION *writer)
 {
     put(b, "MIMEESE1", 8);
     ULONG ntables = 0;
-    for (TABLE *t = db->tables; t; t = t->next)
-        if (!t->deleted)
-            ntables++;
+    SIZE_T table_count_offset = b->size;
     put32(b, ntables);
     put64(b, db->next_objid);
     for (TABLE *t = db->tables; t && !b->err; t = t->next) {
-        if (t->deleted)
+        LPCWSTR name = saved_name(t, nullptr, nullptr, writer);
+        if (!name)
             continue;
-        put_str(b, t->name);
+        ntables++;
+        put_str(b, name);
         put64(b, t->objid);
         put32(b, t->pages);
         put32(b, t->density);
@@ -129,14 +167,13 @@ static void serialize(DB *db, BUF *b)
         put64(b, t->created);
         put64(b, t->updated);
         put32(b, t->is_template);
-        ULONG ncols = 0;
-        for (ULONG i = 0; i < t->ncols; i++)
-            ncols++;
-        put32(b, ncols);
+        /* Keep column slots stable, including tombstones from rolled-back adds. */
+        put32(b, t->ncols);
         for (ULONG i = 0; i < t->ncols && !b->err; i++) {
             COLUMN *c = t->cols[i];
+            LPCWSTR column_name = saved_name(t, c, nullptr, writer);
             put32(b, c->id);
-            put_str(b, c->name);
+            put_str(b, column_name ? column_name : c->name);
             put32(b, c->coltyp);
             put32(b, c->cbMax);
             put32(b, c->grbit);
@@ -144,18 +181,17 @@ static void serialize(DB *db, BUF *b)
             put32(b, c->country | (ULONG)c->collate << 16);
             put32(b, c->defcb);
             put(b, c->def, c->defcb);
-            put32(b, c->deleted);
+            put32(b, !column_name);
             put32(b, (ULONG)c->autoinc);
         }
         ULONG nidx = 0;
-        for (ULONG i = 0; i < t->nidx; i++)
-            if (!t->idx[i]->deleted && !t->idx[i]->sequential)
-                nidx++;
+        SIZE_T index_count_offset = b->size;
         put32(b, nidx);
         for (ULONG i = 0; i < t->nidx && !b->err; i++) {
             INDEX *idx = t->idx[i];
-            if (idx->deleted || idx->sequential)
+            if (idx->sequential || !saved_name(t, nullptr, idx, writer))
                 continue;
+            nidx++;
             put_str(b, idx->name);
             put32(b, idx->grbit);
             put32(b, idx->nsegs);
@@ -176,6 +212,8 @@ static void serialize(DB *db, BUF *b)
             put(b, &idx->tuples, sizeof(idx->tuples));
             put64(b, idx->objid);
         }
+        if (!b->err)
+            memcpy(b->data + index_count_offset, &nidx, sizeof(nidx));
         ULONG nrec = 0;
         INDEX *primary = t->primary;
         for (ULONG i = 0; i < primary->count && !b->err; i++)
@@ -199,6 +237,8 @@ static void serialize(DB *db, BUF *b)
             }
         }
     }
+    if (!b->err)
+        memcpy(b->data + table_count_offset, &ntables, sizeof(ntables));
 }
 
 JET_ERR ese_index_record(TABLE *t, RECORD *rec, VERSION *v)
@@ -348,7 +388,7 @@ static JET_ERR deserialize(DB *db, const BYTE *data, ULONG size)
             }
             rec->pk = ese_dup(pk, rec->pkcb);
             VERSION *v = ese_new_version(t);
-            v->commit = 1;
+            v->commit = ESE_INITIAL_STAMP;
             for (ULONG s = 0; s < t->ncols && !r.bad; s++) {
                 ULONG x = get32(&r);
                 CELL *cell = &v->cells[s];
@@ -426,17 +466,15 @@ static void fill_header(DB *db, BYTE *page, BOOL clean)
     *(ULONG *)page = header_checksum(page, db->pagesize);
 }
 
-JET_ERR ese_store_db(DB *db, BOOL replace, ESE_FILE *file_out)
+JET_ERR ese_stage_db(DB *db, SESSION *writer, ESE_FILE *file_out)
 {
-    if (db->readonly || !db->path[0])
-        return JET_errSuccess;
     ULONG ps = db->pagesize;
     if (!ese_valid_page_size(ps))
         return JET_errPageSizeMismatch;
     /* Reserve both headers and the length within the last complete page boundary. */
     BUF b = {};
     b.limit = ESE_FILE_LIMIT - ESE_FILE_LIMIT % ps - 2 * ps - sizeof(ULONG64);
-    serialize(db, &b);
+    serialize(db, &b, writer);
     if (b.err) {
         ese_free(b.data);
         return b.err;
@@ -455,9 +493,23 @@ JET_ERR ese_store_db(DB *db, BOOL replace, ESE_FILE *file_out)
     ese_free(b.data);
     JET_ERR err = ese_stage_data(file_out, db->path, file, total);
     ese_free(file);
+    return err;
+}
+
+JET_ERR ese_store_db(DB *db, SESSION *writer, BOOL replace)
+{
+    if (db->readonly || !db->path[0])
+        return JET_errSuccess;
+    ESE_FILE file = {};
+    JET_ERR err = ese_stage_db(db, writer, &file);
     if (!err) {
-        err = ese_publish(file_out, db->path, replace);
-        if (err && !ese_discard(file_out))
+        HANDLE mutex;
+        err = ese_lock_snapshot(db->path, &mutex);
+        if (!err) {
+            err = ese_publish(&file, db->path, replace);
+            ese_unlock_snapshot(mutex);
+        }
+        if (err && !ese_discard(&file))
             return JET_errDiskIO;
     }
     if (!err)
@@ -467,16 +519,26 @@ JET_ERR ese_store_db(DB *db, BOOL replace, ESE_FILE *file_out)
 
 JET_ERR ese_save_db(DB *db, BOOL final)
 {
-    ESE_FILE file = {};
-    return ese_store_db(db, TRUE, &file);
+    return ese_store_db(db, nullptr, TRUE);
 }
 
 JET_ERR ese_load_db(DB *db, LPCWSTR path)
 {
+    /* A private staged backup has no instance. An attached database needs
+     * a stable handle before a different process can start the next rename. */
+    HANDLE mutex = nullptr;
+    if (db->inst) {
+        JET_ERR err = ese_lock_snapshot(path, &mutex);
+        if (err)
+            return err;
+    }
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD error = GetLastError();
+    if (mutex)
+        ese_unlock_snapshot(mutex);
     if (h == INVALID_HANDLE_VALUE)
-        return GetLastError() == ERROR_FILE_NOT_FOUND ? JET_errFileNotFound : JET_errFileAccessDenied;
+        return error == ERROR_FILE_NOT_FOUND ? JET_errFileNotFound : JET_errFileAccessDenied;
     LARGE_INTEGER size;
     if (!GetFileSizeEx(h, &size) || size.QuadPart < 4096 || size.QuadPart > ESE_FILE_LIMIT) {
         CloseHandle(h);

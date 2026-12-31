@@ -253,53 +253,6 @@ ULONG64 ese_next_stamp(INSTANCE *inst)
     return ++inst->clock;
 }
 
-/* Keep the previous files until the last replacement succeeds. Never overwrite
- * an existing backup, including one left by a failed restore. */
-static JET_ERR save_commit(DB **dbs, ULONG count)
-{
-    if (!count)
-        return JET_errSuccess;
-    if (count == 1)
-        return ese_save_db(dbs[0], FALSE);
-    typedef struct {
-        ESE_FILE previous, published;
-    } SAVED;
-    if ((ULONG64)count * sizeof(SAVED) > (SIZE_T)-1)
-        return JET_errOutOfMemory;
-    SAVED *files = ese_alloc(count * sizeof(SAVED));
-    if (!files)
-        return JET_errOutOfMemory;
-    JET_ERR err = JET_errSuccess;
-    ULONG saved = 0;
-    for (; saved + 1 < count; saved++) {
-        DB *db = dbs[saved];
-        SAVED *f = &files[saved];
-        err = ese_stage_copy(&f->previous, db->path, db->path, TRUE, nullptr);
-        if (err)
-            break;
-        err = ese_store_db(db, TRUE, &f->published);
-        if (err) {
-            if (!ese_discard(&f->previous))
-                err = JET_errDiskIO;
-            break;
-        }
-    }
-    if (!err)
-        err = ese_save_db(dbs[saved], FALSE);
-    while (saved) {
-        SAVED *f = &files[--saved];
-        if (err) {
-            dbs[saved]->dirty = TRUE;
-            if (!ese_undo_file(&f->published, &f->previous))
-                err = JET_errRollbackError;
-        } else {
-            ese_discard(&f->previous);
-        }
-    }
-    ese_free(files);
-    return err;
-}
-
 static void prepare_escrow_delete(UNDO *u, ULONG64 stamp)
 {
     COLUMN *col = ese_column_by_id(u->table, u->col);
@@ -351,8 +304,22 @@ JET_ERR ese_commit(SESSION *sess, JET_GRBIT grbit)
         sess->level--;
         return JET_errSuccess;
     }
+    /* A lazy single-file commit can stay in memory. Publishing one member
+     * later (for example on detach) would split a multi-file transaction,
+     * so that case must use the same journal as a synchronous commit. */
+    BOOL lazy = (grbit & JET_bitCommitLazyFlush) != 0;
+    DB *first = nullptr;
+    for (ULONG i = 0; lazy && i < sess->nundo; i++) {
+        TABLE *t = sess->undo[i].table;
+        DB *db = t ? t->db : nullptr;
+        if (db && !db->readonly && db->path[0]) {
+            if (first && db != first)
+                lazy = FALSE;
+            first = db;
+        }
+    }
     DB **touched = nullptr;
-    if (sess->nundo && !(grbit & JET_bitCommitLazyFlush)) {
+    if (sess->nundo && !lazy) {
         ULONG64 bytes = (ULONG64)sess->nundo * sizeof(*touched);
         if ((SIZE_T)bytes != bytes)
             return JET_errOutOfMemory;
@@ -381,7 +348,11 @@ JET_ERR ese_commit(SESSION *sess, JET_GRBIT grbit)
         else if (u->kind == U_ESCROW)
             prepare_escrow_delete(u, stamp);
     }
-    JET_ERR err = save_commit(touched, ntouched);
+    JET_ERR err = JET_errSuccess;
+    if (ntouched == 1)
+        err = ese_store_db(touched[0], sess, TRUE);
+    else if (ntouched > 1)
+        err = ese_commit_set(sess, touched, ntouched);
     ese_free(touched);
     if (err < 0) {
         for (ULONG i = 0; i < sess->nundo; i++) {

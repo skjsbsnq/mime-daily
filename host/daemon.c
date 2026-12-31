@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <execinfo.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,17 @@ extern char **environ;
 
 #define MAX_RUNS 256
 
+/* Only congested streams need a queue. A client which has completely
+ * stopped reading must not consume unlimited memory or stall guest events. */
+#define RUN_OUTPUT_LIMIT (8u << 20)
+#define TOTAL_OUTPUT_LIMIT (64u << 20)
+typedef struct PendingReply {
+    struct PendingReply *next;
+    size_t length, offset;
+    bool terminal_error;
+    uint8_t bytes[];
+} PendingReply;
+
 /*
  * a Mime run connection: its client thread owns the descriptor and reads input and signals; guest events write
  * replies until completion.
@@ -46,6 +58,8 @@ typedef struct PendingRun {
     uint64_t request_id;
     int fd;
     unsigned next_write, serving; /* outstanding tickets keep the slot and fd alive. */
+    PendingReply *head, *tail; /* nonempty while the drain thread owns the socket writer */
+    size_t buffered;
     uint32_t in_flight; /* console input sent and not read by the guest yet. */
 } PendingRun;
 
@@ -64,6 +78,7 @@ static pthread_mutex_t g_runs_lock = PTHREAD_MUTEX_INITIALIZER;
 static PendingRun g_runs[MAX_RUNS];
 static pthread_cond_t g_credit = PTHREAD_COND_INITIALIZER; /* in_flight went down. */
 static pthread_cond_t g_writers = PTHREAD_COND_INITIALIZER;
+static size_t g_buffered;
 static int g_stop_fds[16];
 static int g_stop_count;
 
@@ -83,11 +98,10 @@ static PendingRun *find_run(uint64_t request_id)
     return nullptr;
 }
 
-/* Only the socket buffer queues replies. A short frame requires disconnecting the stream. */
-static bool try_send_reply(int fd, uint32_t type, const void *payload, uint32_t size)
+static ssize_t try_send_reply(int fd, uint32_t type, const void *payload, uint32_t size)
 {
     if (size > MIME_IPC_MAX_PAYLOAD)
-        return false;
+        return -1;
     MimeIpcHeader h = {type, size};
     struct iovec iov[] = {{&h, sizeof(h)}, {(void *)payload, size}};
     struct msghdr msg = {.msg_iov = iov, .msg_iovlen = size ? 2 : 1};
@@ -95,7 +109,92 @@ static bool try_send_reply(int fd, uint32_t type, const void *payload, uint32_t 
     do {
         n = sendmsg(fd, &msg, MSG_DONTWAIT);
     } while (n < 0 && errno == EINTR);
-    return n >= 0 && (size_t)n == sizeof(h) + size;
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : n;
+}
+
+static void pop_reply(PendingRun *r)
+{
+    PendingReply *p = r->head;
+    r->head = p->next;
+    if (!r->head)
+        r->tail = nullptr;
+    r->buffered -= sizeof(*p) + p->length;
+    g_buffered -= sizeof(*p) + p->length;
+    free(p);
+}
+
+/* No guest event thread waits for a reader. The head remains linked while
+ * sending so the slot and fd cannot be reused, even after a disconnect. */
+static void *drain_run(void *arg)
+{
+    PendingRun *r = arg;
+    pthread_mutex_lock(&g_runs_lock);
+    while (r->head) {
+        PendingReply *p = r->head;
+        int fd = r->fd;
+        pthread_mutex_unlock(&g_runs_lock);
+        while (p->offset < p->length) {
+            ssize_t n = send(fd, p->bytes + p->offset, p->length - p->offset, MSG_DONTWAIT);
+            if (n > 0) {
+                p->offset += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd writable = {.fd = fd, .events = POLLOUT};
+                int ready = poll(&writable, 1, 10000);
+                if ((ready > 0 && (writable.revents & POLLOUT)) || (ready < 0 && errno == EINTR))
+                    continue;
+            }
+            break;
+        }
+        bool failed = p->offset != p->length;
+        if (failed || p->terminal_error)
+            shutdown(fd, SHUT_RDWR);
+        pthread_mutex_lock(&g_runs_lock);
+        pop_reply(r);
+        if (failed) {
+            r->finished = true;
+            while (r->head)
+                pop_reply(r);
+            pthread_cond_broadcast(&g_credit);
+        }
+    }
+    pthread_cond_broadcast(&g_writers);
+    pthread_mutex_unlock(&g_runs_lock);
+    return nullptr;
+}
+
+static bool queue_reply(PendingRun *r, uint32_t type, const void *payload, uint32_t size, size_t offset)
+{
+    MimeIpcHeader h = {type, size};
+    size_t bytes = sizeof(PendingReply) + sizeof(h) + size;
+    if (size > MIME_IPC_MAX_PAYLOAD || bytes > RUN_OUTPUT_LIMIT - r->buffered ||
+        bytes > TOTAL_OUTPUT_LIMIT - g_buffered)
+        return false;
+    PendingReply *p = malloc(bytes);
+    if (!p)
+        return false;
+    *p = (PendingReply){.length = sizeof(h) + size, .offset = offset, .terminal_error = type == MIME_IPC_ERROR};
+    memcpy(p->bytes, &h, sizeof(h));
+    if (size)
+        memcpy(p->bytes + sizeof(h), payload, size);
+    if (r->tail) {
+        r->tail->next = p;
+    } else {
+        pthread_t worker;
+        if (pthread_create(&worker, nullptr, drain_run, r) != 0) {
+            free(p);
+            return false;
+        }
+        pthread_detach(worker);
+        r->head = p;
+    }
+    r->tail = p;
+    r->buffered += bytes;
+    g_buffered += bytes;
+    return true;
 }
 
 /* Called with g_runs_lock held. Only writers for this run wait for their turn. */
@@ -106,11 +205,16 @@ static void send_run_locked(PendingRun *r, uint32_t type, const void *payload, u
         pthread_cond_wait(&g_writers, &g_runs_lock);
     if (!r->finished) {
         int fd = r->fd;
-        pthread_mutex_unlock(&g_runs_lock);
-        bool sent = try_send_reply(fd, type, payload, size);
-        if (!sent || type == MIME_IPC_ERROR)
+        ssize_t n = 0;
+        if (!r->head) {
+            pthread_mutex_unlock(&g_runs_lock);
+            n = try_send_reply(fd, type, payload, size);
+            pthread_mutex_lock(&g_runs_lock);
+        }
+        bool complete = n >= 0 && (size_t)n == sizeof(MimeIpcHeader) + size;
+        bool sent = complete || (n >= 0 && !r->finished && queue_reply(r, type, payload, size, (size_t)n));
+        if (!sent || (complete && type == MIME_IPC_ERROR))
             shutdown(fd, SHUT_RDWR);
-        pthread_mutex_lock(&g_runs_lock);
         if (!sent || type == MIME_IPC_EXIT || type == MIME_IPC_ERROR) {
             r->finished = true;
             pthread_cond_broadcast(&g_credit);
@@ -477,7 +581,8 @@ static void serve_run(int fd, uint64_t request)
     PendingRun *r = find_run(request);
     if (r) {
         r->finished = true;
-        while (r->serving != r->next_write)
+        shutdown(fd, SHUT_RDWR);
+        while (r->serving != r->next_write || r->head)
             pthread_cond_wait(&g_writers, &g_runs_lock);
         r->used = false;
     }

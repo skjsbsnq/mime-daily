@@ -86,6 +86,9 @@ static JET_ERR create_instance(JET_INSTANCE *out, LPCWSTR name, LPCWSTR display,
             if (display)
                 lstrcpynW(inst->display, display, 64);
             inst->legacy = legacy;
+            /* Rows read from disk start at stamp one. The first transaction
+             * must see them even before this instance has made any commits. */
+            inst->clock = ESE_INITIAL_STAMP;
             ese_copy_params(&inst->params, &g_defaults);
             inst->next = g_instances;
             g_instances = inst;

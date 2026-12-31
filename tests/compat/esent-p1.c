@@ -22,6 +22,17 @@ API(JetOpenTableW, (JET_SESID, JET_DBID, LPCWSTR, const void *, ULONG, JET_GRBIT
 API(JetAddColumnW, (JET_SESID, JET_TABLEID, LPCWSTR, const JET_COLUMNDEF *, const void *, ULONG, JET_COLUMNID *));
 API(JetGetTableColumnInfoW, (JET_SESID, JET_TABLEID, LPCWSTR, void *, ULONG, ULONG));
 API(JetBeginTransaction, (JET_SESID));
+API(JetRollback, (JET_SESID, JET_GRBIT));
+API(JetDelete, (JET_SESID, JET_TABLEID));
+API(JetCloseTable, (JET_SESID, JET_TABLEID));
+API(JetRenameColumnW, (JET_SESID, JET_TABLEID, LPCWSTR, LPCWSTR, JET_GRBIT));
+API(JetCreateIndexW, (JET_SESID, JET_TABLEID, LPCWSTR, JET_GRBIT, LPCWSTR, ULONG, ULONG));
+API(JetDeleteIndexW, (JET_SESID, JET_TABLEID, LPCWSTR));
+API(JetSetCurrentIndexW, (JET_SESID, JET_TABLEID, LPCWSTR));
+API(JetDeleteTableW, (JET_SESID, JET_DBID, LPCWSTR));
+API(JetCompactW, (JET_SESID, LPCWSTR, LPCWSTR, void *, void *, JET_GRBIT));
+API(JetGetAttachInfoW, (WCHAR *, ULONG, ULONG *));
+API(JetGetAttachInfoA, (char *, ULONG, ULONG *));
 API(JetCommitTransaction, (JET_SESID, JET_GRBIT));
 API(JetPrepareUpdate, (JET_SESID, JET_TABLEID, ULONG));
 API(JetSetColumn, (JET_SESID, JET_TABLEID, JET_COLUMNID, const void *, ULONG, JET_GRBIT, JET_SETINFO *));
@@ -117,7 +128,8 @@ static BOOL read_rows(JET_SESID ses, LPCWSTR path, ULONG first, ULONG rows)
     JET_COLUMNDEF def = {.cbStruct = sizeof(def)};
     if (JetAttachDatabaseW(ses, path, JET_bitDbReadOnly) || JetOpenDatabaseW(ses, path, 0, &db, 0) ||
         JetOpenTableW(ses, db, L"items", 0, 0, 0, &table) ||
-        JetGetTableColumnInfoW(ses, table, L"value", &def, sizeof(def), JET_ColInfo))
+        JetGetTableColumnInfoW(ses, table, L"value", &def, sizeof(def), JET_ColInfo) ||
+        JetBeginTransaction(ses))
         return FALSE;
     for (ULONG i = 0; i < rows; i++) {
         ULONG got = 0, value = 0;
@@ -127,7 +139,7 @@ static BOOL read_rows(JET_SESID ses, LPCWSTR path, ULONG first, ULONG rows)
             return FALSE;
     }
     return JetMove(ses, table, JET_MoveNext, 0) == JET_errNoCurrentRecord &&
-           !JetCloseDatabase(ses, db, 0) && !JetDetachDatabaseW(ses, path);
+           !JetRollback(ses, 0) && !JetCloseDatabase(ses, db, 0) && !JetDetachDatabaseW(ses, path);
 }
 
 static BOOL verify(LPCWSTR path, ULONG first, ULONG rows)
@@ -136,6 +148,69 @@ static BOOL verify(LPCWSTR path, ULONG first, ULONG rows)
 }
 
 #ifndef ESENT_FAULT_TEST
+static void snapshot_tests(void)
+{
+    STORE a;
+    start(4096);
+    check(create(ses, &a, L"source.edb", 50) && !JetBeginTransaction(ses) && insert(ses, &a, 51) &&
+          !JetCommitTransaction(ses, JET_bitCommitLazyFlush), "lazy commit before compact");
+    check(!JetCompactW(ses, L".\\source.edb", L"compact.edb", 0, 0, 0) &&
+          verify(L"compact.edb", 50, 2), "relative compact includes lazy commit");
+    static const WCHAR key[] = L"+value\0";
+    check(!JetCreateIndexW(ses, a.table, L"stored", 0, key, sizeof(key), 100) &&
+          !JetBeginTransaction(ses) && !JetDeleteIndexW(ses, a.table, L"stored") &&
+          !JetCreateIndexW(ses, a.table, L"pending", 0, key, sizeof(key), 100) &&
+          !JetRenameColumnW(ses, a.table, L"value", L"renamed", 0), "pending column and index changes");
+    check(!JetCloseTable(ses, a.table) && !JetDeleteTableW(ses, a.db, L"items") && CreateDirectoryW(L"pending", 0) &&
+          !JetBackupW(L"pending", 0, 0), "take backup while table deletion pending");
+    check(!JetRollback(ses, 0) && !JetTerm(inst) && !JetRestore2W(L"pending", L"restored", 0),
+          "rollback delete and restore");
+    start(4096);
+    check(verify(L"restored\\source.edb", 50, 2) && verify(L"source.edb", 50, 2),
+          "first transaction sees committed schema and records");
+    LPCWSTR restored = L"restored\\source.edb";
+    check(!JetAttachDatabaseW(ses, restored, JET_bitDbReadOnly) && !JetOpenDatabaseW(ses, restored, 0, &a.db, 0) &&
+          !JetOpenTableW(ses, a.db, L"items", 0, 0, 0, &a.table) &&
+          !JetSetCurrentIndexW(ses, a.table, L"stored") && !JetMove(ses, a.table, (LONG)JET_MoveFirst, 0) &&
+          JetSetCurrentIndexW(ses, a.table, L"pending") == JET_errIndexNotFound,
+          "only committed indexes restored");
+    check(!JetTerm(inst), "end snapshot tests");
+}
+
+static void inventory_tests(void)
+{
+    start(4096);
+    WCHAR leaf[195];
+    for (int i = 0; i < 194; i++)
+        leaf[i] = L'b';
+    leaf[194] = 0;
+    for (int i = 0; i < 22; i++) {
+        leaf[0] = L'a' + i;
+        check(CopyFileW(L"compact.edb", leaf, TRUE) && !JetAttachDatabaseW(ses, leaf, JET_bitDbReadOnly),
+              "attach long path");
+    }
+    static WCHAR wide[22 * MAX_PATH + 1];
+    static char ansi[22 * MAX_PATH * 4 + 1];
+    ULONG w, a, got;
+    check(!JetBeginExternalBackup(0) && !JetGetAttachInfoW(0, 0, &w) && !JetGetAttachInfoA(0, 0, &a) &&
+          w > 4096 * sizeof(WCHAR) && a > 4096 && w <= sizeof(wide) && a <= sizeof(ansi),
+          "measure full attach list in bytes");
+    check(JetGetAttachInfoW(wide, w - 2, &got) == JET_errBufferTooSmall && got == w &&
+          JetGetAttachInfoA(ansi, a - 1, &got) == JET_errBufferTooSmall && got == a,
+          "no silent partial attach list");
+    check(!JetGetAttachInfoW(wide, w, &got) && got == w && !JetGetAttachInfoA(ansi, a, &got) && got == a,
+          "read full W and A inventories");
+    WCHAR *wp = wide;
+    char *ap = ansi;
+    for (int i = 0; i < 22; i++) {
+        check(*wp && *ap, "inventory member");
+        wp += lstrlenW(wp) + 1;
+        ap += lstrlenA(ap) + 1;
+    }
+    check(!*wp && !*ap && (wp - wide + 1) * sizeof(WCHAR) == w && ap - ansi + 1 == a &&
+          !JetEndExternalBackup() && !JetTerm(inst), "exact double termination");
+}
+
 static void page_tests(void)
 {
     ULONG pages[] = {2048, 4096, 8192, 16384, 32768};
@@ -300,6 +375,9 @@ static BOOL clean(LPCWSTR path)
 
 void mainCRTStartup(void)
 {
+#ifdef ESENT_FAULT_TEST
+    crash_child();
+#endif
     WCHAR temp[MAX_PATH];
     check(GetTempPathW(MAX_PATH, temp) && SetCurrentDirectoryW(temp) &&
           CreateDirectoryW(L"esent-p1", 0) && SetCurrentDirectoryW(L"esent-p1"), "fresh test directory");
@@ -309,6 +387,8 @@ void mainCRTStartup(void)
     page_tests();
     backup_tests();
     save_tests();
+    snapshot_tests();
+    inventory_tests();
 #endif
     check(clean(L"esent-p1"), "no staging or recovery files left");
     check(TRUE, "REGRESSION PASS");

@@ -1048,6 +1048,16 @@ static JET_ERR add_entries(TABLE *table, RECORD *rec, const VERSION *ver)
     return JET_errSuccess;
 }
 
+/* Explicit transactions retain their undo log for a retry. An autocommit
+ * caller has no such transaction to retry and must see the storage error. */
+static JET_ERR commit_implicit(SESSION *sess)
+{
+    JET_ERR err = ese_commit(sess, 0);
+    if (err < 0)
+        ese_rollback(sess, TRUE);
+    return err;
+}
+
 static JET_ERR check_columns(TABLE *table, const VERSION *copy)
 {
     for (ULONG i = 0; i < table->ncols; i++) {
@@ -1303,8 +1313,15 @@ JET_ERR ese_update(CURSOR *cur, void *bookmark, ULONG cb, ULONG *actual, JET_GRB
         cur->copy_rec->lock = nullptr;
     cur->copy_rec = nullptr;
     cur->prep = 0;
-    if (implicit)
-        ese_commit(sess, grbit);
+    if (implicit) {
+        /* JetUpdate2 flags are not JetCommitTransaction flags. */
+        err = commit_implicit(sess);
+        if (err < 0) {
+            if (actual)
+                *actual = 0;
+            return err;
+        }
+    }
     return result;
 }
 
@@ -1335,9 +1352,7 @@ JET_ERR ese_delete(CURSOR *cur)
     u->table = table;
     u->rec = rec;
     u->ver = dead;
-    if (implicit)
-        ese_commit(sess, 0);
-    return JET_errSuccess;
+    return implicit ? commit_implicit(sess) : JET_errSuccess;
 }
 
 JET_ERR ese_escrow(CURSOR *cur, JET_COLUMNID id, void *delta, ULONG deltacb, void *old, ULONG oldcb, ULONG *oldactual,

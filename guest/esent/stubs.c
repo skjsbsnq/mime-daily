@@ -341,8 +341,20 @@ JET_ERR WINAPI JetCompactW(
     return JET_errInvalidParameter;
   }
 
+  /* Match the absolute name stored at create/attach, and keep copying
+     that same file even if the status callback changes directories. */
+  WCHAR source[MAX_PATH], destination[MAX_PATH];
+  DWORD sn = GetFullPathNameW(src_db, MAX_PATH, source, nullptr);
+  DWORD dn = GetFullPathNameW(dst_db, MAX_PATH, destination, nullptr);
+  if (!sn || sn >= MAX_PATH || !dn || dn >= MAX_PATH)
+    return JET_errInvalidPath;
+  src_db = source;
+  dst_db = destination;
   EnterCriticalSection(&g_ese_lock);
-  for (DB *db = sess->inst->dbs; db; db = db->next) {
+  err = ese_recover_db(src_db);
+  if (!err)
+    err = ese_recover_db(dst_db);
+  for (DB *db = sess->inst->dbs; db && !err; db = db->next) {
     if (!lstrcmpiW(db->path, src_db)) {
       err = ese_save_db(db, FALSE);
       break;

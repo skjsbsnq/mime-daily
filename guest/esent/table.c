@@ -573,6 +573,7 @@ JET_ERR ese_create_index(SESSION *sess, TABLE *table, LPCWSTR name, JET_GRBIT gr
         if (sess->level) {
             UNDO *u = ese_log(sess, U_CREATE_INDEX);
             u->table = table;
+            u->data = idx;
             lstrcpyW(u->name, name);
         }
         table->db->dirty = TRUE;
@@ -630,6 +631,7 @@ JET_ERR ese_create_index(SESSION *sess, TABLE *table, LPCWSTR name, JET_GRBIT gr
     if (sess->level) {
         UNDO *u = ese_log(sess, U_CREATE_INDEX);
         u->table = table;
+        u->data = idx;
         lstrcpyW(u->name, name);
     }
     table->db->dirty = TRUE;
@@ -654,6 +656,7 @@ JET_ERR ese_delete_index(SESSION *sess, TABLE *table, LPCWSTR name)
     if (sess->level) {
         UNDO *u = ese_log(sess, U_DELETE_INDEX);
         u->table = table;
+        u->data = idx;
         lstrcpyW(u->name, name);
     }
     table->db->dirty = TRUE;

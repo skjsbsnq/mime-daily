@@ -6,6 +6,7 @@
 #define ESE_MAX_SESSIONS_DEFAULT 16
 #define ESE_PAGE_SIZE_DEFAULT 8192
 #define ESE_PAGE_MIN 2048
+#define ESE_INITIAL_STAMP 1
 
 static inline BOOL ese_valid_page_size(JET_API_PTR size)
 {
@@ -292,11 +293,18 @@ typedef struct ESE_FILE {
 } ESE_FILE;
 
 JET_ERR ese_stage_data(ESE_FILE *file, LPCWSTR target, const void *data, DWORD size);
+JET_ERR ese_reserve_file(ESE_FILE *file, LPCWSTR target, HANDLE *out);
+JET_ERR ese_finish_data(ESE_FILE *file, HANDLE h, const void *data, DWORD size);
+JET_ERR ese_commit_set(SESSION *writer, DB **dbs, ULONG count);
+JET_ERR ese_lock_snapshot(LPCWSTR path, HANDLE *mutex);
+void ese_unlock_snapshot(HANDLE mutex);
+JET_ERR ese_recover_db(LPCWSTR path);
 JET_ERR ese_stage_copy(ESE_FILE *file, LPCWSTR target, LPCWSTR source, BOOL rollback, ULONG *crc);
 JET_ERR ese_publish(ESE_FILE *file, LPCWSTR target, BOOL replace);
 BOOL ese_discard(ESE_FILE *file);
 BOOL ese_undo_file(ESE_FILE *published, ESE_FILE *previous);
-JET_ERR ese_store_db(DB *db, BOOL replace, ESE_FILE *file);
+JET_ERR ese_stage_db(DB *db, SESSION *writer, ESE_FILE *file);
+JET_ERR ese_store_db(DB *db, SESSION *writer, BOOL replace);
 JET_ERR ese_save_db(DB *db, BOOL final);
 JET_ERR ese_load_db(DB *db, LPCWSTR path);
 JET_ERR ese_load_real(DB *db, const BYTE *file, ULONG size);

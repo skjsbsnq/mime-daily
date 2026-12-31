@@ -443,6 +443,9 @@ static JET_ERR restore_files(LPCWSTR source, LPCWSTR dest)
                     err = JET_errDatabaseInUse;
         if (err)
             break;
+        err = ese_recover_db(f->target);
+        if (err)
+            break;
         ULONG crc;
         err = ese_stage_copy(&f->staged, f->target, from, FALSE, &crc);
         if (!err && !legacy && crc != entry->crc)
@@ -614,23 +617,21 @@ static JET_ERR double_string_out(const WCHAR *names, ULONG chars, void *out, ULO
     ULONG need = wide ? chars * sizeof(WCHAR) : 0;
     if (!wide) {
         int n = WideCharToMultiByte(CP_ACP, 0, names, (int)chars, nullptr, 0, nullptr, nullptr);
-        need = n > 0 ? (ULONG)n : 0;
+        if (n <= 0)
+            return JET_errInvalidBufferSize;
+        need = (ULONG)n;
     }
     if (actual)
         *actual = need;
-    if (!out)
+    if (!out || (!cb && actual))
         return actual ? JET_errSuccess : JET_errInvalidParameter;
-    if (cb < need) {
-        if (wide)
-            memcpy(out, names, cb & ~1u);
-        else
-            WideCharToMultiByte(CP_ACP, 0, names, (int)chars, out, (int)cb, nullptr, nullptr);
-        return JET_errSuccess;
-    }
+    /* A partial multi-string can look like a complete backup inventory. */
+    if (cb < need)
+        return JET_errBufferTooSmall;
     if (wide)
         memcpy(out, names, need);
-    else
-        WideCharToMultiByte(CP_ACP, 0, names, (int)chars, out, (int)cb, nullptr, nullptr);
+    else if (WideCharToMultiByte(CP_ACP, 0, names, (int)chars, out, (int)need, nullptr, nullptr) != (int)need)
+        return JET_errInvalidBufferSize;
     return JET_errSuccess;
 }
 
@@ -643,17 +644,22 @@ static JET_ERR attach_info(JET_INSTANCE handle, void *out, ULONG cb, ULONG *actu
         if (!inst->backup_active)
             err = JET_errNoBackup;
         else {
-            WCHAR names[4096];
-            ULONG chars = 0;
-            for (DB *db = inst->dbs; db; db = db->next) {
-                ULONG n = (ULONG)lstrlenW(db->path) + 1;
-                if (chars + n + 1 >= 4096)
-                    break;
-                lstrcpyW(names + chars, db->path);
-                chars += n;
+            ULONG64 chars = 1;
+            for (DB *db = inst->dbs; db; db = db->next)
+                chars += lstrlenW(db->path) + 1;
+            WCHAR *names = chars <= 0x7fffffff ? ese_alloc((SIZE_T)chars * sizeof(WCHAR)) : nullptr;
+            if (!names) {
+                err = JET_errOutOfMemory;
+            } else {
+                WCHAR *p = names;
+                for (DB *db = inst->dbs; db; db = db->next) {
+                    lstrcpyW(p, db->path);
+                    p += lstrlenW(p) + 1;
+                }
+                *p = 0;
+                err = double_string_out(names, (ULONG)chars, out, cb, actual, wide);
+                ese_free(names);
             }
-            names[chars++] = 0;
-            err = double_string_out(names, chars, out, cb, actual, wide);
         }
     }
     UNLOCK();

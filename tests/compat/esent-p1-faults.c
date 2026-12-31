@@ -3,10 +3,11 @@
 #include "../../guest/esent/ese.h"
 #define ESENT_FAULT_TEST
 static void fault_tests(void);
+static void crash_child(void);
 #include "esent-p1.c"
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD, void *);
-enum { NONE, DENIED, COLLISION, SHORT_WRITE, FULL, FLUSH, CLOSE, RENAME, FAIL_UNDO };
+enum { NONE, DENIED, COLLISION, SHORT_WRITE, FULL, FLUSH, CLOSE, RENAME, FAIL_UNDO, INTERRUPT, CLEANUP_EXIT };
 static int fault, calls, fail_at;
 static WCHAR collision[MAX_PATH];
 
@@ -66,7 +67,11 @@ static BOOL test_set(HANDLE h, FILE_INFO_BY_HANDLE_CLASS kind, void *data, DWORD
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    return SetFileInformationByHandle(h, kind, data, size);
+    BOOL ok = SetFileInformationByHandle(h, kind, data, size);
+    if (ok && ((fault == INTERRUPT && kind == FileRenameInfo) ||
+               (fault == CLEANUP_EXIT && kind == FileDispositionInfo)) && ++calls == fail_at)
+        ExitProcess(77);
+    return ok;
 }
 
 #define CreateFileW test_create
@@ -88,9 +93,100 @@ static BOOL on_disk(LPCWSTR path, ULONG value, ULONG count)
     return CopyFileW(path, L"probe", TRUE) && read_rows(reader, L"probe", value, count) && DeleteFileW(L"probe");
 }
 
+static BOOL open_store(STORE *store, LPCWSTR path)
+{
+    JET_COLUMNDEF def = {.cbStruct = sizeof(def)};
+    if (JetAttachDatabaseW(ses, path, 0) || JetOpenDatabaseW(ses, path, 0, &store->db, 0) ||
+        JetOpenTableW(ses, store->db, L"items", 0, 0, 0, &store->table) ||
+        JetGetTableColumnInfoW(ses, store->table, L"value", &def, sizeof(def), JET_ColInfo))
+        return FALSE;
+    store->col = def.columnid;
+    return TRUE;
+}
+
+/* These are separate guest processes. No normal JetTerm or error cleanup
+ * runs between publication and the next process's attach. */
+static void crash_child(void)
+{
+    LPCWSTR cmd = GetCommandLineW();
+    BOOL shared = !lstrcmpW(cmd, L"crash-shared");
+    if (!shared && lstrcmpW(cmd, L"crash-prepare") && lstrcmpW(cmd, L"crash-before") &&
+        lstrcmpW(cmd, L"crash-after") && lstrcmpW(cmd, L"crash-cleanup"))
+        return;
+    DllMain(0, DLL_PROCESS_ATTACH, 0);
+    start(4096);
+    STORE a, b;
+    BOOL ready = shared ? open_store(&a, L"first.edb") && open_store(&b, L"other\\last.edb")
+                        : create(ses, &a, L"first.edb", 1) && create(ses, &b, L"other\\last.edb", 9);
+    check(ready && !JetBeginTransaction(ses) && insert(ses, &a, 2) && insert(ses, &b, 10), "prepare cross-directory commit");
+    /* Two directory journals, then the two databases. */
+    if (!lstrcmpW(cmd, L"crash-cleanup"))
+        inject(CLEANUP_EXIT, 2); /* Delete the undo copy, then one of the journals. */
+    else
+        inject(INTERRUPT, !lstrcmpW(cmd, L"crash-prepare") ? 1 : (shared || !lstrcmpW(cmd, L"crash-before")) ? 3 : 4);
+    JetCommitTransaction(ses, fail_at == 3 ? JET_bitCommitLazyFlush : 0);
+    ExitProcess(78);
+}
+
+static void recovery_tests(void)
+{
+    WCHAR exe[MAX_PATH], dir[MAX_PATH];
+    check(CreateDirectoryW(L"other", 0) && GetModuleFileNameW(nullptr, exe, MAX_PATH) &&
+          GetCurrentDirectoryW(MAX_PATH, dir), "recovery fixture");
+    enum { BEFORE, AFTER, CLEANUP, PREPARE, SHARED, MODE_COUNT };
+    LPCWSTR modes[MODE_COUNT] = {L"crash-before", L"crash-after", L"crash-cleanup", L"crash-prepare", L"crash-shared"};
+    LPCWSTR last = L"other\\last.edb";
+    for (int i = 0; i < MODE_COUNT; i++) {
+        STORE held;
+        if (i == SHARED) {
+            STORE second;
+            start(4096);
+            check(create(ses, &held, L"first.edb", 1) && create(ses, &second, last, 9) &&
+                  !JetCloseDatabase(ses, second.db, 0) && !JetDetachDatabaseW(ses, last),
+                  "keep first database attached across child commit");
+        }
+        WCHAR cmd[32];
+        lstrcpyW(cmd, modes[i]);
+        STARTUPINFOW si = {.cb = sizeof(si)};
+        PROCESS_INFORMATION pi = {};
+        DWORD code;
+        check(CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, dir, &si, &pi) &&
+              WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 &&
+              GetExitCodeProcess(pi.hProcess, &code) && code == 77, "writer stopped at publication boundary");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (i != SHARED)
+            start(4096);
+        ULONG rows = i == BEFORE || i == PREPARE ? 1 : 2;
+        if (i == SHARED) {
+            check(exists(L"~mime-tx.v1") && insert(ses, &held, 2) && !exists(L"~mime-tx.v1") &&
+                  !JetCloseDatabase(ses, held.db, 0) && !JetDetachDatabaseW(ses, L"first.edb") &&
+                  verify(last, 9, 1) && verify(L"first.edb", 1, 2),
+                  "existing connection recovers interrupted set before publishing a single write");
+        } else if (i == CLEANUP || i == PREPARE) {
+            /* A directory whose journal has not appeared yet or has already
+             * been removed can legitimately receive a later, independent write. */
+            STORE next;
+            check(exists(L"~mime-tx.v1") && !exists(L"other\\~mime-tx.v1") && open_store(&next, last),
+                  "open member outside remaining journal directory");
+            check(insert(ses, &next, 9 + rows) && !JetCloseDatabase(ses, next.db, 0) &&
+                  !JetDetachDatabaseW(ses, last), "commit later independent row");
+            check(verify(L"first.edb", 1, rows) && verify(last, 9, rows + 1),
+                  i == CLEANUP ? "interrupted cleanup preserves later writes" : "partial preparation preserves later writes");
+        } else {
+            check(verify(last, 9, rows) && verify(L"first.edb", 1, rows),
+                  i == AFTER ? "completed set survives interrupted cleanup" : "last member reverses interrupted set");
+        }
+        check(!JetTerm(inst), "close recovery fixture");
+        check(DeleteFileW(L"first.edb") && DeleteFileW(L"other\\last.edb"), "clear recovered set");
+    }
+    check(RemoveDirectoryW(L"other"), "no recovery debris");
+}
+
 static void fault_tests(void)
 {
     DllMain(0, DLL_PROCESS_ATTACH, 0);
+    recovery_tests();
     start(4096);
     STORE a, b;
     check(!JetBeginSessionW(inst, &reader, 0, 0), "independent remount session");
@@ -98,6 +194,19 @@ static void fault_tests(void)
     check(create(ses, &a, L"x", 17) && calls > 1 && marker(collision, FALSE) && DeleteFileW(collision),
           "CREATE_NEW retries without clobbering a collision");
     inject(NONE, 0);
+    check(!JetPrepareUpdate(ses, a.table, JET_prepInsert), "prepare implicit insert");
+    ULONG value = 18;
+    check(!JetSetColumn(ses, a.table, a.col, &value, sizeof(value), 0, 0), "set implicit insert");
+    inject(FULL, 1);
+    check(JetUpdate(ses, a.table, 0, 0, 0) == JET_errDiskFull &&
+          JetCommitTransaction(ses, 0) == JET_errNotInTransaction, "failed implicit update reports error and unwinds");
+    inject(FLUSH, 1);
+    check(!JetMove(ses, a.table, (LONG)JET_MoveFirst, 0) && JetDelete(ses, a.table) == JET_errDiskIO &&
+          JetCommitTransaction(ses, 0) == JET_errNotInTransaction, "failed implicit delete reports error and unwinds");
+    inject(NONE, 0);
+    check(!JetMove(ses, a.table, (LONG)JET_MoveFirst, 0) &&
+          JetMove(ses, a.table, JET_MoveNext, 0) == JET_errNoCurrentRecord && on_disk(L"x", 17, 1),
+          "failed implicit writes leave one original row");
     int faults[] = {DENIED, SHORT_WRITE, FULL, FLUSH, CLOSE, RENAME};
     JET_ERR errors[] = {JET_errFileAccessDenied, JET_errDiskIO, JET_errDiskFull,
                         JET_errDiskIO, JET_errFileClose, JET_errDiskIO};
@@ -111,10 +220,20 @@ static void fault_tests(void)
     }
     check(create(ses, &b, L"y.edb", 31) && !JetBeginTransaction(ses) &&
           insert(ses, &a, 24) && insert(ses, &b, 32), "two-file commit");
-    inject(RENAME, 2);
-    check(JetCommitTransaction(ses, 0) == JET_errDiskIO && calls == 3, "second rename fails, first reversed");
+    inject(RENAME, 1);
+    check(JetCommitTransaction(ses, 0) == JET_errDiskIO && calls == 1 && !exists(L"~mime-tx.v1"),
+          "journal publication fails before either target moves");
+    inject(RENAME, 3);
+    check(JetCommitTransaction(ses, 0) == JET_errDiskIO && calls == 4, "second database rename fails, first reversed");
     inject(NONE, 0);
-    check(on_disk(L"x", 17, 7) && on_disk(L"y.edb", 31, 1) && !JetCommitTransaction(ses, 0) &&
+    check(on_disk(L"x", 17, 7) && on_disk(L"y.edb", 31, 1), "both originals remount after rollback");
+    check(marker(L"~mime-tx.v1", TRUE), "occupy preferred journal name");
+    inject(FAIL_UNDO, 3);
+    check(JetCommitTransaction(ses, 0) == JET_errRollbackError && calls == 4 && exists(L"~mime-tx.b1"),
+          "failed rollback keeps the alternate journal");
+    inject(NONE, 0);
+    check(!JetCommitTransaction(ses, 0) && marker(L"~mime-tx.v1", FALSE) &&
+          DeleteFileW(L"~mime-tx.v1") && !exists(L"~mime-tx.b1") &&
           on_disk(L"x", 17, 8) && on_disk(L"y.edb", 31, 2), "verify rollback and multi-db retry");
     check(CreateDirectoryW(L"bak", 0), "empty backup folder");
     inject(FULL, 4);

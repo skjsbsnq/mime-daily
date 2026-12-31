@@ -106,11 +106,21 @@ static JET_ERR finish_stage(ESE_FILE *file, HANDLE h, JET_ERR err)
     return err;
 }
 
+JET_ERR ese_reserve_file(ESE_FILE *file, LPCWSTR target, HANDLE *out)
+{
+    return create_stage(file, target, FALSE, out);
+}
+
+JET_ERR ese_finish_data(ESE_FILE *file, HANDLE h, const void *data, DWORD size)
+{
+    return finish_stage(file, h, write_chunk(h, data, size));
+}
+
 JET_ERR ese_stage_data(ESE_FILE *file, LPCWSTR target, const void *data, DWORD size)
 {
     HANDLE h;
-    JET_ERR err = create_stage(file, target, FALSE, &h);
-    return err ? err : finish_stage(file, h, write_chunk(h, data, size));
+    JET_ERR err = ese_reserve_file(file, target, &h);
+    return err ? err : ese_finish_data(file, h, data, size);
 }
 
 JET_ERR ese_stage_copy(ESE_FILE *file, LPCWSTR target, LPCWSTR source, BOOL rollback, ULONG *crc)

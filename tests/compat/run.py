@@ -441,6 +441,13 @@ def main():
         command([host], stdout=log, stderr=subprocess.STDOUT)
     print((output / "u3-compiler-host.log").read_text(), end="")
     if sys.platform.startswith("linux"):
+        host = output / "daemon-output-host"
+        command(["clang", "-std=gnu23", "-D_GNU_SOURCE", "-g", "-O1", "-pthread",
+                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                 "-I", ROOT / "guest/lib", "-I", ROOT / "include", "-I", ROOT / "gen",
+                 HERE / "daemon-output-host.c", ROOT / "host/ipc.c", "-o", host])
+        command([host], timeout=30)
         command([sys.executable, HERE / "u2-fallback-host.py", output / "u2-fallback-host"])
         command([sys.executable, HERE / "u3-sync-host.py", output / "u3-sync-host"])
         host = output / "batch27-host"
