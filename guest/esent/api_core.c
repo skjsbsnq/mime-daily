@@ -413,7 +413,7 @@ JET_ERR api_set_param(JET_INSTANCE *handle, JET_SESID sesid, ULONG id, JET_API_P
     if (!err && id == JET_paramDatabasePageSize) {
         if (g_run_mode)
             err = JET_errAlreadyInitialized;
-        else if (value != 2048 && value != 4096 && value != 8192 && value != 16384 && value != 32768)
+        else if (!ese_valid_page_size(value))
             err = JET_errInvalidParameter;
         else
             g_defaults.values[id] = value;

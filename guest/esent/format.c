@@ -426,12 +426,12 @@ static void fill_header(DB *db, BYTE *page, BOOL clean)
     *(ULONG *)page = header_checksum(page, db->pagesize);
 }
 
-JET_ERR ese_save_db(DB *db, BOOL final)
+JET_ERR ese_store_db(DB *db, BOOL replace, ESE_FILE *file_out)
 {
     if (db->readonly || !db->path[0])
         return JET_errSuccess;
     ULONG ps = db->pagesize;
-    if (ps < 2048 || ps > 32768 || (ps & (ps - 1)))
+    if (!ese_valid_page_size(ps))
         return JET_errPageSizeMismatch;
     /* Reserve both headers and the length within the last complete page boundary. */
     BUF b = {};
@@ -453,24 +453,22 @@ JET_ERR ese_save_db(DB *db, BOOL final)
     *(ULONG64 *)(file + 2 * ps) = b.size;
     memcpy(file + 2 * ps + 8, b.data, b.size);
     ese_free(b.data);
-    WCHAR temp[MAX_PATH + 8];
-    lstrcpyW(temp, db->path);
-    lstrcatW(temp, L".tmp");
-    HANDLE h = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        ese_free(file);
-        return JET_errFileAccessDenied;
-    }
-    DWORD written;
-    BOOL ok = WriteFile(h, file, total, &written, nullptr) && written == total;
-    CloseHandle(h);
+    JET_ERR err = ese_stage_data(file_out, db->path, file, total);
     ese_free(file);
-    if (!ok || !MoveFileExW(temp, db->path, MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(temp);
-        return JET_errDiskIO;
+    if (!err) {
+        err = ese_publish(file_out, db->path, replace);
+        if (err && !ese_discard(file_out))
+            return JET_errDiskIO;
     }
-    db->dirty = FALSE;
-    return JET_errSuccess;
+    if (!err)
+        db->dirty = FALSE;
+    return err;
+}
+
+JET_ERR ese_save_db(DB *db, BOOL final)
+{
+    ESE_FILE file = {};
+    return ese_store_db(db, TRUE, &file);
 }
 
 JET_ERR ese_load_db(DB *db, LPCWSTR path)
@@ -498,7 +496,7 @@ JET_ERR ese_load_db(DB *db, LPCWSTR path)
     }
     JET_ERR err = JET_errDatabaseCorrupted;
     ULONG ps = *(ULONG *)(file + 0xec);
-    if (*(ULONG *)(file + 4) == 0x89abcdef && (ps == 4096 || ps == 8192 || ps == 16384 || ps == 32768) &&
+    if (*(ULONG *)(file + 4) == 0x89abcdef && ese_valid_page_size(ps) &&
         size.QuadPart >= 2 * ps + 16 && *(ULONG *)file == header_checksum(file, ps)) {
         db->pagesize = ps;
         db->version = *(ULONG *)(file + 8);
@@ -508,9 +506,9 @@ JET_ERR ese_load_db(DB *db, LPCWSTR path)
         if (!memcmp(payload, "MIMEESE1", 8)) {
             ULONG64 length = *(ULONG64 *)(file + 2 * ps);
             ULONG64 remaining = (ULONG64)size.QuadPart - 2 * ps - sizeof(ULONG64);
-            if (length <= remaining)
+            if (length <= remaining && !(size.QuadPart % ps))
                 err = deserialize(db, payload, (ULONG)length);
-        } else {
+        } else if (ps >= 4096) {
             err = ese_load_real(db, file, (ULONG)size.QuadPart);
         }
     } else {
@@ -527,16 +525,23 @@ JET_ERR ese_read_header(DB *db, LPCWSTR path)
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE)
         return JET_errFileAccessDenied;
-    BYTE page[512];
+    BYTE page[32768];
     DWORD got;
-    BOOL ok = ReadFile(h, page, sizeof(page), &got, nullptr) && got == sizeof(page);
-    LARGE_INTEGER size;
-    GetFileSizeEx(h, &size);
+    BOOL ok = ReadFile(h, page, sizeof(page), &got, nullptr) && got >= 512;
+    ULONG ps = ok ? *(ULONG *)(page + 0xec) : 0;
+    ok = ok && *(ULONG *)(page + 4) == 0x89abcdef && ese_valid_page_size(ps) && got >= ps &&
+         *(ULONG *)page == header_checksum(page, ps);
+    /* Only Mime has a 2 KiB format. Never infer support for real ESE pages
+     * from a page size alone, even for JetGetDatabaseFileInfo. */
+    if (ok && ps < 4096) {
+        LARGE_INTEGER size;
+        ok = got >= 2 * ps + 28 && !memcmp(page + 2 * ps + 8, "MIMEESE1", 8) &&
+             GetFileSizeEx(h, &size) && !(size.QuadPart % ps) &&
+             *(ULONG64 *)(page + 2 * ps) >= 20 &&
+             *(ULONG64 *)(page + 2 * ps) <= (ULONG64)size.QuadPart - 2 * ps - 8;
+    }
     CloseHandle(h);
-    if (!ok || *(ULONG *)(page + 4) != 0x89abcdef)
-        return JET_errDatabaseCorrupted;
-    ULONG ps = *(ULONG *)(page + 0xec);
-    if (ps != 4096 && ps != 8192 && ps != 16384 && ps != 32768)
+    if (!ok)
         return JET_errDatabaseCorrupted;
     db->pagesize = ps;
     db->version = *(ULONG *)(page + 8);

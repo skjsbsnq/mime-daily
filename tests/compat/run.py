@@ -175,6 +175,8 @@ CASES = {
     "batch8d-perf": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
     "batch8e-io": ["kernel32", "ntdll", "advapi32"],
     "batch8e-esent": ["kernel32", "esent"],
+    "esent-p1": ["kernel32", "esent"],
+    "esent-p1-faults": ["kernel32", "ntdll"],
     "batch8d-lazy-blend": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47"],
     "u3-d3d11-contract": ["kernel32", "ntdll", "d3d11", "d3dcompiler_47", "d3d12"],
     "u3-d3d12-contract": ["kernel32", "d3d12"],
@@ -474,6 +476,13 @@ def main():
                 compile_args += ["-I", ROOT / "third_party/khronos"]
             command(compile_args + ["-c", HERE / (name + ".c"), "-o", obj])
             objects = [obj]
+            if name == "esent-p1-faults":
+                for source in sorted((ROOT / "guest/esent").glob("*.c")):
+                    if source.name == "snapshot.c":  # included with test-only I/O wrappers
+                        continue
+                    fixture_obj = output / f"esent-{source.stem}-{arch}.obj"
+                    command(compile_args + ["-c", source, "-o", fixture_obj])
+                    objects.append(fixture_obj)
             if name == "batch29-appuri":
                 for unit in ("appuri_manifest", "appuri_policy", "appuri_registration"):
                     source = ROOT / "guest/windows_storage" / (unit + ".c")

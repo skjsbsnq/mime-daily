@@ -47,61 +47,239 @@ static const WCHAR *file_name(const WCHAR *path)
     return name;
 }
 
-/* every database of an instance is written out and copied into the directory. */
+/* The flat backup still contains the database files under their own names.
+ * The sidecar is little-endian, fixed-width UTF-16 on both guest ABIs. */
+#define BACKUP_INDEX L"mime-backup.v1"
+#define MAX_BACKUP_FILES 65535
+typedef struct {
+    WCHAR path[MAX_PATH];
+    ULONG crc;
+} BACKUP_ENTRY;
+
+typedef struct {
+    BYTE magic[8];
+    ULONG count, crc;
+    BACKUP_ENTRY entries[];
+} BACKUP_INDEX_DATA;
+
+typedef struct {
+    WCHAR target[MAX_PATH];
+    ESE_FILE staged, previous;
+    BOOL replace;
+} TRANSFER;
+
+static ULONG index_size(ULONG count)
+{
+    return sizeof(BACKUP_INDEX_DATA) + count * sizeof(BACKUP_ENTRY);
+}
+
+static BOOL join_path(WCHAR *out, LPCWSTR dir, LPCWSTR name)
+{
+    ULONG n = lstrlenW(dir);
+    if (!n || n >= MAX_PATH)
+        return FALSE;
+    BOOL slash = dir[n - 1] != L'\\' && dir[n - 1] != L'/';
+    if (n + slash + lstrlenW(name) >= MAX_PATH)
+        return FALSE;
+    lstrcpyW(out, dir);
+    if (slash)
+        out[n++] = L'\\';
+    lstrcpyW(out + n, name);
+    return TRUE;
+}
+
+static BOOL absolute_path(LPCWSTR path)
+{
+    /* Do not resolve drive-relative paths, device names, alternate streams or
+     * traversal from a backup against the restoring process's environment. */
+    if (!((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+        path[1] != L':' || path[2] != L'\\' || !*file_name(path))
+        return FALSE;
+    for (LPCWSTR p = path + 3; *p; p++)
+        if (*p < 32 || *p == L':' || *p == L'/' || *p == L'?' || *p == L'*' ||
+            ((*p == L'.' || *p == L' ') && (!p[1] || p[1] == L'\\')))
+            return FALSE;
+    WCHAR full[MAX_PATH];
+    DWORD n = GetFullPathNameW(path, MAX_PATH, full, nullptr);
+    return n && n < MAX_PATH && !lstrcmpiW(path, full);
+}
+
+static JET_ERR validate_database(LPCWSTR path)
+{
+    DB *db = ese_alloc(sizeof(*db));
+    if (!db)
+        return JET_errOutOfMemory;
+    JET_ERR err = ese_load_db(db, path);
+    ese_free_db(db);
+    return err;
+}
+
+/* Publish only after the whole set and all rollback copies have been flushed.
+ * A failed rollback must leave its recovery copy on disk. */
+static JET_ERR finish_transfer(TRANSFER *files, ULONG count, JET_ERR err)
+{
+    ULONG done = 0;
+    while (!err && done < count) {
+        TRANSFER *f = &files[done];
+        err = ese_publish(&f->staged, f->target, f->replace);
+        if (!err)
+            done++;
+    }
+    for (ULONG i = count; i; i--) {
+        TRANSFER *f = &files[i - 1];
+        if (i > done) {
+            BOOL removed = ese_discard(&f->staged);
+            if (!ese_discard(&f->previous) || !removed)
+                err = JET_errRollbackError;
+        } else if (err) {
+            if (!ese_undo_file(&f->staged, &f->previous))
+                err = JET_errRollbackError;
+        } else {
+            ese_discard(&f->previous);
+        }
+    }
+    ese_free(files);
+    return err;
+}
+
+/* Old backups have no inventory. Only an explicit destination is meaningful.
+ * Recognize non-.edb candidates by header magic, then parse the entire copy.
+ * A damaged .edb must not silently disappear from a mixed backup. */
+static JET_ERR scan_directory(LPCWSTR dir, BACKUP_INDEX_DATA **legacy)
+{
+    WCHAR path[MAX_PATH];
+    if (!join_path(path, dir, L"*"))
+        return JET_errInvalidPath;
+    WIN32_FIND_DATAW find;
+    HANDLE listing = FindFirstFileW(path, &find);
+    if (listing == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? JET_errSuccess : JET_errFileAccessDenied;
+    JET_ERR err = JET_errSuccess;
+    ULONG capacity = 0;
+    do {
+        if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        if (!legacy) {
+            err = JET_errBackupDirectoryNotEmpty;
+            break;
+        }
+        if (!join_path(path, dir, find.cFileName)) {
+            err = JET_errInvalidPath;
+            break;
+        }
+        LPCWSTR ext = wcsrchr(find.cFileName, L'.');
+        if (!ext || lstrcmpiW(ext, L".edb")) {
+            HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                err = JET_errFileAccessDenied;
+                break;
+            }
+            DWORD head[2], got;
+            BOOL ok = ReadFile(h, head, sizeof(head), &got, nullptr);
+            if (!CloseHandle(h) || !ok) {
+                err = JET_errDiskIO;
+                break;
+            }
+            if (got != sizeof(head) || head[1] != 0x89abcdef)
+                continue;
+        }
+        if (!capacity || (*legacy)->count == capacity) {
+            if (capacity == MAX_BACKUP_FILES) {
+                err = JET_errInvalidBackup;
+                break;
+            }
+            capacity = capacity ? capacity * 2 + 1 : 1;
+            BACKUP_INDEX_DATA *next = ese_realloc(*legacy, index_size(capacity));
+            if (!next) {
+                err = JET_errOutOfMemory;
+                break;
+            }
+            *legacy = next;
+        }
+        lstrcpyW((*legacy)->entries[(*legacy)->count++].path, find.cFileName);
+    } while (FindNextFileW(listing, &find));
+    if (!err && GetLastError() != ERROR_NO_MORE_FILES)
+        err = JET_errDiskIO;
+    FindClose(listing);
+    return err;
+}
+
 static JET_ERR backup_instance_files(INSTANCE *inst, LPCWSTR dir, JET_GRBIT grbit)
 {
     if (!dir || !*dir)
         return JET_errBackupDirectoryNotEmpty;
     if (grbit & ~(0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x40))
         return JET_errInvalidGrbit;
-    ULONG n = (ULONG)lstrlenW(dir);
-    if (n >= MAX_PATH)
+    WCHAR full_dir[MAX_PATH], index_path[MAX_PATH];
+    DWORD n = GetFullPathNameW(dir, MAX_PATH, full_dir, nullptr);
+    if (!n || n >= MAX_PATH)
         return JET_errInvalidPath;
+    dir = full_dir;
     DWORD attributes = GetFileAttributesW(dir);
-    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        !join_path(index_path, dir, BACKUP_INDEX))
         return JET_errInvalidPath;
-    /* a backup goes to an empty directory. */
-    WCHAR target[MAX_PATH + 2];
-    lstrcpyW(target, dir);
-    if (target[n - 1] != L'\\' && target[n - 1] != L'/')
-        target[n++] = L'\\';
-    lstrcpyW(target + n, L"*");
-    WIN32_FIND_DATAW find;
-    HANDLE listing = FindFirstFileW(target, &find);
-    if (listing != INVALID_HANDLE_VALUE) {
-        BOOL empty = TRUE;
-        do {
-            if (!(find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                empty = FALSE;
-        } while (empty && FindNextFileW(listing, &find));
-        FindClose(listing);
-        if (!empty)
-            return JET_errBackupDirectoryNotEmpty;
-    }
-    /* The backup directory is flat. Check all names before writing any files. */
+    JET_ERR err = scan_directory(dir, nullptr);
+    if (err)
+        return err;
+    ULONG count = 0;
     for (DB *db = inst->dbs; db; db = db->next) {
-        const WCHAR *name = file_name(db->path);
-        if (!*name || n + (ULONG)lstrlenW(name) >= MAX_PATH)
+        LPCWSTR name = file_name(db->path);
+        if (!absolute_path(db->path) || ++count > MAX_BACKUP_FILES)
             return JET_errInvalidPath;
+        if (!lstrcmpiW(name, BACKUP_INDEX))
+            return JET_errBackupDirectoryNotEmpty;
         for (DB *other = db->next; other; other = other->next)
             if (!lstrcmpiW(name, file_name(other->path)))
                 return JET_errBackupDirectoryNotEmpty;
     }
-    for (DB *db = inst->dbs; db; db = db->next) {
-        JET_ERR err = ese_save_db(db, FALSE);
-        if (err < 0)
-            return err;
+    if (!count)
+        return JET_errNoBackup;
+    BACKUP_INDEX_DATA *index = ese_alloc(index_size(count));
+    TRANSFER *files = ese_alloc((count + 1) * sizeof(*files));
+    if (!index || !files) {
+        ese_free(index);
+        ese_free(files);
+        return JET_errOutOfMemory;
     }
-    for (DB *db = inst->dbs; db; db = db->next) {
-        lstrcpyW(target + n, file_name(db->path));
-        if (!CopyFileW(db->path, target, TRUE)) {
-            DWORD error = GetLastError();
-            if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
-                return JET_errBackupDirectoryNotEmpty;
-            return JET_errFileAccessDenied;
+    /* Before staging database files, prevent a concurrent restore from
+     * interpreting an incomplete backup as a legacy directory. */
+    ESE_FILE pending = {};
+    const char incomplete[] = "MIME backup incomplete";
+    err = ese_stage_data(&pending, index_path, incomplete, sizeof(incomplete));
+    if (!err)
+        err = ese_publish(&pending, index_path, FALSE);
+
+    memcpy(index->magic, "MIMEBAK1", 8);
+    index->count = count;
+    ULONG i = 0;
+    for (DB *db = inst->dbs; db && !err; db = db->next, i++) {
+        BACKUP_ENTRY *entry = &index->entries[i];
+        TRANSFER *f = &files[i];
+        lstrcpyW(entry->path, db->path);
+        if (!join_path(f->target, dir, file_name(db->path))) {
+            err = JET_errInvalidPath;
+            break;
         }
+        err = ese_save_db(db, FALSE);
+        if (!err)
+            err = ese_stage_copy(&f->staged, f->target, db->path, FALSE, &entry->crc);
+        if (!err)
+            err = validate_database(f->staged.path);
     }
-    return JET_errSuccess;
+    /* Replacing the incomplete marker is the final publication step. */
+    if (!err) {
+        TRANSFER *manifest = &files[count];
+        lstrcpyW(manifest->target, index_path);
+        manifest->replace = TRUE;
+        index->crc = RtlComputeCrc32(0, (BYTE *)index->entries, count * sizeof(BACKUP_ENTRY));
+        err = ese_stage_data(&manifest->staged, index_path, index, index_size(count));
+    }
+    ese_free(index);
+    err = finish_transfer(files, count + 1, err);
+    if (err && err != JET_errRollbackError && !ese_discard(&pending))
+        return JET_errRollbackError;
+    return err;
 }
 
 static JET_ERR backup_instance_impl(JET_INSTANCE handle, LPCWSTR dir, JET_GRBIT grbit)
@@ -129,7 +307,8 @@ JET_ERR WINAPI JetBackupInstanceW(JET_INSTANCE inst, LPCWSTR dir, JET_GRBIT grbi
 JET_ERR WINAPI JetBackupInstanceA(JET_INSTANCE inst, LPCSTR dir, JET_GRBIT grbit, void *status)
 {
     WCHAR w[MAX_PATH];
-    api_wide(dir, w, MAX_PATH);
+    if (dir && !MultiByteToWideChar(CP_ACP, 0, dir, -1, w, MAX_PATH))
+        return JET_errInvalidPath;
     return backup_instance_impl(inst, dir ? w : nullptr, grbit);
 }
 
@@ -153,7 +332,147 @@ JET_ERR WINAPI JetBackup(LPCSTR dir, JET_GRBIT grbit, void *status)
     return JetBackupInstanceA(0, dir, grbit, status);
 }
 
-/* a restore puts the databases of a backup back where they were attached from, to the directory named or the old place. */
+static JET_ERR read_index(LPCWSTR path, BACKUP_INDEX_DATA **out)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? JET_errFileNotFound : JET_errFileAccessDenied;
+    JET_ERR err = JET_errSuccess;
+    LARGE_INTEGER size;
+    BACKUP_INDEX_DATA *index = nullptr;
+    DWORD got;
+    if (!GetFileSizeEx(h, &size))
+        err = JET_errDiskIO;
+    else if (size.QuadPart < index_size(1) || size.QuadPart > index_size(MAX_BACKUP_FILES))
+        err = JET_errInvalidBackup;
+    else if (!(index = ese_alloc(size.LowPart)))
+        err = JET_errOutOfMemory;
+    else if (!ReadFile(h, index, size.LowPart, &got, nullptr) || got != size.LowPart)
+        err = JET_errDiskIO;
+    else if (memcmp(index->magic, "MIMEBAK1", 8) || index->count > MAX_BACKUP_FILES ||
+             got != index_size(index->count) ||
+             index->crc != RtlComputeCrc32(0, (BYTE *)index->entries, index->count * sizeof(BACKUP_ENTRY)))
+        err = JET_errInvalidBackup;
+    if (!CloseHandle(h) && !err)
+        err = JET_errFileClose;
+    if (err)
+        ese_free(index);
+    else
+        *out = index;
+    return err;
+}
+
+static JET_ERR restore_files(LPCWSTR source, LPCWSTR dest)
+{
+    WCHAR from[MAX_PATH], dir[MAX_PATH], source_dir[MAX_PATH], index_path[MAX_PATH];
+    DWORD length = GetFullPathNameW(source, MAX_PATH, source_dir, nullptr);
+    if (!length || length >= MAX_PATH)
+        return JET_errInvalidPath;
+    source = source_dir;
+    DWORD attr = GetFileAttributesW(source);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        return JET_errFileNotFound;
+    if (!join_path(index_path, source, BACKUP_INDEX))
+        return JET_errInvalidPath;
+    BOOL original = !dest || !*dest;
+    BACKUP_INDEX_DATA *index = nullptr;
+    JET_ERR err = read_index(index_path, &index);
+    BOOL legacy = err == JET_errFileNotFound;
+    if (legacy) {
+        if (original)
+            return JET_errInvalidBackup;
+        err = scan_directory(source, &index);
+        /* A writer may have published the marker during enumeration. */
+        if (!err && (GetFileAttributesW(index_path) != INVALID_FILE_ATTRIBUTES ||
+                     GetLastError() != ERROR_FILE_NOT_FOUND))
+            err = JET_errInvalidBackup;
+    }
+    if (err || !index) {
+        ese_free(index);
+        return err ? err : JET_errFileNotFound;
+    }
+    BOOL created = FALSE;
+    if (!original) {
+        DWORD n = GetFullPathNameW(dest, MAX_PATH, dir, nullptr);
+        if (!n || n >= MAX_PATH) {
+            ese_free(index);
+            return JET_errInvalidPath;
+        }
+        attr = GetFileAttributesW(dir);
+        if (attr == INVALID_FILE_ATTRIBUTES)
+            created = CreateDirectoryW(dir, nullptr);
+        if (!created && (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))) {
+            ese_free(index);
+            return JET_errFileAccessDenied;
+        }
+    }
+    ULONG count = index->count;
+    TRANSFER *files = ese_alloc(count * sizeof(*files));
+    if (!files)
+        err = JET_errOutOfMemory;
+    for (ULONG i = 0; i < count && !err; i++) {
+        TRANSFER *f = &files[i];
+        BACKUP_ENTRY *entry = &index->entries[i];
+        if (entry->path[MAX_PATH - 1] || (!legacy && !absolute_path(entry->path))) {
+            err = JET_errInvalidBackup;
+            break;
+        }
+        LPCWSTR name = file_name(entry->path);
+        if (!*name || !lstrcmpiW(name, BACKUP_INDEX) || (legacy && name != entry->path)) {
+            err = JET_errInvalidBackup;
+            break;
+        }
+        for (ULONG j = 0; j < i; j++)
+            if (!lstrcmpiW(name, file_name(index->entries[j].path)))
+                err = JET_errInvalidBackup;
+        if (err)
+            break;
+        if (!join_path(from, source, name) || (!original && !join_path(f->target, dir, name))) {
+            err = JET_errInvalidPath;
+            break;
+        }
+        if (original)
+            lstrcpyW(f->target, entry->path);
+        if (!lstrcmpiW(from, f->target)) {
+            err = JET_errInvalidPath;
+            break;
+        }
+        for (INSTANCE *inst = g_instances; inst; inst = inst->next)
+            for (DB *db = inst->dbs; db; db = db->next)
+                if (!lstrcmpiW(db->path, f->target))
+                    err = JET_errDatabaseInUse;
+        if (err)
+            break;
+        ULONG crc;
+        err = ese_stage_copy(&f->staged, f->target, from, FALSE, &crc);
+        if (!err && !legacy && crc != entry->crc)
+            err = JET_errDatabaseCorrupted;
+        if (!err)
+            err = validate_database(f->staged.path);
+        if (err)
+            break;
+        attr = GetFileAttributesW(f->target);
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND)
+                err = JET_errFileAccessDenied;
+        } else if (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+            err = JET_errFileAccessDenied;
+        } else {
+            /* A conflicting non-database is never a restore target. */
+            err = ese_stage_copy(&f->previous, f->target, f->target, TRUE, nullptr);
+            if (!err)
+                err = validate_database(f->previous.path);
+            f->replace = TRUE;
+        }
+    }
+    ese_free(index);
+    if (files)
+        err = finish_transfer(files, count, err);
+    if (created && err)
+        RemoveDirectoryW(dir);
+    return err;
+}
+
 static JET_ERR restore_impl(JET_INSTANCE handle, LPCWSTR source, LPCWSTR dest)
 {
     JET_ERR err;
@@ -175,35 +494,8 @@ static JET_ERR restore_impl(JET_INSTANCE handle, LPCWSTR source, LPCWSTR dest)
     }
     if (!err && (!source || !*source))
         err = JET_errInvalidParameter;
-    if (!err) {
-        DWORD attributes = GetFileAttributesW(source);
-        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            err = JET_errFileNotFound;
-        } else if (dest && *dest) {
-            WIN32_FIND_DATAW find;
-            WCHAR pattern[MAX_PATH];
-            lstrcpyW(pattern, source);
-            lstrcatW(pattern, L"\\*.edb");
-            HANDLE h = FindFirstFileW(pattern, &find);
-            if (h == INVALID_HANDLE_VALUE) {
-                err = JET_errFileNotFound;
-            } else {
-                CreateDirectoryW(dest, nullptr);
-                do {
-                    WCHAR from[MAX_PATH], to[MAX_PATH];
-                    lstrcpyW(from, source);
-                    lstrcatW(from, L"\\");
-                    lstrcatW(from, find.cFileName);
-                    lstrcpyW(to, dest);
-                    lstrcatW(to, L"\\");
-                    lstrcatW(to, find.cFileName);
-                    if (!CopyFileW(from, to, FALSE))
-                        err = JET_errFileAccessDenied;
-                } while (!err && FindNextFileW(h, &find));
-                FindClose(h);
-            }
-        }
-    }
+    if (!err)
+        err = restore_files(source, dest);
     UNLOCK();
     return err;
 }
@@ -216,8 +508,9 @@ JET_ERR WINAPI JetRestoreInstanceW(JET_INSTANCE inst, LPCWSTR source, LPCWSTR de
 JET_ERR WINAPI JetRestoreInstanceA(JET_INSTANCE inst, LPCSTR source, LPCSTR dest, void *status)
 {
     WCHAR a[MAX_PATH], b[MAX_PATH];
-    api_wide(source, a, MAX_PATH);
-    api_wide(dest, b, MAX_PATH);
+    if ((source && !MultiByteToWideChar(CP_ACP, 0, source, -1, a, MAX_PATH)) ||
+        (dest && !MultiByteToWideChar(CP_ACP, 0, dest, -1, b, MAX_PATH)))
+        return JET_errInvalidPath;
     return restore_impl(inst, source ? a : nullptr, dest ? b : nullptr);
 }
 
@@ -485,13 +778,17 @@ static JET_ERR open_file(JET_INSTANCE handle, LPCWSTR path, JET_HANDLE *out, ULO
         else if (!path || !out)
             err = JET_errInvalidParameter;
         else {
+            WCHAR full[MAX_PATH];
+            DWORD n = GetFullPathNameW(path, MAX_PATH, full, nullptr);
             DB *found = nullptr;
-            for (DB *db = inst->dbs; db; db = db->next)
-                if (!lstrcmpiW(db->path, path))
-                    found = db;
+            if (n && n < MAX_PATH) {
+                for (DB *db = inst->dbs; db; db = db->next)
+                    if (!lstrcmpiW(db->path, full))
+                        found = db;
+            }
             err = found ? ese_save_db(found, FALSE) : JET_errDatabaseNotFound;
             if (err == JET_errSuccess) {
-                HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                HANDLE h = CreateFileW(found->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 LARGE_INTEGER size;
                 BFILE *f;

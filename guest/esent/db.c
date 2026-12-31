@@ -17,7 +17,8 @@ DBH *ese_dbh(SESSION *sess, JET_DBID dbid)
 static BOOL same_path(const WCHAR *a, const WCHAR *b)
 {
     WCHAR fa[MAX_PATH], fb[MAX_PATH];
-    if (!GetFullPathNameW(a, MAX_PATH, fa, nullptr) || !GetFullPathNameW(b, MAX_PATH, fb, nullptr))
+    DWORD na = GetFullPathNameW(a, MAX_PATH, fa, nullptr), nb = GetFullPathNameW(b, MAX_PATH, fb, nullptr);
+    if (!na || na >= MAX_PATH || !nb || nb >= MAX_PATH)
         return !lstrcmpiW(a, b);
     return !lstrcmpiW(fa, fb);
 }
@@ -75,8 +76,11 @@ JET_ERR ese_create_db(SESSION *sess, LPCWSTR path, ULONG pagesize, JET_GRBIT grb
     INSTANCE *inst = sess->inst;
     if (!path || !*path)
         return JET_errDatabaseInvalidPath;
-    if (lstrlenW(path) >= MAX_PATH)
+    WCHAR full[MAX_PATH];
+    DWORD length = GetFullPathNameW(path, MAX_PATH, full, nullptr);
+    if (!length || length >= MAX_PATH || lstrlenW(path) >= MAX_PATH)
         return JET_errInvalidPath;
+    path = full;
     if (find_db(inst, path))
         return JET_errDatabaseDuplicate;
     JET_ERR err = path_error(path);
@@ -86,13 +90,13 @@ JET_ERR ese_create_db(SESSION *sess, LPCWSTR path, ULONG pagesize, JET_GRBIT grb
     if (attributes != INVALID_FILE_ATTRIBUTES) {
         if (!(grbit & JET_bitDbOverwriteExisting))
             return JET_errDatabaseDuplicate;
-        if (!DeleteFileW(path))
+        if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))
             return JET_errFileAccessDenied;
     }
     DB *db = ese_alloc(sizeof(*db));
     db->inst = inst;
     lstrcpyW(db->path, path);
-    db->pagesize = g_global_pagesize;
+    db->pagesize = ese_page_size(inst);
     db->next_objid = 16;
     db->ifmp = ++inst->next_ifmp;
     db->attached = TRUE;
@@ -104,11 +108,11 @@ JET_ERR ese_create_db(SESSION *sess, LPCWSTR path, ULONG pagesize, JET_GRBIT grb
     db->sign.ulRandom = (ULONG)(((ULONG64)now.dwHighDateTime << 32 | now.dwLowDateTime) / 7);
     db->next = inst->dbs;
     inst->dbs = db;
-    err = ese_save_db(db, FALSE);
+    ESE_FILE file = {};
+    err = ese_store_db(db, (grbit & JET_bitDbOverwriteExisting) != 0, &file);
     if (err) {
         inst->dbs = db->next;
         ese_free_db(db);
-        DeleteFileW(path);
         return err;
     }
     DBH *h = add_handle(sess, db);
@@ -121,8 +125,11 @@ JET_ERR ese_attach_db(SESSION *sess, LPCWSTR path, JET_GRBIT grbit, ULONG max_pa
     INSTANCE *inst = sess->inst;
     if (!path || !*path)
         return JET_errDatabaseInvalidPath;
-    if (lstrlenW(path) >= MAX_PATH)
+    WCHAR full[MAX_PATH];
+    DWORD length = GetFullPathNameW(path, MAX_PATH, full, nullptr);
+    if (!length || length >= MAX_PATH || lstrlenW(path) >= MAX_PATH)
         return JET_errInvalidPath;
+    path = full;
     if (find_db(inst, path))
         return JET_wrnDatabaseAttached;
     JET_ERR err;

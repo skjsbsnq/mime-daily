@@ -5,6 +5,12 @@
 #define ESE_MAX_TRANSACTION_LEVEL 7
 #define ESE_MAX_SESSIONS_DEFAULT 16
 #define ESE_PAGE_SIZE_DEFAULT 8192
+#define ESE_PAGE_MIN 2048
+
+static inline BOOL ese_valid_page_size(JET_API_PTR size)
+{
+    return size >= ESE_PAGE_MIN && size <= 32768 && !(size & (size - 1));
+}
 
 typedef struct VAL {
     ULONG cb;
@@ -278,6 +284,19 @@ JET_ERR ese_detach_db(SESSION *sess, LPCWSTR path, JET_GRBIT grbit);
 JET_ERR ese_open_db(SESSION *sess, LPCWSTR path, JET_DBID *dbid, JET_GRBIT grbit);
 JET_ERR ese_close_db(SESSION *sess, JET_DBID dbid);
 DBH *ese_dbh(SESSION *sess, JET_DBID dbid);
+/* Only a successfully created file carries an identity. Recheck it after closing
+ * the writer, including when undoing a published replacement. */
+typedef struct ESE_FILE {
+    WCHAR path[MAX_PATH];
+    FILE_ID_INFO id;
+} ESE_FILE;
+
+JET_ERR ese_stage_data(ESE_FILE *file, LPCWSTR target, const void *data, DWORD size);
+JET_ERR ese_stage_copy(ESE_FILE *file, LPCWSTR target, LPCWSTR source, BOOL rollback, ULONG *crc);
+JET_ERR ese_publish(ESE_FILE *file, LPCWSTR target, BOOL replace);
+BOOL ese_discard(ESE_FILE *file);
+BOOL ese_undo_file(ESE_FILE *published, ESE_FILE *previous);
+JET_ERR ese_store_db(DB *db, BOOL replace, ESE_FILE *file);
 JET_ERR ese_save_db(DB *db, BOOL final);
 JET_ERR ese_load_db(DB *db, LPCWSTR path);
 JET_ERR ese_load_real(DB *db, const BYTE *file, ULONG size);

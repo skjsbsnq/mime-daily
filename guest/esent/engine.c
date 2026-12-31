@@ -259,37 +259,44 @@ static JET_ERR save_commit(DB **dbs, ULONG count)
 {
     if (!count)
         return JET_errSuccess;
-    WCHAR backup[MAX_PATH + 4];
+    if (count == 1)
+        return ese_save_db(dbs[0], FALSE);
+    typedef struct {
+        ESE_FILE previous, published;
+    } SAVED;
+    if ((ULONG64)count * sizeof(SAVED) > (SIZE_T)-1)
+        return JET_errOutOfMemory;
+    SAVED *files = ese_alloc(count * sizeof(SAVED));
+    if (!files)
+        return JET_errOutOfMemory;
     JET_ERR err = JET_errSuccess;
     ULONG saved = 0;
     for (; saved + 1 < count; saved++) {
         DB *db = dbs[saved];
-        lstrcpyW(backup, db->path);
-        lstrcatW(backup, L".jtx");
-        if (!CopyFileW(db->path, backup, TRUE)) {
-            err = JET_errDiskIO;
+        SAVED *f = &files[saved];
+        err = ese_stage_copy(&f->previous, db->path, db->path, TRUE, nullptr);
+        if (err)
             break;
-        }
-        err = ese_save_db(db, FALSE);
-        if (err < 0) {
-            DeleteFileW(backup);
+        err = ese_store_db(db, TRUE, &f->published);
+        if (err) {
+            if (!ese_discard(&f->previous))
+                err = JET_errDiskIO;
             break;
         }
     }
     if (!err)
         err = ese_save_db(dbs[saved], FALSE);
     while (saved) {
-        DB *db = dbs[--saved];
-        lstrcpyW(backup, db->path);
-        lstrcatW(backup, L".jtx");
-        if (err < 0) {
-            db->dirty = TRUE;
-            if (!MoveFileExW(backup, db->path, MOVEFILE_REPLACE_EXISTING))
-                err = JET_errDiskIO;
+        SAVED *f = &files[--saved];
+        if (err) {
+            dbs[saved]->dirty = TRUE;
+            if (!ese_undo_file(&f->published, &f->previous))
+                err = JET_errRollbackError;
         } else {
-            DeleteFileW(backup);
+            ese_discard(&f->previous);
         }
     }
+    ese_free(files);
     return err;
 }
 
