@@ -1215,8 +1215,15 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
     if (req->flags & MIME_FS_OPEN_REPARSE_POINT) {
         MimeFsStat ls;
         if (mime_fs_lstat(path, &ls) == 0) {
-            if (S_ISLNK(ls.st.st_mode))
-                return fs_open_link(vm, req, path, &ls);
+            if (S_ISLNK(ls.st.st_mode)) {
+                /* A relocated drive's host symlink is outside the guest namespace. Even a
+                 * no-follow identity probe of the volume root must see the mounted directory. */
+                char root[MIME_PATH_MAX];
+                if (!mime_fs_volume_root(vm, req->volume, root, sizeof(root)))
+                    return MIME_HC_STATUS_INVALID;
+                if (strcmp(path, root))
+                    return fs_open_link(vm, req, path, &ls);
+            }
         } else if (errno != ENOENT && errno != ENOTDIR) {
             return errno_status(errno);
         }

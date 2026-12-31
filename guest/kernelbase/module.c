@@ -489,6 +489,12 @@ HMODULE WINAPI LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
     }
     if (flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))
         return load_datafile(name, flags);
+    /* CoreCLR probes for the full Windows ICU by bare name and only falls back to NLS if the
+     * load itself fails. Our line-break subset is for explicit paths (Harmony), not this probe. */
+    if (flags == LOAD_LIBRARY_SEARCH_SYSTEM32 && !_wcsicmp(name, L"icu.dll")) {
+        set_load_error(STATUS_DLL_NOT_FOUND);
+        return nullptr;
+    }
     PWSTR search = build_search_path(name, flags);
     UNICODE_STRING us;
     RtlInitUnicodeString(&us, name);

@@ -79,6 +79,17 @@ static void warm_attr(LPCWSTR p)
 
 void mainCRTStartup(void)
 {
+    /* A relocated C: is a symlink on the host, not a reparse point in the guest. The
+     * deferred open and the name recheck must agree on the root's file identity. */
+    ULARGE_INTEGER available, total, free_bytes;
+    check(GetDiskFreeSpaceExW(L"C:\\", &available, &total, &free_bytes) && total.QuadPart &&
+              available.QuadPart <= free_bytes.QuadPart && free_bytes.QuadPart <= total.QuadPart,
+          "GetDiskFreeSpaceExW opens the system volume root");
+    DWORD sectors, bytes, free_clusters, clusters;
+    check(GetDiskFreeSpaceW(L"C:\\", &sectors, &bytes, &free_clusters, &clusters) && sectors && bytes &&
+              clusters && free_clusters <= clusters,
+          "GetDiskFreeSpaceW reports the system volume geometry");
+
     WCHAR temp[MAX_PATH], root[MAX_PATH], f1[MAX_PATH], f2[MAX_PATH], f3[MAX_PATH], sub[MAX_PATH];
     if (!GetTempPathW(MAX_PATH, temp) || !GetTempFileNameW(temp, L"v5b", 0, root))
         ExitProcess(2);

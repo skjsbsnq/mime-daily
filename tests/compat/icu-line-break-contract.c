@@ -42,8 +42,15 @@ void mainCRTStartup(void)
     WIN32_FILE_ATTRIBUTE_DATA attr;
     check(GetFileAttributesExW(path, GetFileExInfoStandard, &attr), "System32\\icu.dll exists");
 
-    HMODULE icu = LoadLibraryExW(path, nullptr, 0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+    /* A successful system probe makes CoreCLR require the full globalization API. */
+    SetLastError(0);
+    HMODULE probe = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    check(!probe && GetLastError() == ERROR_MOD_NOT_FOUND, "a bare system ICU probe allows NLS fallback");
+    HMODULE icu = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     check(icu != nullptr, "System32\\icu.dll loads");
+    SetLastError(0);
+    probe = LoadLibraryExW(L"ICU.DLL", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    check(!probe && GetLastError() == ERROR_MOD_NOT_FOUND, "the line-break module cannot satisfy a later ICU probe");
     UTEXT_OPEN_UTF8 open_utf8 = icu ? (void *)GetProcAddress(icu, "utext_openUTF8") : nullptr;
     UTEXT_CLOSE close_text = icu ? (void *)GetProcAddress(icu, "utext_close") : nullptr;
     UBRK_OPEN open_brk = icu ? (void *)GetProcAddress(icu, "ubrk_open") : nullptr;
